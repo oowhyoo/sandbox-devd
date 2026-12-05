@@ -9,18 +9,17 @@ Access the remote workspace (Linux or Windows host) directly through the pre-ins
 
 ## Rules
 
-- **Use built-in read-only subcommands first (single `execute_bash` call, no helper scripts):**
-  - Connectivity & host OS: `devctl status`
-  - Mounted disks & free space: `devctl df`
-  - Directory listing (supports spaces & multiple paths): `devctl ls /srv/ssd` or `devctl ls /mnt/data /mnt/share`
-  - Subdirectory size breakdown: `devctl du /srv/ssd`
-  - Read remote text file: `devctl cat AGENTS.md`
-- **Mutations, sync & background jobs:**
-  - Direct argv execution (no shell): `devctl exec [-C dir] -- <prog> [args...]`
-  - File transfer & incremental sync (use home-relative paths like `projects/app`, without `~`): `devctl pull <remote> <local>`, `devctl push <local> <remote>`, `devctl sync <local_dir> <remote_dir>`
-  - Detached background jobs: `devctl job start --label <name> -- <prog> [args...]`, `devctl job list`, `devctl job logs <id>`
-- **Sandbox safety hygiene:**
-  - Never write `.devx.py` hidden files or inspect local container dotfiles (`~/.config`, `~/.local`) — `devctl` is already configured and ready to call directly.
-  - Keep remote commands strictly scoped to what the user asked; do not run speculative cloud-CLI discovery loops (`gcloud`, `gsutil`, `aws`).
+- **Read-Only Inspection (single standalone `execute_bash`, zero local files):**
+  - Use `devctl status`, `devctl df [path...]`, `devctl ls [path...]`, `devctl du [path...]`, and `devctl cat <path...>` directly.
+- **Remote Authoring, Edits & Verification (write directly on remote host via `devctl exec`):**
+  - Create or update remote scripts, configs, and source files directly on the remote host in a single `devctl exec` call (e.g., `devctl exec --stdin - -- python3 - << 'EOF' ... EOF` using `pathlib.Path`), and run linters/tests/builds directly on the remote host (`devctl exec [-C dir] -- go test ./...`).
+  - Do not stage files in the local cloud container with `write_to_file` and export them via `devctl sync` or `devctl push`. Reserve `devctl push` / `pull` strictly for transferring user-uploaded chat attachments when explicitly requested.
+- **Core CLI Verbs:**
+  - Read-only: `devctl status`, `devctl df`, `devctl ls`, `devctl du`, `devctl cat`
+  - Direct execution & authoring: `devctl exec [-C dir] [--stdin -] -- <prog> [args...]`, `devctl run [-C dir] [cmd]`
+  - Background jobs: `devctl job start [-C dir] --label <name> -- <prog> [args...]`, `devctl job list`, `devctl job logs <id>`
+- **Workspace Hygiene:**
+  - Do not create `.devx.py` dotfile runners or inspect local container dotfiles (`~/.config`, `~/.local`).
+  - Keep remote commands scoped to the user's goal; avoid speculative cloud-CLI discovery loops (`gcloud`, `gsutil`, `aws`).
   - When modifying repositories or host services, read `devctl cat AGENTS.md` first and follow its links on demand.
 - If `devctl` reports missing configuration after a container reset, ask the user for `devctl-bundle.tar.gz` and run `python3 devctl-bundle/install.py`.
