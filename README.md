@@ -1,6 +1,6 @@
 # sandbox-devd
 
-Loopback HTTP/1.1 workspace runner, incremental file synchronizer, and detached job daemon for Linux, built with the Go standard library.
+Loopback HTTP/1.1 workspace runner, incremental file synchronizer, and detached job daemon for Linux and Windows, built with Go.
 
 ## Components
 
@@ -12,7 +12,8 @@ Loopback HTTP/1.1 workspace runner, incremental file synchronizer, and detached 
 
 ```bash
 go test -race ./...
-./ops/setup-host.sh --help
+./ops/setup-host.sh --help      # Linux host
+pwsh ./ops/setup-host.ps1       # Windows host
 ```
 
-See `AGENTS.md` for engineering rules and documentation pointers.
+See `AGENTS.md` and `docs/deploy.md` for host deployment, bundle export, and module boundaries.

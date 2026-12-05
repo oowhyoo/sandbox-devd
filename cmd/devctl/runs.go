@@ -27,7 +27,7 @@ type taskSpec struct {
 }
 
 func cmdStatus() int {
-	status, raw, ep, err := poolJSONRequest(http.MethodGet, "/v1/health", nil)
+	status, raw, ep, err := poolJSONRequest(http.MethodGet, "/v1/health?"+clientTargetQuery(), nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl: %v\n", err)
 		return 1
@@ -38,6 +38,8 @@ func cmdStatus() int {
 	}
 	var doc struct {
 		ServerVersion  string `json:"server_version"`
+		OS             string `json:"os"`
+		Arch           string `json:"arch"`
 		User           string `json:"user"`
 		Hostname       string `json:"hostname"`
 		DefaultCWD     string `json:"default_cwd"`
@@ -53,12 +55,16 @@ func cmdStatus() int {
 		rem := max(0, *doc.TokenExpiresAt-time.Now().Unix())
 		ttlStr = fmt.Sprintf("%ds", rem)
 	}
+	osField := ""
+	if doc.OS != "" {
+		osField = " os=" + doc.OS + "/" + doc.Arch
+	}
 	epSuffix := ""
 	if ep != "" {
 		epSuffix = " endpoint=" + ep
 	}
-	fmt.Printf("ok=true server_version=%s user=%s@%s cwd=%s ttl_remaining=%s%s\n",
-		doc.ServerVersion, doc.User, doc.Hostname, doc.DefaultCWD, ttlStr, epSuffix)
+	fmt.Printf("ok=true server_version=%s%s user=%s@%s cwd=%s ttl_remaining=%s%s\n",
+		doc.ServerVersion, osField, doc.User, doc.Hostname, doc.DefaultCWD, ttlStr, epSuffix)
 	return 0
 }
 
@@ -74,6 +80,14 @@ func takeOptVal(args []string, idx int, flagName string) (string, int, error) {
 }
 
 func applyScriptFileOpt(spec *taskSpec, path string) error {
+	if path == "-" {
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return fmt.Errorf("read stdin script: %w", err)
+		}
+		spec.Shell = string(b)
+		return nil
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read script %s: %w", path, err)

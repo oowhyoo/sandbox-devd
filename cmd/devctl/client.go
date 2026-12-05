@@ -14,10 +14,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
 	"time"
 )
+
+func clientTargetQuery() string {
+	return "os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
+}
 
 func (d *poolDaemon) maybeSelfUpdate(baseURL, wantSHA string) {
 	if os.Getenv("DEVCTL_NO_SELF_UPDATE") == "1" || wantSHA == "" || d.selfPath == "" {
@@ -29,7 +33,7 @@ func (d *poolDaemon) maybeSelfUpdate(baseURL, wantSHA string) {
 	defer d.updating.Store(false)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/client", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/client?"+clientTargetQuery(), nil)
 	if err != nil {
 		return
 	}
@@ -85,10 +89,8 @@ func applyBinaryUpdate(resp *http.Response, targetPath, wantSHA string) error {
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpName, 0o700); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, targetPath); err != nil {
+	_ = os.Chmod(tmpName, 0o700)
+	if err := replaceRunningBinary(tmpName, targetPath); err != nil {
 		return err
 	}
 	ok = true
@@ -135,8 +137,9 @@ func ensurePoolDaemon() error {
 	if err != nil {
 		return err
 	}
+	_ = os.Remove(exe + ".old")
 	cmd := exec.Command(exe, "--pool-daemon")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	setDetachedDaemonAttrs(cmd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("spawn pool daemon: %w", err)
 	}

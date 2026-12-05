@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -23,22 +24,28 @@ const bundleInstallPy = `#!/usr/bin/env python3
 import os, shutil, subprocess, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
+ext = ".exe" if os.name == "nt" else ""
 share_dir = os.path.expanduser("~/.local/share/devctl")
 bin_dir = os.path.expanduser("~/.local/bin")
 cfg_dir = os.path.expanduser("~/.config/devctl")
 os.makedirs(share_dir, mode=0o700, exist_ok=True)
 os.makedirs(bin_dir, exist_ok=True)
 os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
-os.chmod(cfg_dir, 0o700)
 
-engine_dst = os.path.join(share_dir, "devctld")
-cli_dst = os.path.join(bin_dir, "devctl")
-shutil.copy2(os.path.join(here, "devctl"), engine_dst)
-os.chmod(engine_dst, 0o700)
-shutil.copy2(os.path.join(here, "devctl"), cli_dst)
-os.chmod(cli_dst, 0o700)
+src_bin = os.path.join(here, "devctl" + ext)
+if not os.path.exists(src_bin):
+    src_bin = os.path.join(here, "devctl")
+engine_dst = os.path.join(share_dir, "devctld" + ext)
+cli_dst = os.path.join(bin_dir, "devctl" + ext)
+shutil.copy2(src_bin, engine_dst)
+shutil.copy2(src_bin, cli_dst)
+if os.name != "nt":
+    os.chmod(cfg_dir, 0o700)
+    os.chmod(engine_dst, 0o700)
+    os.chmod(cli_dst, 0o700)
 shutil.copy2(os.path.join(here, "config.json"), os.path.join(cfg_dir, "config.json"))
-os.chmod(os.path.join(cfg_dir, "config.json"), 0o600)
+if os.name != "nt":
+    os.chmod(os.path.join(cfg_dir, "config.json"), 0o600)
 
 subprocess.run([engine_dst, "install-sdk"], check=True)
 res = subprocess.run([engine_dst, "status"])
@@ -48,6 +55,7 @@ sys.exit(res.returncode)
 type bundleSpec struct {
 	outPath      string
 	binPath      string
+	binEntryName string
 	baseURL      string
 	fallbackURLs []string
 	token        string
@@ -82,24 +90,33 @@ func parseCSVURLs(raw string) []string {
 	return out
 }
 
+func defaultBundleArch() string {
+	if runtime.GOOS == "windows" {
+		return "amd64"
+	}
+	return runtime.GOARCH
+}
+
 func runBundle(args []string) error {
 	fs := flag.NewFlagSet("bundle", flag.ContinueOnError)
 	cfgFlag := fs.String("config", "", "path to server config.json")
 	baseURL := fs.String("base-url", "", "public devd base URL")
 	fallbacks := fs.String("fallback-urls", "", "comma-separated fallback devd URLs")
+	clientOS := fs.String("client-os", "linux", "target client OS for bundled devctl")
+	clientArch := fs.String("client-arch", defaultBundleArch(), "target client arch for bundled devctl")
 	outPath := fs.String("out", "", "output .tar.gz bundle path")
-	tokFlag := fs.String("token", "", "optional pre-issued token (mints new static key if omitted)")
+	tokFlag := fs.String("token", "", "optional pre-issued token")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*baseURL) == "" || strings.TrimSpace(*outPath) == "" {
-		return errors.New("usage: devd bundle --base-url <url> --out <bundle.tar.gz> [--fallback-urls <u1,u2>] [--config <path>] [--token <tok>]")
+		return errors.New("usage: devd bundle --base-url <url> --out <bundle.tar.gz> [--fallback-urls <u1,u2>] [--client-os linux] [--client-arch amd64] [--config <path>] [--token <tok>]")
 	}
 	cfgPath, err := resolveConfigPath(*cfgFlag)
 	if err != nil {
 		return err
 	}
-	binPath, _, _, err := clientembed.CurrentClientSHA256()
+	binPath, _, _, err := clientembed.ClientSHA256ForTarget(*clientOS, *clientArch)
 	if err != nil {
 		return err
 	}
@@ -109,9 +126,14 @@ func runBundle(args []string) error {
 			return err
 		}
 	}
+	entryName := "devctl-bundle/devctl"
+	if strings.EqualFold(strings.TrimSpace(*clientOS), "windows") {
+		entryName = "devctl-bundle/devctl.exe"
+	}
 	spec := bundleSpec{
 		outPath:      *outPath,
 		binPath:      binPath,
+		binEntryName: entryName,
 		baseURL:      strings.TrimRight(strings.TrimSpace(*baseURL), "/"),
 		fallbackURLs: parseCSVURLs(*fallbacks),
 		token:        tok,
@@ -175,7 +197,7 @@ func buildBundleArchive(dst io.Writer, spec bundleSpec) error {
 	if err := addTarBytes(tw, "devctl-bundle/install.py", []byte(bundleInstallPy), 0o700, now); err != nil {
 		return err
 	}
-	return addTarFileFromDisk(tw, "devctl-bundle/devctl", spec.binPath, 0o700, now)
+	return addTarFileFromDisk(tw, spec.binEntryName, spec.binPath, 0o700, now)
 }
 
 func addTarBytes(tw *tar.Writer, name string, data []byte, mode int64, modTime time.Time) error {

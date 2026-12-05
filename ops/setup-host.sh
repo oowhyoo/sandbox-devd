@@ -39,21 +39,24 @@ echo "[1/4] Building devd and devctl..."
 tmp_devd="$(mktemp "$HOME/.local/bin/.devd.XXXXXX")"
 tmp_devctl="$(mktemp "$HOME/.local/bin/.devctl.XXXXXX")"
 go build -trimpath -ldflags="-s -w" -o "$tmp_devd" ./cmd/devd
-if [[ -n "$CLIENT_ARCH" ]]; then
-    GOOS=linux GOARCH="$CLIENT_ARCH" go build -trimpath -ldflags="-s -w" -o "$tmp_devctl" ./cmd/devctl
-else
-    go build -trimpath -ldflags="-s -w" -o "$tmp_devctl" ./cmd/devctl
-fi
+go build -trimpath -ldflags="-s -w" -o "$tmp_devctl" ./cmd/devctl
 chmod 0755 "$tmp_devd" "$tmp_devctl"
 mv -f "$tmp_devd" "$HOME/.local/bin/devd"
 mv -f "$tmp_devctl" "$HOME/.local/bin/devctl"
+
+if [[ -n "$CLIENT_ARCH" ]]; then
+    tmp_cross="$(mktemp "$HOME/.local/bin/.devctl-cross.XXXXXX")"
+    CGO_ENABLED=0 GOOS=linux GOARCH="$CLIENT_ARCH" go build -trimpath -ldflags="-s -w" -o "$tmp_cross" ./cmd/devctl
+    chmod 0755 "$tmp_cross"
+    mv -f "$tmp_cross" "$HOME/.local/bin/devctl-linux-${CLIENT_ARCH}"
+fi
 
 echo "[2/4] Initializing ~/.config/devd/config.json (if absent)..."
 if [[ ! -f "$HOME/.config/devd/config.json" ]]; then
     "$HOME/.local/bin/devd" init
 fi
 
-echo "[3/4] Installing and starting systemd --user devd.service..."
+echo "[3/4] Installing and restarting systemd --user devd.service..."
 cat > "$HOME/.config/systemd/user/devd.service" <<'UNIT'
 [Unit]
 Description=devd Workspace Sync and Task Runner
@@ -72,7 +75,8 @@ WantedBy=default.target
 UNIT
 
 systemctl --user daemon-reload
-systemctl --user enable --now devd.service
+systemctl --user enable devd.service
+systemctl --user restart devd.service
 loginctl enable-linger "${USER:-$(id -un)}" 2>/dev/null || true
 
 if [[ -n "$BASE_URL" ]]; then
@@ -80,6 +84,7 @@ if [[ -n "$BASE_URL" ]]; then
     echo "[4/4] Exporting client bundle to ${out_file}..."
     bundle_args=(bundle --base-url "$BASE_URL" --out "$out_file")
     [[ -n "$FALLBACK_URLS" ]] && bundle_args+=(--fallback-urls "$FALLBACK_URLS")
+    [[ -n "$CLIENT_ARCH" ]] && bundle_args+=(--client-arch "$CLIENT_ARCH")
     "$HOME/.local/bin/devd" "${bundle_args[@]}"
     chmod 0600 "$out_file"
     echo "Done. Client bundle: ${out_file} | Skill template: ${REPO_DIR}/skill/SKILL.md"

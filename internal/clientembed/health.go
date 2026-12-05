@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	"runtime"
+	"strings"
 
 	"devd/internal/auth"
 )
@@ -15,12 +17,29 @@ type HealthResponse struct {
 	OK             bool   `json:"ok"`
 	APIVersion     string `json:"api_version"`
 	ServerVersion  string `json:"server_version"`
+	OS             string `json:"os"`
+	Arch           string `json:"arch"`
 	Hostname       string `json:"hostname"`
 	User           string `json:"user"`
 	UID            int    `json:"uid"`
 	DefaultCWD     string `json:"default_cwd"`
 	TokenExpiresAt *int64 `json:"token_expires_at"`
 	ClientSHA256   string `json:"client_sha256,omitempty"`
+}
+
+func currentShortUsername() string {
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		if idx := strings.LastIndex(u.Username, `\`); idx >= 0 && idx+1 < len(u.Username) {
+			return u.Username[idx+1:]
+		}
+		return u.Username
+	}
+	for _, k := range []string{"USER", "USERNAME"} {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+	}
+	return "unknown"
 }
 
 func HandleHealth(w http.ResponseWriter, r *http.Request) {
@@ -30,26 +49,22 @@ func HandleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		home = "/tmp"
-	}
-	username := os.Getenv("USER")
-	if u, err := user.Current(); err == nil && u.Username != "" {
-		username = u.Username
-	}
-	if username == "" {
-		username = "unknown"
+		home = os.TempDir()
 	}
 	var expPtr *int64
 	if claims := auth.ClaimsFromContext(r.Context()); claims != nil {
 		expPtr = claims.ExpiresAt
 	}
-	_, clientSHA, _, _ := CurrentClientSHA256()
+	q := r.URL.Query()
+	_, clientSHA, _, _ := ClientSHA256ForTarget(q.Get("os"), q.Get("arch"))
 	resp := HealthResponse{
 		OK:             true,
 		APIVersion:     "v1",
 		ServerVersion:  ServerVersion,
+		OS:             runtime.GOOS,
+		Arch:           runtime.GOARCH,
 		Hostname:       host,
-		User:           username,
+		User:           currentShortUsername(),
 		UID:            os.Getuid(),
 		DefaultCWD:     home,
 		TokenExpiresAt: expPtr,

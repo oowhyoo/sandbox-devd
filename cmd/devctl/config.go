@@ -77,7 +77,7 @@ func sockPath() string {
 		return p
 	}
 	sum := sha256.Sum256([]byte(stateDir()))
-	return filepath.Join("/tmp", "devctl-"+hex.EncodeToString(sum[:6])+".sock")
+	return filepath.Join(os.TempDir(), "devctl-"+hex.EncodeToString(sum[:6])+".sock")
 }
 
 func endpointCachePath() string {

@@ -46,6 +46,15 @@ func buildTLSConfig() *tls.Config {
 	return cfg
 }
 
+func dialUpstream(ctx context.Context, dialer *net.Dialer, preferV4 bool, network, addr string) (net.Conn, error) {
+	if preferV4 && network == "tcp" {
+		if conn, err := dialer.DialContext(ctx, "tcp4", addr); err == nil {
+			return conn, nil
+		}
+	}
+	return dialer.DialContext(ctx, network, addr)
+}
+
 func newUpstreamHTTPClient(baseURL string) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
 	forceV4 := !strings.Contains(baseURL, "[::1]")
@@ -59,10 +68,7 @@ func newUpstreamHTTPClient(baseURL string) *http.Client {
 		TLSHandshakeTimeout:   8 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if forceV4 && network == "tcp" {
-				network = "tcp4"
-			}
-			return dialer.DialContext(ctx, network, addr)
+			return dialUpstream(ctx, dialer, forceV4, network, addr)
 		},
 	}
 	if strings.HasPrefix(baseURL, "https://") {
@@ -405,7 +411,7 @@ func (d *poolDaemon) onKeepaliveTick() {
 func (d *poolDaemon) probeKeepaliveAndUpdate(baseURL string, checkUpdateOnly bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/health?"+clientTargetQuery(), nil)
 	if err != nil {
 		return
 	}

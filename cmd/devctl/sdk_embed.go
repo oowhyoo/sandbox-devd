@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -17,15 +18,25 @@ func resolvePythonUserSite() (string, error) {
 	if custom := strings.TrimSpace(os.Getenv("DEVX_SITE_DIR")); custom != "" {
 		return custom, nil
 	}
-	out, err := exec.Command("python3", "-c", "import site; print(site.getusersitepackages())").Output()
-	if err != nil {
-		return "", err
+	bins := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		bins = []string{"python", "python3"}
 	}
-	dir := strings.TrimSpace(string(out))
-	if dir == "" {
-		return "", fmt.Errorf("empty python user site directory")
+	var lastErr error
+	for _, py := range bins {
+		out, err := exec.Command(py, "-c", "import site; print(site.getusersitepackages())").Output()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if dir := strings.TrimSpace(string(out)); dir != "" {
+			return dir, nil
+		}
 	}
-	return dir, nil
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", fmt.Errorf("empty python user site directory")
 }
 
 func installEmbeddedSDK(targetDir string) (string, error) {
@@ -76,8 +87,12 @@ func stageInternalEngineCopy() error {
 	if err := os.MkdirAll(shareDir, 0o700); err != nil {
 		return err
 	}
-	dst := filepath.Join(shareDir, "devctld")
-	if exe == dst {
+	name := "devctld"
+	if runtime.GOOS == "windows" {
+		name = "devctld.exe"
+	}
+	dst := filepath.Join(shareDir, name)
+	if strings.EqualFold(exe, dst) {
 		return nil
 	}
 	return copyExecutableAtomic(exe, dst)
@@ -101,7 +116,7 @@ func copyExecutableAtomic(src, dst string) error {
 	}
 	_ = tmp.Close()
 	_ = os.Chmod(tmpName, 0o700)
-	if err := os.Rename(tmpName, dst); err != nil {
+	if err := replaceRunningBinary(tmpName, dst); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}

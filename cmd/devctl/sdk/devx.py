@@ -8,7 +8,7 @@ from pathlib import Path
 
 SUMMARY = """Usage (create .devx.py in working directory and run 'python3 -m devx'):
   import devx
-  devx.sh(script, cwd="", timeout=300, check=True)
+  devx.sh(script, cwd="", timeout=300, check=True)    # Bash on Linux hosts, PowerShell on Windows hosts
   devx.py(code_or_file, args=None, cwd="", timeout=300, check=True)
   devx.cmd(argv, cwd="", stdin="", timeout=300, check=True)
   devx.pull(remote_or_list, local_path, include_all=False)
@@ -19,10 +19,11 @@ SUMMARY = """Usage (create .devx.py in working directory and run 'python3 -m dev
 
 
 def _cli_path() -> str:
+    ext = ".exe" if os.name == "nt" else ""
     for p in (
         os.environ.get("DEVCTL_BIN", ""),
-        str(Path.home() / ".local" / "share" / "devctl" / "devctld"),
-        str(Path.home() / ".local" / "bin" / "devctl"),
+        str(Path.home() / ".local" / "share" / "devctl" / f"devctld{ext}"),
+        str(Path.home() / ".local" / "bin" / f"devctl{ext}"),
     ):
         if p and os.path.isfile(p):
             return p
@@ -91,7 +92,11 @@ def cmd(argv: list[str], cwd: str = "", stdin: str = "", timeout: int = 300, che
 
 
 def sh(script: str, cwd: str = "", timeout: int = 300, check: bool = True) -> subprocess.CompletedProcess:
-    return cmd(["/bin/bash", "-eo", "pipefail", "-s"], cwd=cwd, stdin=script, timeout=timeout, check=check)
+    cli_args = ["run", "--timeout", str(timeout)]
+    if cwd:
+        cli_args.extend(["-C", cwd])
+    cli_args.extend(["-f", "-"])
+    return _invoke(cli_args, stdin_text=script, check=check)
 
 
 def py(code_or_file: str, args: list[str] | None = None, cwd: str = "", timeout: int = 300, check: bool = True) -> subprocess.CompletedProcess:
@@ -150,6 +155,9 @@ def job_cancel(job_id: str) -> str:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     task_py = Path(".devx.py")
     if task_py.is_file():
         code = compile(task_py.read_text(encoding="utf-8"), str(task_py), "exec")
