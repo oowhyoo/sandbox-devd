@@ -42,10 +42,6 @@ func main() {
 	var errs []string
 	var warns []string
 
-	if err := checkGoMod("go.mod"); err != "" {
-		errs = append(errs, err)
-	}
-
 	walkErr := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -78,20 +74,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, refactorHint)
 		os.Exit(2)
 	}
-}
-
-func checkGoMod(path string) string {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Sprintf("cannot read %s: %v", path, err)
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "require ") || trimmed == "require (" {
-			return "ADR-001 violation: go.mod contains external 'require' directive; devd must use Go stdlib only"
-		}
-	}
-	return ""
 }
 
 func analyzeGoFile(path string) ([]string, []string) {

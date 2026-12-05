@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -129,23 +128,6 @@ func (e *runEnv) runDevctl(stdin []byte, args ...string) ([]byte, []byte, int) {
 		}
 	}
 	return outBuf.Bytes(), errBuf.Bytes(), code
-}
-
-func isProcessTerminated(pid int) bool {
-	if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
-		return true
-	}
-	statBytes, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-	if err != nil {
-		return os.IsNotExist(err)
-	}
-	s := string(statBytes)
-	idx := strings.LastIndex(s, ") ")
-	if idx == -1 || idx+2 >= len(s) {
-		return false
-	}
-	state := s[idx+2]
-	return state == 'Z' || state == 'X'
 }
 
 func TestForegroundRunsValidationAndPathGuard(t *testing.T) {

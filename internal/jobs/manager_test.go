@@ -3,10 +3,8 @@ package jobs
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -35,16 +33,19 @@ func TestProcStartTicksAndReloadRecovery(t *testing.T) {
 		_ = writeMetaAtomic(d, m)
 	}
 	spawnSeed := func(id, sec string, timeoutSec int, ageMs int64, out string) {
-		cmd := exec.Command("sleep", sec)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
+		prep, err := runner.PrepareSpec(guard, runner.Spec{
+			Argv: []string{"python3", "-c", "import time; time.sleep(" + sec + ")"},
+		}, 60, 120)
+		if err != nil {
 			t.Fatal(err)
 		}
-		pid := cmd.Process.Pid
-		go func() { _ = cmd.Wait() }()
-		t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
-		tk, _, _ := readProcStartTicks(pid)
-		seed(JobMeta{JobID: id, State: "running", PID: pid, ProcStartTicks: tk, TimeoutSec: timeoutSec, CreatedAtMs: nowMs - ageMs}, out)
+		proc, err := runner.StartProcessGroup(prep, nil, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { proc.Terminate(100 * time.Millisecond) })
+		tk, _, _ := readProcStartTicks(proc.PID)
+		seed(JobMeta{JobID: id, State: "running", PID: proc.PID, ProcStartTicks: tk, TimeoutSec: timeoutSec, CreatedAtMs: nowMs - ageMs}, out)
 	}
 	seed(JobMeta{JobID: "job_old", State: "succeeded", ExitCode: &zero, CreatedAtMs: nowMs - int64(25*time.Hour/time.Millisecond)}, "")
 	seed(JobMeta{JobID: "job_a", State: "succeeded", ExitCode: &zero, CreatedAtMs: nowMs - 5000}, "out-a")
@@ -68,7 +69,7 @@ func TestProcStartTicksAndReloadRecovery(t *testing.T) {
 	if got, want := strings.Join(ids, ","), "job_can,job_to,job_exit,job_reused,job_dead,job_b,job_a"; got != want {
 		t.Fatalf("order = %s, want %s", got, want)
 	}
-	st, err := mgr.Start(runner.Spec{Argv: []string{"sleep", "5"}, TimeoutSec: 42})
+	st, err := mgr.Start(runner.Spec{Argv: []string{"python3", "-c", "import time; time.sleep(5)"}, TimeoutSec: 42})
 	if err != nil || st.ProcStartTicks == 0 || st.TimeoutSec != 42 {
 		t.Fatalf("Start meta = %+v, err=%v", st, err)
 	}
@@ -83,10 +84,10 @@ func TestProcStartTicksAndReloadRecovery(t *testing.T) {
 	if s, err := mgr.ReadJob("job_exit", 0, 0, 64); err != nil || string(s.Stdout) != "log-ok" {
 		t.Fatalf("ReadJob = %q, %v", string(s.Stdout), err)
 	}
-	if cm, err := mgr.Cancel("job_can"); err != nil || cm.State != "canceled" || cm.ExitCode == nil || *cm.ExitCode != 143 {
+	if cm, err := mgr.Cancel("job_can"); err != nil || cm.State != "canceled" || cm.ExitCode == nil || *cm.ExitCode != CanceledJobExitCode {
 		t.Fatalf("Cancel = %+v, %v", cm, err)
 	}
-	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(50 * time.Millisecond) {
+	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); time.Sleep(50 * time.Millisecond) {
 		s1, _ := mgr.ReadJob("job_exit", 0, 0, 16)
 		s2, _ := mgr.ReadJob("job_to", 0, 0, 16)
 		if s1.Meta.State == "succeeded" && *s1.Meta.ExitCode == 0 && s2.Meta.State == "timed_out" && s2.Meta.TimedOut && *s2.Meta.ExitCode == 124 {

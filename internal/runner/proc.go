@@ -8,11 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"devd/internal/pathguard"
@@ -41,6 +39,13 @@ type Prepared struct {
 	Stdin   []byte
 	Timeout time.Duration
 	Label   string
+	cleanup func()
+}
+
+func (p *Prepared) Cleanup() {
+	if p != nil && p.cleanup != nil {
+		p.cleanup()
+	}
 }
 
 func BuildEnv(homeDir string, overrides map[string]string) []string {
@@ -48,15 +53,7 @@ func BuildEnv(homeDir string, overrides map[string]string) []string {
 		homeDir, _ = os.UserHomeDir()
 	}
 	uname := currentUsername()
-	envMap := map[string]string{
-		"HOME":             homeDir,
-		"USER":             uname,
-		"LOGNAME":          uname,
-		"LANG":             "C.UTF-8",
-		"PYTHONUNBUFFERED": "1",
-		"XDG_RUNTIME_DIR":  fmt.Sprintf("/run/user/%d", os.Getuid()),
-		"PATH":             buildDeveloperPath(homeDir),
-	}
+	envMap := platformBaseEnv(homeDir, uname)
 	for k, v := range overrides {
 		if k != "" && !strings.Contains(k, "=") && !isScrubbedKey(k) {
 			envMap[k] = v
@@ -77,91 +74,90 @@ func isScrubbedKey(key string) bool {
 
 func currentUsername() string {
 	if u, err := user.Current(); err == nil && u.Username != "" {
+		if idx := strings.LastIndex(u.Username, `\`); idx >= 0 && idx+1 < len(u.Username) {
+			return u.Username[idx+1:]
+		}
 		return u.Username
 	}
-	if envUser := os.Getenv("USER"); envUser != "" {
-		return envUser
+	for _, k := range []string{"USER", "USERNAME"} {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
 	}
 	return "unknown"
 }
 
-func buildDeveloperPath(homeDir string) string {
-	entries := []string{
-		filepath.Join(homeDir, ".local", "bin"),
-		filepath.Join(homeDir, ".cargo", "bin"),
+func parseTimeoutAndStdin(spec Spec, defaultSec, maxSec int) (time.Duration, []byte, error) {
+	sec := spec.TimeoutSec
+	if sec == 0 {
+		sec = defaultSec
 	}
-	if nvmMatches, _ := filepath.Glob(filepath.Join(homeDir, ".nvm", "versions", "node", "*", "bin")); len(nvmMatches) > 0 {
-		slices.Sort(nvmMatches)
-		entries = append(entries, nvmMatches[len(nvmMatches)-1])
+	if sec < 0 || sec > maxSec {
+		return 0, nil, fmt.Errorf("%w: timeout_sec out of range", ErrInvalidSpec)
 	}
-	entries = append(entries, "/usr/local/go/bin")
-	sysPath := os.Getenv("PATH") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-	seen := make(map[string]bool, len(entries)+8)
-	var dedup []string
-	for _, dir := range append(entries, filepath.SplitList(sysPath)...) {
-		if dir != "" && !seen[dir] {
-			seen[dir] = true
-			dedup = append(dedup, dir)
-		}
+	if spec.StdinB64 == "" {
+		return time.Duration(sec) * time.Second, nil, nil
 	}
-	return strings.Join(dedup, ":")
+	stdinBytes, err := base64.StdEncoding.DecodeString(spec.StdinB64)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: invalid stdin_b64", ErrInvalidSpec)
+	}
+	return time.Duration(sec) * time.Second, stdinBytes, nil
 }
 
 func PrepareSpec(guard *pathguard.Guard, spec Spec, defaultTimeoutSec, maxTimeoutSec int) (*Prepared, error) {
-	prog, args, err := resolveCommandMode(spec)
+	prog, args, cleanupFn, err := resolveCommandMode(spec)
 	if err != nil {
 		return nil, err
 	}
-	timeoutSec := spec.TimeoutSec
-	if timeoutSec == 0 {
-		timeoutSec = defaultTimeoutSec
-	}
-	if timeoutSec < 0 || timeoutSec > maxTimeoutSec {
-		return nil, fmt.Errorf("%w: timeout_sec out of range", ErrInvalidSpec)
-	}
-	var stdinBytes []byte
-	if spec.StdinB64 != "" {
-		stdinBytes, err = base64.StdEncoding.DecodeString(spec.StdinB64)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid stdin_b64", ErrInvalidSpec)
+	ok := false
+	defer func() {
+		if !ok && cleanupFn != nil {
+			cleanupFn()
 		}
+	}()
+	timeout, stdinBytes, err := parseTimeoutAndStdin(spec, defaultTimeoutSec, maxTimeoutSec)
+	if err != nil {
+		return nil, err
 	}
 	cwd, err := resolveWorkingDir(guard, spec.CWD)
 	if err != nil {
 		return nil, err
 	}
 	envSlice := BuildEnv(guard.HomeDir(), spec.Env)
-	resolvedProg, err := lookPathInEnv(prog, cwd, envValue(envSlice, "PATH"))
+	resolvedProg, resolvedArgs, err := resolveExecutable(prog, args, cwd, envValue(envSlice, "PATH"))
 	if err != nil {
 		return nil, err
 	}
+	ok = true
 	return &Prepared{
 		Prog:    resolvedProg,
-		Args:    args,
+		Args:    resolvedArgs,
 		CWD:     cwd,
 		Env:     envSlice,
 		Stdin:   stdinBytes,
-		Timeout: time.Duration(timeoutSec) * time.Second,
+		Timeout: timeout,
 		Label:   spec.Label,
+		cleanup: cleanupFn,
 	}, nil
 }
 
-func resolveCommandMode(spec Spec) (string, []string, error) {
+func resolveCommandMode(spec Spec) (string, []string, func(), error) {
 	hasArgv := len(spec.Argv) > 0
 	hasShell := spec.Shell != ""
 	if hasArgv == hasShell {
-		return "", nil, fmt.Errorf("%w: exactly one of argv or shell is required", ErrInvalidSpec)
+		return "", nil, nil, fmt.Errorf("%w: exactly one of argv or shell is required", ErrInvalidSpec)
 	}
 	if hasArgv {
 		if spec.Argv[0] == "" {
-			return "", nil, fmt.Errorf("%w: argv[0] must not be empty", ErrInvalidSpec)
+			return "", nil, nil, fmt.Errorf("%w: argv[0] must not be empty", ErrInvalidSpec)
 		}
-		return spec.Argv[0], spec.Argv[1:], nil
+		return spec.Argv[0], spec.Argv[1:], nil, nil
 	}
 	if strings.TrimSpace(spec.Shell) == "" {
-		return "", nil, fmt.Errorf("%w: shell command must not be blank", ErrInvalidSpec)
+		return "", nil, nil, fmt.Errorf("%w: shell command must not be blank", ErrInvalidSpec)
 	}
-	return "/bin/bash", []string{"-eo", "pipefail", "-c", spec.Shell}, nil
+	return platformShellCommand(spec.Shell)
 }
 
 func resolveWorkingDir(guard *pathguard.Guard, rawCWD string) (string, error) {
@@ -187,84 +183,95 @@ func resolveWorkingDir(guard *pathguard.Guard, rawCWD string) (string, error) {
 }
 
 func envValue(envSlice []string, key string) string {
-	prefix := key + "="
 	for _, kv := range envSlice {
-		if strings.HasPrefix(kv, prefix) {
-			return kv[len(prefix):]
+		eq := strings.IndexByte(kv, '=')
+		if eq > 0 && strings.EqualFold(kv[:eq], key) {
+			return kv[eq+1:]
 		}
 	}
 	return ""
-}
-
-func lookPathInEnv(prog, cwd, pathVal string) (string, error) {
-	if strings.Contains(prog, "/") {
-		cand := prog
-		if !filepath.IsAbs(cand) {
-			cand = filepath.Join(cwd, cand)
-		}
-		if isExecutableFile(cand) {
-			return cand, nil
-		}
-		return "", fmt.Errorf("%w: executable %s", ErrNotFound, prog)
-	}
-	for _, dir := range filepath.SplitList(pathVal) {
-		cand := filepath.Join(dir, prog)
-		if isExecutableFile(cand) {
-			return cand, nil
-		}
-	}
-	return "", fmt.Errorf("%w: executable %s in PATH", ErrNotFound, prog)
-}
-
-func isExecutableFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
 }
 
 type Process struct {
 	PID     int
 	doneCh  chan struct{}
 	waitErr error
+	plat    platformProc
 }
 
-func StartProcessGroup(prep *Prepared, stdout, stderr io.Writer) (*Process, error) {
-	outR, outW, err := os.Pipe()
+type outputTarget struct {
+	writer io.Writer
+	pipeR  *os.File
+	pipeW  *os.File
+	dst    io.Writer
+}
+
+func newOutputTarget(dst io.Writer) (outputTarget, error) {
+	if f, ok := dst.(*os.File); ok && f != nil {
+		return outputTarget{writer: f}, nil
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return outputTarget{}, err
+	}
+	return outputTarget{writer: w, pipeR: r, pipeW: w, dst: dst}, nil
+}
+
+func (o outputTarget) closeAll() {
+	closeFiles(o.pipeR, o.pipeW)
+}
+
+func (o outputTarget) startPump(wg *sync.WaitGroup) {
+	closeFiles(o.pipeW)
+	if o.pipeR != nil {
+		wg.Add(1)
+		go pumpPipe(o.pipeR, o.dst, wg)
+	}
+}
+
+func StartProcessGroup(prep *Prepared, stdout, stderr io.Writer, surviveRestart bool) (*Process, error) {
+	outTgt, err := newOutputTarget(stdout)
 	if err != nil {
 		return nil, err
 	}
-	errR, errW, err := os.Pipe()
+	errTgt, err := newOutputTarget(stderr)
 	if err != nil {
-		closeFiles(outR, outW)
+		outTgt.closeAll()
 		return nil, err
 	}
 	inR, inW, err := setupStdinPipe(prep.Stdin)
 	if err != nil {
-		closeFiles(outR, outW, errR, errW)
+		outTgt.closeAll()
+		errTgt.closeAll()
 		return nil, err
 	}
 	cmd := exec.Command(prep.Prog, prep.Args...)
 	cmd.Dir = prep.CWD
 	cmd.Env = prep.Env
-	cmd.Stdout = outW
-	cmd.Stderr = errW
+	cmd.Stdout = outTgt.writer
+	cmd.Stderr = errTgt.writer
 	cmd.Stdin = inR
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureCmdAttrs(cmd, surviveRestart)
 	if err := cmd.Start(); err != nil {
-		closeFiles(outR, outW, errR, errW, inR, inW)
+		outTgt.closeAll()
+		errTgt.closeAll()
+		closeFiles(inR, inW)
 		return nil, err
 	}
-	closeFiles(outW, errW, inR)
+	closeFiles(inR)
 	if inW != nil {
 		go writeAndClose(inW, prep.Stdin)
 	}
 	p := &Process{PID: cmd.Process.Pid, doneCh: make(chan struct{})}
+	p.plat.postStart(cmd.Process.Pid, surviveRestart)
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go pumpPipe(outR, stdout, &wg)
-	go pumpPipe(errR, stderr, &wg)
+	outTgt.startPump(&wg)
+	errTgt.startPump(&wg)
 	go func() {
 		p.waitErr = cmd.Wait()
 		wg.Wait()
+		p.plat.release()
+		prep.Cleanup()
 		close(p.doneCh)
 	}()
 	return p, nil
@@ -315,32 +322,10 @@ func (p *Process) Terminate(grace time.Duration) {
 		return
 	default:
 	}
-	_ = syscall.Kill(-p.PID, syscall.SIGTERM)
-	select {
-	case <-p.doneCh:
-		return
-	case <-time.After(grace):
-		_ = syscall.Kill(-p.PID, syscall.SIGKILL)
-		<-p.doneCh
-	}
+	p.plat.terminate(p.PID, grace, p.doneCh)
 }
 
 func (p *Process) ExitCode(timedOut bool) int {
 	<-p.doneCh
-	if p.waitErr == nil {
-		if timedOut {
-			return 124
-		}
-		return 0
-	}
-	var exitErr *exec.ExitError
-	if errors.As(p.waitErr, &exitErr) {
-		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			return 128 + int(ws.Signal())
-		}
-		if code := exitErr.ExitCode(); code >= 0 {
-			return code
-		}
-	}
-	return 1
+	return platformExitCode(p.waitErr, timedOut)
 }

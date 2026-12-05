@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -56,6 +57,7 @@ func New(homeDir string, allowedRoots []string) (*Guard, error) {
 		noWriteExact: []string{
 			cfgDir,
 			filepath.Join(realHome, ".local", "bin", "devd"),
+			filepath.Join(realHome, ".local", "bin", "devd.exe"),
 			filepath.Join(realHome, ".config", "systemd", "user", "devd.service"),
 		},
 	}, nil
@@ -92,10 +94,10 @@ func (g *Guard) ResolveWrite(rawPath string) (string, error) {
 }
 
 func (g *Guard) ResolveWithinTarget(baseCanon, relEntry string) (string, error) {
-	if filepath.IsAbs(relEntry) {
+	if strings.HasPrefix(relEntry, "/") || strings.HasPrefix(relEntry, `\`) || filepath.IsAbs(relEntry) {
 		return "", outsideRootErr(relEntry)
 	}
-	cleanRel := filepath.Clean(relEntry)
+	cleanRel := filepath.Clean(filepath.FromSlash(relEntry))
 	if cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
 		return "", outsideRootErr(relEntry)
 	}
@@ -117,6 +119,9 @@ func (g *Guard) resolveInRoots(rawPath string) (string, error) {
 	}
 	expanded := expandHome(trimmed, g.homeDir)
 	if !filepath.IsAbs(expanded) {
+		if runtime.GOOS == "windows" && (strings.HasPrefix(expanded, "/") || strings.HasPrefix(expanded, `\`)) {
+			return "", outsideRootErr(rawPath)
+		}
 		expanded = filepath.Join(g.homeDir, expanded)
 	}
 	canon, err := resolveCanonical(expanded)
@@ -135,10 +140,10 @@ func expandHome(p, home string) string {
 	if p == "~" {
 		return home
 	}
-	if strings.HasPrefix(p, "~/") {
-		return filepath.Join(home, p[2:])
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		return filepath.Join(home, filepath.FromSlash(p[2:]))
 	}
-	return p
+	return filepath.FromSlash(p)
 }
 
 func resolveCanonical(absPath string) (string, error) {
@@ -166,6 +171,15 @@ func resolveCanonical(absPath string) (string, error) {
 }
 
 func hasPathPrefix(target, prefix string) bool {
+	if runtime.GOOS == "windows" {
+		t := strings.ToLower(filepath.Clean(target))
+		p := strings.ToLower(filepath.Clean(prefix))
+		if t == p {
+			return true
+		}
+		pSep := strings.TrimRight(p, `\/`) + string(filepath.Separator)
+		return strings.HasPrefix(t, pSep)
+	}
 	if prefix == "/" {
 		return strings.HasPrefix(target, "/")
 	}

@@ -48,8 +48,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		nw.write(map[string]any{"event": "stderr", "data_b64": base64.StdEncoding.EncodeToString(p)}, true)
 	})
 	startedAt := time.Now()
-	proc, err := StartProcessGroup(prep, outW, errW)
+	proc, err := StartProcessGroup(prep, outW, errW, false)
 	if err != nil {
+		prep.Cleanup()
 		auth.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
 		return
 	}

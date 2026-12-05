@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 const DefaultListen = "127.0.0.1:19443"
@@ -43,12 +44,12 @@ func Init(path string) (*Config, error) {
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		home = "/tmp"
+		home = os.TempDir()
 	}
 	cfg := &Config{
 		Listen:        DefaultListen,
 		HMACSecretHex: secretHex,
-		AllowedRoots:  []string{home, "/tmp"},
+		AllowedRoots:  []string{home, os.TempDir()},
 	}
 	if err := Save(path, cfg); err != nil {
 		return nil, err
@@ -86,7 +87,7 @@ func Load(path string, allowNonLoopback bool) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stat config %s: %w", path, err)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("config %s permissions %04o are too open; must be 0600", path, info.Mode().Perm())
 	}
 	raw, err := os.ReadFile(path)

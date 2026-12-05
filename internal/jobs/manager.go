@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"devd/internal/pathguard"
@@ -29,6 +28,7 @@ const (
 	MaxRetainedAge           = 24 * time.Hour
 	DefaultMaxLogReadBytes   = 262144
 	MaxAllowedLogReadBytes   = 4 << 20
+	CanceledJobExitCode      = 143
 )
 
 var ErrJobNotFound = errors.New("job not found")
@@ -87,27 +87,32 @@ func (m *Manager) Start(spec runner.Spec) (JobMeta, error) {
 	}
 	jobID, err := generateJobID()
 	if err != nil {
+		prep.Cleanup()
 		return JobMeta{}, err
 	}
 	jobDir := filepath.Join(m.rootDir, jobID)
 	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		prep.Cleanup()
 		return JobMeta{}, err
 	}
 	outFile, err := os.OpenFile(filepath.Join(jobDir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		prep.Cleanup()
 		return JobMeta{}, err
 	}
 	errFile, err := os.OpenFile(filepath.Join(jobDir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		_ = outFile.Close()
+		prep.Cleanup()
 		return JobMeta{}, err
 	}
 	now := time.Now()
-	proc, err := runner.StartProcessGroup(prep, outFile, errFile)
+	proc, err := runner.StartProcessGroup(prep, outFile, errFile, true)
 	if err != nil {
 		_ = outFile.Close()
 		_ = errFile.Close()
 		_ = os.RemoveAll(jobDir)
+		prep.Cleanup()
 		return JobMeta{}, err
 	}
 
@@ -358,17 +363,6 @@ func writeMetaAtomic(dir string, meta JobMeta) error {
 	return os.Rename(tmp, filepath.Join(dir, "meta.json"))
 }
 
-func readProcStartTicks(pid int) (ticks uint64, zombie bool, ok bool) {
-	if pid <= 0 {
-		return 0, false, false
-	}
-	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-	if err != nil {
-		return 0, false, false
-	}
-	return parseProcStat(string(raw))
-}
-
 func parseProcStat(raw string) (ticks uint64, zombie bool, ok bool) {
 	idx := strings.LastIndex(raw, ") ")
 	if idx < 0 {
@@ -430,14 +424,6 @@ func (m *Manager) restoreJob(dir string, meta JobMeta) *jobEntry {
 	return nil
 }
 
-func isRecoveredProcAlive(pid int, expectedTicks uint64) bool {
-	if pid <= 1 || syscall.Kill(pid, 0) != nil {
-		return false
-	}
-	ticks, zombie, ok := readProcStartTicks(pid)
-	return ok && !zombie && (expectedTicks == 0 || ticks == expectedTicks)
-}
-
 func (m *Manager) superviseRecovered(e *jobEntry, remaining time.Duration) {
 	e.mu.Lock()
 	pid, ticks := e.meta.PID, e.meta.ProcStartTicks
@@ -451,7 +437,7 @@ loop:
 		select {
 		case <-e.cancelCh:
 			terminateProcessGroup(pid, runner.TerminationGrace)
-			state, code = "canceled", 128+int(syscall.SIGTERM)
+			state, code = "canceled", CanceledJobExitCode
 			break loop
 		case <-timer.C:
 			terminateProcessGroup(pid, runner.TerminationGrace)
@@ -471,18 +457,4 @@ loop:
 	_ = writeMetaAtomic(e.dir, snapshot)
 	close(e.doneCh)
 	m.evictOldCompleted()
-}
-
-func terminateProcessGroup(pid int, grace time.Duration) {
-	if pid <= 1 || errors.Is(syscall.Kill(-pid, syscall.SIGTERM), syscall.ESRCH) {
-		return
-	}
-	for dl := time.Now().Add(grace); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
-		if syscall.Kill(-pid, 0) != nil {
-			return
-		}
-	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	for dl := time.Now().Add(100 * time.Millisecond); time.Now().Before(dl) && syscall.Kill(-pid, 0) == nil; time.Sleep(20 * time.Millisecond) {
-	}
 }

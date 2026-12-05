@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -262,9 +261,7 @@ func TestAsyncJobsPersistAndRecoverAcrossDevdRestart(t *testing.T) {
 		states[j.JobID], pids[j.JobID] = j.State, j.PID
 	}
 	t.Cleanup(func() {
-		if pids[runID] > 1 {
-			_ = syscall.Kill(-pids[runID], syscall.SIGKILL)
-		}
+		forceKillGroup(pids[runID])
 	})
 	if states[doneID] != "succeeded" || states[runID] != "running" || states[deadID] != "interrupted" {
 		t.Fatalf("GET /v1/jobs states=%v", states)
