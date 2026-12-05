@@ -1,26 +1,27 @@
-# devx & devctl Reference
+# devctl & devx Reference
 
-## 1. Python Module (`python3 -m devx`)
+## 1. Direct CLI (`devctl`)
 
-Write `.devx.py` in the working directory and run `python3 -m devx` with zero arguments. Running `python3 -m devx` with no `.devx.py` prints connectivity status and function signatures:
+`devctl` provides built-in read-only inspection verbs alongside execution, file sync, and background jobs:
 
-```python
-import devx
-
-devx.sh("git status -sb", cwd="projects/app", timeout=300)
-devx.py("script.py", args=["--check"], cwd="projects/app")
-devx.pull(["projects/app/a.go", "projects/app/b.go"], "./work/")
-devx.sync("./work", "projects/app", delete=True)
-jid = devx.job_start(["bash", "-lc", "make build"], cwd="projects/app")
-devx.job_logs(jid, follow=True)
+```bash
+devctl status                                # Connectivity, host OS/arch, active endpoint
+devctl df [remote_path...]                   # Mounted filesystems & free space
+devctl ls [remote_path...]                   # Directory listing (handles spaces & multi-path)
+devctl du [remote_path...]                   # Sorted top-level directory size breakdown
+devctl cat <remote_path...>                  # Read UTF-8 text files
+devctl exec [-C dir] -- <prog> [args...]     # Direct argv execution without shell parsing
+devctl sync ./work projects/app --delete     # Incremental workspace directory sync
+devctl job start --label build -- make test  # Restart-surviving background job
+devctl job logs <job_id> --follow            # Stream job output
 ```
 
-- Always use home-relative remote paths (`projects/<repo>`, without `~`).
-- Protected host paths (`~/.config/devd`, `~/.local/bin/devd`, `~/.config/systemd/user/devd.service`) reject remote HTTP file writes; update via source repo and host shell instead.
+- Pass home-relative remote paths (`projects/<repo>`, without `~`) to `pull`, `push`, and `sync`.
+- Protected host paths (`~/.config/devd`, `~/.local/bin/devd`, `~/.config/systemd/user/devd.service`) reject remote HTTP file writes; update via source repo and host installer instead.
 
-## 2. Direct CLI (`devctl`)
+## 2. Python Module (`devx`)
 
-Run `devctl --help` or `devctl <subcmd> --help` (`status`, `run`, `exec`, `push`, `pull`, `sync`, `job`, `install-sdk`, `pool-stop`) for terminal usage.
+For multi-step Python automation (`import devx`), `devx` wraps `devctl` (`devx.status()`, `devx.cmd()`, `devx.sh()`, `devx.py()`, `devx.pull()`, `devx.push()`, `devx.sync()`, `devx.job_start()`, `devx.job_logs()`).
 
 ## 3. Troubleshooting
 

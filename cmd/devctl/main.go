@@ -11,6 +11,10 @@ const topHelpText = `Usage: devctl <subcommand> [options]
 
 Subcommands:
   status        Verify connectivity, server version, and active endpoint
+  ls            List directory:    devctl ls [remote_path...]
+  cat           Read text file:    devctl cat <remote_path...>
+  df            Check disk usage:  devctl df [remote_path...]
+  du            Directory sizes:   devctl du [remote_path...]
   exec          Run argv directly: devctl exec [-C DIR] [--env K=V] [--stdin FILE|-] -- <prog> [args...]
   run           Run script/cmd:    devctl run [-C DIR] [-f SCRIPT] [--env K=V] [--timeout SEC] [cmd]
   push          Upload file/dir:   devctl push <local> <remote> [--mode OCTAL]
@@ -24,6 +28,10 @@ Run 'devctl <subcommand> --help' for subcommand flags.`
 
 var subHelpText = map[string]string{
 	"status":      "Usage: devctl status",
+	"ls":          "Usage: devctl ls [remote_path...]",
+	"cat":         "Usage: devctl cat <remote_path...>",
+	"df":          "Usage: devctl df [remote_path...]",
+	"du":          "Usage: devctl du [remote_path...]",
 	"pool-stop":   "Usage: devctl pool-stop",
 	"install-sdk": "Usage: devctl install-sdk [--target-dir DIR]",
 	"exec":        "Usage: devctl exec [-C|--cwd DIR] [--env KEY=VAL] [--stdin FILE|-] [--timeout SEC] -- <prog> [args...]",
@@ -113,6 +121,10 @@ func dispatchMain(argv []string) int {
 
 var namedDispatchers = map[string]func([]string) int{
 	"status":      func(_ []string) int { return cmdStatus() },
+	"ls":          cmdLS,
+	"cat":         cmdCat,
+	"df":          cmdDF,
+	"du":          cmdDU,
 	"pool-stop":   func(_ []string) int { return stopPoolDaemon() },
 	"install-sdk": cmdInstallSDK,
 	"exec":        cmdExec,

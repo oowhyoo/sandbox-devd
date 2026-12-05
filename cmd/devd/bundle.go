@@ -43,6 +43,12 @@ if os.name != "nt":
     os.chmod(cfg_dir, 0o700)
     os.chmod(engine_dst, 0o700)
     os.chmod(cli_dst, 0o700)
+    if os.access("/usr/local/bin", os.W_OK):
+        shutil.copy2(src_bin, "/usr/local/bin/devctl")
+        os.chmod("/usr/local/bin/devctl", 0o755)
+    if os.access("/usr/local/bin", os.W_OK):
+        shutil.copy2(src_bin, "/usr/local/bin/devctl")
+        os.chmod("/usr/local/bin/devctl", 0o755)
 shutil.copy2(os.path.join(here, "config.json"), os.path.join(cfg_dir, "config.json"))
 if os.name != "nt":
     os.chmod(os.path.join(cfg_dir, "config.json"), 0o600)

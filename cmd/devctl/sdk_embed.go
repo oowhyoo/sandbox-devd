@@ -71,6 +71,22 @@ func installEmbeddedSDK(targetDir string) (string, error) {
 	return dst, nil
 }
 
+func platformClientNames() (daemonName, cliName string) {
+	if runtime.GOOS == "windows" {
+		return "devctld.exe", "devctl.exe"
+	}
+	return "devctld", "devctl"
+}
+
+func syncExistingCLICopy(src, dst string) {
+	if strings.EqualFold(src, dst) {
+		return
+	}
+	if _, err := os.Stat(dst); err == nil {
+		_ = copyExecutableAtomic(src, dst)
+	}
+}
+
 func stageInternalEngineCopy() error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -87,15 +103,17 @@ func stageInternalEngineCopy() error {
 	if err := os.MkdirAll(shareDir, 0o700); err != nil {
 		return err
 	}
-	name := "devctld"
-	if runtime.GOOS == "windows" {
-		name = "devctld.exe"
+	daemonName, cliName := platformClientNames()
+	daemonDst := filepath.Join(shareDir, daemonName)
+	var stageErr error
+	if !strings.EqualFold(exe, daemonDst) {
+		stageErr = copyExecutableAtomic(exe, daemonDst)
 	}
-	dst := filepath.Join(shareDir, name)
-	if strings.EqualFold(exe, dst) {
-		return nil
+	syncExistingCLICopy(exe, filepath.Join(home, ".local", "bin", cliName))
+	if runtime.GOOS != "windows" {
+		syncExistingCLICopy(exe, filepath.Join("/usr/local/bin", cliName))
 	}
-	return copyExecutableAtomic(exe, dst)
+	return stageErr
 }
 
 func copyExecutableAtomic(src, dst string) error {
