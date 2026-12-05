@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Build and install devd + devctl under systemd --user and optionally export a client bundle.
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+Usage:
+  ./ops/setup-host.sh [--base-url <https-url>] [--fallback-urls <u1,u2>] [--client-arch <amd64|arm64>] [--bundle-out <path.tar.gz>]
+
+Examples:
+  ./ops/setup-host.sh
+  ./ops/setup-host.sh --base-url https://host.example.ts.net/devd --bundle-out ~/devctl-bundle.tar.gz
+  ./ops/setup-host.sh --base-url https://host.example.ts.net/devd --client-arch amd64 --bundle-out ~/devctl-bundle.tar.gz
+HELP
+}
+
+BASE_URL=""
+FALLBACK_URLS=""
+CLIENT_ARCH=""
+BUNDLE_OUT=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --base-url) BASE_URL="${2:-}"; shift 2 ;;
+        --fallback-urls) FALLBACK_URLS="${2:-}"; shift 2 ;;
+        --client-arch) CLIENT_ARCH="${2:-}"; shift 2 ;;
+        --bundle-out) BUNDLE_OUT="${2:-}"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_DIR"
+
+mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
+
+echo "[1/4] Building devd and devctl..."
+tmp_devd="$(mktemp "$HOME/.local/bin/.devd.XXXXXX")"
+tmp_devctl="$(mktemp "$HOME/.local/bin/.devctl.XXXXXX")"
+go build -trimpath -ldflags="-s -w" -o "$tmp_devd" ./cmd/devd
+if [[ -n "$CLIENT_ARCH" ]]; then
+    GOOS=linux GOARCH="$CLIENT_ARCH" go build -trimpath -ldflags="-s -w" -o "$tmp_devctl" ./cmd/devctl
+else
+    go build -trimpath -ldflags="-s -w" -o "$tmp_devctl" ./cmd/devctl
+fi
+chmod 0755 "$tmp_devd" "$tmp_devctl"
+mv -f "$tmp_devd" "$HOME/.local/bin/devd"
+mv -f "$tmp_devctl" "$HOME/.local/bin/devctl"
+
+echo "[2/4] Initializing ~/.config/devd/config.json (if absent)..."
+if [[ ! -f "$HOME/.config/devd/config.json" ]]; then
+    "$HOME/.local/bin/devd" init
+fi
+
+echo "[3/4] Installing and starting systemd --user devd.service..."
+cat > "$HOME/.config/systemd/user/devd.service" <<'UNIT'
+[Unit]
+Description=devd Workspace Sync and Task Runner
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/devd serve
+WorkingDirectory=%h
+Restart=always
+RestartSec=2
+KillMode=process
+
+[Install]
+WantedBy=default.target
+UNIT
+
+systemctl --user daemon-reload
+systemctl --user enable --now devd.service
+loginctl enable-linger "${USER:-$(id -un)}" 2>/dev/null || true
+
+if [[ -n "$BASE_URL" ]]; then
+    out_file="${BUNDLE_OUT:-$HOME/devctl-bundle.tar.gz}"
+    echo "[4/4] Exporting client bundle to ${out_file}..."
+    bundle_args=(bundle --base-url "$BASE_URL" --out "$out_file")
+    [[ -n "$FALLBACK_URLS" ]] && bundle_args+=(--fallback-urls "$FALLBACK_URLS")
+    "$HOME/.local/bin/devd" "${bundle_args[@]}"
+    chmod 0600 "$out_file"
+    echo "Done. Client bundle: ${out_file} | Skill template: ${REPO_DIR}/skill/SKILL.md"
+else
+    echo "[4/4] Skipping bundle export (pass --base-url <https-url> to generate devctl-bundle.tar.gz)."
+fi

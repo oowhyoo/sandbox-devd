@@ -1,0 +1,316 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type taskSpec struct {
+	Argv       []string          `json:"argv,omitempty"`
+	Shell      string            `json:"shell,omitempty"`
+	CWD        string            `json:"cwd,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	StdinB64   string            `json:"stdin_b64,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
+	Label      string            `json:"label,omitempty"`
+}
+
+func cmdStatus() int {
+	status, raw, ep, err := poolJSONRequest(http.MethodGet, "/v1/health", nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "devctl: %v\n", err)
+		return 1
+	}
+	if status != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "devctl: HTTP %d: %s\n", status, string(raw))
+		return 1
+	}
+	var doc struct {
+		ServerVersion  string `json:"server_version"`
+		User           string `json:"user"`
+		Hostname       string `json:"hostname"`
+		DefaultCWD     string `json:"default_cwd"`
+		TokenExpiresAt *int64 `json:"token_expires_at"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		fmt.Fprintf(os.Stderr, "devctl: invalid health json: %v\n", err)
+		return 1
+	}
+	saveRemoteHome(doc.DefaultCWD)
+	ttlStr := "static"
+	if doc.TokenExpiresAt != nil {
+		rem := max(0, *doc.TokenExpiresAt-time.Now().Unix())
+		ttlStr = fmt.Sprintf("%ds", rem)
+	}
+	epSuffix := ""
+	if ep != "" {
+		epSuffix = " endpoint=" + ep
+	}
+	fmt.Printf("ok=true server_version=%s user=%s@%s cwd=%s ttl_remaining=%s%s\n",
+		doc.ServerVersion, doc.User, doc.Hostname, doc.DefaultCWD, ttlStr, epSuffix)
+	return 0
+}
+
+func takeOptVal(args []string, idx int, flagName string) (string, int, error) {
+	tok := args[idx]
+	if eq := strings.IndexByte(tok, '='); eq >= 0 {
+		return tok[eq+1:], idx + 1, nil
+	}
+	if idx+1 >= len(args) {
+		return "", idx, fmt.Errorf("%s requires a value", flagName)
+	}
+	return args[idx+1], idx + 2, nil
+}
+
+func applyScriptFileOpt(spec *taskSpec, path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read script %s: %w", path, err)
+	}
+	if strings.EqualFold(filepath.Ext(path), ".py") {
+		spec.Argv = []string{"python3", "-"}
+		spec.StdinB64 = base64.StdEncoding.EncodeToString(b)
+		return nil
+	}
+	spec.Shell = string(b)
+	return nil
+}
+
+func applyTaskOpt(spec *taskSpec, key, val string, allowShell bool) error {
+	switch key {
+	case "-C", "--cwd":
+		spec.CWD = normalizeRemotePath(val)
+	case "--label":
+		spec.Label = val
+	case "--shell":
+		if !allowShell {
+			return errors.New("unknown option '--shell'")
+		}
+		spec.Shell = val
+	case "-f", "--file":
+		if !allowShell {
+			return fmt.Errorf("unknown option %q", key)
+		}
+		return applyScriptFileOpt(spec, val)
+	case "--stdin":
+		return loadStdinOpt(spec, val)
+	case "--timeout":
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("invalid --timeout %q", val)
+		}
+		spec.TimeoutSec = n
+	case "--env":
+		return applyEnvOpt(spec, val)
+	default:
+		return fmt.Errorf("unknown option %q", key)
+	}
+	return nil
+}
+
+func loadStdinOpt(spec *taskSpec, val string) error {
+	var data []byte
+	var err error
+	if val == "-" {
+		data, err = io.ReadAll(os.Stdin)
+	} else {
+		data, err = os.ReadFile(val)
+	}
+	if err != nil {
+		return err
+	}
+	if len(data) > 0 {
+		spec.StdinB64 = base64.StdEncoding.EncodeToString(data)
+	}
+	return nil
+}
+
+func applyEnvOpt(spec *taskSpec, val string) error {
+	eq := strings.IndexByte(val, '=')
+	if eq <= 0 {
+		return fmt.Errorf("invalid --env %q, expected KEY=VALUE", val)
+	}
+	if spec.Env == nil {
+		spec.Env = make(map[string]string)
+	}
+	spec.Env[val[:eq]] = val[eq+1:]
+	return nil
+}
+
+func parseTaskArgs(args []string, allowShell, positionalIsShell bool) (taskSpec, error) {
+	spec := taskSpec{Env: make(map[string]string)}
+	i := 0
+	for i < len(args) {
+		tok := args[i]
+		if tok == "--" {
+			assignTrailing(&spec, args[i+1:], positionalIsShell)
+			break
+		}
+		if !strings.HasPrefix(tok, "-") {
+			assignTrailing(&spec, args[i:], positionalIsShell)
+			break
+		}
+		key := tok
+		if eq := strings.IndexByte(tok, '='); eq >= 0 {
+			key = tok[:eq]
+		}
+		val, nextIdx, err := takeOptVal(args, i, key)
+		if err != nil {
+			return spec, err
+		}
+		if err := applyTaskOpt(&spec, key, val, allowShell); err != nil {
+			return spec, err
+		}
+		i = nextIdx
+	}
+	if len(spec.Argv) == 0 && strings.TrimSpace(spec.Shell) == "" {
+		return spec, errors.New("task requires '-- <prog> [args...]', '-f <script>', or shell command")
+	}
+	if len(spec.Argv) > 0 && spec.Shell != "" {
+		return spec, errors.New("cannot combine argv with shell/-f")
+	}
+	return spec, nil
+}
+
+func assignTrailing(spec *taskSpec, rest []string, asShell bool) {
+	if len(rest) == 0 {
+		return
+	}
+	if len(spec.Argv) > 0 {
+		spec.Argv = append(spec.Argv, rest...)
+		return
+	}
+	if asShell {
+		spec.Shell = strings.Join(rest, " ")
+		return
+	}
+	spec.Argv = rest
+}
+
+func cmdExec(args []string) int {
+	spec, err := parseTaskArgs(args, false, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "devctl exec: %v\n", err)
+		return 2
+	}
+	return streamRunSpec(spec)
+}
+
+func cmdRun(args []string) int {
+	spec, err := parseTaskArgs(args, true, true)
+	if err != nil {
+		if !stdinIsTTY() && len(spec.Argv) == 0 && spec.Shell == "" {
+			raw, rerr := io.ReadAll(os.Stdin)
+			if rerr == nil && strings.TrimSpace(string(raw)) != "" {
+				spec.Shell = string(raw)
+				return streamRunSpec(spec)
+			}
+		}
+		fmt.Fprintf(os.Stderr, "devctl run: %v\n", err)
+		return 2
+	}
+	return streamRunSpec(spec)
+}
+
+func streamRunSpec(spec taskSpec) int {
+	if err := ensurePoolDaemon(); err != nil {
+		fmt.Fprintf(os.Stderr, "devctl: %v\n", err)
+		return 255
+	}
+	rawSpec, err := json.Marshal(spec)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "devctl: %v\n", err)
+		return 2
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://unix/v1/runs", bytes.NewReader(rawSpec))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "devctl: %v\n", err)
+		return 255
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := newUnixPoolClient(0)
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "devctl: stream error: %v\n", err)
+		return 255
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		fmt.Fprintf(os.Stderr, "devctl: HTTP %d: %s\n", resp.StatusCode, string(body))
+		if resp.StatusCode == http.StatusBadGateway {
+			return 255
+		}
+		return 1
+	}
+	return consumeNDJSONFrames(resp.Body)
+}
+
+func consumeNDJSONFrames(r io.Reader) int {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var exitCode *int
+	for {
+		line, err := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			code, fatal := handleRunFrame(trimmed)
+			if fatal {
+				return 255
+			}
+			if code != nil {
+				exitCode = code
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if exitCode == nil {
+		fmt.Fprintln(os.Stderr, "devctl: stream ended before exited event")
+		return 255
+	}
+	return *exitCode
+}
+
+func handleRunFrame(line []byte) (*int, bool) {
+	var ev struct {
+		Event    string `json:"event"`
+		DataB64  string `json:"data_b64"`
+		ExitCode *int   `json:"exit_code"`
+		Error    string `json:"error"`
+	}
+	if json.Unmarshal(line, &ev) != nil {
+		return nil, false
+	}
+	switch ev.Event {
+	case "stdout":
+		if dec, err := base64.StdEncoding.DecodeString(ev.DataB64); err == nil {
+			_, _ = os.Stdout.Write(dec)
+		}
+	case "stderr":
+		if dec, err := base64.StdEncoding.DecodeString(ev.DataB64); err == nil {
+			_, _ = os.Stderr.Write(dec)
+		}
+	case "exited":
+		c := 1
+		if ev.ExitCode != nil {
+			c = *ev.ExitCode
+		}
+		return &c, false
+	case "transport_error":
+		fmt.Fprintf(os.Stderr, "devctl: %s\n", ev.Error)
+		return nil, true
+	}
+	return nil, false
+}

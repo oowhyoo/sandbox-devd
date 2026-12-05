@@ -1,0 +1,262 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultUserAgent = "Mozilla/5.0 (compatible; Google-Agent; " +
+		"+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+	idleTimeout         = 300 * time.Second
+	keepaliveInterval   = 12 * time.Second
+	defaultCooldownSec  = 180.0
+	minGzipBytes        = 4096
+	maxBufferedRetryLen = 4 << 20
+)
+
+var userAgent = resolveUserAgent()
+
+func resolveUserAgent() string {
+	if v := strings.TrimSpace(os.Getenv("DEVCTL_USER_AGENT")); v != "" {
+		return v
+	}
+	return defaultUserAgent
+}
+
+var defaultExcludes = []string{".git", "node_modules", "__pycache__", ".venv", "target"}
+
+var precompressedExts = map[string]bool{
+	".gz": true, ".tgz": true, ".zip": true, ".zst": true, ".bz2": true,
+	".xz": true, ".7z": true, ".br": true, ".png": true, ".jpg": true,
+	".jpeg": true, ".webp": true, ".gif": true, ".mp4": true, ".mkv": true,
+	".mp3": true, ".flac": true, ".pdf": true, ".woff2": true,
+}
+
+type ClientConfig struct {
+	BaseURL     string
+	URLs        []string
+	Token       string
+	CooldownSec float64
+}
+
+type rawConfigJSON struct {
+	BaseURL             string   `json:"base_url"`
+	FallbackURLs        []string `json:"fallback_urls"`
+	Token               string   `json:"token"`
+	FailoverCooldownSec *float64 `json:"failover_cooldown_sec"`
+}
+
+func configPath() string {
+	if v := os.Getenv("DEVCTL_CONFIG"); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "devctl", "config.json")
+}
+
+func stateDir() string {
+	if v := os.Getenv("DEVCTL_STATE_DIR"); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".cache", "devctl")
+}
+
+func sockPath() string {
+	p := filepath.Join(stateDir(), "pool.sock")
+	if len(p) <= 106 {
+		return p
+	}
+	sum := sha256.Sum256([]byte(stateDir()))
+	return filepath.Join("/tmp", "devctl-"+hex.EncodeToString(sum[:6])+".sock")
+}
+
+func endpointCachePath() string {
+	return filepath.Join(stateDir(), "endpoint.json")
+}
+
+func remoteHomeCachePath() string {
+	return filepath.Join(stateDir(), "remote_home.txt")
+}
+
+func loadConfig() (*ClientConfig, error) {
+	p := configPath()
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w (hint: restore from devd bundle or run devd token static)", p, err)
+	}
+	var doc rawConfigJSON
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", p, err)
+	}
+	base := strings.TrimRight(strings.TrimSpace(doc.BaseURL), "/")
+	tok := strings.TrimSpace(doc.Token)
+	if base == "" || tok == "" {
+		return nil, fmt.Errorf("invalid config in %s: base_url and token required", p)
+	}
+	urls := normalizeURLs(base, doc.FallbackURLs)
+	cd := resolveCooldownSec(doc.FailoverCooldownSec)
+	return &ClientConfig{BaseURL: base, URLs: urls, Token: tok, CooldownSec: cd}, nil
+}
+
+func normalizeURLs(base string, fallbacks []string) []string {
+	urls := []string{base}
+	seen := map[string]bool{base: true}
+	for _, item := range fallbacks {
+		u := strings.TrimRight(strings.TrimSpace(item), "/")
+		if u != "" && !seen[u] {
+			seen[u] = true
+			urls = append(urls, u)
+		}
+	}
+	return urls
+}
+
+func resolveCooldownSec(cfgVal *float64) float64 {
+	if env := os.Getenv("DEVCTL_FAILOVER_COOLDOWN_SEC"); env != "" {
+		if parsed, err := strconv.ParseFloat(env, 64); err == nil && parsed >= 0 {
+			return parsed
+		}
+	}
+	if cfgVal != nil && *cfgVal >= 0 {
+		return *cfgVal
+	}
+	return defaultCooldownSec
+}
+
+type endpointCacheDoc struct {
+	URL   string  `json:"url"`
+	Until float64 `json:"until"`
+}
+
+func orderedEndpoints(cfg *ClientConfig) []string {
+	if len(cfg.URLs) <= 1 {
+		return append([]string(nil), cfg.URLs...)
+	}
+	raw, err := os.ReadFile(endpointCachePath())
+	if err != nil {
+		return append([]string(nil), cfg.URLs...)
+	}
+	var doc endpointCacheDoc
+	nowSec := float64(time.Now().UnixNano()) / 1e9
+	if json.Unmarshal(raw, &doc) != nil || doc.URL == "" || nowSec >= doc.Until {
+		return append([]string(nil), cfg.URLs...)
+	}
+	return promoteEndpoint(cfg.URLs, doc.URL)
+}
+
+func promoteEndpoint(urls []string, active string) []string {
+	found := false
+	for _, u := range urls {
+		if u == active {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return append([]string(nil), urls...)
+	}
+	out := make([]string, 0, len(urls))
+	out = append(out, active)
+	for _, u := range urls {
+		if u != active {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+func recordActiveEndpoint(cfg *ClientConfig, url string) {
+	if len(cfg.URLs) <= 1 {
+		return
+	}
+	cpath := endpointCachePath()
+	if url == cfg.BaseURL {
+		_ = os.Remove(cpath)
+		return
+	}
+	sdir := stateDir()
+	if os.MkdirAll(sdir, 0o700) != nil {
+		return
+	}
+	_ = os.Chmod(sdir, 0o700)
+	until := float64(time.Now().UnixNano())/1e9 + cfg.CooldownSec
+	raw, err := json.Marshal(endpointCacheDoc{URL: url, Until: until})
+	if err == nil {
+		_ = os.WriteFile(cpath, raw, 0o600)
+	}
+}
+
+func saveRemoteHome(cwd string) {
+	if cwd == "" {
+		return
+	}
+	sdir := stateDir()
+	if os.MkdirAll(sdir, 0o700) == nil {
+		_ = os.WriteFile(remoteHomeCachePath(), []byte(cwd), 0o600)
+	}
+}
+
+func normalizeRemotePath(raw string) string {
+	if os.Getenv("DEVCTL_AUTO_TILDE") == "0" || !strings.HasPrefix(raw, "/") {
+		return raw
+	}
+	rHomeBytes, err := os.ReadFile(remoteHomeCachePath())
+	rHome := strings.TrimRight(strings.TrimSpace(string(rHomeBytes)), "/")
+	if err == nil && rHome != "" && (raw == rHome || strings.HasPrefix(raw, rHome+"/")) {
+		return raw
+	}
+	lHome, lErr := os.UserHomeDir()
+	lHome = strings.TrimRight(strings.TrimSpace(lHome), "/")
+	if lErr != nil || lHome == "" || lHome == "/" || lHome == rHome {
+		return raw
+	}
+	if raw == lHome {
+		return "~"
+	}
+	if strings.HasPrefix(raw, lHome+"/") {
+		return "~/" + strings.TrimPrefix(raw, lHome+"/")
+	}
+	return raw
+}
+
+func sha256File(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	if info.IsDir() {
+		return "", 0, errors.New("cannot hash directory")
+	}
+	h := sha256.New()
+	buf := make([]byte, 64*1024)
+	var total int64
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			total += int64(n)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrClosed) {
+				return "", 0, rerr
+			}
+			break
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), total, nil
+}

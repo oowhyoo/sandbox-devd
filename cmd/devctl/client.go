@@ -1,0 +1,191 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func (d *poolDaemon) maybeSelfUpdate(baseURL, wantSHA string) {
+	if os.Getenv("DEVCTL_NO_SELF_UPDATE") == "1" || wantSHA == "" || d.selfPath == "" {
+		return
+	}
+	if strings.EqualFold(wantSHA, d.selfSHA256) || !d.updating.CompareAndSwap(false, true) {
+		return
+	}
+	defer d.updating.Store(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/client", nil)
+	if err != nil {
+		return
+	}
+	copyRequestHeaders(req.Header, nil, d.cfg.Token)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := d.clientFor(baseURL).Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	if applyBinaryUpdate(resp, d.selfPath, wantSHA) == nil {
+		_ = exec.Command(d.selfPath, "install-sdk").Run()
+		d.selfSHA256 = strings.ToLower(wantSHA)
+		d.needRestart.Store(true)
+		if d.activeReqs.Load() == 0 {
+			_ = d.srv.Close()
+		}
+	}
+}
+
+func applyBinaryUpdate(resp *http.Response, targetPath, wantSHA string) error {
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return err
+		}
+		defer gz.Close()
+		reader = gz
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), ".devctl-upd-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	ok := false
+	defer func() {
+		_ = tmpFile.Close()
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmpFile, h), reader); err != nil {
+		return err
+	}
+	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), wantSHA) {
+		return fmt.Errorf("sha256 mismatch")
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o700); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func newUnixPoolClient(timeout time.Duration) *http.Client {
+	spath := sockPath()
+	tr := &http.Transport{
+		DisableCompression: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", spath)
+		},
+	}
+	return &http.Client{Transport: tr, Timeout: timeout}
+}
+
+func pingPoolDaemon(timeout time.Duration) bool {
+	if _, err := os.Stat(sockPath()); err != nil {
+		return false
+	}
+	resp, err := newUnixPoolClient(timeout).Get("http://unix/_daemon/ping")
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func ensurePoolDaemon() error {
+	if _, err := loadConfig(); err != nil {
+		return err
+	}
+	if pingPoolDaemon(1500 * time.Millisecond) {
+		return nil
+	}
+	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(stateDir(), 0o700)
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, "--pool-daemon")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("spawn pool daemon: %w", err)
+	}
+	_ = cmd.Process.Release()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if pingPoolDaemon(500 * time.Millisecond) {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return fmt.Errorf("failed to start devctl connection pool daemon")
+}
+
+func stopPoolDaemon() int {
+	if _, err := os.Stat(sockPath()); err == nil {
+		resp, err := newUnixPoolClient(2*time.Second).Post("http://unix/_daemon/stop", "application/json", nil)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}
+	return 0
+}
+
+func poolJSONRequest(method, path string, payload any) (int, []byte, string, error) {
+	if err := ensurePoolDaemon(); err != nil {
+		return 0, nil, "", err
+	}
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, "", err
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, "http://unix"+path, body)
+	if err != nil {
+		return 0, nil, "", err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := newUnixPoolClient(60 * time.Second).Do(req)
+	if err != nil {
+		return 0, nil, "", err
+	}
+	defer resp.Body.Close()
+	respBytes, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, respBytes, resp.Header.Get("X-Devctl-Endpoint"), err
+}
