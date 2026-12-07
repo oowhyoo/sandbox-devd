@@ -32,8 +32,6 @@ func resolveUserAgent() string {
 	return defaultUserAgent
 }
 
-var defaultExcludes = []string{".git", "node_modules", "__pycache__", ".venv", "target"}
-
 var precompressedExts = map[string]bool{
 	".gz": true, ".tgz": true, ".zip": true, ".zst": true, ".bz2": true,
 	".xz": true, ".7z": true, ".br": true, ".png": true, ".jpg": true,

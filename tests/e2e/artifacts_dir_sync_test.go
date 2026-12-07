@@ -135,45 +135,6 @@ func TestDirectorySyncAndZipSlipDefense(t *testing.T) {
 		t.Fatalf("expected 400 for >2000 stat paths, got %d", overResp.StatusCode)
 	}
 
-	// 4. Incremental devctl sync (excludes .git/node_modules/__pycache__, 2nd sync 0 bytes, 3rd sync 1 file)
-	syncSrc := filepath.Join(t.TempDir(), "sync-src")
-	_ = os.MkdirAll(filepath.Join(syncSrc, ".git"), 0o755)
-	_ = os.MkdirAll(filepath.Join(syncSrc, "node_modules", "pkg"), 0o755)
-	_ = os.MkdirAll(filepath.Join(syncSrc, "__pycache__"), 0o755)
-	_ = os.MkdirAll(filepath.Join(syncSrc, "src"), 0o755)
-	_ = os.WriteFile(filepath.Join(syncSrc, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(syncSrc, "node_modules", "pkg", "index.js"), []byte("nope"), 0o644)
-	_ = os.WriteFile(filepath.Join(syncSrc, "__pycache__", "mod.pyc"), []byte("nope"), 0o644)
-	fileA := filepath.Join(syncSrc, "src", "a.py")
-	fileB := filepath.Join(syncSrc, "src", "b.py")
-	_ = os.WriteFile(fileA, []byte("print('a1')\n"), 0o644)
-	_ = os.WriteFile(fileB, []byte("print('b1')\n"), 0o644)
-
-	out1, stderr, code := env.execDevctl("sync", syncSrc, "~/synced-app")
-	if code != 0 {
-		t.Fatalf("1st sync failed (%d): %s", code, stderr)
-	}
-	if _, err := os.Stat(filepath.Join(env.homeDir, "synced-app", ".git")); !os.IsNotExist(err) {
-		t.Fatalf(".git should have been excluded from sync")
-	}
-	if _, err := os.Stat(filepath.Join(env.homeDir, "synced-app", "node_modules")); !os.IsNotExist(err) {
-		t.Fatalf("node_modules should have been excluded from sync")
-	}
-
-	out2, stderr, code := env.execDevctl("sync", syncSrc, "~/synced-app")
-	if code != 0 || !strings.Contains(out2, "uploaded_bytes=0") {
-		t.Fatalf("2nd sync expected uploaded_bytes=0, code=%d out=%q err=%q (1st=%q)", code, out2, stderr, out1)
-	}
-
-	_ = os.WriteFile(fileA, []byte("print('a2-updated')\n"), 0o644)
-	out3, stderr, code := env.execDevctl("sync", syncSrc, "~/synced-app")
-	if code != 0 || !strings.Contains(out3, "uploaded_files=1") {
-		t.Fatalf("3rd sync expected uploaded_files=1, code=%d out=%q err=%q", code, out3, stderr)
-	}
-	gotA, _ := os.ReadFile(filepath.Join(env.homeDir, "synced-app", "src", "a.py"))
-	if string(gotA) != "print('a2-updated')\n" {
-		t.Fatalf("expected updated a.py on remote, got %q", string(gotA))
-	}
 }
 
 func TestFilteredDirectoryPullAndBatchDelete(t *testing.T) {

@@ -10,11 +10,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-func TestArtifactsTransparentGzipAndBatchSync(t *testing.T) {
+func TestArtifactsTransparentGzip(t *testing.T) {
 	env := setupArtifactEnv(t)
 
 	// 1. PUT /v1/artifacts?format=raw with Content-Encoding: gzip decompresses and verifies original SHA-256
@@ -104,26 +103,4 @@ func TestArtifactsTransparentGzipAndBatchSync(t *testing.T) {
 		t.Fatalf("devctl pull mismatch after transparent gzip")
 	}
 
-	// 4. devctl sync batches >=2 changed files via tar.gz and preserves exec bits
-	syncSrc := filepath.Join(localDir, "batch-repo")
-	_ = os.MkdirAll(filepath.Join(syncSrc, "bin"), 0o755)
-	_ = os.MkdirAll(filepath.Join(syncSrc, "pkg"), 0o755)
-	_ = os.WriteFile(filepath.Join(syncSrc, "bin", "run.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755)
-	_ = os.Chmod(filepath.Join(syncSrc, "bin", "run.sh"), 0o755)
-	for i := 0; i < 5; i++ {
-		name := filepath.Join(syncSrc, "pkg", "m"+string(rune('0'+i))+".go")
-		_ = os.WriteFile(name, plain, 0o644)
-	}
-	out1, err1, code1 := env.execDevctl("sync", syncSrc, "~/batch-dst")
-	if code1 != 0 || !strings.Contains(out1, "mode=batch_tar_gz") || !strings.Contains(out1, "uploaded_files=6") {
-		t.Fatalf("expected batch_tar_gz sync of 6 files, code=%d out=%q err=%q", code1, out1, err1)
-	}
-	runInfo, err := os.Stat(filepath.Join(env.homeDir, "batch-dst", "bin", "run.sh"))
-	if err != nil || runInfo.Mode().Perm()&0o111 == 0 {
-		t.Fatalf("expected executable bit preserved after batch sync, info=%v err=%v", runInfo, err)
-	}
-	out2, err2, code2 := env.execDevctl("sync", syncSrc, "~/batch-dst")
-	if code2 != 0 || !strings.Contains(out2, "uploaded_bytes=0") {
-		t.Fatalf("expected 0-byte noop on 2nd sync, code=%d out=%q err=%q", code2, out2, err2)
-	}
 }

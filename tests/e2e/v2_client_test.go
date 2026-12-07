@@ -60,7 +60,7 @@ func TestV2RunFileCwdAutoTildeAndTypoGuards(t *testing.T) {
 	}
 }
 
-func TestV2PooledArtifactsMultiPullConflictSafeSyncAndDelete(t *testing.T) {
+func TestV2PooledArtifactsPushAndMultiPull(t *testing.T) {
 	env := setupArtifactEnv(t)
 
 	_, errOut, code := env.execDevctl("status")
@@ -78,15 +78,13 @@ func TestV2PooledArtifactsMultiPullConflictSafeSyncAndDelete(t *testing.T) {
 		t.Fatalf("expected pool.sock: %v", err)
 	}
 
-	srcDir := filepath.Join(t.TempDir(), "sync-repo")
+	srcDir := filepath.Join(t.TempDir(), "push-repo")
 	_ = os.MkdirAll(srcDir, 0o755)
-	fA := filepath.Join(srcDir, "a.txt")
-	fB := filepath.Join(srcDir, "b.txt")
-	_ = os.WriteFile(fA, []byte("alpha-v1\n"), 0o644)
-	_ = os.WriteFile(fB, []byte("beta-v1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("alpha-v1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(srcDir, "b.txt"), []byte("beta-v1\n"), 0o644)
 
-	if _, errOut, code = env.execDevctl("sync", srcDir, "repo"); code != 0 {
-		t.Fatalf("initial sync failed: %s", errOut)
+	if _, errOut, code = env.execDevctl("push", srcDir, "repo"); code != 0 {
+		t.Fatalf("directory push failed: %s", errOut)
 	}
 
 	multiDst := filepath.Join(t.TempDir(), "multi-pulled")
@@ -101,37 +99,7 @@ func TestV2PooledArtifactsMultiPullConflictSafeSyncAndDelete(t *testing.T) {
 
 	sockInfoAfter, err := os.Stat(filepath.Join(stateDir, "pool.sock"))
 	if err != nil || !os.SameFile(sockInfoBefore, sockInfoAfter) {
-		t.Fatalf("expected push/pull/sync to reuse existing pool.sock")
-	}
-
-	remoteA := filepath.Join(env.homeDir, "repo", "a.txt")
-	_ = os.WriteFile(remoteA, []byte("remote-hotfix\n"), 0o644)
-	_ = os.WriteFile(fA, []byte("local-stale-edit\n"), 0o644)
-
-	_, conflictErr, conflictCode := env.execDevctl("sync", srcDir, "repo")
-	if conflictCode == 0 || !strings.Contains(conflictErr, "a.txt") {
-		t.Fatalf("expected sync conflict on a.txt, got code=%d err=%q", conflictCode, conflictErr)
-	}
-	stillRemote, _ := os.ReadFile(remoteA)
-	if string(stillRemote) != "remote-hotfix\n" {
-		t.Fatalf("remote file was clobbered despite conflict check: %q", string(stillRemote))
-	}
-
-	if _, forceErr, forceCode := env.execDevctl("sync", "--force", srcDir, "repo"); forceCode != 0 {
-		t.Fatalf("sync --force failed: %s", forceErr)
-	}
-	forcedRemote, _ := os.ReadFile(remoteA)
-	if string(forcedRemote) != "local-stale-edit\n" {
-		t.Fatalf("expected --force to overwrite remote, got %q", string(forcedRemote))
-	}
-
-	_ = os.Remove(fB)
-	delOut, delErr, delCode := env.execDevctl("sync", "--delete", srcDir, "repo")
-	if delCode != 0 || !strings.Contains(delOut, "deleted_files=1") {
-		t.Fatalf("expected deleted_files=1 on sync --delete, code=%d out=%q err=%q", delCode, delOut, delErr)
-	}
-	if _, err := os.Stat(filepath.Join(env.homeDir, "repo", "b.txt")); !os.IsNotExist(err) {
-		t.Fatalf("expected remote b.txt to be deleted")
+		t.Fatalf("expected push/pull to reuse existing pool.sock")
 	}
 }
 
@@ -239,44 +207,14 @@ func TestV2RecoveryBundleAndSelfUpdate(t *testing.T) {
 	t.Fatalf("expected installed devctl binary to self-update to sha256=%s", wantNextHex)
 }
 
-func TestV2SubcommandHelpAndPullToSyncBaselineLoop(t *testing.T) {
+func TestV2SubcommandHelp(t *testing.T) {
 	env := setupArtifactEnv(t)
 
-	for _, sub := range []string{"status", "exec", "run", "push", "pull", "sync", "job"} {
+	for _, sub := range []string{"status", "ls", "cat", "df", "du", "exec", "run", "push", "pull", "job", "pool-stop"} {
 		out, errOut, code := env.execDevctl(sub, "--help")
 		if code != 0 || !strings.Contains(out, "Usage:") {
 			t.Fatalf("devctl %s --help failed: code=%d out=%q err=%q", sub, code, out, errOut)
 		}
-	}
-
-	remoteApp := filepath.Join(env.homeDir, "seeded-app")
-	_ = os.MkdirAll(remoteApp, 0o755)
-	_ = os.WriteFile(filepath.Join(remoteApp, "keep.go"), []byte("package app\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(remoteApp, "drop.go"), []byte("package old\n"), 0o644)
-
-	localWork := filepath.Join(t.TempDir(), "work")
-	if _, errOut, code := env.execDevctl("pull", "seeded-app", localWork); code != 0 {
-		t.Fatalf("pull directory failed: %s", errOut)
-	}
-
-	_ = os.Remove(filepath.Join(localWork, "drop.go"))
-	sOut, sErr, sCode := env.execDevctl("sync", "--delete", localWork, "seeded-app")
-	if sCode != 0 || !strings.Contains(sOut, "deleted_files=1") {
-		t.Fatalf("expected first sync after pull to delete drop.go, code=%d out=%q err=%q", sCode, sOut, sErr)
-	}
-	if _, err := os.Stat(filepath.Join(remoteApp, "drop.go")); !os.IsNotExist(err) {
-		t.Fatalf("expected remote drop.go to be removed")
-	}
-
-	localWork2 := filepath.Join(t.TempDir(), "work2")
-	if _, errOut, code := env.execDevctl("pull", "seeded-app", localWork2); code != 0 {
-		t.Fatalf("2nd pull failed: %s", errOut)
-	}
-	_ = os.WriteFile(filepath.Join(remoteApp, "keep.go"), []byte("package remote_edit\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(localWork2, "keep.go"), []byte("package local_edit\n"), 0o644)
-	_, cErr, cCode := env.execDevctl("sync", localWork2, "seeded-app")
-	if cCode == 0 || !strings.Contains(cErr, "keep.go") {
-		t.Fatalf("expected conflict on first sync after pull, got code=%d err=%q", cCode, cErr)
 	}
 }
 

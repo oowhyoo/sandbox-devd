@@ -89,11 +89,7 @@ func pullOneArtifact(remotePath, localPath string, includeAll bool) int {
 		return 1
 	}
 	if resp.Header.Get("X-Artifact-Type") == "directory" {
-		code := extractPulledDirectory(resp.Body, localPath)
-		if code == 0 {
-			seedBaselineFromPulledDir(localPath, strings.TrimRight(remotePath, "/"))
-		}
-		return code
+		return extractPulledDirectory(resp.Body, localPath)
 	}
 	return savePulledFile(resp, localPath)
 }
@@ -260,16 +256,4 @@ func writeUnpackedSymlink(linkname, dst, rootCanon string) error {
 	}
 	_ = os.Remove(dst)
 	return os.Symlink(linkname, dst)
-}
-
-func seedBaselineFromPulledDir(localDir, remoteDir string) {
-	candidates, err := collectSyncCandidates(localDir, defaultExcludes)
-	if err != nil {
-		return
-	}
-	base := make(map[string]string, len(candidates))
-	for _, c := range candidates {
-		base[c.rel] = c.sha256
-	}
-	saveSyncBaseline(localDir, remoteDir, base)
 }
