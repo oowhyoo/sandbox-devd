@@ -103,6 +103,14 @@ def ensure_container_running(port: int = 6080):
     if not image_exists():
         cmd_build(None)
     info = container_info()
+    if info:
+        cur_mount = run_cmd(
+            ["docker", "inspect", "-f", '{{range .Mounts}}{{if eq .Destination "/opt/gauto"}}{{.Source}}{{end}}{{end}}', CONTAINER_NAME],
+            check=False, capture=True,
+        ).stdout.strip()
+        if cur_mount != str((REPO_DIR / "app").resolve()):
+            run_cmd(["docker", "rm", "-f", CONTAINER_NAME], check=False, capture=True)
+            info = None
     if info and info["status"] == "paused":
         run_cmd(["docker", "unpause", CONTAINER_NAME], capture=True)
         return False  # Instant resume from freeze, zero Chromium restart
@@ -206,7 +214,8 @@ def cmd_stop(args):
             run_cmd(["docker", "unpause", CONTAINER_NAME], check=False, capture=True)
         toggle_vnc(False)
         run_cmd(["docker", "stop", "-t", "10", CONTAINER_NAME], check=False, capture=True)
-        print("[gauto] Fully stopped gemini-auto container (RAM released).")
+        run_cmd(["docker", "rm", "-f", CONTAINER_NAME], check=False, capture=True)
+        print("[gauto] Fully stopped and removed gemini-auto container (RAM released).")
         return
     if info["status"] == "paused":
         print("[gauto] Already paused (0% CPU, 0 network, login preserved).")
