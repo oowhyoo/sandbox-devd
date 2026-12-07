@@ -21,25 +21,23 @@ Subcommands:
   pull          Download file/dir: devctl pull [--include-all] <remote>... <local>
   sync          Incremental sync:  devctl sync <local_dir> <remote_dir> [--delete] [--force] [--exclude PAT]
   job           Background jobs:   devctl job <start|list|logs|cancel> [options]
-  install-sdk   Install devx Python module into user site-packages
   pool-stop     Stop local connection multiplexer daemon
 
 Run 'devctl <subcommand> --help' for subcommand flags.`
 
 var subHelpText = map[string]string{
-	"status":      "Usage: devctl status",
-	"ls":          "Usage: devctl ls [remote_path...]",
-	"cat":         "Usage: devctl cat <remote_path...>",
-	"df":          "Usage: devctl df [remote_path...]",
-	"du":          "Usage: devctl du [remote_path...]",
-	"pool-stop":   "Usage: devctl pool-stop",
-	"install-sdk": "Usage: devctl install-sdk [--target-dir DIR]",
-	"exec":        "Usage: devctl exec [-C|--cwd DIR] [--env KEY=VAL] [--stdin FILE|-] [--timeout SEC] -- <prog> [args...]",
-	"run":         "Usage: devctl run [-C|--cwd DIR] [-f|--file SCRIPT] [--env KEY=VAL] [--stdin FILE|-] [--timeout SEC] [shell_cmd]",
-	"push":        "Usage: devctl push <local_path> <remote_path> [--mode OCTAL]",
-	"pull":        "Usage: devctl pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
-	"sync":        "Usage: devctl sync <local_dir> <remote_dir> [--delete] [--force] [--exclude PATTERN]...\n(--delete removes remote files deleted locally since last pull/sync; --force overwrites remote edits)",
-	"job":         "Usage:\n  devctl job start [-C DIR] [-f SCRIPT | --shell CMD | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f]\n  devctl job cancel <job_id>",
+	"status":    "Usage: devctl status",
+	"ls":        "Usage: devctl ls [remote_path...]",
+	"cat":       "Usage: devctl cat <remote_path...>",
+	"df":        "Usage: devctl df [remote_path...]",
+	"du":        "Usage: devctl du [remote_path...]",
+	"pool-stop": "Usage: devctl pool-stop",
+	"exec":      "Usage: devctl exec [-C|--cwd DIR] [--env KEY=VAL] [--stdin FILE|-] [--timeout SEC] -- <prog> [args...]",
+	"run":       "Usage: devctl run [-C|--cwd DIR] [-f|--file SCRIPT] [--env KEY=VAL] [--stdin FILE|-] [--timeout SEC] [shell_cmd]",
+	"push":      "Usage: devctl push <local_path> <remote_path> [--mode OCTAL]",
+	"pull":      "Usage: devctl pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
+	"sync":      "Usage: devctl sync <local_dir> <remote_dir> [--delete] [--force] [--exclude PATTERN]...\n(--delete removes remote files deleted locally since last pull/sync; --force overwrites remote edits)",
+	"job":       "Usage:\n  devctl job start [-C DIR] [-f SCRIPT | --shell CMD | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f]\n  devctl job cancel <job_id>",
 }
 
 var likelySubcommandTypos = map[string]string{
@@ -120,19 +118,18 @@ func dispatchMain(argv []string) int {
 }
 
 var namedDispatchers = map[string]func([]string) int{
-	"status":      func(_ []string) int { return cmdStatus() },
-	"ls":          cmdLS,
-	"cat":         cmdCat,
-	"df":          cmdDF,
-	"du":          cmdDU,
-	"pool-stop":   func(_ []string) int { return stopPoolDaemon() },
-	"install-sdk": cmdInstallSDK,
-	"exec":        cmdExec,
-	"run":         cmdRun,
-	"push":        cmdPush,
-	"pull":        cmdPull,
-	"sync":        cmdSync,
-	"job":         cmdJob,
+	"status":    func(_ []string) int { return cmdStatus() },
+	"ls":        cmdLS,
+	"cat":       cmdCat,
+	"df":        cmdDF,
+	"du":        cmdDU,
+	"pool-stop": func(_ []string) int { return stopPoolDaemon() },
+	"exec":      cmdExec,
+	"run":       cmdRun,
+	"push":      cmdPush,
+	"pull":      cmdPull,
+	"sync":      cmdSync,
+	"job":       cmdJob,
 }
 
 func dispatchNamedSubcommand(sub string, rest []string) (int, bool) {

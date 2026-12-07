@@ -1,6 +1,5 @@
 bin/
 *.tar.gz
-.devx.py
 .env
 .env.*
 *.local.json

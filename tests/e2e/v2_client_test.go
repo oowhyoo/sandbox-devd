@@ -2,7 +2,6 @@ package e2e_test
 
 import (
 	"archive/tar"
-	"bufio"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -166,11 +165,10 @@ func TestV2RecoveryBundleAndSelfUpdate(t *testing.T) {
 		t.Fatalf("expected fallback_urls in bundled config.json, err=%v raw=%s", err, string(bundledCfgRaw))
 	}
 	sandboxHome := filepath.Join(workDir, "sandbox-home")
-	siteDir := filepath.Join(sandboxHome, "site-packages")
 	_ = os.MkdirAll(sandboxHome, 0o700)
 
 	instCmd := exec.Command("python3", filepath.Join(unpackDir, "devctl-bundle", "install.py"))
-	instCmd.Env = append(os.Environ(), "HOME="+sandboxHome, "DEVCTL_NO_SELF_UPDATE=1", "DEVX_SITE_DIR="+siteDir)
+	instCmd.Env = append(os.Environ(), "HOME="+sandboxHome, "DEVCTL_NO_SELF_UPDATE=1")
 	t.Cleanup(func() {
 		stopCmd := exec.Command(filepath.Join(sandboxHome, ".local", "share", "devctl", "devctld"), "pool-stop")
 		stopCmd.Env = append(os.Environ(), "HOME="+sandboxHome)
@@ -179,9 +177,6 @@ func TestV2RecoveryBundleAndSelfUpdate(t *testing.T) {
 	instOut, err := instCmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(instOut), "ttl_remaining=static") {
 		t.Fatalf("bundle install.py failed: err=%v out=%s", err, string(instOut))
-	}
-	if _, err := os.Stat(filepath.Join(siteDir, "devx.py")); err != nil {
-		t.Fatalf("expected devx.py installed by bundle: %v", err)
 	}
 
 	customClientBin := filepath.Join(workDir, "devctl-v2-next")
@@ -217,7 +212,7 @@ func TestV2RecoveryBundleAndSelfUpdate(t *testing.T) {
 	updCfg := filepath.Join(workDir, "upd-client.json")
 	_ = os.WriteFile(updCfg, []byte(`{"base_url":"`+updURL+`","token":"`+tok+`"}`), 0o600)
 	updState := filepath.Join(workDir, "upd-state")
-	updEnv := append(os.Environ(), "DEVCTL_CONFIG="+updCfg, "DEVCTL_STATE_DIR="+updState, "DEVX_SITE_DIR="+siteDir)
+	updEnv := append(os.Environ(), "DEVCTL_CONFIG="+updCfg, "DEVCTL_STATE_DIR="+updState)
 	t.Cleanup(func() {
 		c := exec.Command(updClientBin, "pool-stop")
 		c.Env = updEnv
@@ -247,7 +242,7 @@ func TestV2RecoveryBundleAndSelfUpdate(t *testing.T) {
 func TestV2SubcommandHelpAndPullToSyncBaselineLoop(t *testing.T) {
 	env := setupArtifactEnv(t)
 
-	for _, sub := range []string{"status", "exec", "run", "push", "pull", "sync", "job", "install-sdk"} {
+	for _, sub := range []string{"status", "exec", "run", "push", "pull", "sync", "job"} {
 		out, errOut, code := env.execDevctl(sub, "--help")
 		if code != 0 || !strings.Contains(out, "Usage:") {
 			t.Fatalf("devctl %s --help failed: code=%d out=%q err=%q", sub, code, out, errOut)
@@ -282,88 +277,6 @@ func TestV2SubcommandHelpAndPullToSyncBaselineLoop(t *testing.T) {
 	_, cErr, cCode := env.execDevctl("sync", localWork2, "seeded-app")
 	if cCode == 0 || !strings.Contains(cErr, "keep.go") {
 		t.Fatalf("expected conflict on first sync after pull, got code=%d err=%q", cCode, cErr)
-	}
-}
-
-func TestV2DevxZeroArgModuleRunner(t *testing.T) {
-	env := setupRunEnv(t)
-	projDir := filepath.Join(env.homeDir, "projects", "sdk-app")
-	_ = os.MkdirAll(projDir, 0o755)
-
-	siteDir := filepath.Join(t.TempDir(), "site")
-	_, errOut, code := env.runDevctl(nil, "install-sdk", "--target-dir", siteDir)
-	if code != 0 {
-		t.Fatalf("install-sdk failed (%d): %s", code, string(errOut))
-	}
-
-	taskDir := t.TempDir()
-	devxEnv := append(append([]string(nil), env.clientEnv...),
-		"PYTHONPATH="+siteDir,
-		"DEVCTL_BIN="+env.devctl,
-	)
-	runDevx := func() (string, int) {
-		cmd := exec.Command("python3", "-m", "devx")
-		cmd.Dir = taskDir
-		cmd.Env = devxEnv
-		out, err := cmd.CombinedOutput()
-		rc := 0
-		if err != nil {
-			if ee, ok := err.(*exec.ExitError); ok {
-				rc = ee.ExitCode()
-			} else {
-				t.Fatalf("python3 -m devx: %v", err)
-			}
-		}
-		return string(out), rc
-	}
-
-	emptyOut, rc := runDevx()
-	if rc != 0 || !strings.Contains(emptyOut, "ok=true") || !strings.Contains(emptyOut, "devx.job_start(") {
-		t.Fatalf("unexpected empty devx output (rc=%d): %s", rc, emptyOut)
-	}
-
-	helperPy := filepath.Join(taskDir, "inspect_mod.py")
-	_ = os.WriteFile(helperPy, []byte("import os, sys\nprint('PY_OK|' + os.getcwd() + '|' + sys.argv[1])\n"), 0o600)
-	localSync := filepath.Join(taskDir, "src")
-	_ = os.MkdirAll(localSync, 0o755)
-	_ = os.WriteFile(filepath.Join(localSync, "hello.txt"), []byte("from-devx\n"), 0o644)
-
-	// Verify real-time streaming (line arrives well before sleep completes) & raw non-UTF-8 byte tolerance
-	streamMailbox := "import devx\n" +
-		"res = devx.py(\"import sys, time\\nsys.stdout.buffer.write(b'FIRST_LINE_LIVE\\\\xff\\\\n')\\nsys.stdout.buffer.flush()\\ntime.sleep(1.4)\\nprint('SECOND_LINE_DONE')\\n\")\n" +
-		"assert 'SECOND_LINE_DONE' in res.stdout\n" +
-		"devx.py('" + helperPy + "', args=['arg1'], cwd='projects/sdk-app')\n" +
-		"devx.sync('" + localSync + "', 'projects/sdk-app')\n"
-	_ = os.WriteFile(filepath.Join(taskDir, ".devx.py"), []byte(streamMailbox), 0o600)
-
-	streamCmd := exec.Command("python3", "-m", "devx")
-	streamCmd.Dir = taskDir
-	streamCmd.Env = devxEnv
-	pipeOut, err := streamCmd.StdoutPipe()
-	if err != nil {
-		t.Fatalf("stdout pipe: %v", err)
-	}
-	streamCmd.Stderr = os.Stderr
-	tStart := time.Now()
-	if err := streamCmd.Start(); err != nil {
-		t.Fatalf("start devx: %v", err)
-	}
-	rd := bufio.NewReader(pipeOut)
-	firstLine, err := rd.ReadString('\n')
-	firstElapsed := time.Since(tStart)
-	restBytes, _ := io.ReadAll(rd)
-	if err := streamCmd.Wait(); err != nil {
-		t.Fatalf("devx streaming run failed: %v (first=%q rest=%q)", err, firstLine, string(restBytes))
-	}
-	if !strings.HasPrefix(firstLine, "FIRST_LINE_LIVE") || firstElapsed > 1100*time.Millisecond {
-		t.Fatalf("expected live streaming before 1.4s sleep finished; got elapsed=%v line=%q", firstElapsed, firstLine)
-	}
-	if !strings.Contains(string(restBytes), "PY_OK|"+projDir+"|arg1") {
-		t.Fatalf("missing helperPy output in rest=%q", string(restBytes))
-	}
-	syncedBytes, err := os.ReadFile(filepath.Join(projDir, "hello.txt"))
-	if err != nil || string(syncedBytes) != "from-devx\n" {
-		t.Fatalf("expected hello.txt synced via devx, err=%v got=%q", err, string(syncedBytes))
 	}
 }
 

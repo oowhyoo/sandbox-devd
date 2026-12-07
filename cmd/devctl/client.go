@@ -48,7 +48,6 @@ func (d *poolDaemon) maybeSelfUpdate(baseURL, wantSHA string) {
 		return
 	}
 	if applyBinaryUpdate(resp, d.selfPath, wantSHA) == nil {
-		_ = exec.Command(d.selfPath, "install-sdk").Run()
 		d.selfSHA256 = strings.ToLower(wantSHA)
 		d.needRestart.Store(true)
 		if d.activeReqs.Load() == 0 {
