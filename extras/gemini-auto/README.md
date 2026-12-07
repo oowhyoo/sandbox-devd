@@ -1,26 +1,37 @@
 # gemini-auto (`./gauto`)
 
-按需启停的容器化 Gemini 多会话自动确认与假死刷新守护工具。
+Optional Linux/Docker Chromium CDP companion for `sandbox-devd` that auto-confirms Gemini Web tool approval cards across multiple tabs, with foreground lifecycle virtualization, instant `/sorry` & reCAPTCHA circuit breaking, and an hourly reload budget.
 
-## 常用命令
+Runtime state and the Chromium login profile live outside the repository under `~/.local/share/gemini-auto/`.
+
+## Quick Start
 
 ```bash
-cd ~/projects/gemini-auto
+cd extras/gemini-auto
 
-# 1. 构建沙盒镜像（首次执行一次）
+# 1. Build the container image (first time only)
 ./gauto build
 
-# 2. 首次登录 Google 账号（浏览器打开输出的 noVNC 链接完成登录，随后直接执行 ./gauto start 或 ./gauto stop）
+# 2. Sign in to Google via noVNC (open the printed URL, then run ./gauto guard or ./gauto standby)
 ./gauto login
 
-# 3. 按需开启后台自动确认（默认最长运行 2 小时，连续 45 分钟无活动自动停机）
-./gauto start
-./gauto start --ttl 4h --max-tabs 6
+# 3. Enable background auto-approval
+./gauto guard
+./gauto guard --ttl 4h --max-tabs 6
 
-# 4. 查看实时接管会话、思考流状态与点击统计
+# 4. Inspect status, logs, or hot-reload supervisor.py without dropping the Chromium session
 ./gauto status
 ./gauto logs
+./gauto reload
 
-# 5. 随时手动停止
-./gauto stop
+# 5. Pause (standby) or stop the container
+./gauto standby
+./gauto stop --kill
+```
+
+## Verify
+
+```bash
+./ops/verify-harness.sh
+python3 -m unittest discover -s tests -p "test_*.py" -v
 ```

@@ -8,6 +8,7 @@
 - `tests/e2e/`: Black-box contract suite running real ephemeral `devd` HTTP instances driven by the compiled `devctl` binary.
 - `ops/`: Host installers (`setup-host.sh`, `setup-host.ps1`), AST boundary/complexity gate (`harnesscheck/`), and verification runner (`verify-harness.sh`).
 - `skill/`: Portable client workflow specification (`SKILL.md`).
+- `extras/gemini-auto/`: Optional, self-contained Linux/Docker Chromium CDP companion (Python/JS) with its own `AGENTS.md` and `ops/verify-harness.sh`; zero build or runtime coupling to the Go core.
 
 ## 2. Security Skeleton
 

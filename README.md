@@ -16,3 +16,7 @@ pwsh ./ops/setup-host.ps1       # Windows host
 ```
 
 See `AGENTS.md` and `docs/deploy.md` for host deployment, bundle export, and module boundaries.
+
+## Optional Extras
+
+- `extras/gemini-auto/`: Optional Linux/Docker Chromium CDP helper for auto-confirming Gemini Web tool approval cards across multiple tabs. Completely decoupled from the Go `devd`/`devctl` build and runtime. See `extras/gemini-auto/README.md`.

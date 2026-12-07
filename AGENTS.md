@@ -21,3 +21,4 @@
 - Executable Architecture Decision Records: `docs/adr/`
 - `devctl` CLI reference: `docs/references/devctl-usage.md`
 - Client workflow skill template: `skill/SKILL.md`
+- Optional Gemini Web companion (`extras/gemini-auto/`): `extras/gemini-auto/AGENTS.md`

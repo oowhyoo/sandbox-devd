@@ -3,3 +3,5 @@ bin/
 .env
 .env.*
 *.local.json
+__pycache__/
+*.pyc

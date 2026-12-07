@@ -115,4 +115,8 @@ if errs:
     sys.exit(2)
 PYEOF
 
+if [ "${1:-}" = "--all" ] && [ -x extras/gemini-auto/ops/verify-harness.sh ]; then
+  ./extras/gemini-auto/ops/verify-harness.sh
+fi
+
 echo "OK: All deterministic harness checks passed."
