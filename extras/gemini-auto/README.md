@@ -12,12 +12,12 @@ cd extras/gemini-auto
 # 1. Build the container image (first time only)
 ./gauto build
 
-# 2. Sign in to Google via noVNC (open the printed URL, then run ./gauto guard or ./gauto standby)
+# 2. Sign in to Google via noVNC (open the printed URL, then run ./gauto start or ./gauto stop)
 ./gauto login
 
 # 3. Enable background auto-approval
-./gauto guard
-./gauto guard --ttl 4h --max-tabs 6
+./gauto start
+./gauto start --ttl 4h --max-tabs 6
 
 # 4. Inspect status, logs, or hot-reload supervisor.py without dropping the Chromium session
 ./gauto status
@@ -25,7 +25,7 @@ cd extras/gemini-auto
 ./gauto reload
 
 # 5. Pause (standby) or stop the container
-./gauto standby
+./gauto stop
 ./gauto stop --kill
 ```
 
