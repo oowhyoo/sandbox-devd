@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,17 +28,20 @@ func (d *poolDaemon) maybeSelfUpdate(baseURL, wantSHA string) {
 	if os.Getenv("DEVCTL_NO_SELF_UPDATE") == "1" || wantSHA == "" || d.selfPath == "" {
 		return
 	}
-	if strings.EqualFold(wantSHA, d.selfSHA256) || !d.updating.CompareAndSwap(false, true) {
+	if !d.updating.CompareAndSwap(false, true) {
 		return
 	}
 	defer d.updating.Store(false)
+	if strings.EqualFold(wantSHA, d.selfSHA256) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/client?"+clientTargetQuery(), nil)
 	if err != nil {
 		return
 	}
-	copyRequestHeaders(req.Header, nil, d.cfg.Token)
+	copyRequestHeaders(req.Header, nil, d.currentConfig().Token)
 	req.Header.Set("Accept-Encoding", "gzip")
 	resp, err := d.clientFor(baseURL).Do(req)
 	if err != nil {
@@ -96,16 +100,37 @@ func applyBinaryUpdate(resp *http.Response, targetPath, wantSHA string) error {
 	return nil
 }
 
-func newUnixPoolClient(timeout time.Duration) *http.Client {
-	spath := sockPath()
-	tr := &http.Transport{
-		DisableCompression: true,
+var (
+	unixTrMu   sync.Mutex
+	unixTrPath string
+	unixTrInst *http.Transport
+)
+
+func sharedUnixTransport(spath string) *http.Transport {
+	unixTrMu.Lock()
+	defer unixTrMu.Unlock()
+	if unixTrInst != nil && unixTrPath == spath {
+		return unixTrInst
+	}
+	if unixTrInst != nil {
+		unixTrInst.CloseIdleConnections()
+	}
+	unixTrPath = spath
+	unixTrInst = &http.Transport{
+		DisableCompression:  true,
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", spath)
 		},
 	}
-	return &http.Client{Transport: tr, Timeout: timeout}
+	return unixTrInst
+}
+
+func newUnixPoolClient(timeout time.Duration) *http.Client {
+	return &http.Client{Transport: sharedUnixTransport(sockPath()), Timeout: timeout}
 }
 
 func pingPoolDaemon(timeout time.Duration) bool {

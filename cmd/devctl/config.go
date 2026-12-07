@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -173,6 +174,29 @@ func promoteEndpoint(urls []string, active string) []string {
 	return out
 }
 
+func writeFileAtomic(path string, data []byte, perm os.FileMode) {
+	dir := filepath.Dir(path)
+	if os.MkdirAll(dir, 0o700) != nil {
+		return
+	}
+	_ = os.Chmod(dir, 0o700)
+	tmp, err := os.CreateTemp(dir, ".devctl-state-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	_ = os.Chmod(tmpName, perm)
+	if os.Rename(tmpName, path) != nil {
+		_ = os.Remove(tmpName)
+	}
+}
+
 func recordActiveEndpoint(cfg *ClientConfig, url string) {
 	if len(cfg.URLs) <= 1 {
 		return
@@ -182,15 +206,9 @@ func recordActiveEndpoint(cfg *ClientConfig, url string) {
 		_ = os.Remove(cpath)
 		return
 	}
-	sdir := stateDir()
-	if os.MkdirAll(sdir, 0o700) != nil {
-		return
-	}
-	_ = os.Chmod(sdir, 0o700)
 	until := float64(time.Now().UnixNano())/1e9 + cfg.CooldownSec
-	raw, err := json.Marshal(endpointCacheDoc{URL: url, Until: until})
-	if err == nil {
-		_ = os.WriteFile(cpath, raw, 0o600)
+	if raw, err := json.Marshal(endpointCacheDoc{URL: url, Until: until}); err == nil {
+		writeFileAtomic(cpath, raw, 0o600)
 	}
 }
 
@@ -198,10 +216,7 @@ func saveRemoteHome(cwd string) {
 	if cwd == "" {
 		return
 	}
-	sdir := stateDir()
-	if os.MkdirAll(sdir, 0o700) == nil {
-		_ = os.WriteFile(remoteHomeCachePath(), []byte(cwd), 0o600)
-	}
+	writeFileAtomic(remoteHomeCachePath(), []byte(cwd), 0o600)
 }
 
 func normalizeRemotePath(raw string) string {
@@ -250,10 +265,10 @@ func sha256File(path string) (string, int64, error) {
 			total += int64(n)
 		}
 		if rerr != nil {
-			if errors.Is(rerr, os.ErrClosed) {
-				return "", 0, rerr
+			if errors.Is(rerr, io.EOF) {
+				break
 			}
-			break
+			return "", 0, rerr
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), total, nil

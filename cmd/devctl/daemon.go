@@ -210,12 +210,17 @@ func hasDifferentAfter(rest []string, cur string) bool {
 }
 
 func (d *poolDaemon) promoteNextFallback(failedURL string) {
-	for _, u := range d.currentConfig().URLs {
-		if u != failedURL {
-			recordActiveEndpoint(d.currentConfig(), u)
+	cfg := d.currentConfig()
+	if len(cfg.URLs) <= 1 {
+		return
+	}
+	for i, u := range cfg.URLs {
+		if u == failedURL {
+			recordActiveEndpoint(cfg, cfg.URLs[(i+1)%len(cfg.URLs)])
 			return
 		}
 	}
+	recordActiveEndpoint(cfg, cfg.URLs[0])
 }
 
 func (d *poolDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -342,22 +347,31 @@ func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot
 	return true, nil
 }
 
-func copyRequestHeaders(dst, src http.Header, token string) {
+var hopByHopHeaders = map[string]bool{
+	"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true,
+	"Proxy-Authorization": true, "Te": true, "Trailers": true,
+	"Transfer-Encoding": true, "Upgrade": true,
+}
+
+func copyNonHopHeaders(dst, src http.Header) {
 	for k, vals := range src {
+		if hopByHopHeaders[http.CanonicalHeaderKey(k)] {
+			continue
+		}
 		for _, v := range vals {
 			dst.Add(k, v)
 		}
 	}
+}
+
+func copyRequestHeaders(dst, src http.Header, token string) {
+	copyNonHopHeaders(dst, src)
 	dst.Set("User-Agent", userAgent)
 	dst.Set("Authorization", "Bearer "+token)
 }
 
 func (d *poolDaemon) streamResponseBack(w http.ResponseWriter, resp *http.Response, endpoint string) {
-	for k, vals := range resp.Header {
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
-	}
+	copyNonHopHeaders(w.Header(), resp.Header)
 	w.Header().Set("X-Devctl-Endpoint", endpoint)
 	w.WriteHeader(resp.StatusCode)
 	fl, _ := w.(http.Flusher)
@@ -366,12 +380,17 @@ func (d *poolDaemon) streamResponseBack(w http.ResponseWriter, resp *http.Respon
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
 			d.lastWireNano.Store(time.Now().UnixNano())
-			_, _ = w.Write(buf[:n])
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
 			if fl != nil {
 				fl.Flush()
 			}
 		}
 		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 	}
@@ -460,7 +479,7 @@ func runPoolDaemon() int {
 	mySockInfo, _ := os.Stat(spath)
 	daemon := newPoolDaemon(cfg)
 	daemon.sockFile = spath
-	srv := &http.Server{Handler: daemon, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: daemon, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	daemon.srv = srv
 	stopCh := make(chan struct{})
 	go daemon.backgroundLoop(stopCh)

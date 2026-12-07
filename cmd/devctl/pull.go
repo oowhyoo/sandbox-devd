@@ -199,17 +199,41 @@ func extractPulledDirectory(body io.Reader, localDir string) int {
 	return 0
 }
 
-func unpackTarMemberSafe(tr *tar.Reader, hdr *tar.Header, rootCanon string) error {
-	cleanRel := filepath.Clean(filepath.FromSlash(hdr.Name))
+func resolveWithinRoot(rootCanon, relPath string) (string, error) {
+	cleanRel := filepath.Clean(filepath.FromSlash(relPath))
 	if cleanRel == "." {
-		return nil
+		return rootCanon, nil
 	}
 	if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("unsafe archive path %q", hdr.Name)
+		return "", fmt.Errorf("unsafe archive path %q", relPath)
 	}
-	dst := filepath.Join(rootCanon, cleanRel)
-	if dst != rootCanon && !strings.HasPrefix(dst, rootCanon+string(filepath.Separator)) {
-		return fmt.Errorf("unsafe archive target %q", hdr.Name)
+	cand := filepath.Join(rootCanon, cleanRel)
+	parent := filepath.Dir(cand)
+	canonParent := resolveDeepestExisting(parent)
+	if canonParent != rootCanon && !strings.HasPrefix(canonParent, rootCanon+string(filepath.Separator)) {
+		return "", fmt.Errorf("unsafe archive target %q", relPath)
+	}
+	return filepath.Join(canonParent, filepath.Base(cand)), nil
+}
+
+func resolveDeepestExisting(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	parent := filepath.Dir(p)
+	if parent == p {
+		return p
+	}
+	return filepath.Join(resolveDeepestExisting(parent), filepath.Base(p))
+}
+
+func unpackTarMemberSafe(tr *tar.Reader, hdr *tar.Header, rootCanon string) error {
+	if filepath.Clean(filepath.FromSlash(hdr.Name)) == "." {
+		return nil
+	}
+	dst, err := resolveWithinRoot(rootCanon, hdr.Name)
+	if err != nil {
+		return err
 	}
 	switch hdr.Typeflag {
 	case tar.TypeDir:
@@ -247,7 +271,8 @@ func writeUnpackedSymlink(linkname, dst, rootCanon string) error {
 	if filepath.IsAbs(linkname) {
 		return fmt.Errorf("unsafe absolute symlink %q", linkname)
 	}
-	target := filepath.Clean(filepath.Join(filepath.Dir(dst), linkname))
+	parentCanon := resolveDeepestExisting(filepath.Dir(dst))
+	target := filepath.Clean(filepath.Join(parentCanon, linkname))
 	if target != rootCanon && !strings.HasPrefix(target, rootCanon+string(filepath.Separator)) {
 		return fmt.Errorf("unsafe symlink escape %q", linkname)
 	}
