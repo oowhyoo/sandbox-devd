@@ -215,8 +215,7 @@ class Supervisor:
         with self.lock:
             tab = self.tabs_by_sid.get(sid)
             tab_count = len(self.tabs_by_tid)
-        if not tab:
-            return
+        if not tab: return
         self._sync_tab_meta(tab, payload, tab_count)
         ptype = payload.get("type")
         if ptype == "state":
@@ -249,7 +248,7 @@ class Supervisor:
         tab.loop_paused, tab.sidebar_links = bool(payload.get("loopPaused")), (payload.get("sidebarLinks") or [])
         tab.has_pending_card, tab.doc_hidden = bool(payload.get("anyPendingCardVisible")), bool(payload.get("docHidden"))
         tab.captcha_challenge = bool(payload.get("captchaChallenge")) or tp.is_captcha_url(tab.url)
-        if tab.doc_hidden and not tab.captcha_challenge:
+        if self.guard_active() and tab.doc_hidden and not tab.captcha_challenge:
             tp.keep_target_active(self.cdp, tab.session_id)
         now_ts = time.time()
         resp_len = int(payload.get("respLen") or 0)
@@ -356,15 +355,13 @@ class Supervisor:
                 self.handle_page_push(sid, payload)
 
     def _reinject_on_load(self, sid: str):
-        with self.lock:
-            tab = self.tabs_by_sid.get(sid)
-        if tab:
-            try:
-                tp.keep_target_active(self.cdp, sid)
-                tab.last_reconcile_ts = time.time()
-                self.cdp.call("Runtime.evaluate", {"expression": build_reflex_call(APP_ORIGIN, self.guard_active())}, session_id=sid, timeout=3.0)
-            except Exception as e:
-                log_event("reinject_error", url=tab.url, error=str(e))
+        with self.lock: tab = self.tabs_by_sid.get(sid)
+        if not tab: return
+        try:
+            tp.set_target_active(self.cdp, sid, self.guard_active() and not tab.captcha_challenge)
+            self.cdp.call("Runtime.evaluate", {"expression": build_reflex_call(APP_ORIGIN, self.guard_active())}, session_id=sid, timeout=3.0)
+        except Exception as e:
+            log_event("reinject_error", url=tab.url, error=str(e))
 
     def watchdog_sweep(self):
         self.ensure_attached_targets()

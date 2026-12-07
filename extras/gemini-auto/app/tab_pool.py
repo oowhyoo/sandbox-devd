@@ -97,16 +97,20 @@ def pick_coldest_victim(tabs: list, desired_set: set, hot_pin_sec: float, now: f
     return min(candidates, key=lambda x: (1 if (now - x.last_hot_ts) < hot_pin_sec else 0, x.last_hot_ts, x.last_active_ts))
 
 
-def keep_target_active(cdp, sid: str):
-    """Virtualize foreground visibility and focus so Blink never pauses rAF or Web Animations."""
-    for method, params in (
-        ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
-        ("Page.setWebLifecycleState", {"state": "active"}),
-    ):
+def set_target_active(cdp, sid: str, active: bool = True):
+    """Enable foreground focus/lifecycle virtualization in guard mode; release in standby/login."""
+    calls = [("Emulation.setFocusEmulationEnabled", {"enabled": bool(active)})]
+    if active:
+        calls.append(("Page.setWebLifecycleState", {"state": "active"}))
+    for method, params in calls:
         try:
             cdp.call(method, params, session_id=sid, timeout=2.0)
         except Exception:
             pass
+
+
+def keep_target_active(cdp, sid: str):
+    set_target_active(cdp, sid, True)
 
 
 def can_safely_reconcile(tab: TabTracker, now: float) -> bool:
@@ -261,6 +265,7 @@ def attach_page_target(cdp, info: dict, app_origin: str, boot_js: str, has_hub: 
 
 def push_tab_guard_config(cdp, tab: TabTracker, boot_js: str, want: bool) -> bool:
     try:
+        set_target_active(cdp, tab.session_id, want and not tab.captcha_challenge)
         if tab.boot_script_id:
             cdp.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": tab.boot_script_id}, session_id=tab.session_id, timeout=3.0)
         reg = cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": boot_js}, session_id=tab.session_id, timeout=3.0)
@@ -275,7 +280,7 @@ def push_tab_guard_config(cdp, tab: TabTracker, boot_js: str, want: bool) -> boo
 
 
 def sweep_tab_reflex(cdp, tab: TabTracker, want_ver: str, boot_js: str, want_guard: bool):
-    if tab.doc_hidden:
+    if want_guard and tab.doc_hidden and not tab.captcha_challenge:
         keep_target_active(cdp, tab.session_id)
         tab.doc_hidden = False
     if tab.guard_sync_pending:
@@ -288,7 +293,7 @@ def sweep_tab_reflex(cdp, tab: TabTracker, want_ver: str, boot_js: str, want_gua
         timeout=3.0,
     )
     if res.get("result", {}).get("value") != want_ver:
-        keep_target_active(cdp, tab.session_id)
+        set_target_active(cdp, tab.session_id, want_guard and not tab.captcha_challenge)
         push_tab_guard_config(cdp, tab, boot_js, want_guard)
         cdp.call("Runtime.evaluate", {"expression": boot_js}, session_id=tab.session_id, timeout=4.0)
 

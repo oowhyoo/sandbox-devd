@@ -7,7 +7,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "app"))
-from tab_pool import TabTracker, can_safely_reconcile, is_captcha_url, maybe_open_hub_tab
+from tab_pool import TabTracker, can_safely_reconcile, is_captcha_url, maybe_open_hub_tab, push_tab_guard_config
 import cdp_client
 import state_store
 import supervisor as sup_mod
@@ -164,6 +164,11 @@ class SupervisorUnitTests(unittest.TestCase):
             self.assertTrue(pool_mod.consume_reload_budget(sup.reload_timestamps, sup_mod.MAX_RELOADS_PER_HOUR, now + i))
         self.assertFalse(pool_mod.consume_reload_budget(sup.reload_timestamps, sup_mod.MAX_RELOADS_PER_HOUR, now + 100))
         self.assertTrue(pool_mod.consume_reload_budget(sup.reload_timestamps, sup_mod.MAX_RELOADS_PER_HOUR, now + 3601))
+
+        cdp2 = FakeCDP()
+        t_norm = TabTracker("t2", "s2", url="https://gemini.google.com/app/example_chat_01")
+        push_tab_guard_config(cdp2, t_norm, "void 0", False)
+        self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": False}, "s2"), cdp2.calls)
 
 if __name__ == "__main__":
     unittest.main()

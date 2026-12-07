@@ -52,6 +52,8 @@
     return id;
   }
   function syncCalmStyles() {
+    const legacy = document.getElementById('gauto-calm-test');
+    if (legacy) legacy.remove();
     const id = 'gauto-calm-css';
     let st = document.getElementById(id);
     if (ctl.enabled) {
@@ -62,7 +64,8 @@
       }
       if (st) {
         const cssText =
-          '*, *::before, *::after { animation-duration: 0.001s !important; animation-iteration-count: 1 !important; transition-duration: 0.001s !important; scroll-behavior: auto !important; } ' +
+          '*, *::before, *::after { animation-duration: 0.001s !important; animation-iteration-count: 1 !important; transition-duration: 0.001s !important; scroll-behavior: auto !important; caret-color: transparent !important; } ' +
+          'thinking-dots-animation, .thinking-dots-animation, mat-progress-spinner, mat-spinner, lottie-player, .lm-glow { display: none !important; } ' +
           'chat-window, conversation-container, model-response, user-query, remy-confirmation-card-v2 { content-visibility: visible !important; } ' +
           'response-element.pending:has(remy-confirmation-card-v2), .attachment-container.pending:has(remy-confirmation-card-v2) { display: block !important; }';
         if (st.textContent !== cssText) st.textContent = cssText;
