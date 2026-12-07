@@ -35,7 +35,7 @@ var subHelpText = map[string]string{
 	"run":       "Usage: devctl run [-C|--cwd DIR] [-f|--file SCRIPT] [--env KEY=VAL] [--stdin FILE|-] [--timeout SEC] [shell_cmd]",
 	"push":      "Usage: devctl push <local_path> <remote_path> [--mode OCTAL]",
 	"pull":      "Usage: devctl pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
-	"job":       "Usage:\n  devctl job start [-C DIR] [-f SCRIPT | --shell CMD | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f]\n  devctl job cancel <job_id>",
+	"job":       "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f]\n  devctl job cancel <job_id>",
 }
 
 var likelySubcommandTypos = map[string]string{

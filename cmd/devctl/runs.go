@@ -16,6 +16,8 @@ import (
 	"time"
 )
 
+var errMissingTask = errors.New("task requires '-- <prog> [args...]', '-f <script>', or shell command")
+
 type taskSpec struct {
 	Argv       []string          `json:"argv,omitempty"`
 	Shell      string            `json:"shell,omitempty"`
@@ -189,7 +191,7 @@ func parseTaskArgs(args []string, allowShell, positionalIsShell bool) (taskSpec,
 		i = nextIdx
 	}
 	if len(spec.Argv) == 0 && strings.TrimSpace(spec.Shell) == "" {
-		return spec, errors.New("task requires '-- <prog> [args...]', '-f <script>', or shell command")
+		return spec, errMissingTask
 	}
 	if len(spec.Argv) > 0 && spec.Shell != "" {
 		return spec, errors.New("cannot combine argv with shell/-f")
@@ -221,16 +223,21 @@ func cmdExec(args []string) int {
 	return streamRunSpec(spec)
 }
 
-func cmdRun(args []string) int {
-	spec, err := parseTaskArgs(args, true, true)
-	if err != nil {
-		if !stdinIsTTY() && len(spec.Argv) == 0 && spec.Shell == "" {
-			raw, rerr := io.ReadAll(os.Stdin)
-			if rerr == nil && strings.TrimSpace(string(raw)) != "" {
-				spec.Shell = string(raw)
-				return streamRunSpec(spec)
-			}
+func parseTaskWithStdinFallback(args []string, allowShell, positionalIsShell bool) (taskSpec, error) {
+	spec, err := parseTaskArgs(args, allowShell, positionalIsShell)
+	if errors.Is(err, errMissingTask) && !stdinIsTTY() {
+		raw, rerr := io.ReadAll(os.Stdin)
+		if rerr == nil && strings.TrimSpace(string(raw)) != "" {
+			spec.Shell = string(raw)
+			return spec, nil
 		}
+	}
+	return spec, err
+}
+
+func cmdRun(args []string) int {
+	spec, err := parseTaskWithStdinFallback(args, true, true)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl run: %v\n", err)
 		return 2
 	}

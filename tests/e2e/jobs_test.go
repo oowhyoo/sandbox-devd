@@ -107,6 +107,16 @@ sys.exit(23)
 		t.Fatalf("job logs --follow mismatch: code=%d out=%q err=%q", fCode, string(fOut), string(fErr))
 	}
 
+	// 3b. devctl job start --wait streams logs in 1 turn and returns job exit code
+	wOut, wErr, wCode := env.runDevctl([]byte("printf 'wait-out\n'; printf 'wait-err\n' >&2; exit 17\n"), "job", "start", "-w", "--label", "waited-job")
+	if wCode != 17 || string(wOut) != "wait-out\n" || string(wErr) != "wait-err\n" {
+		t.Fatalf("job start -w mismatch: code=%d out=%q err=%q", wCode, string(wOut), string(wErr))
+	}
+	wList, _, _ := env.runDevctl(nil, "job", "list")
+	if !strings.Contains(string(wList), "label=waited-job") {
+		t.Fatalf("expected waited-job in job list, got %q", string(wList))
+	}
+
 	// 4. Cancel running job with grandchild & idempotent second cancel
 	pidFile := filepath.Join(env.homeDir, "job-gc.pid")
 	spawnShell := "python3 -c 'import subprocess,time; p=subprocess.Popen([\"sleep\",\"60\"]); open(\"" + pidFile + "\",\"w\").write(str(p.pid)); time.sleep(60)'"

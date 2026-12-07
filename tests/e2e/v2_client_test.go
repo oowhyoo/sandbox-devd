@@ -49,6 +49,11 @@ func TestV2RunFileCwdAutoTildeAndTypoGuards(t *testing.T) {
 	if code2 != 0 || !strings.HasPrefix(string(out2), projDir+"|") {
 		t.Fatalf("auto-tilde top-level run failed: code=%d out=%q err=%q", code2, string(out2), string(errOut2))
 	}
+	_ = os.WriteFile(filepath.Join(projDir, "hello.txt"), []byte("tilde-cat-ok\n"), 0o644)
+	catOut, catErr, catCode := env.runDevctl(nil, "cat", filepath.Join(cHome, "projects", "demo", "hello.txt"))
+	if catCode != 0 || string(catOut) != "tilde-cat-ok\n" {
+		t.Fatalf("auto-tilde cat failed: code=%d out=%q err=%q", catCode, string(catOut), string(catErr))
+	}
 
 	_, typoErr, typoCode := env.runDevctl(nil, "jobs")
 	if typoCode != 2 || !strings.Contains(string(typoErr), "job list") {

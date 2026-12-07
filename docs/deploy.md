@@ -51,7 +51,7 @@ pwsh -ExecutionPolicy Bypass -File .\ops\setup-host.ps1 `
 ## 3. Bootstrap Remote Client Container
 
 1. Extract `devctl-bundle.tar.gz` in the client container and run `python3 devctl-bundle/install.py` once.
-2. Import `skill/SKILL.md` as the client workflow skill (executes via `.devx.py` + `python3 -m devx`; `status` prints `os=linux/...` or `os=windows/...` so scripts match the host shell).
+2. Import `skill/SKILL.md` as the client workflow skill (`status` prints `os=linux/...` or `os=windows/...` so commands match the host shell).
 
 ## 4. Token Lifecycle & Emergency Revocation
 

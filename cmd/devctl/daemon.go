@@ -337,7 +337,7 @@ func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot
 	} else {
 		recordActiveEndpoint(d.currentConfig(), slot.baseURL)
 	}
-	streamResponseBack(w, resp, slot.baseURL)
+	d.streamResponseBack(w, resp, slot.baseURL)
 	d.inspectHealthIfApplicable(r.URL.Path, resp.StatusCode, slot.baseURL)
 	return true, nil
 }
@@ -352,7 +352,7 @@ func copyRequestHeaders(dst, src http.Header, token string) {
 	dst.Set("Authorization", "Bearer "+token)
 }
 
-func streamResponseBack(w http.ResponseWriter, resp *http.Response, endpoint string) {
+func (d *poolDaemon) streamResponseBack(w http.ResponseWriter, resp *http.Response, endpoint string) {
 	for k, vals := range resp.Header {
 		for _, v := range vals {
 			w.Header().Add(k, v)
@@ -365,6 +365,7 @@ func streamResponseBack(w http.ResponseWriter, resp *http.Response, endpoint str
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
+			d.lastWireNano.Store(time.Now().UnixNano())
 			_, _ = w.Write(buf[:n])
 			if fl != nil {
 				fl.Flush()

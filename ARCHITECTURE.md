@@ -3,7 +3,7 @@
 ## 1. Repository Layout
 
 - `cmd/devd/`: Server CLI (`serve`, `init`, `token issue|rotate|static`, `bundle`) and HTTP router wiring.
-- `cmd/devctl/`: Native Go client CLI (`status`, `run`, `exec`, `push`, `pull`, `sync`, `job`, `install-sdk`, `pool-stop`) and Unix-socket HTTP/1.1 connection pool (`--pool-daemon`).
+- `cmd/devctl/`: Native Go client CLI (`status`, `ls`, `cat`, `df`, `du`, `run`, `exec`, `push`, `pull`, `job`, `pool-stop`) and Unix-socket HTTP/1.1 connection pool (`--pool-daemon`).
 - `internal/`: Production packages split into the **Immutable Security Skeleton** (`config`, `auth`, `pathguard`) and **Capability Slices** (`clientembed`, `artifacts`, `runner`, `jobs`), with OS-specific primitives isolated in `*_unix.go` and `*_windows.go`.
 - `tests/e2e/`: Black-box contract suite running real ephemeral `devd` HTTP instances driven by the compiled `devctl` binary.
 - `ops/`: Host installers (`setup-host.sh`, `setup-host.ps1`), AST boundary/complexity gate (`harnesscheck/`), and verification runner (`verify-harness.sh`).

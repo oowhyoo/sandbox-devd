@@ -1,14 +1,14 @@
 ---
 name: devctl
-description: Connect to and manage the user's personal server or PC (Linux or Windows) and LAN machines via devctl (including @devctl requests).
-allowed-tools: execute_bash write_to_file view_file
+description: Connect to and manage a remote Linux or Windows host and LAN nodes via devctl.
 ---
 # devctl
 
-Drive the remote workspace through `devctl` on `PATH`:
+Manage the remote host (Linux or Windows) and LAN nodes via `devctl` on `PATH`:
 
-- **Progressive context first:** Start tasks touching host files, services, browsers, or LAN nodes with `devctl cat AGENTS.md` and load its linked docs only on demand.
-- **Read-only verbs:** Run `devctl status`, `devctl df [path...]`, `devctl ls [path...]`, `devctl du [path...]`, and `devctl cat <path...>` as standalone `execute_bash` calls.
-- **Direct remote authoring:** Coalesce edits and mutations into one `devctl exec --stdin - -- python3 - << 'EOF' ... EOF` call rather than fragmented `bash -c` or bare destructive shell strings (never stage `.devx.py` or local files to `sync`/`push`, never chain `write_to_file` + `waitForPreviousTools: true`, and never pass `.env` paths or raw `Bearer` secrets in commands).
-- **Background jobs & servers:** Run tasks >20s or HTTP servers via `devctl job start [-C dir] --label <name> -- <prog> [args...]`, `job logs <id>`, and `job cancel <id>` (never `nohup ... &` or `pkill -f`).
-- **Bootstrap fallback:** If unconfigured after a container reset, ask for `devctl-bundle.tar.gz` and run `python3 devctl-bundle/install.py`.
+- **Context:** Read `devctl cat AGENTS.md` first when touching host projects, services, or LAN nodes, loading linked docs on demand.
+- **Inspect:** `devctl status`, `devctl ls [path...]`, `devctl cat <path...>`, `devctl df [path...]`, `devctl du [path...]`.
+- **Execute:** Run commands or multi-step scripts directly on the host via `devctl run [-C dir] << 'EOF' ... EOF` or `devctl exec [-C dir] -- <prog> [args...]`.
+- **Long tasks & daemons:** Use `devctl job start --wait [-C dir] --label <name> -- <prog> [args...]` (or omit `--wait` and use `job logs <id> -f` / `job cancel <id>`) for builds, test suites, and servers so processes survive disconnects and stay tracked.
+- **Artifacts & safety:** Use `devctl pull` / `devctl push` only when transferring real files; edit remote code directly on the host rather than staging local copies to upload, and never echo `.env` files or raw `Bearer` tokens in CLI args/stdout.
+- **Bootstrap:** If unconfigured after a container reset, ask for `devctl-bundle.tar.gz` and run `python3 devctl-bundle/install.py`.

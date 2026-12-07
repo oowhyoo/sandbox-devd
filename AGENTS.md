@@ -19,5 +19,5 @@
 - Host deployment (Linux & Windows), HTTPS ingress, bundle & token ops: `docs/deploy.md`
 - Package layout, security skeleton & import DAG: `ARCHITECTURE.md`
 - Executable Architecture Decision Records: `docs/adr/`
-- Python `devx` SDK & `devctl` CLI reference: `docs/references/devctl-usage.md`
+- `devctl` CLI reference: `docs/references/devctl-usage.md`
 - Client workflow skill template: `skill/SKILL.md`

@@ -29,8 +29,26 @@ func cmdJob(args []string) int {
 	}
 }
 
+func extractJobStartWait(args []string) ([]string, bool) {
+	wait := false
+	rest := make([]string, 0, len(args))
+	for i, a := range args {
+		if a == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		if a == "--wait" || a == "-w" {
+			wait = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return rest, wait
+}
+
 func jobStart(args []string) int {
-	spec, err := parseTaskArgs(args, true, false)
+	cleanArgs, wait := extractJobStartWait(args)
+	spec, err := parseTaskWithStdinFallback(cleanArgs, true, false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl job start: %v\n", err)
 		return 1
@@ -46,6 +64,9 @@ func jobStart(args []string) int {
 	if status != http.StatusCreated || json.Unmarshal(raw, &doc) != nil || doc.JobID == "" {
 		fmt.Fprintf(os.Stderr, "devctl job start: HTTP %d: %s\n", status, string(raw))
 		return 1
+	}
+	if wait {
+		return streamJobLogs(doc.JobID, true, "devctl job start")
 	}
 	fmt.Println(doc.JobID)
 	return 0
@@ -125,11 +146,15 @@ func jobLogs(args []string) int {
 		fmt.Fprintf(os.Stderr, "devctl job logs: %v\n", err)
 		return 1
 	}
+	return streamJobLogs(jobID, follow, "devctl job logs")
+}
+
+func streamJobLogs(jobID string, follow bool, errPrefix string) int {
 	var outOff, errOff int64
 	for {
 		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "devctl job logs: %v\n", err)
+			fmt.Fprintf(os.Stderr, "%s (%s): %v\n", errPrefix, jobID, err)
 			return 1
 		}
 		hasMore := writeJobChunks(snap.StdoutB64, snap.StderrB64)

@@ -120,18 +120,26 @@ for idx, raw in enumerate(sys.argv[1:]):
         sys.exit(1)
 `
 
+func normalizeRemoteArgs(args []string) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = normalizeRemotePath(a)
+	}
+	return out
+}
+
 func cmdLS(args []string) int {
-	argv := append([]string{"python3", "-c", pyLSScript}, args...)
+	argv := append([]string{"python3", "-c", pyLSScript}, normalizeRemoteArgs(args)...)
 	return streamRunSpec(taskSpec{Argv: argv, TimeoutSec: 60})
 }
 
 func cmdDF(args []string) int {
-	argv := append([]string{"python3", "-c", pyDFScript}, args...)
+	argv := append([]string{"python3", "-c", pyDFScript}, normalizeRemoteArgs(args)...)
 	return streamRunSpec(taskSpec{Argv: argv, TimeoutSec: 30})
 }
 
 func cmdDU(args []string) int {
-	argv := append([]string{"python3", "-c", pyDUScript}, args...)
+	argv := append([]string{"python3", "-c", pyDUScript}, normalizeRemoteArgs(args)...)
 	return streamRunSpec(taskSpec{Argv: argv, TimeoutSec: 120})
 }
 
@@ -139,6 +147,6 @@ func cmdCat(args []string) int {
 	if len(args) == 0 {
 		return printRequestedHelp([]string{"cat"})
 	}
-	argv := append([]string{"python3", "-c", pyCatScript}, args...)
+	argv := append([]string{"python3", "-c", pyCatScript}, normalizeRemoteArgs(args)...)
 	return streamRunSpec(taskSpec{Argv: argv, TimeoutSec: 60})
 }
