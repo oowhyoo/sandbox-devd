@@ -216,8 +216,6 @@ func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) http.Handler {
 	mux.HandleFunc("GET /v1/client", clientembed.HandleClient)
 	mux.HandleFunc("PUT /v1/artifacts", art.HandlePut)
 	mux.HandleFunc("GET /v1/artifacts", art.HandleGet)
-	mux.HandleFunc("POST /v1/artifacts/stat", art.HandleStat)
-	mux.HandleFunc("POST /v1/artifacts/delete", art.HandleDelete)
 	mux.Handle("POST /v1/runs", runs)
 	mux.HandleFunc("POST /v1/jobs", jb.HandleCreate)
 	mux.HandleFunc("GET /v1/jobs", jb.HandleList)

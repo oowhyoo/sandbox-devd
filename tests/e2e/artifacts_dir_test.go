@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -33,7 +32,7 @@ func buildMaliciousTarGz(hdr *tar.Header, data []byte) ([]byte, string) {
 	return raw, hex.EncodeToString(sum[:])
 }
 
-func TestDirectorySyncAndZipSlipDefense(t *testing.T) {
+func TestDirectoryPushPullAndZipSlipDefense(t *testing.T) {
 	env := setupArtifactEnv(t)
 
 	// 1. Directory push & pull roundtrip preserving nested structure, hashes, and exec bits
@@ -92,52 +91,9 @@ func TestDirectorySyncAndZipSlipDefense(t *testing.T) {
 			t.Fatalf("case %d: expected 403 or 400, got %d %s", idx, resp.StatusCode, string(body))
 		}
 	}
-
-	// 3. POST /v1/artifacts/stat mixed paths & >2000 limit check
-	statPayload, _ := json.Marshal(map[string]any{
-		"paths": []string{"~/workspace/proj/pkg/sub/app.go", "~/workspace/proj/bin", "~/workspace/proj/missing.txt"},
-	})
-	statReq, _ := http.NewRequest(http.MethodPost, env.baseURL+"/v1/artifacts/stat", bytes.NewReader(statPayload))
-	statReq.Header.Set("Authorization", "Bearer "+env.token)
-	statReq.Header.Set("Content-Type", "application/json")
-	statResp, err := http.DefaultClient.Do(statReq)
-	if err != nil {
-		t.Fatalf("POST stat: %v", err)
-	}
-	statBody, _ := io.ReadAll(statResp.Body)
-	statResp.Body.Close()
-	if statResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 from stat, got %d %s", statResp.StatusCode, string(statBody))
-	}
-	var statDoc struct {
-		OK      bool `json:"ok"`
-		Entries []struct {
-			Exists bool   `json:"exists"`
-			Type   string `json:"type"`
-			SHA256 string `json:"sha256"`
-		} `json:"entries"`
-	}
-	_ = json.Unmarshal(statBody, &statDoc)
-	if !statDoc.OK || len(statDoc.Entries) != 3 || !statDoc.Entries[0].Exists || statDoc.Entries[0].Type != "file" || len(statDoc.Entries[0].SHA256) != 64 || statDoc.Entries[1].Type != "directory" || statDoc.Entries[2].Exists {
-		t.Fatalf("unexpected stat entries: %s", string(statBody))
-	}
-
-	overPaths := make([]string, 2001)
-	for i := range overPaths {
-		overPaths[i] = "~/a"
-	}
-	overRaw, _ := json.Marshal(map[string]any{"paths": overPaths})
-	overReq, _ := http.NewRequest(http.MethodPost, env.baseURL+"/v1/artifacts/stat", bytes.NewReader(overRaw))
-	overReq.Header.Set("Authorization", "Bearer "+env.token)
-	overResp, _ := http.DefaultClient.Do(overReq)
-	overResp.Body.Close()
-	if overResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for >2000 stat paths, got %d", overResp.StatusCode)
-	}
-
 }
 
-func TestFilteredDirectoryPullAndBatchDelete(t *testing.T) {
+func TestFilteredDirectoryPull(t *testing.T) {
 	env := setupArtifactEnv(t)
 	projDir := filepath.Join(env.homeDir, "filter-proj")
 	files := []string{"src/main.rs", ".git/HEAD", "node_modules/pkg/index.js", "__pycache__/mod.pyc", ".venv/pyvenv.cfg", "target/debug/app"}
@@ -173,46 +129,5 @@ func TestFilteredDirectoryPullAndBatchDelete(t *testing.T) {
 		if defNames[ex] || !allNames[ex] {
 			t.Fatalf("filter mismatch on %s (def=%v all=%v)", ex, defNames[ex], allNames[ex])
 		}
-	}
-	postDelete := func(paths []string) (int, string) {
-		raw, _ := json.Marshal(map[string]any{"paths": paths})
-		req, _ := http.NewRequest(http.MethodPost, env.baseURL+"/v1/artifacts/delete", bytes.NewReader(raw))
-		req.Header.Set("Authorization", "Bearer "+env.token)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("POST delete: %v", err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		return resp.StatusCode, string(body)
-	}
-	for _, tc := range []struct {
-		paths []string
-		code  int
-		sub   string
-	}{
-		{[]string{}, http.StatusBadRequest, "ERR_INVALID_SPEC"},
-		{make([]string, 2001), http.StatusBadRequest, "ERR_INVALID_SPEC"},
-		{[]string{"/etc/passwd"}, http.StatusForbidden, "/etc/passwd"},
-		{[]string{"~/.config/devd/config.json"}, http.StatusForbidden, "ERR_PROTECTED_PATH"},
-		{[]string{"~/filter-proj/src"}, http.StatusConflict, "ERR_CONFLICT"},
-	} {
-		if code, body := postDelete(tc.paths); code != tc.code || !strings.Contains(body, tc.sub) {
-			t.Fatalf("want %d/%s, got %d %s", tc.code, tc.sub, code, body)
-		}
-	}
-	delDir := filepath.Join(env.homeDir, "del-batch")
-	_ = os.MkdirAll(delDir, 0o755)
-	regFile, keepFile, symFile := filepath.Join(delDir, "a.txt"), filepath.Join(delDir, "keep.txt"), filepath.Join(delDir, "sym.txt")
-	_ = os.WriteFile(regFile, []byte("a"), 0o644)
-	_ = os.WriteFile(keepFile, []byte("keep"), 0o644)
-	_ = os.Symlink(keepFile, symFile)
-	if code, body := postDelete([]string{"~/del-batch/a.txt", "~/del-batch/sym.txt", "~/del-batch/missing.txt"}); code != http.StatusOK || !strings.Contains(body, `"deleted":2`) {
-		t.Fatalf("want 200 deleted=2, got %d %s", code, body)
-	}
-	_, regErr := os.Lstat(regFile)
-	_, symErr := os.Lstat(symFile)
-	if _, keepErr := os.Stat(keepFile); !errors.Is(regErr, os.ErrNotExist) || !errors.Is(symErr, os.ErrNotExist) || keepErr != nil {
-		t.Fatalf("unexpected post-delete state: reg=%v sym=%v keep=%v", regErr, symErr, keepErr)
 	}
 }
