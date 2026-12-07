@@ -29,7 +29,7 @@ func TestV2RunFileCwdAutoTildeAndTypoGuards(t *testing.T) {
 	script := "printf '%s|single\"double\"%s' \"$PWD\" \"$USER\"\n"
 	_ = os.WriteFile(taskFile, []byte(script), 0o600)
 
-	out, errOut, code := env.runDevctl(nil, "run", "-C", "projects/demo", "-f", taskFile)
+	out, errOut, code := env.runDevctl(nil, "-C", "projects/demo", "-f", taskFile)
 	if code != 0 {
 		t.Fatalf("devctl run -C -f failed (%d): %s", code, string(errOut))
 	}
@@ -39,7 +39,7 @@ func TestV2RunFileCwdAutoTildeAndTypoGuards(t *testing.T) {
 
 	pyFile := filepath.Join(t.TempDir(), "check.py")
 	_ = os.WriteFile(pyFile, []byte("import os, sys\nprint(os.getcwd() + '|' + sys.argv[1])\n"), 0o600)
-	pyOut, pyErr, pyCode := env.runDevctl(nil, "run", "-C", "projects/demo", "-f", pyFile, "--", "pyarg")
+	pyOut, pyErr, pyCode := env.runDevctl(nil, "-C", "projects/demo", "-f", pyFile, "--", "pyarg")
 	if pyCode != 0 || strings.TrimSpace(string(pyOut)) != projDir+"|pyarg" {
 		t.Fatalf("run -f .py failed: code=%d out=%q err=%q", pyCode, string(pyOut), string(pyErr))
 	}
@@ -215,7 +215,7 @@ func TestV2RecoveryBundleAndSelfUpdate(t *testing.T) {
 func TestV2SubcommandHelp(t *testing.T) {
 	env := setupArtifactEnv(t)
 
-	for _, sub := range []string{"status", "ls", "cat", "df", "du", "exec", "run", "push", "pull", "job", "pool-stop"} {
+	for _, sub := range []string{"status", "push", "pull", "job"} {
 		out, errOut, code := env.execDevctl(sub, "--help")
 		if code != 0 || !strings.Contains(out, "Usage:") {
 			t.Fatalf("devctl %s --help failed: code=%d out=%q err=%q", sub, code, out, errOut)

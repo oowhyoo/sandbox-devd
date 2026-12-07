@@ -103,6 +103,17 @@ func applyScriptFileOpt(spec *taskSpec, path string) error {
 	return nil
 }
 
+func isKnownTaskOpt(key string, allowShell bool) bool {
+	switch key {
+	case "-C", "--cwd", "--label", "--stdin", "--timeout", "--env":
+		return true
+	case "--shell", "-f", "--file":
+		return allowShell
+	default:
+		return false
+	}
+}
+
 func applyTaskOpt(spec *taskSpec, key, val string, allowShell bool) error {
 	switch key {
 	case "-C", "--cwd":
@@ -164,28 +175,37 @@ func applyEnvOpt(spec *taskSpec, val string) error {
 	return nil
 }
 
+func consumeTaskOption(spec *taskSpec, args []string, idx int, allowShell bool) (int, error) {
+	tok := args[idx]
+	key := tok
+	if eq := strings.IndexByte(tok, '='); eq >= 0 {
+		key = tok[:eq]
+	}
+	if !isKnownTaskOpt(key, allowShell) {
+		return idx, fmt.Errorf("unknown option %q", key)
+	}
+	val, nextIdx, err := takeOptVal(args, idx, key)
+	if err != nil {
+		return idx, err
+	}
+	return nextIdx, applyTaskOpt(spec, key, val, allowShell)
+}
+
 func parseTaskArgs(args []string, allowShell, positionalIsShell bool) (taskSpec, error) {
 	spec := taskSpec{Env: make(map[string]string)}
 	i := 0
 	for i < len(args) {
 		tok := args[i]
 		if tok == "--" {
-			assignTrailing(&spec, args[i+1:], positionalIsShell)
+			assignTrailing(&spec, args[i+1:], false)
 			break
 		}
 		if !strings.HasPrefix(tok, "-") {
 			assignTrailing(&spec, args[i:], positionalIsShell)
 			break
 		}
-		key := tok
-		if eq := strings.IndexByte(tok, '='); eq >= 0 {
-			key = tok[:eq]
-		}
-		val, nextIdx, err := takeOptVal(args, i, key)
+		nextIdx, err := consumeTaskOption(&spec, args, i, allowShell)
 		if err != nil {
-			return spec, err
-		}
-		if err := applyTaskOpt(&spec, key, val, allowShell); err != nil {
 			return spec, err
 		}
 		i = nextIdx
@@ -199,6 +219,21 @@ func parseTaskArgs(args []string, allowShell, positionalIsShell bool) (taskSpec,
 	return spec, nil
 }
 
+func joinShellRest(rest []string) string {
+	if len(rest) == 1 {
+		return rest[0]
+	}
+	norm := make([]string, len(rest))
+	for i, tok := range rest {
+		p := normalizeRemotePath(tok)
+		if strings.ContainsAny(p, " \t") && !strings.ContainsAny(p, "'\"") {
+			p = "'" + p + "'"
+		}
+		norm[i] = p
+	}
+	return strings.Join(norm, " ")
+}
+
 func assignTrailing(spec *taskSpec, rest []string, asShell bool) {
 	if len(rest) == 0 {
 		return
@@ -208,19 +243,10 @@ func assignTrailing(spec *taskSpec, rest []string, asShell bool) {
 		return
 	}
 	if asShell {
-		spec.Shell = strings.Join(rest, " ")
+		spec.Shell = joinShellRest(rest)
 		return
 	}
 	spec.Argv = rest
-}
-
-func cmdExec(args []string) int {
-	spec, err := parseTaskArgs(args, false, false)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl exec: %v\n", err)
-		return 2
-	}
-	return streamRunSpec(spec)
 }
 
 func parseTaskWithStdinFallback(args []string, allowShell, positionalIsShell bool) (taskSpec, error) {
@@ -233,15 +259,6 @@ func parseTaskWithStdinFallback(args []string, allowShell, positionalIsShell boo
 		}
 	}
 	return spec, err
-}
-
-func cmdRun(args []string) int {
-	spec, err := parseTaskWithStdinFallback(args, true, true)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl run: %v\n", err)
-		return 2
-	}
-	return streamRunSpec(spec)
 }
 
 func streamRunSpec(spec taskSpec) int {

@@ -1,23 +1,21 @@
 # devctl CLI Reference
 
-## 1. Subcommands
+## 1. Usage
 
-`devctl` provides read-only inspection shims, direct execution, artifact transfers, and detached background jobs over a persistent local HTTP/1.1 multiplexer (`pool.sock`):
+`devctl` acts as a transparent remote shell pipe backed by a persistent local HTTP/1.1 multiplexer (`pool.sock`), plus file transfer and detached job controls:
 
 ```bash
-devctl status                                       # Connectivity, host OS/arch, active endpoint
-devctl ls [remote_path...]                          # Directory listing (handles spaces & multi-path)
-devctl cat <remote_path...>                         # Read UTF-8 text files
-devctl df [remote_path...]                          # Mounted filesystems & free space
-devctl du [remote_path...]                          # Sorted top-level directory size breakdown
-devctl run [-C dir] << 'EOF' ... EOF                # Stream multi-step shell script on remote host
-devctl exec [-C dir] -- <prog> [args...]            # Direct argv execution without shell parsing
-devctl job start --wait --label test -- make test   # Detached job streamed to completion in 1 call
-devctl job start --label srv -- ./bin/server        # Detached background daemon (prints job_id)
-devctl job logs <job_id> --follow                   # Stream output and exit code of a background job
-devctl job cancel <job_id>                          # Terminate background job process group
-devctl push <local_path> <remote_path>              # Upload file or directory (gzip / tar.gz + SHA-256)
-devctl pull [--include-all] <remote>... <local>     # Download file(s) or filtered directory archive
+devctl 'rg -n pattern && git status'          # Run shell command on remote host
+devctl -C projects/app << 'EOF' ... EOF       # Stream multi-step script in target directory
+devctl -C projects/app -- python3 -c '...'    # Direct argv execution without shell parsing
+devctl -w -C projects/app 'go test -race .'   # Detached job streamed to completion in 1 call
+devctl status                                 # Connectivity, host OS/arch, active endpoint
+devctl job start --label srv -- ./bin/server  # Persistent background daemon (prints job_id)
+devctl job list                               # Inspect running and recent background jobs
+devctl job logs <job_id> --follow             # Stream output and exit code of a background job
+devctl job cancel <job_id>                    # Terminate background job process group
+devctl push <local_path> <remote_path>        # Upload file or directory (gzip / tar.gz + SHA-256)
+devctl pull [--include-all] <remote>... <dst> # Download file(s) or filtered directory archive
 ```
 
 - Paths under the local container `$HOME` are automatically rewritten to `~/...` when targeting a remote host with a different home directory.

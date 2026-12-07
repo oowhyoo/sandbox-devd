@@ -196,7 +196,7 @@ sys.exit(17)
 	metaFile := filepath.Join(subDir, "meta.json")
 	stdout, stderr, code := env.runDevctl(
 		stdinData,
-		"exec", "--cwd", "~/work dir", "--env", "CUSTOM_VAR=val=1", "--stdin", "-",
+		"--cwd", "~/work dir", "--env", "CUSTOM_VAR=val=1", "--stdin", "-",
 		"--", "python3", "-c", pyScript, trickyArg, metaFile,
 	)
 	if code != 17 {

@@ -53,6 +53,10 @@ func jobStart(args []string) int {
 		fmt.Fprintf(os.Stderr, "devctl job start: %v\n", err)
 		return 1
 	}
+	return startJobFromSpec(spec, wait)
+}
+
+func startJobFromSpec(spec taskSpec, wait bool) int {
 	status, raw, _, err := poolJSONRequest(http.MethodPost, "/v1/jobs", spec)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl job start: %v\n", err)

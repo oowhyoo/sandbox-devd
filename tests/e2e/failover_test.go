@@ -126,7 +126,7 @@ func TestFailoverStickyCooldownAndRecovery(t *testing.T) {
 		t.Fatalf("expected primary to be probed initially")
 	}
 
-	execOut := env.mustRun(t, "exec", "--cwd", srvDir, "--", "echo", "via-fallback")
+	execOut := env.mustRun(t, "--cwd", srvDir, "--", "echo", "via-fallback")
 	if strings.TrimSpace(execOut) != "via-fallback" {
 		t.Fatalf("unexpected exec output: %q", execOut)
 	}

@@ -108,7 +108,7 @@ sys.exit(23)
 	}
 
 	// 3b. devctl job start --wait streams logs in 1 turn and returns job exit code
-	wOut, wErr, wCode := env.runDevctl([]byte("printf 'wait-out\n'; printf 'wait-err\n' >&2; exit 17\n"), "job", "start", "-w", "--label", "waited-job")
+	wOut, wErr, wCode := env.runDevctl([]byte("printf 'wait-out\n'; printf 'wait-err\n' >&2; exit 17\n"), "-w", "--label", "waited-job")
 	if wCode != 17 || string(wOut) != "wait-out\n" || string(wErr) != "wait-err\n" {
 		t.Fatalf("job start -w mismatch: code=%d out=%q err=%q", wCode, string(wOut), string(wErr))
 	}

@@ -7,45 +7,31 @@ import (
 	"strings"
 )
 
-const topHelpText = `Usage: devctl <subcommand> [options]
+const topHelpText = `Usage:
+  devctl [-C DIR] [-w] [-f SCRIPT] [--env K=V] [--stdin FILE|-] [--timeout SEC] [cmd | -- prog args...]
+  devctl [-C DIR] [-w] << 'EOF' ... EOF
 
 Subcommands:
-  status        Verify connectivity, server version, and active endpoint
-  ls            List directory:    devctl ls [remote_path...]
-  cat           Read text file:    devctl cat <remote_path...>
-  df            Check disk usage:  devctl df [remote_path...]
-  du            Directory sizes:   devctl du [remote_path...]
-  exec          Run argv directly: devctl exec [-C DIR] [--env K=V] [--stdin FILE|-] -- <prog> [args...]
-  run           Run script/cmd:    devctl run [-C DIR] [-f SCRIPT] [--env K=V] [--timeout SEC] [cmd]
-  push          Upload file/dir:   devctl push <local> <remote> [--mode OCTAL]
-  pull          Download file/dir: devctl pull [--include-all] <remote>... <local>
-  job           Background jobs:   devctl job <start|list|logs|cancel> [options]
-  pool-stop     Stop local connection multiplexer daemon
+  status   Verify connectivity, host OS/arch, and active endpoint
+  push     Upload file/dir:   devctl push <local> <remote> [--mode OCTAL]
+  pull     Download file/dir: devctl pull [--include-all] <remote>... <local>
+  job      Background jobs:   devctl job <start|list|logs|cancel> [options]
 
 Run 'devctl <subcommand> --help' for subcommand flags.`
 
 var subHelpText = map[string]string{
-	"status":    "Usage: devctl status",
-	"ls":        "Usage: devctl ls [remote_path...]",
-	"cat":       "Usage: devctl cat <remote_path...>",
-	"df":        "Usage: devctl df [remote_path...]",
-	"du":        "Usage: devctl du [remote_path...]",
-	"pool-stop": "Usage: devctl pool-stop",
-	"exec":      "Usage: devctl exec [-C|--cwd DIR] [--env KEY=VAL] [--stdin FILE|-] [--timeout SEC] -- <prog> [args...]",
-	"run":       "Usage: devctl run [-C|--cwd DIR] [-f|--file SCRIPT] [--env KEY=VAL] [--stdin FILE|-] [--timeout SEC] [shell_cmd]",
-	"push":      "Usage: devctl push <local_path> <remote_path> [--mode OCTAL]",
-	"pull":      "Usage: devctl pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
-	"job":       "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f]\n  devctl job cancel <job_id>",
+	"status": "Usage: devctl status",
+	"push":   "Usage: devctl push <local_path> <remote_path> [--mode OCTAL]",
+	"pull":   "Usage: devctl pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
+	"job":    "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f]\n  devctl job cancel <job_id>",
 }
 
 var likelySubcommandTypos = map[string]string{
 	"jobs":   "job list",
-	"runs":   "run",
 	"stat":   "status",
 	"stats":  "status",
 	"logs":   "job logs",
 	"cancel": "job cancel",
-	"stop":   "pool-stop",
 }
 
 func stdinIsTTY() bool {
@@ -103,6 +89,9 @@ func dispatchMain(argv []string) int {
 	if len(argv) == 1 && argv[0] == "--pool-daemon" {
 		return runPoolDaemon()
 	}
+	if len(argv) == 1 && (argv[0] == "--pool-stop" || argv[0] == "pool-stop") {
+		return stopPoolDaemon()
+	}
 	if len(argv) == 0 {
 		return runStdinOrHelp()
 	}
@@ -112,21 +101,14 @@ func dispatchMain(argv []string) int {
 	if code, handled := dispatchNamedSubcommand(argv[0], argv[1:]); handled {
 		return code
 	}
-	return dispatchTopLevelFallback(argv)
+	return dispatchTopLevelTask(argv)
 }
 
 var namedDispatchers = map[string]func([]string) int{
-	"status":    func(_ []string) int { return cmdStatus() },
-	"ls":        cmdLS,
-	"cat":       cmdCat,
-	"df":        cmdDF,
-	"du":        cmdDU,
-	"pool-stop": func(_ []string) int { return stopPoolDaemon() },
-	"exec":      cmdExec,
-	"run":       cmdRun,
-	"push":      cmdPush,
-	"pull":      cmdPull,
-	"job":       cmdJob,
+	"status": func(_ []string) int { return cmdStatus() },
+	"push":   cmdPush,
+	"pull":   cmdPull,
+	"job":    cmdJob,
 }
 
 func dispatchNamedSubcommand(sub string, rest []string) (int, bool) {
@@ -141,28 +123,21 @@ func dispatchNamedSubcommand(sub string, rest []string) (int, bool) {
 	return fn(rest), true
 }
 
-func dispatchTopLevelFallback(argv []string) int {
-	first := argv[0]
-	if strings.HasPrefix(first, "-") {
-		if isTopLevelRunFlag(first) {
-			return cmdRun(argv)
-		}
-		fmt.Fprintf(os.Stderr, "devctl: unknown option %q (run 'devctl --help')\n", first)
-		return 2
-	}
-	if len(argv) == 1 {
-		if hint, isTypo := likelySubcommandTypos[first]; isTypo {
-			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", first, hint)
+func dispatchTopLevelTask(argv []string) int {
+	cleanArgs, wait := extractJobStartWait(argv)
+	if len(cleanArgs) == 1 && !strings.HasPrefix(cleanArgs[0], "-") {
+		if hint, isTypo := likelySubcommandTypos[cleanArgs[0]]; isTypo {
+			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", cleanArgs[0], hint)
 			return 2
 		}
 	}
-	return streamRunSpec(taskSpec{Shell: strings.Join(argv, " ")})
-}
-
-func isTopLevelRunFlag(tok string) bool {
-	key := tok
-	if eq := strings.IndexByte(tok, '='); eq >= 0 {
-		key = tok[:eq]
+	spec, err := parseTaskWithStdinFallback(cleanArgs, true, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "devctl: %v (run 'devctl --help')\n", err)
+		return 2
 	}
-	return key == "-C" || key == "--cwd" || key == "-f" || key == "--file"
+	if wait {
+		return startJobFromSpec(spec, true)
+	}
+	return streamRunSpec(spec)
 }
