@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import pathlib
+import re
+import subprocess
+import time
+
+REPO_DIR = pathlib.Path(__file__).resolve().parent
+DATA_DIR = pathlib.Path.home() / ".local" / "share" / "gemini-auto"
+PROFILE_DIR = DATA_DIR / "profile"
+STATE_DIR = DATA_DIR / "state"
+HOME_DIR = DATA_DIR / "home"
+STATUS_FILE = STATE_DIR / "status.json"
+CONTROL_FILE = STATE_DIR / "control.json"
+EVENTS_FILE = STATE_DIR / "events.jsonl"
+
+IMAGE_NAME = "gemini-auto:latest"
+CONTAINER_NAME = "gemini-auto"
+
+
+def parse_duration(val: str) -> int:
+    val = str(val).strip().lower()
+    if val in ("0", "off", "none", "inf"):
+        return 0
+    m = re.fullmatch(r"(\d+)([smhd]?)", val)
+    if not m:
+        raise argparse.ArgumentTypeError(f"Invalid duration: {val} (use e.g. 30m, 2h, 0)")
+    num = int(m.group(1))
+    unit = m.group(2) or "s"
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    return num * mult
+
+
+def fmt_sec(sec):
+    if sec is None:
+        return "unlimited"
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h{m:02d}m"
+    if m:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def run_cmd(cmd, check=True, capture=False):
+    return subprocess.run(cmd, check=check, text=True, capture_output=capture)
+
+
+def image_exists() -> bool:
+    r = run_cmd(["docker", "image", "inspect", IMAGE_NAME], check=False, capture=True)
+    return r.returncode == 0
+
+
+def container_info():
+    r = run_cmd(
+        ["docker", "inspect", "-f", "{{.State.Status}}|{{.State.StartedAt}}", CONTAINER_NAME],
+        check=False,
+        capture=True,
+    )
+    if r.returncode != 0:
+        return None
+    parts = r.stdout.strip().split("|", 1)
+    return {"status": parts[0], "started_at": parts[1] if len(parts) > 1 else ""}
+
+
+def detect_lan_ips():
+    ips = []
+    try:
+        out = subprocess.check_output(["hostname", "-I"], text=True).split()
+        for ip in out:
+            if (ip.startswith("192.168.") and not ip.startswith("192.168.122.")) or ip.startswith("100.") or ip.startswith("10."):
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips or ["127.0.0.1"]
+
+
+def ensure_dirs():
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    HOME_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def write_control(mode: str, ttl_sec: int, idle_sec: int, max_tabs: int, started_at: float = None):
+    ensure_dirs()
+    doc = {
+        "mode": mode,
+        "ttl_sec": ttl_sec,
+        "idle_sec": idle_sec,
+        "max_tabs": max_tabs,
+        "started_at": started_at or time.time(),
+    }
+    tmp = CONTROL_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    tmp.replace(CONTROL_FILE)
+
+
+def ensure_container_running(port: int = 6080):
+    ensure_dirs()
+    if not image_exists():
+        cmd_build(None)
+    info = container_info()
+    if info and info["status"] == "paused":
+        run_cmd(["docker", "unpause", CONTAINER_NAME], capture=True)
+        return False  # Instant resume from freeze, zero Chromium restart
+    if info and info["status"] == "running":
+        return False  # Already running (hot switch)
+    if info:
+        run_cmd(["docker", "start", CONTAINER_NAME], capture=True)
+        return True
+    docker_cmd = [
+        "docker", "run", "-d", "--init",
+        "--name", CONTAINER_NAME,
+        "--hostname", "gemini-auto-box",
+        "--mac-address", "02:42:ac:11:00:42",
+        "--cap-add=SYS_ADMIN",
+        "--shm-size=2g",
+        "-p", f"{port}:6080",
+        "-e", "HOME=/data/home",
+        "-v", f"{DATA_DIR}:/data",
+        "-v", f"{REPO_DIR / 'app'}:/opt/gauto:ro",
+        IMAGE_NAME,
+    ]
+    run_cmd(docker_cmd, capture=True)
+    return True
+
+
+def toggle_vnc(enable: bool):
+    action = "start" if enable else "stop"
+    run_cmd(["docker", "exec", CONTAINER_NAME, "/opt/gauto/vnc-ctl.sh", action], check=False, capture=True)
+
+
+def cmd_build(_args):
+    # Remove stopped/running persistent container so next launch uses the rebuilt image
+    info = container_info()
+    if info:
+        run_cmd(["docker", "stop", "-t", "10", CONTAINER_NAME], check=False, capture=True)
+        run_cmd(["docker", "rm", "-f", CONTAINER_NAME], check=False, capture=True)
+    print(f"[gauto] Building sandbox image {IMAGE_NAME} ...")
+    run_cmd(["docker", "build", "-t", IMAGE_NAME, str(REPO_DIR)])
+    print(f"[gauto] Build complete: {IMAGE_NAME}")
+
+
+def cmd_login(args):
+    write_control("login", ttl_sec=0, idle_sec=0, max_tabs=6)
+    ensure_container_running(port=args.port)
+    time.sleep(1.5)
+    toggle_vnc(True)
+    ips = detect_lan_ips()
+    print("[gauto] Login desktop active (noVNC). Hot-switching to `./gauto start` will NOT restart Chromium.")
+    for ip in ips:
+        print(f"  -> Open in browser: http://{ip}:{args.port}/vnc.html?autoconnect=1&resize=scale")
+    print("After signing into Google Gemini, run `./gauto start` to close noVNC and activate guard mode.")
+
+
+def cmd_start(args):
+    launch_ts = time.time()
+    write_control("guard", ttl_sec=args.ttl, idle_sec=args.idle, max_tabs=args.max_tabs, started_at=launch_ts)
+    cold_started = ensure_container_running(port=args.port)
+    if cold_started:
+        time.sleep(1.5)
+    toggle_vnc(bool(args.vnc))
+
+    for _ in range(24):
+        time.sleep(0.5)
+        if STATUS_FILE.exists():
+            try:
+                st = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+                if abs(float(st.get("started_at") or 0) - launch_ts) < 0.05 and st.get("auth_state") in ("OK", "AUTH_REQUIRED"):
+                    break
+            except Exception:
+                pass
+    cmd_status(argparse.Namespace(json=False))
+
+
+
+def cmd_reload(_args):
+    info = container_info()
+    if not info or info["status"] != "running":
+        print("[gauto] Container is not running.")
+        return
+    old_pid = _read_status_file().get("pid")
+    run_cmd(["docker", "exec", CONTAINER_NAME, "pkill", "-f", "/opt/gauto/supervisor.py"], check=False, capture=True)
+    deadline = time.time() + 8.0
+    reloaded = False
+    while time.time() < deadline:
+        time.sleep(0.3)
+        st = _read_status_file()
+        if st.get("running") and st.get("pid") and st.get("pid") != old_pid:
+            reloaded = True
+            break
+    print("[gauto] Hot-reloaded supervisor.py (Chromium session untouched)." if reloaded else "[gauto] Warning: reload wait timed out.")
+    cmd_status(argparse.Namespace(json=False))
+
+
+def cmd_stop(args):
+    info = container_info()
+    if not info or info["status"] not in ("running", "paused"):
+        print("[gauto] Already stopped.")
+        return
+    if args.kill:
+        if info["status"] == "paused":
+            run_cmd(["docker", "unpause", CONTAINER_NAME], check=False, capture=True)
+        toggle_vnc(False)
+        run_cmd(["docker", "stop", "-t", "10", CONTAINER_NAME], check=False, capture=True)
+        print("[gauto] Fully stopped gemini-auto container (RAM released).")
+        return
+    if info["status"] == "paused":
+        print("[gauto] Already paused (0% CPU, 0 network, login preserved).")
+        return
+    toggle_vnc(False)
+    run_cmd(["docker", "pause", CONTAINER_NAME], check=True, capture=True)
+    print("[gauto] Paused gemini-auto sandbox (0% CPU, 0 network, instant resume with zero re-login).")
+
+
+
+def norm_url(url: str) -> str:
+    return (url or "").split("?")[0].rstrip("/")
+
+
+def _apply_tab_event(per_url: dict, ev: dict):
+    kind = ev.get("kind")
+    if kind not in ("auto_approved", "dead_stream_refreshed", "remote_stall_refreshed"):
+        return
+    key = norm_url(ev.get("url", "")) or (ev.get("title") or "unknown")
+    rec = per_url.setdefault(key, {
+        "url": key, "title": ev.get("title") or key, "clicks": 0, "refreshes": 0,
+        "last_ts": "", "last_button": "", "last_mode": "", "last_latency_ms": None, "last_snippet": "",
+    })
+    rec["title"] = ev.get("title") or rec["title"]
+    if kind == "auto_approved":
+        rec["clicks"] += 1
+        rec["last_ts"] = ev.get("ts", "")
+        rec["last_button"] = ev.get("button", "")
+        rec["last_mode"] = ev.get("mode", "")
+        rec["last_latency_ms"] = ev.get("latency_ms")
+        rec["last_snippet"] = (ev.get("snippet") or "")[:60]
+    else:
+        rec["refreshes"] += 1
+        rec["last_ts"] = rec["last_ts"] or ev.get("ts", "")
+
+
+def aggregate_tab_events():
+    per_url = {}
+    if not EVENTS_FILE.exists():
+        return per_url
+    for line in EVENTS_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            _apply_tab_event(per_url, json.loads(line))
+        except Exception:
+            continue
+    return per_url
+
+
+def _read_status_file() -> dict:
+    if not STATUS_FILE.exists():
+        return {}
+    try:
+        return json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _print_timers_line(st: dict, running: bool):
+    if st.get("mode") == "standby" or (not running and st.get("stop_reason")):
+        reason = st.get("stop_reason") or "standby"
+        print(f"Standby   : {reason} (at {st.get('updated_at', '-')}; run ./gauto start to wake)")
+        return
+    if not running:
+        return
+    now = time.time()
+    started_at = float(st.get("started_at") or now)
+    last_act = float(st.get("last_activity_ts") or started_at)
+    ttl_sec = int(st.get("ttl_sec") or 0)
+    ttl_left = max(0, int(ttl_sec - (now - started_at))) if ttl_sec > 0 else None
+    print(
+        f"Timers    : uptime={fmt_sec(now - started_at)} | "
+        f"ttl_left={fmt_sec(ttl_left)} | "
+        f"idle={fmt_sec(now - last_act)}/{fmt_sec(st.get('idle_limit_sec'))}"
+    )
+
+
+def cmd_status(args):
+    cinfo = container_info()
+    running = bool(cinfo and cinfo["status"] == "running")
+    st = _read_status_file()
+    if args.json:
+        print(json.dumps({"container": cinfo, "supervisor": st}, ensure_ascii=False, indent=2))
+        return
+    print(f"Container : {cinfo['status'].upper() if cinfo else 'STOPPED'}")
+    if not st:
+        return
+    print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')}")
+    _print_timers_line(st, running)
+    agg = aggregate_tab_events()
+    tot_clicks = sum(r["clicks"] for r in agg.values())
+    tot_refs = sum(r["refreshes"] for r in agg.values())
+    print(f"Counters  : auto_approved={tot_clicks} | dead_stream_refreshes={tot_refs}")
+    tabs = st.get("tabs") or []
+    print(f"Tabs ({len(tabs)})  :")
+    for i, t in enumerate(tabs, 1):
+        title = (t.get("title") or t.get("url") or "untitled")[:44]
+        rec = agg.get(norm_url(t.get("url", "")), {})
+        print(f"  [{i}] {t.get('state', '-'):32s} | clicks={rec.get('clicks', 0):<2d} ref={rec.get('refreshes', 0):<2d} | {title}")
+
+
+def cmd_stats(args):
+    agg = aggregate_tab_events()
+    if args.json:
+        print(json.dumps(list(agg.values()), ensure_ascii=False, indent=2))
+        return
+    if not agg:
+        print("[gauto] 暂无任何标签页的自动点击或假死刷新记录。")
+        return
+    rows = sorted(agg.values(), key=lambda x: (x["clicks"], x["refreshes"], x["last_ts"]), reverse=True)
+    total_c = sum(r["clicks"] for r in rows)
+    total_r = sum(r["refreshes"] for r in rows)
+    print(f"Total: auto_approved={total_c} | refreshes={total_r} | tabs_touched={len(rows)}")
+    print("-" * 88)
+    for i, r in enumerate(rows, 1):
+        title = (r["title"] or r["url"])[:40]
+        btn = r["last_button"] or "-"
+        lat = f", {r['last_latency_ms']}ms" if r.get("last_latency_ms") is not None else ""
+        ts = r["last_ts"][11:19] if len(r["last_ts"]) >= 19 else (r["last_ts"] or "-")
+        print(f"  [{i}] clicks={r['clicks']:<3d} ref={r['refreshes']:<2d} last={ts} ({btn}{lat}) | {title}")
+        if r["last_snippet"]:
+            print(f"      └─ {r['last_snippet']}")
+
+
+def cmd_logs(args):
+    if not EVENTS_FILE.exists():
+        print("[gauto] No event logs yet.")
+        return
+    lines = EVENTS_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line in lines[-args.lines :]:
+        try:
+            ev = json.loads(line)
+            ts = ev.get("ts", "")
+            kind = ev.get("kind", "")
+            rest = {k: v for k, v in ev.items() if k not in ("ts", "epoch", "kind")}
+            print(f"{ts}  {kind:22s}  {json.dumps(rest, ensure_ascii=False)}")
+        except Exception:
+            print(line)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="gauto", description="Containerized Gemini Auto-Approve & Dead-Stream Guard")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("build", help="Build sandbox Docker image")
+
+    p_login = sub.add_parser("login", help="Enable temporary noVNC desktop for Google sign-in")
+    p_login.add_argument("--port", type=int, default=6080, help="Host port for noVNC web UI (default: 6080)")
+
+    p_start = sub.add_parser("start", help="Switch to or start background auto-approve guard")
+    p_start.add_argument("--ttl", type=parse_duration, default=parse_duration("2h"), help="Max runtime before auto-stop (default: 2h, 0=unlimited)")
+    p_start.add_argument("--idle", type=parse_duration, default=parse_duration("45m"), help="Auto-stop after inactivity (default: 45m, 0=unlimited)")
+    p_start.add_argument("--max-tabs", type=int, default=6, help="Max concurrent Gemini tabs (default: 6)")
+    p_start.add_argument("--vnc", action="store_true", help="Keep noVNC enabled for live visual observation")
+    p_start.add_argument("--port", type=int, default=6080, help="noVNC port (default: 6080)")
+
+    sub.add_parser("reload", help="Hot-reload supervisor.py without restarting Chromium")
+
+    p_stop = sub.add_parser("stop", help="Freeze sandbox (0% CPU, 0 network, preserves login); use --kill to fully stop")
+    p_stop.add_argument("--kill", action="store_true", help="Fully terminate container and release RAM")
+
+    p_status = sub.add_parser("status", help="Show live status, tab states, and counters")
+    p_status.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_stats = sub.add_parser("stats", help="Show per-tab cumulative auto-click and refresh counts")
+    p_stats.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_logs = sub.add_parser("logs", help="Show recent approval and refresh events")
+    p_logs.add_argument("-n", "--lines", type=int, default=25, help="Number of recent events")
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    dispatch = {
+        "build": cmd_build,
+        "login": cmd_login,
+        "start": cmd_start,
+        "reload": cmd_reload,
+        "stop": cmd_stop,
+        "status": cmd_status,
+        "stats": cmd_stats,
+        "logs": cmd_logs,
+    }
+    dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
