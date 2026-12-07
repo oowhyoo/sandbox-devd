@@ -48,17 +48,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		nw.write(map[string]any{"event": "stderr", "data_b64": base64.StdEncoding.EncodeToString(p)}, true)
 	})
 	startedAt := time.Now()
+	nw.mu.Lock()
 	proc, err := StartProcessGroup(prep, outW, errW, false)
 	if err != nil {
+		nw.mu.Unlock()
 		prep.Cleanup()
 		auth.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
 		return
 	}
-
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	nw.write(map[string]any{"event": "started", "pid": proc.PID, "ts_ms": startedAt.UnixMilli()}, true)
+	nw.writeLocked(map[string]any{"event": "started", "pid": proc.PID, "ts_ms": startedAt.UnixMilli()}, true)
+	nw.mu.Unlock()
 
 	timedOut, clientGone := waitWithHeartbeatAndTimeout(r.Context(), proc, prep.Timeout, nw)
 	if clientGone {
@@ -138,13 +140,17 @@ func (nw *ndjsonWriter) idleDuration() time.Duration {
 }
 
 func (nw *ndjsonWriter) write(event map[string]any, updateActivity bool) {
+	nw.mu.Lock()
+	defer nw.mu.Unlock()
+	nw.writeLocked(event, updateActivity)
+}
+
+func (nw *ndjsonWriter) writeLocked(event map[string]any, updateActivity bool) {
 	raw, err := json.Marshal(event)
 	if err != nil {
 		return
 	}
 	raw = append(raw, '\n')
-	nw.mu.Lock()
-	defer nw.mu.Unlock()
 	if updateActivity {
 		nw.lastData = time.Now()
 	}

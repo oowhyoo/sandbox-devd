@@ -63,24 +63,57 @@ func targetBinaryNames(targetOS, targetArch string) []string {
 	return names
 }
 
-func ResolveClientBinaryForTarget(targetOS, targetArch string) (string, error) {
-	if envBin := strings.TrimSpace(os.Getenv("DEVD_CLIENT_BIN")); envBin != "" {
-		if info, err := os.Stat(envBin); err == nil && !info.IsDir() && info.Size() > 0 {
-			return envBin, nil
+var errInvalidTarget = errors.New("invalid client os/arch target")
+
+func isSafeTargetToken(tok string) bool {
+	if tok == "" {
+		return true
+	}
+	if len(tok) > 16 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
 		}
 	}
-	tOS := strings.ToLower(strings.TrimSpace(targetOS))
-	tArch := strings.ToLower(strings.TrimSpace(targetArch))
-	names := targetBinaryNames(tOS, tArch)
+	return true
+}
+
+func isUsableBinary(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+func findBinaryInDirs(names, dirs []string) string {
 	for _, name := range names {
-		for _, dir := range candidateDirs() {
+		if filepath.Base(name) != name {
+			continue
+		}
+		for _, dir := range dirs {
 			cand := filepath.Join(dir, name)
-			if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Size() > 0 {
-				return cand, nil
+			if isUsableBinary(cand) {
+				return cand
 			}
 		}
 	}
-	return "", fmt.Errorf("compiled devctl client binary not found for %s/%s", cmpStr(tOS, "default"), cmpStr(tArch, "default"))
+	return ""
+}
+
+func ResolveClientBinaryForTarget(targetOS, targetArch string) (string, error) {
+	tOS := strings.ToLower(strings.TrimSpace(targetOS))
+	tArch := strings.ToLower(strings.TrimSpace(targetArch))
+	if !isSafeTargetToken(tOS) || !isSafeTargetToken(tArch) {
+		return "", errInvalidTarget
+	}
+	if envBin := strings.TrimSpace(os.Getenv("DEVD_CLIENT_BIN")); envBin != "" && isUsableBinary(envBin) {
+		return envBin, nil
+	}
+	if found := findBinaryInDirs(targetBinaryNames(tOS, tArch), candidateDirs()); found != "" {
+		return found, nil
+	}
+	return "", fmt.Errorf("%w: compiled devctl client binary not found for %s/%s", os.ErrNotExist, cmpStr(tOS, "default"), cmpStr(tArch, "default"))
 }
 
 func cmpStr(a, fallback string) string {
@@ -133,6 +166,10 @@ func HandleClient(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	binPath, sumHex, sz, err := ClientSHA256ForTarget(q.Get("os"), q.Get("arch"))
 	if err != nil {
+		if errors.Is(err, errInvalidTarget) {
+			auth.WriteError(w, http.StatusBadRequest, "ERR_INVALID_SPEC", err.Error())
+			return
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			auth.WriteError(w, http.StatusNotFound, "ERR_NOT_FOUND", err.Error())
 			return

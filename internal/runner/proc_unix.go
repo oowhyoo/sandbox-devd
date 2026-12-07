@@ -103,10 +103,10 @@ func isUnixExec(path string) bool {
 }
 
 func platformExitCode(waitErr error, timedOut bool) int {
+	if timedOut {
+		return 124
+	}
 	if waitErr == nil {
-		if timedOut {
-			return 124
-		}
 		return 0
 	}
 	var exitErr *exec.ExitError

@@ -83,7 +83,10 @@ func stageVerifiedArchive(body io.Reader, expectedSHA string) (string, int64, in
 	return tmpPath, written, 0, "", ""
 }
 
-var errUnsupportedTarEntry = errors.New("unsupported tar entry type")
+var (
+	errUnsupportedTarEntry = errors.New("unsupported tar entry type")
+	errArchiveTooLarge     = errors.New("archive exceeds upload size limit")
+)
 
 func extractTarGzSafe(archivePath, baseCanon string, guard *pathguard.Guard) (int, error) {
 	f, err := os.Open(archivePath)
@@ -99,6 +102,7 @@ func extractTarGzSafe(archivePath, baseCanon string, guard *pathguard.Guard) (in
 
 	tr := tar.NewReader(gz)
 	count := 0
+	remaining := int64(MaxUploadBytes)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -110,7 +114,7 @@ func extractTarGzSafe(archivePath, baseCanon string, guard *pathguard.Guard) (in
 		if hdr.Name == "." || hdr.Name == "./" {
 			continue
 		}
-		written, err := extractSingleEntry(tr, hdr, baseCanon, guard)
+		written, err := extractSingleEntry(tr, hdr, baseCanon, guard, &remaining)
 		if err != nil {
 			return count, err
 		}
@@ -118,7 +122,7 @@ func extractTarGzSafe(archivePath, baseCanon string, guard *pathguard.Guard) (in
 	}
 }
 
-func extractSingleEntry(tr *tar.Reader, hdr *tar.Header, baseCanon string, guard *pathguard.Guard) (int, error) {
+func extractSingleEntry(tr *tar.Reader, hdr *tar.Header, baseCanon string, guard *pathguard.Guard, remaining *int64) (int, error) {
 	dst, err := guard.ResolveWithinTarget(baseCanon, hdr.Name)
 	if err != nil {
 		return 0, err
@@ -128,7 +132,7 @@ func extractSingleEntry(tr *tar.Reader, hdr *tar.Header, baseCanon string, guard
 		perm := os.FileMode(hdr.Mode)&0o777 | 0o700
 		return 0, os.MkdirAll(dst, perm)
 	case tar.TypeReg, tar.TypeRegA:
-		return 1, writeTarRegularFile(tr, dst, os.FileMode(hdr.Mode)&0o777)
+		return 1, writeTarRegularFile(tr, dst, os.FileMode(hdr.Mode)&0o777, remaining)
 	case tar.TypeSymlink:
 		return 0, writeTarSymlink(hdr, dst, baseCanon, guard)
 	default:
@@ -136,7 +140,7 @@ func extractSingleEntry(tr *tar.Reader, hdr *tar.Header, baseCanon string, guard
 	}
 }
 
-func writeTarRegularFile(r io.Reader, dst string, perm os.FileMode) error {
+func writeTarRegularFile(r io.Reader, dst string, perm os.FileMode, remaining *int64) error {
 	if perm == 0 {
 		perm = 0o644
 	}
@@ -156,9 +160,14 @@ func writeTarRegularFile(r io.Reader, dst string, perm os.FileMode) error {
 			_ = os.Remove(tmpName)
 		}
 	}()
-	if _, err := io.Copy(tmp, io.LimitReader(r, MaxUploadBytes)); err != nil {
+	n, err := io.Copy(tmp, io.LimitReader(r, *remaining+1))
+	if err != nil {
 		return err
 	}
+	if n > *remaining {
+		return errArchiveTooLarge
+	}
+	*remaining -= n
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -176,7 +185,11 @@ func writeTarSymlink(hdr *tar.Header, dst, baseCanon string, guard *pathguard.Gu
 	if filepath.IsAbs(hdr.Linkname) {
 		return pathguard.ErrOutsideRoot
 	}
-	relTarget := filepath.Join(filepath.Dir(hdr.Name), hdr.Linkname)
+	relDir, err := filepath.Rel(baseCanon, filepath.Dir(dst))
+	if err != nil {
+		return pathguard.ErrOutsideRoot
+	}
+	relTarget := filepath.Join(relDir, hdr.Linkname)
 	if _, err := guard.ResolveWithinTarget(baseCanon, relTarget); err != nil {
 		return err
 	}
@@ -190,6 +203,10 @@ func writeTarSymlink(hdr *tar.Header, dst, baseCanon string, guard *pathguard.Gu
 func writeArchiveError(w http.ResponseWriter, err error) {
 	if errors.Is(err, pathguard.ErrOutsideRoot) || errors.Is(err, pathguard.ErrProtectedPath) {
 		writeGuardError(w, err)
+		return
+	}
+	if errors.Is(err, errArchiveTooLarge) {
+		auth.WriteError(w, http.StatusRequestEntityTooLarge, "ERR_PAYLOAD_TOO_LARGE", err.Error())
 		return
 	}
 	if errors.Is(err, errUnsupportedTarEntry) {

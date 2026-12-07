@@ -269,12 +269,26 @@ func StartProcessGroup(prep *Prepared, stdout, stderr io.Writer, surviveRestart 
 	errTgt.startPump(&wg)
 	go func() {
 		p.waitErr = cmd.Wait()
-		wg.Wait()
+		waitPipesWithGrace(&wg, outTgt.pipeR, errTgt.pipeR)
 		p.plat.release()
 		prep.Cleanup()
 		close(p.doneCh)
 	}()
 	return p, nil
+}
+
+func waitPipesWithGrace(wg *sync.WaitGroup, pipeR ...*os.File) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(250 * time.Millisecond):
+		closeFiles(pipeR...)
+		<-done
+	}
 }
 
 func setupStdinPipe(data []byte) (*os.File, *os.File, error) {
