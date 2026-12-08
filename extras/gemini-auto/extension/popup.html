@@ -128,7 +128,7 @@
       color: var(--text);
       border: 1px solid #475569;
       border-radius: 7px;
-      padding: 7px 8px;
+      padding: 7px 6px;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
@@ -159,7 +159,7 @@
       text-decoration: underline;
     }
     .log-list {
-      max-height: 155px;
+      max-height: 150px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
@@ -241,6 +241,13 @@
     </div>
     <div class="row">
       <div>
+        任务完成 / 需确认提醒
+        <span class="label-sub">静音系统通知 + 任务栏闪烁 + 双箭头标签动画</span>
+      </div>
+      <input type="checkbox" id="chkNotify" />
+    </div>
+    <div class="row">
+      <div>
         CDP 硬件级点击兜底
         <span class="label-sub">若普通点击被拦则自动派发 isTrusted 点击</span>
       </div>
@@ -263,8 +270,9 @@
   </div>
 
   <div class="btn-row">
-    <button id="btnScanAll" class="primary">立即扫描全部标签页</button>
-    <button id="btnInspect">诊断当前页卡片 DOM</button>
+    <button id="btnScanAll" class="primary">立即扫描</button>
+    <button id="btnTestAlert">测试提醒</button>
+    <button id="btnInspect">诊断 DOM</button>
   </div>
 
   <pre id="diagOut"></pre>

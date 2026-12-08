@@ -1,4 +1,5 @@
 const chkEnabled = document.getElementById("chkEnabled");
+const chkNotify = document.getElementById("chkNotify");
 const chkTrusted = document.getElementById("chkTrusted");
 const chkOnlyCmd = document.getElementById("chkOnlyCmd");
 const chkPreventDiscard = document.getElementById("chkPreventDiscard");
@@ -10,6 +11,7 @@ const suspendedBanner = document.getElementById("suspendedBanner");
 const suspendedCount = document.getElementById("suspendedCount");
 const btnWakeSuspended = document.getElementById("btnWakeSuspended");
 const btnScanAll = document.getElementById("btnScanAll");
+const btnTestAlert = document.getElementById("btnTestAlert");
 const btnInspect = document.getElementById("btnInspect");
 const btnClearLogs = document.getElementById("btnClearLogs");
 const logList = document.getElementById("logList");
@@ -67,6 +69,7 @@ async function refreshOverview() {
   currentSettings = res.settings;
 
   chkEnabled.checked = !!currentSettings.enabled;
+  chkNotify.checked = currentSettings.notifyOnComplete !== false;
   chkTrusted.checked = !!currentSettings.useTrustedFallback;
   chkOnlyCmd.checked = !!currentSettings.onlyCommandCards;
   chkPreventDiscard.checked = !!currentSettings.preventDiscard;
@@ -88,6 +91,7 @@ async function refreshOverview() {
 }
 
 chkEnabled.addEventListener("change", () => saveSettingsPatch({ enabled: chkEnabled.checked }));
+chkNotify.addEventListener("change", () => saveSettingsPatch({ notifyOnComplete: chkNotify.checked }));
 chkTrusted.addEventListener("change", () => saveSettingsPatch({ useTrustedFallback: chkTrusted.checked }));
 chkOnlyCmd.addEventListener("change", () => saveSettingsPatch({ onlyCommandCards: chkOnlyCmd.checked }));
 chkPreventDiscard.addEventListener("change", () => saveSettingsPatch({ preventDiscard: chkPreventDiscard.checked }));
@@ -96,11 +100,28 @@ selDelay.addEventListener("change", () => saveSettingsPatch({ delayMs: Number(se
 btnScanAll.addEventListener("click", async () => {
   btnScanAll.textContent = "扫描中...";
   const res = await chrome.runtime.sendMessage({ type: "GAA_SCAN_ALL_NOW" });
-  btnScanAll.textContent = `已扫描 ${res?.notified ?? 0} 个标签`;
+  btnScanAll.textContent = `已扫描 ${res?.notified ?? 0} 页`;
   setTimeout(() => {
-    btnScanAll.textContent = "立即扫描全部标签页";
+    btnScanAll.textContent = "立即扫描";
     refreshOverview();
   }, 900);
+});
+
+btnTestAlert.addEventListener("click", async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id || !(tab.url || "").startsWith("https://gemini.google.com/")) {
+    diagOut.style.display = "block";
+    diagOut.textContent = "请先切到一个已打开的 https://gemini.google.com 标签页再测试提醒。";
+    return;
+  }
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: "GAA_TEST_ALERT", kind: "completed" });
+    btnTestAlert.textContent = "已触发";
+    setTimeout(() => { btnTestAlert.textContent = "测试提醒"; }, 900);
+  } catch (err) {
+    diagOut.style.display = "block";
+    diagOut.textContent = "无法连接当前页脚本（可刷新一次页面或点左侧立即扫描）：" + String(err);
+  }
 });
 
 btnWakeSuspended.addEventListener("click", async () => {

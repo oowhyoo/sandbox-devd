@@ -11,7 +11,9 @@
     delayMs: 200,
     onlyCommandCards: false,
     useTrustedFallback: true,
-    preventDiscard: true
+    preventDiscard: true,
+    notifyOnComplete: true,
+    notifyMinSec: 5
   };
 
   const CARD_SEL = 'remy-confirmation-card-v2';
@@ -30,6 +32,12 @@
   let localClicks = [];
   let fuseUntilTs = 0;
   const buttonStates = new WeakMap();
+
+  function emitAttention(reason, snippet) {
+    window.dispatchEvent(new CustomEvent('gaa:attention', {
+      detail: { reason, snippet: (snippet || '').slice(0, 120) }
+    }));
+  }
 
   function syncPendingRevealCss() {
     const id = 'gaa-pending-reveal-css';
@@ -146,6 +154,7 @@
     localClicks = localClicks.filter((ts) => now - ts < 60000);
     if (localClicks.length >= 6) {
       fuseUntilTs = now + 60000;
+      emitAttention('自动审批触发 1 分钟熔断保护', match.snippet);
       setTimeout(scanNow, 60500);
       return;
     }
@@ -184,6 +193,7 @@
           btn.setAttribute('data-gaa-exhausted', '1');
           state.pending = false;
           state.done = true;
+          emitAttention('自动点击未生效，需要人工确认', match.snippet);
           return;
         }
 
@@ -193,11 +203,14 @@
         btn.setAttribute('data-gaa-uid', uid);
         chrome.runtime.sendMessage(
           { type: 'GAA_TRUSTED_CLICK', uid, buttonText: match.text, snippet: match.snippet },
-          () => {
+          (res) => {
             void chrome.runtime.lastError;
             state.pending = false;
             state.done = true;
             state.ts = Date.now();
+            if (!res?.ok && tries >= 2) {
+              emitAttention('CDP 兜底点击失败，需要人工确认', match.snippet);
+            }
           }
         );
       }, 350);
@@ -247,6 +260,7 @@
       visibility: document.visibilityState,
       enabled: settings.enabled,
       fusePaused: Date.now() < fuseUntilTs,
+      notifier: window.__GAA_NOTIFIER__ ? window.__GAA_NOTIFIER__.getStatus() : null,
       cardsFound: cards.length,
       cards: cards.slice(-5).map((c) => {
         const hit = findButtonInRemyCard(c);

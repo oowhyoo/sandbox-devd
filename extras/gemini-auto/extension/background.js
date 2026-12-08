@@ -3,10 +3,13 @@ const DEFAULT_SETTINGS = {
   delayMs: 200,
   onlyCommandCards: false,
   useTrustedFallback: true,
-  preventDiscard: true
+  preventDiscard: true,
+  notifyOnComplete: true,
+  notifyMinSec: 5
 };
 
 const MAX_LOGS = 30;
+const CONTENT_FILES = ["content.js", "notifier.js"];
 const debuggerBusy = new Set();
 let logWriteQueue = Promise.resolve();
 
@@ -44,7 +47,7 @@ async function protectAndInjectAllTabs(injectScript = false) {
       chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
     }
     if (injectScript) {
-      chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] }).catch(() => {});
+      chrome.scripting.executeScript({ target: { tabId: tab.id }, files: CONTENT_FILES }).catch(() => {});
     }
   }
 }
@@ -59,7 +62,7 @@ async function broadcastScan(reason = "manual") {
       notified++;
     } catch (_) {
       try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: CONTENT_FILES });
         notified++;
       } catch (_) {}
     }
@@ -83,6 +86,44 @@ function appendLog(entry) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function clearNotificationsForTab(tabId) {
+  if (!tabId || !chrome.notifications?.getAll) return;
+  const all = await chrome.notifications.getAll();
+  const prefix = `gaa-alert-${tabId}-`;
+  for (const id of Object.keys(all || {})) {
+    if (id.startsWith(prefix)) {
+      await chrome.notifications.clear(id).catch(() => {});
+    }
+  }
+}
+
+async function raiseTaskAlert(tab, msg) {
+  if (!tab?.id) return { ok: false, reason: "no_tab" };
+  await clearNotificationsForTab(tab.id);
+  const isWarn = msg.kind === "attention";
+  const pageTitle = (msg.pageTitle || tab.title || "Gemini").slice(0, 60);
+  const title = isWarn ? "Gemini 需要手动确认" : "Gemini 任务已完成";
+  const body = isWarn
+    ? `${msg.reason || "自动审批未生效"}${msg.snippet ? `\n${msg.snippet}` : ""}`
+    : `${pageTitle}${msg.durationSec ? `（耗时约 ${msg.durationSec} 秒）` : ""}`;
+
+  const notifId = `gaa-alert-${tab.id}-${tab.windowId || 0}-${Date.now()}`;
+  await chrome.notifications.create(notifId, {
+    type: "basic",
+    iconUrl: "icons/icon128.png",
+    title,
+    message: body,
+    silent: true,
+    requireInteraction: true,
+    priority: 2
+  });
+
+  if (tab.windowId) {
+    chrome.windows.update(tab.windowId, { drawAttention: true }).catch(() => {});
+  }
+  return { ok: true, notifId };
 }
 
 async function performTrustedClick(tabId, uid) {
@@ -138,8 +179,7 @@ async function performTrustedClick(tabId, uid) {
       expression: verifyExpr,
       returnByValue: true
     });
-    const cleared = Boolean(verRes?.result?.value);
-    return cleared ? { ok: true, point: pt } : { ok: false, reason: "click_unverified" };
+    return Boolean(verRes?.result?.value) ? { ok: true, point: pt } : { ok: false, reason: "click_unverified" };
   } catch (err) {
     return { ok: false, reason: String(err?.message || err) };
   } finally {
@@ -228,6 +268,26 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 });
 
+chrome.tabs.onRemoved.addListener((tabId) => {
+  clearNotificationsForTab(tabId).catch(() => {});
+});
+
+chrome.notifications.onClicked.addListener(async (notifId) => {
+  const parts = String(notifId || "").split("-");
+  if (parts.length >= 4 && parts[0] === "gaa" && parts[1] === "alert") {
+    const tabId = Number(parts[2]);
+    const windowId = Number(parts[3]);
+    if (windowId > 0) {
+      await chrome.windows.update(windowId, { focused: true, drawAttention: false }).catch(() => {});
+    }
+    if (tabId > 0) {
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      await chrome.tabs.sendMessage(tabId, { type: "GAA_DISMISS_ALERT" }).catch(() => {});
+    }
+  }
+  await chrome.notifications.clear(notifId).catch(() => {});
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     if (msg?.type === "GAA_RECORD_CLICK") {
@@ -262,16 +322,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
 
+    if (msg?.type === "GAA_TASK_ALERT") {
+      sendResponse(await raiseTaskAlert(sender?.tab, msg));
+      return;
+    }
+
+    if (msg?.type === "GAA_CLEAR_ALERT") {
+      const tab = sender?.tab;
+      if (tab?.id) await clearNotificationsForTab(tab.id);
+      if (tab?.windowId) chrome.windows.update(tab.windowId, { drawAttention: false }).catch(() => {});
+      sendResponse({ ok: true });
+      return;
+    }
+
     if (msg?.type === "GAA_SCAN_ALL_NOW") {
-      const res = await broadcastScan("popup");
-      sendResponse({ ok: true, ...res });
+      sendResponse({ ok: true, ...(await broadcastScan("popup")) });
       return;
     }
 
     if (msg?.type === "GAA_GET_OVERVIEW") {
-      const state = await getState();
-      const tabs = await getTabsOverview();
-      sendResponse({ ok: true, ...state, ...tabs });
+      sendResponse({ ok: true, ...(await getState()), ...(await getTabsOverview()) });
       return;
     }
 

@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Gemini Auto-Approve (Multi-Tab)",
-  "version": "1.1.0",
-  "description": "自动同意 Google Gemini 前后台标签页中的命令/工具执行确认框，内置 .pending 后台卡片解除隐藏、熔断保护与 CDP 硬件级点击兜底。",
+  "version": "1.2.0",
+  "description": "自动同意 Google Gemini 前后台标签页中的命令/工具执行确认框，并在任务完成或需人工确认时提供静音系统通知、任务栏闪烁与双箭头标签页动画提醒。",
   "permissions": [
     "storage",
     "tabs",
     "scripting",
     "alarms",
-    "debugger"
+    "debugger",
+    "notifications"
   ],
   "host_permissions": [
     "https://gemini.google.com/*"
@@ -36,7 +37,8 @@
         "https://gemini.google.com/*"
       ],
       "js": [
-        "content.js"
+        "content.js",
+        "notifier.js"
       ],
       "run_at": "document_idle"
     }
