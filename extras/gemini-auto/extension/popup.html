@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Gemini Auto-Approve</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #10b981;
+      --accent-hover: #059669;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 370px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 8px var(--accent);
+    }
+    .dot.off {
+      background: #64748b;
+      box-shadow: none;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 0;
+      gap: 10px;
+    }
+    .row + .row {
+      border-top: 1px solid rgba(148, 163, 184, 0.12);
+    }
+    .label-sub {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    select {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 6px;
+      font-size: 12px;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .stat-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .stat-val {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--accent);
+    }
+    .stat-lbl {
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .warn-banner {
+      display: none;
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .btn-row {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    button {
+      flex: 1;
+      background: #334155;
+      color: var(--text);
+      border: 1px solid #475569;
+      border-radius: 7px;
+      padding: 7px 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #475569; }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #052e16;
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    .logs-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .link-btn {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 11px;
+      padding: 0;
+      flex: 0;
+      font-weight: 400;
+      text-decoration: underline;
+    }
+    .log-list {
+      max-height: 155px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .log-item {
+      background: #0b1120;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 11px;
+      line-height: 1.35;
+    }
+    .log-meta {
+      display: flex;
+      justify-content: space-between;
+      color: var(--accent);
+      font-weight: 600;
+      margin-bottom: 2px;
+    }
+    .log-snip {
+      color: var(--muted);
+      word-break: break-all;
+    }
+    pre#diagOut {
+      display: none;
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      font-size: 10.5px;
+      max-height: 160px;
+      overflow: auto;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">
+      <span id="statusDot" class="dot"></span>
+      <span>Gemini 全自动同意</span>
+    </div>
+    <input type="checkbox" id="chkEnabled" title="总开关" />
+  </div>
+
+  <div id="suspendedBanner" class="warn-banner">
+    检测到 <strong id="suspendedCount">0</strong> 个 Gemini 标签页已被第三方休眠插件挂起（挂起后无法接收流式响应）。建议在休眠插件中将 <code>gemini.google.com</code> 加入白名单。
+    <div style="margin-top:6px;">
+      <button id="btnWakeSuspended" style="width:100%;padding:5px;">一键唤醒被挂起的 Gemini 标签页</button>
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="stat-box">
+      <div id="valApproved" class="stat-val">0</div>
+      <div class="stat-lbl">累计自动同意</div>
+    </div>
+    <div class="stat-box">
+      <div id="valLiveTabs" class="stat-val">0</div>
+      <div class="stat-lbl">活跃守护标签页</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        点击延迟
+        <span class="label-sub">给前端按钮绑定留出缓冲时间</span>
+      </div>
+      <select id="selDelay">
+        <option value="60">60 ms (极速)</option>
+        <option value="200">200 ms (推荐)</option>
+        <option value="600">600 ms (便于肉眼观察)</option>
+      </select>
+    </div>
+    <div class="row">
+      <div>
+        CDP 硬件级点击兜底
+        <span class="label-sub">若普通点击被拦则自动派发 isTrusted 点击</span>
+      </div>
+      <input type="checkbox" id="chkTrusted" />
+    </div>
+    <div class="row">
+      <div>
+        仅自动同意命令类卡片
+        <span class="label-sub">关闭则同时自动同意邮件/日程等确认卡</span>
+      </div>
+      <input type="checkbox" id="chkOnlyCmd" />
+    </div>
+    <div class="row">
+      <div>
+        禁止 Chrome 内存节省器丢弃标签
+        <span class="label-sub">保持后台窗口流式会话常驻</span>
+      </div>
+      <input type="checkbox" id="chkPreventDiscard" />
+    </div>
+  </div>
+
+  <div class="btn-row">
+    <button id="btnScanAll" class="primary">立即扫描全部标签页</button>
+    <button id="btnInspect">诊断当前页卡片 DOM</button>
+  </div>
+
+  <pre id="diagOut"></pre>
+
+  <div class="logs-header">
+    <span>最近自动放行记录</span>
+    <button id="btnClearLogs" class="link-btn">清空计数</button>
+  </div>
+  <div id="logList" class="log-list"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
