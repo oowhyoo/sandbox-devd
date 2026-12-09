@@ -268,6 +268,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 });
 
+chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
+  await clearNotificationsForTab(tabId).catch(() => {});
+  if (windowId) chrome.windows.update(windowId, { drawAttention: false }).catch(() => {});
+  chrome.tabs.sendMessage(tabId, { type: "GAA_DISMISS_ALERT" }).catch(() => {});
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearNotificationsForTab(tabId).catch(() => {});
 });

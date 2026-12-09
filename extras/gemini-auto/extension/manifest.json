@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Auto-Approve (Multi-Tab)",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "自动同意 Google Gemini 前后台标签页中的命令/工具执行确认框，并在任务真正完成或需人工确认时提供静音系统通知、任务栏闪烁与双箭头标签页动画提醒。",
   "permissions": [
     "storage",

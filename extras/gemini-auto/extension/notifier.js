@@ -1,7 +1,10 @@
 (() => {
   'use strict';
 
-  if (window.__GAA_NOTIFIER__) return;
+  const MY_GEN = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  if (document.documentElement) {
+    document.documentElement.dataset.gaaNotifierGen = MY_GEN;
+  }
 
   const DEFAULT_NOTIFY = { notifyOnComplete: true, notifyMinSec: 5 };
   const STOP_BTN_SEL = 'gem-icon-button.send-button.stop button, button.stop-button';
@@ -46,10 +49,33 @@
 
   let activeAlert = null;
   let animTimer = null;
+  let pollTimer = null;
   let animFrame = 0;
   let savedTitle = null;
+  let lastCleanTitle = 'Google Gemini';
   let savedFavicons = null;
   let injectedFavicon = null;
+  let obs = null;
+
+  function isAnimatedTitle(t) {
+    return TITLE_FRAMES.completed.includes(t) || TITLE_FRAMES.attention.includes(t);
+  }
+
+  function rememberCleanTitle() {
+    const cur = (document.title || '').trim();
+    if (cur && !isAnimatedTitle(cur)) lastCleanTitle = cur;
+  }
+
+  function isStaleInstance() {
+    if (!chrome.runtime?.id) return true;
+    return document.documentElement?.dataset.gaaNotifierGen !== MY_GEN;
+  }
+
+  function teardownStale() {
+    clearAlert(false);
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (obs) { obs.disconnect(); obs = null; }
+  }
 
   function isLayoutVisible(el) {
     if (!el || !el.isConnected) return false;
@@ -112,10 +138,6 @@
     return reasons;
   }
 
-  function isAnimatedTitle(t) {
-    return TITLE_FRAMES.completed.includes(t) || TITLE_FRAMES.attention.includes(t);
-  }
-
   function applyFaviconFrame(href) {
     const links = [...document.querySelectorAll('link[rel*="icon"]')];
     if (!savedFavicons) savedFavicons = links.map((el) => ({ el, href: el.getAttribute('href') }));
@@ -130,10 +152,7 @@
   }
 
   function restoreFavicon() {
-    if (injectedFavicon) {
-      injectedFavicon.remove();
-      injectedFavicon = null;
-    }
+    if (injectedFavicon) { injectedFavicon.remove(); injectedFavicon = null; }
     if (savedFavicons) {
       for (const item of savedFavicons) {
         if (item.el && item.el.isConnected) {
@@ -184,11 +203,13 @@
   }
 
   function startAnimation(kind) {
-    if (!isAnimatedTitle(document.title)) savedTitle = document.title;
+    rememberCleanTitle();
+    savedTitle = lastCleanTitle;
     if (animTimer) clearInterval(animTimer);
     animFrame = 0;
 
     const tick = () => {
+      if (isStaleInstance()) { teardownStale(); return; }
       if (!activeAlert) return;
       const tFrames = TITLE_FRAMES[kind] || TITLE_FRAMES.completed;
       const fFrames = FAVICON_FRAMES[kind] || FAVICON_FRAMES.completed;
@@ -202,22 +223,24 @@
   }
 
   function clearAlert(notifyBg = true) {
-    if (!activeAlert && !animTimer) return;
+    const hadAlert = !!(activeAlert || animTimer || isAnimatedTitle(document.title));
     activeAlert = null;
-    if (animTimer) {
-      clearInterval(animTimer);
-      animTimer = null;
+    if (animTimer) { clearInterval(animTimer); animTimer = null; }
+    if (isAnimatedTitle(document.title)) {
+      document.title = savedTitle || lastCleanTitle || 'Google Gemini';
     }
-    if (savedTitle !== null && isAnimatedTitle(document.title)) document.title = savedTitle;
     savedTitle = null;
     restoreFavicon();
     removeToast();
-    if (notifyBg) chrome.runtime.sendMessage({ type: 'GAA_CLEAR_ALERT' }).catch(() => {});
+    if (notifyBg && hadAlert && chrome.runtime?.id) {
+      chrome.runtime.sendMessage({ type: 'GAA_CLEAR_ALERT' }).catch(() => {});
+    }
   }
 
   function triggerAlert(kind, meta = {}) {
-    const cleanTitle = isAnimatedTitle(document.title) ? (savedTitle || 'Gemini') : document.title;
-    activeAlert = { kind, startedAt: Date.now(), startedHidden: document.hidden };
+    rememberCleanTitle();
+    const startedUnfocused = document.hidden || !document.hasFocus();
+    activeAlert = { kind, startedAt: Date.now(), startedUnfocused };
     startAnimation(kind);
 
     const subtitle = kind === 'attention'
@@ -225,14 +248,16 @@
       : (meta.durationSec ? `耗时约 ${meta.durationSec} 秒 · 点击关闭` : '点击关闭提醒');
     showToast(kind, subtitle);
 
-    chrome.runtime.sendMessage({
-      type: 'GAA_TASK_ALERT',
-      kind,
-      pageTitle: cleanTitle,
-      durationSec: meta.durationSec || 0,
-      reason: meta.reason || '',
-      snippet: meta.snippet || ''
-    }).catch(() => {});
+    if (chrome.runtime?.id) {
+      chrome.runtime.sendMessage({
+        type: 'GAA_TASK_ALERT',
+        kind,
+        pageTitle: lastCleanTitle,
+        durationSec: meta.durationSec || 0,
+        reason: meta.reason || '',
+        snippet: meta.snippet || ''
+      }).catch(() => {});
+    }
   }
 
   function checkRouteReset() {
@@ -248,6 +273,8 @@
   }
 
   function tickStateMachine() {
+    if (isStaleInstance()) { teardownStale(); return; }
+    rememberCleanTitle();
     checkRouteReset();
     const now = Date.now();
     const reasons = getActiveReasons(now);
@@ -265,19 +292,12 @@
     }
 
     if (phase === 'RUNNING') {
-      if (!active) {
-        phase = 'SETTLING';
-        settlingAt = now;
-      }
+      if (!active) { phase = 'SETTLING'; settlingAt = now; }
       return;
     }
 
     if (phase === 'SETTLING') {
-      if (active) {
-        phase = 'RUNNING';
-        settlingAt = 0;
-        return;
-      }
+      if (active) { phase = 'RUNNING'; settlingAt = 0; return; }
       if (now - settlingAt >= SETTLE_MS) {
         const durationSec = Math.max(0, Math.round((settlingAt - runStartedAt) / 1000));
         const minSec = Math.max(0, Number(settings.notifyMinSec ?? 5));
@@ -295,12 +315,10 @@
   function scheduleCheck() {
     if (checkScheduled) return;
     checkScheduled = true;
-    setTimeout(() => {
-      checkScheduled = false;
-      tickStateMachine();
-    }, 150);
+    setTimeout(() => { checkScheduled = false; tickStateMachine(); }, 150);
   }
 
+  rememberCleanTitle();
   chrome.storage.local.get({ settings: DEFAULT_NOTIFY }, (res) => {
     settings = { ...DEFAULT_NOTIFY, ...(res?.settings || {}) };
     tickStateMachine();
@@ -313,37 +331,39 @@
     }
   });
 
-  const obs = new MutationObserver(scheduleCheck);
+  obs = new MutationObserver(scheduleCheck);
   obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-busy', 'data-is-loading'] });
-  setInterval(tickStateMachine, 1000);
+  pollTimer = setInterval(tickStateMachine, 1000);
 
   window.addEventListener('gaa:approved', () => {
     lastApproveAt = Date.now();
-    if (phase === 'SETTLING') {
-      phase = 'RUNNING';
-      settlingAt = 0;
-    }
+    if (phase === 'SETTLING') { phase = 'RUNNING'; settlingAt = 0; }
   });
 
   window.addEventListener('gaa:attention', (ev) => {
-    if (!settings.notifyOnComplete) return;
-    triggerAlert('attention', ev?.detail || {});
+    if (settings.notifyOnComplete) triggerAlert('attention', ev?.detail || {});
   });
 
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && activeAlert && activeAlert.startedHidden) {
-      setTimeout(() => {
-        if (!document.hidden && activeAlert) clearAlert(true);
-      }, 450);
+  const onReturnToTab = () => {
+    if (!activeAlert) {
+      if (isAnimatedTitle(document.title)) clearAlert(true);
+      return;
     }
-  });
+    if (activeAlert.startedUnfocused && !document.hidden) {
+      clearAlert(true);
+    }
+  };
+  document.addEventListener('visibilitychange', onReturnToTab);
+  window.addEventListener('focus', onReturnToTab);
 
   const onUserInteract = () => {
-    if (!activeAlert || Date.now() - activeAlert.startedAt < 600) return;
+    if (!activeAlert && !isAnimatedTitle(document.title)) return;
+    if (activeAlert && Date.now() - activeAlert.startedAt < 600) return;
     clearAlert(true);
   };
   window.addEventListener('pointerdown', onUserInteract, true);
   window.addEventListener('keydown', onUserInteract, true);
+  window.addEventListener('wheel', onUserInteract, { capture: true, passive: true });
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'GAA_DISMISS_ALERT') {
