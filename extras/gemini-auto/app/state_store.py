@@ -9,6 +9,7 @@ STATE_DIR = pathlib.Path("/data/state")
 STATUS_FILE = STATE_DIR / "status.json"
 EVENTS_FILE = STATE_DIR / "events.jsonl"
 CONTROL_FILE = STATE_DIR / "control.json"
+REFLEX_CORE_JS_PATH = pathlib.Path(__file__).resolve().parent / "reflex_core.js"
 REFLEX_JS_PATH = pathlib.Path(__file__).resolve().parent / "page_reflex.js"
 
 
@@ -86,10 +87,12 @@ def write_supervisor_status(sup, tabs_snapshot: list, stop_reason=None):
 
 
 def reflex_script_version() -> str:
-    return hashlib.sha256(REFLEX_JS_PATH.read_bytes()).hexdigest()[:12]
+    payload = REFLEX_CORE_JS_PATH.read_bytes() + b"\n" + REFLEX_JS_PATH.read_bytes()
+    return hashlib.sha256(payload).hexdigest()[:12]
 
 
 def build_reflex_call(app_origin: str, initial_enabled: bool) -> str:
-    src = REFLEX_JS_PATH.read_text(encoding="utf-8").strip().rstrip(";")
+    core_src = REFLEX_CORE_JS_PATH.read_text(encoding="utf-8").strip()
+    adapter_src = REFLEX_JS_PATH.read_text(encoding="utf-8").strip().rstrip(";")
     ver = reflex_script_version()
-    return f"({src})({json.dumps(app_origin)}, {'true' if initial_enabled else 'false'}, {json.dumps(ver)});"
+    return f"{core_src}\n({adapter_src})({json.dumps(app_origin)}, {'true' if initial_enabled else 'false'}, {json.dumps(ver)});"

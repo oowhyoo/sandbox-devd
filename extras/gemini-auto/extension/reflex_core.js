@@ -1,0 +1,384 @@
+(() => {
+  'use strict';
+
+  const CARD_SEL = 'remy-confirmation-card-v2';
+  const CARD_ATTR_SEL = 'remy-confirmation-card-v2, gem-button, gem-button button, response-element, .attachment-container';
+  const STOP_BTN_SEL = 'gem-icon-button.send-button.stop button, button.stop-button';
+  const STOP_EXCLUDE_SEL = 'model-response, message-actions, user-query, conversations-list';
+  const THINKING_SEL = 'thinking-dots-animation, .thinking-dots-animation, mat-progress-spinner, mat-spinner, mat-progress-bar, bard-avatar[data-is-loading="true"], .avatar_spinner_animation, model-response [aria-busy="true"], model-response lottie-player';
+  const THINKING_EXCLUDE_SEL = 'conversations-list, side-navigation-content';
+  const CMD_NODE_SEL = 'pre, code, code-block, .code-block, .command, [data-test-id*="command"], [data-test-id*="code"]';
+  const PENDING_CARD_SEL = 'remy-confirmation-card-v2 gem-button:not(.secondary-button) button:not([disabled]):not([aria-disabled="true"])';
+  const PENDING_REVEAL_CSS = 'response-element.pending:has(remy-confirmation-card-v2), .attachment-container.pending:has(remy-confirmation-card-v2) { display: block !important; }';
+
+  function checkVisible(el, strict) {
+    if (!el || !el.isConnected) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = window.getComputedStyle(cur);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return false;
+      if (strict && !cur.classList.contains('ng-animating') && parseFloat(cs.opacity) <= 0.02) return false;
+      if (strict && cur === el && cs.pointerEvents === 'none') return false;
+      if (cur === document.body) break;
+      cur = cur.parentElement;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  const isLayoutVisible = (el) => checkVisible(el, false);
+  const isShown = (el) => checkVisible(el, true);
+  const extractText = (el, limit = 160) => (el?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, limit);
+  const isCommandCard = (card) => !!(card && card.querySelector(CMD_NODE_SEL));
+
+  function isButtonReady(btn) {
+    if (!btn || !isShown(btn)) return false;
+    if (btn.disabled || btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true') return false;
+    const host = btn.closest('gem-button');
+    return !(host && (host.classList.contains('gem-button-disabled') || host.getAttribute('aria-disabled') === 'true'));
+  }
+
+  function findPrimaryButton(card, attrPrefix = 'gauto') {
+    let btn = card.querySelector('gem-button.primary-button button:not([disabled]):not([aria-disabled="true"])');
+    if (!btn) {
+      const rest = card.querySelectorAll('gem-button:not(.secondary-button) button:not([disabled]):not([aria-disabled="true"])');
+      if (rest.length) btn = rest[rest.length - 1];
+    }
+    if (!btn || btn.getAttribute(`data-${attrPrefix}-exhausted`) === '1') return null;
+    if (!isButtonReady(btn)) {
+      try { card.scrollIntoView({ block: 'nearest', behavior: 'instant' }); } catch (_) {}
+    }
+    return isButtonReady(btn) ? btn : null;
+  }
+
+  function findConfirmCandidates(opts = {}) {
+    const attrPrefix = opts.attrPrefix || 'gauto';
+    const cooldownMs = Number(opts.cooldownMs ?? 5000);
+    const onlyCommandCards = !!opts.onlyCommandCards;
+    const cards = document.querySelectorAll(CARD_SEL);
+    const now = Date.now();
+    let anyPending = false;
+    const targets = [];
+    for (let i = cards.length - 1; i >= 0; i--) {
+      const card = cards[i];
+      if (onlyCommandCards && !isCommandCard(card)) continue;
+      const btn = findPrimaryButton(card, attrPrefix);
+      if (!btn) continue;
+      anyPending = true;
+      if (now - Number(btn.getAttribute(`data-${attrPrefix}-clicked-ts`) || '0') <= cooldownMs) continue;
+      const label = extractText(btn, 40) || (btn.getAttribute('aria-label') || 'Confirm').trim();
+      targets.push({ card, el: btn, label, snippet: extractText(card, 160) });
+    }
+    return { anyPending, targets };
+  }
+
+  function dispatchSyntheticClick(btn) {
+    const opts = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, buttons: 1 };
+    try {
+      btn.dispatchEvent(new PointerEvent('pointerdown', opts));
+      btn.dispatchEvent(new MouseEvent('mousedown', opts));
+      btn.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 }));
+      btn.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+    } catch (_) {}
+    btn.click();
+  }
+
+  function hasComposerStopButton() {
+    for (const b of document.querySelectorAll(STOP_BTN_SEL)) {
+      if (!b.disabled && !b.closest(STOP_EXCLUDE_SEL) && isLayoutVisible(b)) return true;
+    }
+    return false;
+  }
+
+  function hasThinkingIndicator() {
+    for (const el of document.querySelectorAll(THINKING_SEL)) {
+      if (!el.closest(THINKING_EXCLUDE_SEL) && isLayoutVisible(el)) return true;
+    }
+    return false;
+  }
+
+  function hasPendingElement() {
+    if (document.querySelector('response-element.pending')) return true;
+    for (const b of document.querySelectorAll(PENDING_CARD_SEL)) {
+      if (!b.isConnected) continue;
+      const host = b.closest('gem-button');
+      if (host && (host.classList.contains('gem-button-disabled') || host.getAttribute('aria-disabled') === 'true')) continue;
+      return true;
+    }
+    return false;
+  }
+
+  function matchesSelfOrAncestor(node, sel) {
+    if (!node || node.nodeType !== 1 || !sel) return false;
+    try { return node.matches(sel) || !!node.closest(sel); } catch (_) { return false; }
+  }
+
+  function matchesAddedSubtree(node, sel) {
+    if (!node || node.nodeType !== 1 || !sel) return false;
+    try { return node.matches(sel) || !!node.querySelector(sel) || !!node.closest(sel); } catch (_) { return false; }
+  }
+
+  function syncRevealCss(enabled, styleId, extraCss = '') {
+    const id = styleId || 'gemini-reflex-reveal-css';
+    let st = document.getElementById(id);
+    if (enabled) {
+      if (!st && (document.head || document.documentElement)) {
+        st = document.createElement('style');
+        st.id = id;
+        (document.head || document.documentElement).appendChild(st);
+      }
+      if (st) {
+        const cssText = extraCss ? `${extraCss} ${PENDING_REVEAL_CSS}` : PENDING_REVEAL_CSS;
+        if (st.textContent !== cssText) st.textContent = cssText;
+      }
+    } else if (st) {
+      st.remove();
+    }
+  }
+
+  function createPhaseTracker(opts = {}) {
+    const settleMs = Number(opts.settleMs ?? 4000);
+    const approveCooldownMs = Number(opts.approveCooldownMs ?? 10000);
+    const responseQuietMs = Number(opts.responseQuietMs ?? 3500);
+    let phase = 'IDLE', runStartedAt = 0, settlingAt = 0, lastApproveAt = 0, lastRespSig = '', lastRespChangeAt = 0;
+
+    function sampleLatestResponse(now) {
+      const resps = document.querySelectorAll('model-response');
+      if (!resps.length) return false;
+      const latest = resps[resps.length - 1];
+      const sig = `${resps.length}:${(latest.textContent || '').length}:${latest.querySelectorAll('*').length}`;
+      if (sig !== lastRespSig) { lastRespSig = sig; lastRespChangeAt = now; return true; }
+      return now - lastRespChangeAt < responseQuietMs;
+    }
+
+    function getActiveReasons(now = Date.now()) {
+      const reasons = [];
+      if (hasComposerStopButton()) reasons.push('stop-btn');
+      if (hasThinkingIndicator()) reasons.push('thinking-indicator');
+      if (hasPendingElement()) reasons.push('pending-element');
+      if (lastApproveAt && now - lastApproveAt < approveCooldownMs) reasons.push('post-approve-cooldown');
+      if ((phase === 'RUNNING' || phase === 'SETTLING') && sampleLatestResponse(now)) reasons.push('response-mutating');
+      return reasons;
+    }
+
+    function setPhase(next) {
+      if (phase === next) return;
+      const prev = phase;
+      phase = next;
+      if (typeof opts.onPhaseChange === 'function') opts.onPhaseChange(next, prev);
+    }
+
+    function reset() {
+      setPhase('IDLE');
+      runStartedAt = settlingAt = lastApproveAt = lastRespChangeAt = 0;
+      lastRespSig = '';
+    }
+
+    function noteApproved(now = Date.now()) {
+      lastApproveAt = now;
+      if (phase === 'SETTLING') { setPhase('RUNNING'); settlingAt = 0; }
+    }
+
+    function tick(now = Date.now()) {
+      const reasons = getActiveReasons(now);
+      const active = reasons.length > 0;
+      if (phase === 'IDLE' || phase === 'COMPLETED') {
+        if (reasons.includes('stop-btn') || reasons.includes('thinking-indicator')) {
+          runStartedAt = now; settlingAt = 0; sampleLatestResponse(now);
+          setPhase('RUNNING');
+          if (typeof opts.onRunStart === 'function') opts.onRunStart();
+        }
+        return { phase, reasons };
+      }
+      if (phase === 'RUNNING') {
+        if (!active) { settlingAt = now; setPhase('SETTLING'); }
+        return { phase, reasons };
+      }
+      if (phase === 'SETTLING') {
+        if (active) { settlingAt = 0; setPhase('RUNNING'); return { phase, reasons }; }
+        if (now - settlingAt >= settleMs) {
+          const durationSec = Math.max(0, Math.round((settlingAt - runStartedAt) / 1000));
+          runStartedAt = settlingAt = 0;
+          setPhase('COMPLETED');
+          if (typeof opts.onComplete === 'function') opts.onComplete({ durationSec });
+        }
+      }
+      return { phase, reasons };
+    }
+
+    return { tick, reset, noteApproved, getActiveReasons, getPhase: () => phase };
+  }
+
+  function mount(config = {}) {
+    const ns = config.namespace || 'gauto';
+    const genKey = `${ns}ReflexGen`;
+    const myGen = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (document.documentElement) document.documentElement.dataset[genKey] = myGen;
+
+    const state = {
+      enabled: config.enabled !== false,
+      onlyCommandCards: !!config.onlyCommandCards,
+      delayMs: Math.max(0, Number(config.delayMs ?? 0)),
+      verifyDelayMs: Math.max(50, Number(config.verifyDelayMs ?? 200)),
+      cooldownMs: Math.max(500, Number(config.cooldownMs ?? 5000)),
+      scanDebounceMs: Math.max(10, Number(config.scanDebounceMs ?? 12)),
+      loopPaused: false, fuseUntilTs: 0, lastHref: location.href,
+      localClicks: [], observer: null, cardTimer: null, timers: new Set(), destroyed: false
+    };
+
+    const isStale = () => state.destroyed || (typeof config.isHostStale === 'function' && config.isHostStale()) || !!(document.documentElement && document.documentElement.dataset[genKey] !== myGen);
+    const syncStyles = () => syncRevealCss(state.enabled, config.styleId || `${ns}-reveal-css`, config.extraCss || '');
+
+    function addTimer(fn, ms) {
+      const id = setTimeout(() => { state.timers.delete(id); if (isStale()) { destroy(); return; } fn(); }, ms);
+      state.timers.add(id);
+      return id;
+    }
+
+    function checkRouteChange() {
+      if (location.href === state.lastHref) return false;
+      state.lastHref = location.href;
+      state.localClicks = []; state.loopPaused = false; state.fuseUntilTs = 0;
+      if (typeof config.onRouteChange === 'function') config.onRouteChange({ href: location.href });
+      return true;
+    }
+
+    function triggerClick(cand) {
+      const el = cand.el, now = Date.now();
+      state.localClicks = state.localClicks.filter((ts) => now - ts < 60000);
+      if (state.localClicks.length >= 6) {
+        state.loopPaused = true; state.fuseUntilTs = now + 60000;
+        if (typeof config.onFuseTripped === 'function') config.onFuseTripped({ snippet: cand.snippet });
+        addTimer(scanNow, 60500);
+        return;
+      }
+      let pid = el.getAttribute(`data-${ns}-pid`);
+      if (!pid) { pid = `${ns}-${now}-${Math.random().toString(36).slice(2, 7)}`; el.setAttribute(`data-${ns}-pid`, pid); }
+      el.setAttribute(`data-${ns}-clicked-ts`, String(now));
+      const doClick = () => {
+        if (!state.enabled || !isButtonReady(el)) return;
+        const clickTs = Date.now();
+        state.localClicks.push(clickTs);
+        el.setAttribute(`data-${ns}-clicked-ts`, String(clickTs));
+        const t0 = performance.now();
+        dispatchSyntheticClick(el);
+        const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+        addTimer(() => {
+          const checkEl = document.querySelector(`[data-${ns}-pid="${pid}"]`);
+          if (!checkEl || !checkEl.isConnected || !isButtonReady(checkEl)) {
+            if (typeof config.onApproved === 'function') config.onApproved({ pid, el, label: cand.label, snippet: cand.snippet, latencyMs });
+          } else if (typeof config.onNeedTrustedClick === 'function') {
+            config.onNeedTrustedClick({ pid, el: checkEl, label: cand.label, snippet: cand.snippet, detectedEpochMs: clickTs });
+          }
+        }, state.verifyDelayMs);
+      };
+      if (state.delayMs > 0) addTimer(doClick, state.delayMs); else doClick();
+    }
+
+    function scanNow() {
+      state.cardTimer = null;
+      if (isStale()) { destroy(); return { anyPending: false, triggered: 0 }; }
+      if (document.readyState === 'loading') return { anyPending: false, triggered: 0 };
+      checkRouteChange(); syncStyles();
+      const now = Date.now();
+      const { anyPending, targets } = findConfirmCandidates({ attrPrefix: ns, cooldownMs: state.cooldownMs, onlyCommandCards: state.onlyCommandCards });
+      if (state.loopPaused && (!anyPending || now >= state.fuseUntilTs)) {
+        state.loopPaused = false; state.fuseUntilTs = 0;
+        state.localClicks = state.localClicks.filter((ts) => now - ts < 60000);
+      }
+      let triggered = 0;
+      if (targets.length && state.enabled && !state.loopPaused) {
+        const limit = config.clickAll ? targets.length : 1;
+        for (let i = 0; i < limit; i++) { triggerClick(targets[i]); triggered++; }
+      }
+      return { anyPending, triggered };
+    }
+
+    function scheduleCardScan() {
+      if (!state.cardTimer && document.readyState !== 'loading' && !isStale()) {
+        state.cardTimer = setTimeout(scanNow, state.scanDebounceMs);
+      }
+    }
+
+    function onMutations(records) {
+      if (isStale()) { destroy(); return; }
+      checkRouteChange();
+      let cardHit = false, stateHit = false, respMutated = false;
+      const stateSel = config.stateSelector || '', respSel = config.responseSelector || 'model-response';
+      for (let i = 0; i < records.length; i++) {
+        const r = records[i];
+        if (r.type === 'attributes') {
+          if (!cardHit && matchesSelfOrAncestor(r.target, CARD_ATTR_SEL)) cardHit = true;
+          if (stateSel && !stateHit && matchesSelfOrAncestor(r.target, stateSel)) stateHit = true;
+        } else if (r.addedNodes && r.addedNodes.length) {
+          if (matchesSelfOrAncestor(r.target, respSel)) respMutated = true;
+          for (let j = 0; j < r.addedNodes.length; j++) {
+            const n = r.addedNodes[j];
+            if (n.nodeType === 1) {
+              if (!cardHit && matchesAddedSubtree(n, CARD_ATTR_SEL)) cardHit = true;
+              if (stateSel && !stateHit && matchesAddedSubtree(n, stateSel)) stateHit = true;
+            }
+          }
+        } else if (r.removedNodes && r.removedNodes.length && stateSel && !stateHit && matchesSelfOrAncestor(r.target, stateSel)) {
+          stateHit = true;
+        }
+        if (cardHit && (!stateSel || stateHit) && respMutated) break;
+      }
+      if (cardHit && state.enabled) scheduleCardScan();
+      if (typeof config.onDomActivity === 'function') config.onDomActivity({ cardHit, stateHit, respMutated });
+    }
+
+    const onPopstate = () => { if (isStale()) { destroy(); return; } checkRouteChange(); scheduleCardScan(); };
+
+    function destroy() {
+      if (state.destroyed) return;
+      state.destroyed = true;
+      window.removeEventListener('popstate', onPopstate);
+      if (state.observer) { state.observer.disconnect(); state.observer = null; }
+      if (state.cardTimer) { clearTimeout(state.cardTimer); state.cardTimer = null; }
+      state.timers.forEach((id) => clearTimeout(id));
+      state.timers.clear();
+    }
+
+    window.addEventListener('popstate', onPopstate);
+    syncStyles();
+    const root = document.documentElement || document.body;
+    if (root) {
+      state.observer = new MutationObserver(onMutations);
+      state.observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'aria-disabled', 'class', 'style', 'hidden'] });
+    }
+
+    return {
+      scanNow, scheduleCardScan, syncStyles, isStale, destroy,
+      setConfig(patch = {}) {
+        if (typeof patch.enabled === 'boolean') state.enabled = patch.enabled;
+        if (typeof patch.onlyCommandCards === 'boolean') state.onlyCommandCards = patch.onlyCommandCards;
+        if (patch.delayMs !== undefined) state.delayMs = Math.max(0, Number(patch.delayMs) || 0);
+        if (patch.loopPaused === false) { state.loopPaused = false; state.fuseUntilTs = 0; state.localClicks = []; }
+        syncStyles();
+        if (state.enabled && !state.loopPaused) scanNow();
+      },
+      prepareTrustedClick(pid, maxTries = 2) {
+        const el = document.querySelector(`[data-${ns}-pid="${pid}"]`);
+        if (!el || !el.isConnected || el.disabled || el.getAttribute('aria-disabled') === 'true') return null;
+        const tries = Number(el.getAttribute(`data-${ns}-trusted-tries`) || '0') + 1;
+        el.setAttribute(`data-${ns}-trusted-tries`, String(tries));
+        if (tries >= maxTries) el.setAttribute(`data-${ns}-exhausted`, '1');
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? { x: Math.max(1, Math.round(r.left + r.width / 2)), y: Math.max(1, Math.round(r.top + r.height / 2)), tries } : null;
+      },
+      isButtonCleared(pid) {
+        const el = document.querySelector(`[data-${ns}-pid="${pid}"]`);
+        return !el || !el.isConnected || !isButtonReady(el);
+      },
+      getState: () => ({ enabled: state.enabled, loopPaused: state.loopPaused, fuseUntilTs: state.fuseUntilTs })
+    };
+  }
+
+  window.__GeminiReflexCore = {
+    CARD_SEL, CMD_NODE_SEL, PENDING_REVEAL_CSS, isLayoutVisible, isShown, isButtonReady,
+    extractText, isCommandCard, findPrimaryButton, findConfirmCandidates, dispatchSyntheticClick,
+    hasComposerStopButton, hasThinkingIndicator, hasPendingElement, syncRevealCss, createPhaseTracker, mount
+  };
+})();
