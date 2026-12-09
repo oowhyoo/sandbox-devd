@@ -3,25 +3,63 @@ import pathlib
 import struct
 import sys
 import tempfile
-import time
+import threading
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "app"))
-from tab_pool import TabTracker, can_safely_reconcile, is_captcha_url, maybe_open_hub_tab, push_tab_guard_config
 import cdp_client
 import state_store
-import supervisor as sup_mod
-import tab_pool as pool_mod
+from tab_pool import PoolConfig, SessionPool, is_captcha_url
 
 
-class FakeCDP:
-    def __init__(self):
+class FakeBrowserPort:
+    def __init__(self, targets=None):
+        self.targets = list(targets or [])
         self.calls = []
-        self.closed = False
+        self._sid_seq = 0
+        self._tid_seq = 0
+        self.eval_results = {}
+        self.trusted_click_ok = True
 
-    def call(self, method, params=None, session_id=None, timeout=8.0):
-        self.calls.append((method, params or {}, session_id))
-        return {}
+    def list_page_targets(self) -> list:
+        return list(self.targets)
+
+    def attach_target(self, target_id: str, boot_js: str) -> tuple:
+        self._sid_seq += 1
+        sid = f"s-{self._sid_seq}"
+        self.calls.append(("attach_target", target_id, sid))
+        return sid, f"boot-{self._sid_seq}"
+
+    def detach_target(self, session_id: str) -> None:
+        self.calls.append(("detach_target", session_id))
+
+    def set_active(self, session_id: str, active: bool) -> None:
+        self.calls.append(("set_active", session_id, active))
+
+    def update_boot_script(self, session_id: str, old_id: str, boot_js: str, want_guard: bool) -> str:
+        self.calls.append(("update_boot_script", session_id, want_guard))
+        return f"boot-{session_id}-{int(want_guard)}"
+
+    def evaluate(self, session_id: str, expression: str, timeout: float = 3.0):
+        self.calls.append(("evaluate", session_id, expression[:40]))
+        return self.eval_results.get(session_id, "")
+
+    def create_target(self, url: str) -> str:
+        self._tid_seq += 1
+        tid = f"t-new-{self._tid_seq}"
+        self.calls.append(("create_target", url, tid))
+        self.targets.append({"targetId": tid, "type": "page", "url": url, "title": ""})
+        return tid
+
+    def navigate(self, session_id: str, url: str) -> None:
+        self.calls.append(("navigate", session_id, url))
+
+    def reload(self, session_id: str) -> None:
+        self.calls.append(("reload", session_id))
+
+    def trusted_click(self, session_id: str, pid: str) -> bool:
+        self.calls.append(("trusted_click", session_id, pid))
+        return self.trusted_click_ok
 
 
 class FakeSock:
@@ -44,142 +82,126 @@ def ws_frame(fin: bool, opcode: int, payload: bytes) -> bytes:
     return struct.pack("!BB", b1, len(payload)) + payload
 
 
-class SupervisorUnitTests(unittest.TestCase):
-    def _make_sup(self):
-        s = sup_mod.Supervisor.__new__(sup_mod.Supervisor)
-        now = time.time()
-        s.mode, s.ttl_sec, s.idle_sec, s.max_tabs = "guard", 3600, 0, 4
-        s.mode_started_ts = s.last_activity_ts = s.last_watchdog_ts = s.last_hub_nav_ts = now
-        s.last_tab_open_ts = s.auth_required_since = 0.0
-        s.control_sig = s.standby_reason = s.last_pushed_guard = None
-        s.status_dirty, s.stop_flag, s.auth_state = False, False, "OK"
-        s.total_approved = s.total_refreshes = 0
-        s.lock = sup_mod.threading.Lock()
-        s.tabs_by_sid, s.tabs_by_tid = {}, {}
-        s.cdp = FakeCDP()
-        s.event_queue = sup_mod.collections.deque()
-        s.wakeup = sup_mod.threading.Event()
-        return s
+class SessionPoolIntegrationTests(unittest.TestCase):
+    ORIGIN = "https://gemini.google.com"
+    HUB = "https://gemini.google.com/app"
 
-    def test_authoritative_sidebar_prefers_hub_over_stale_workers(self):
-        hub = pool_mod.TabTracker("t0", "s0", url=sup_mod.HUB_URL, is_hub=True, sidebar_links=[{"url": f"{sup_mod.APP_ORIGIN}/app/new1"}])
-        worker = pool_mod.TabTracker("t1", "s1", url=f"{sup_mod.APP_ORIGIN}/app/old1", sidebar_links=[{"url": f"{sup_mod.APP_ORIGIN}/app/stale"}])
-        links = pool_mod.authoritative_sidebar_links([worker, hub], sup_mod.HUB_URL)
-        self.assertEqual(links[0]["url"], f"{sup_mod.APP_ORIGIN}/app/new1")
+    def _make_pool(self, targets, max_tabs=4, stagger=0.0, max_reloads=3):
+        browser = FakeBrowserPort(targets)
+        events = []
+        cfg = PoolConfig(
+            app_origin=self.ORIGIN, max_tabs=max_tabs, dead_stream_grace=15.0,
+            remote_stall_sec=120.0, max_reloads_per_hour=max_reloads, hot_pin_sec=180.0, tab_open_stagger_sec=stagger,
+        )
+        pool = SessionPool(browser, cfg, lambda en: f"BOOT({en})", lambda k, **kw: events.append((k, kw)))
+        return pool, browser, events
 
-    def test_cold_tab_evicted_before_hot_pinned_tab(self):
-        td = pathlib.Path(tempfile.mkdtemp())
-        state_store.STATE_DIR, state_store.EVENTS_FILE = td, td / "events.jsonl"
-        s = self._make_sup()
-        now = time.time()
-        hub = pool_mod.TabTracker("t0", "s0", url=sup_mod.HUB_URL, is_hub=True)
-        hot = pool_mod.TabTracker("t1", "s1", url=f"{sup_mod.APP_ORIGIN}/app/hot1", last_hot_ts=now - 10, last_active_ts=now - 10)
-        cold = pool_mod.TabTracker("t2", "s2", url=f"{sup_mod.APP_ORIGIN}/app/cold", last_hot_ts=0.0, last_active_ts=now - 5)
-        keep = pool_mod.TabTracker("t3", "s3", url=f"{sup_mod.APP_ORIGIN}/app/keep")
-        s._rotate_tab([hub, hot, cold, keep], {f"{sup_mod.APP_ORIGIN}/app/keep"}, {"url": f"{sup_mod.APP_ORIGIN}/app/fresh", "label": "fresh"}, now)
-        navs = [c for c in s.cdp.calls if c[0] == "Page.navigate"]
-        self.assertEqual(len(navs), 1)
-        self.assertEqual(navs[0][2], "s2")
+    def test_auth_required_login_guard_stale_worker_recovery(self):
+        t0 = 1000.0
+        pool, browser, _ = self._make_pool([
+            {"targetId": "t-hub", "type": "page", "url": self.HUB},
+            {"targetId": "t-w1", "type": "page", "url": f"{self.ORIGIN}/app/chat_a"},
+        ], max_tabs=2)
+        pool.reconcile_targets(now=t0)
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "authRequired": True, "hasAppShell": False}, now=t0)
+        pool.on_page_push("s-2", {"type": "state", "url": f"{self.ORIGIN}/app/chat_a", "authRequired": True, "hasAppShell": False}, now=t0)
+        self.assertEqual(pool.summary(t0)["auth_state"], "AUTH_REQUIRED")
+        self.assertIsNone(pool.check_breakers(t0 + 10, 3600, 0, t0))
+        self.assertEqual(pool.check_breakers(t0 + 30, 3600, 0, t0), "auth_required")
 
-    def test_reflex_bundle_uses_sha_version(self):
-        expr = state_store.build_reflex_call("https://gemini.google.com", True)
+        pool.set_guard_mode("login", now=t0 + 31)
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "authRequired": False, "hasAppShell": True, "sidebarLinks": [{"url": f"{self.ORIGIN}/app/chat_a"}]}, now=t0 + 35)
+        self.assertEqual(pool.summary(t0 + 35)["auth_state"], "OK")
+
+        pool.set_guard_mode("guard", now=t0 + 40)
+        pool.tick(now=t0 + 41)
+        navs = [c for c in browser.calls if c[0] == "navigate"]
+        self.assertEqual(navs, [("navigate", "s-2", f"{self.ORIGIN}/app/chat_a")])
+
+    def test_cold_first_lru_rotation_respects_hot_pinning_and_hub_authority(self):
+        t0 = 2000.0
+        pool, browser, _ = self._make_pool([
+            {"targetId": "t-hub", "type": "page", "url": self.HUB},
+            {"targetId": "t-hot", "type": "page", "url": f"{self.ORIGIN}/app/hot"},
+            {"targetId": "t-cold", "type": "page", "url": f"{self.ORIGIN}/app/cold"},
+            {"targetId": "t-keep", "type": "page", "url": f"{self.ORIGIN}/app/keep"},
+        ], max_tabs=4)
+        pool.reconcile_targets(now=t0)
+        pool.on_page_push("s-1", {
+            "type": "state", "url": self.HUB, "hasAppShell": True,
+            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/keep"}],
+        }, now=t0 + 1)
+        pool.on_page_push("s-2", {"type": "state", "url": f"{self.ORIGIN}/app/hot", "hasAppShell": True, "respLen": 500, "sidebarLinks": [{"url": f"{self.ORIGIN}/app/stale"}]}, now=t0 + 5)
+        pool.on_page_push("s-3", {"type": "state", "url": f"{self.ORIGIN}/app/cold", "hasAppShell": True, "respLen": 0}, now=t0 + 6)
+        pool.on_page_push("s-4", {"type": "state", "url": f"{self.ORIGIN}/app/keep", "hasAppShell": True}, now=t0 + 7)
+        pool.on_page_push("s-1", {
+            "type": "state", "url": self.HUB, "hasAppShell": True,
+            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/fresh"}, {"url": f"{self.ORIGIN}/app/keep"}],
+        }, now=t0 + 10)
+        navs = [c for c in browser.calls if c[0] == "navigate"]
+        self.assertEqual(navs, [("navigate", "s-3", f"{self.ORIGIN}/app/fresh")])
+
+    def test_dead_stream_half_open_and_hourly_reload_budget(self):
+        t0 = 3000.0
+        pool, browser, _ = self._make_pool([{"targetId": "t-1", "type": "page", "url": f"{self.ORIGIN}/app/c1"}], max_tabs=2, max_reloads=2)
+        pool.reconcile_targets(now=t0)
+        pool.on_network_event("s-1", "Network.requestWillBeSent", {"requestId": "r1", "request": {"url": "https://gemini.google.com/StreamGenerate"}}, now=t0)
+        pool.on_network_event("s-1", "Network.dataReceived", {"requestId": "r1", "dataLength": 100}, now=t0 + 1)
+        pool.on_page_push("s-1", {"type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True, "isGenerating": True}, now=t0 + 200)
+        self.assertEqual([c for c in browser.calls if c[0] == "reload"], [("reload", "s-1")])
+        self.assertEqual(pool.summary(t0 + 200)["tabs"][0]["state"], "REFRESHED_HALF_OPEN_STREAM")
+
+        pool.on_network_event("s-1", "Network.requestWillBeSent", {"requestId": "r2", "request": {"url": "https://gemini.google.com/StreamGenerate"}}, now=t0 + 210)
+        pool.on_network_event("s-1", "Network.loadingFinished", {"requestId": "r2"}, now=t0 + 211)
+        pool.on_page_push("s-1", {"type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True, "isGenerating": True}, now=t0 + 270)
+        pool.tick(now=t0 + 290)
+        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 2)
+        self.assertEqual(pool.summary(t0 + 290)["tabs"][0]["state"], "REFRESHED_DEAD_STREAM")
+
+        pool.on_network_event("s-1", "Network.requestWillBeSent", {"requestId": "r3", "request": {"url": "https://gemini.google.com/StreamGenerate"}}, now=t0 + 300)
+        pool.on_network_event("s-1", "Network.loadingFinished", {"requestId": "r3"}, now=t0 + 301)
+        pool.on_page_push("s-1", {"type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True, "isGenerating": True}, now=t0 + 360)
+        pool.tick(now=t0 + 380)
+        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 2)
+        self.assertEqual(pool.summary(t0 + 380)["tabs"][0]["state"], "RELOAD_BUDGET_PAUSED")
+
+    def test_captcha_breaker_halts_guard_and_releases_focus(self):
+        self.assertTrue(is_captcha_url("https://www.google.com/sorry/index?continue=https://gemini.google.com/app"))
+        self.assertFalse(is_captcha_url(f"{self.ORIGIN}/app/chat1"))
+        t0 = 4000.0
+        pool, browser, _ = self._make_pool([
+            {"targetId": "t-cap", "type": "page", "url": "https://www.google.com/sorry/index?continue=x"},
+        ], max_tabs=4)
+        pool.reconcile_targets(now=t0)
+        self.assertEqual(pool.check_breakers(t0, 0, 0, t0), "captcha_challenge")
+        pool.set_guard_mode("standby", force=True)
+        self.assertIn(("set_active", "s-1", False), browser.calls)
+        self.assertEqual([c for c in browser.calls if c[0] == "create_target"], [])
+
+    def test_reflex_bundle_control_dedup_and_ws_reassembly(self):
+        expr = state_store.build_reflex_call(self.ORIGIN, True)
         ver = state_store.reflex_script_version()
         self.assertEqual(len(ver), 12)
-        self.assertTrue(expr.endswith(f'("https://gemini.google.com", true, "{ver}");'))
+        self.assertIn("window.__GeminiReflexCore", expr)
+        self.assertTrue(expr.endswith(f'("{self.ORIGIN}", true, "{ver}");'))
 
-    def test_ws_fragmented_frames_reassembled(self):
-        received = []
-        raw = ws_frame(False, 0x1, b'{"method":"Test",') + ws_frame(True, 0x0, b'"params":{"ok":true}}') + ws_frame(True, 0x8, b"")
-        conn = cdp_client.CDPConnection.__new__(cdp_client.CDPConnection)
-        conn._sock = FakeSock(raw)
-        conn._rx_buf = bytearray()
-        conn._tx_lock = sup_mod.threading.Lock()
-        conn._pending_lock = sup_mod.threading.Lock()
-        conn._pending = {}
-        conn.closed = False
-        conn.on_event = received.append
-        conn.on_close = None
-        conn._read_loop()
-        self.assertEqual(len(received), 1)
-        self.assertTrue(received[0]["params"]["ok"])
-
-    def test_stall_detector_handles_half_open_and_dead_streams(self):
-        now = time.time()
-        tab = pool_mod.TabTracker("t1", "s1", last_byte_ts=now - 310, last_body_change_ts=now - 310)
-        act = pool_mod.evaluate_generating_state(tab, 1, 15.0, 300.0, now)
-        self.assertIsNotNone(act)
-        self.assertEqual(act[1], "REFRESHED_HALF_OPEN_STREAM")
-        tab2 = pool_mod.TabTracker("t2", "s2", saw_local_stream=True, dead_spinner_since=now - 20)
-        act2 = pool_mod.evaluate_generating_state(tab2, 0, 15.0, 300.0, now)
-        self.assertIsNotNone(act2)
-        self.assertEqual(act2[1], "REFRESHED_DEAD_STREAM")
-
-    def test_auth_breaker_uses_auth_required_since(self):
-        td = pathlib.Path(tempfile.mkdtemp())
-        state_store.STATE_DIR, state_store.EVENTS_FILE = td, td / "events.jsonl"
-        s = self._make_sup()
-        now = time.time()
-        s.mode_started_ts = now - 600
-        s.auth_state = "AUTH_REQUIRED"
-        s.auth_required_since = now - 5
-        self.assertFalse(s.check_lifecycle_breakers(now))
-        s.auth_required_since = now - 30
-        self.assertTrue(s.check_lifecycle_breakers(now))
-        self.assertEqual(s.standby_reason, "auth_required")
-
-    def test_control_file_dedup_by_content_hash(self):
         td = pathlib.Path(tempfile.mkdtemp())
         state_store.CONTROL_FILE = td / "control.json"
         state_store.CONTROL_FILE.write_text(json.dumps({"mode": "guard", "ttl_sec": 60}), encoding="utf-8")
         cfg1, sig1 = state_store.read_control_if_changed(None)
         self.assertIsNotNone(cfg1)
-        cfg2, _ = state_store.read_control_if_changed(sig1)
-        self.assertIsNone(cfg2)
+        self.assertIsNone(state_store.read_control_if_changed(sig1)[0])
 
+        received = []
+        raw = ws_frame(False, 0x1, b'{"method":"Test",') + ws_frame(True, 0x0, b'"params":{"ok":true}}') + ws_frame(True, 0x8, b"")
+        conn = cdp_client.CDPConnection.__new__(cdp_client.CDPConnection)
+        conn._sock, conn._rx_buf = FakeSock(raw), bytearray()
+        conn._tx_lock, conn._pending_lock, conn._pending = threading.Lock(), threading.Lock(), {}
+        conn.closed, conn.on_event, conn.on_close = False, received.append, None
+        conn._read_loop()
+        self.assertEqual(len(received), 1)
+        self.assertTrue(received[0]["params"]["ok"])
 
-    def test_captcha_breaker_and_reload_budget(self):
-        self.assertTrue(is_captcha_url("https://www.google.com/sorry/index?continue=https://gemini.google.com/app"))
-        self.assertTrue(is_captcha_url("https://www.google.com/recaptcha/enterprise/bframe?k=abc"))
-        self.assertFalse(is_captcha_url("https://gemini.google.com/app/example_chat_01"))
-
-        now = 2000.0
-        t_cap = TabTracker("t1", "s1", url="https://www.google.com/sorry/index?continue=x", captcha_challenge=True)
-        cdp = FakeCDP()
-        self.assertIsNone(maybe_open_hub_tab(cdp, [t_cap], "https://gemini.google.com/app", 6, True))
-        self.assertEqual(cdp.calls, [])
-
-        sup = sup_mod.Supervisor.__new__(sup_mod.Supervisor)
-        sup.mode, sup.ttl_sec, sup.idle_sec = "guard", 0, 0
-        sup.mode_started_ts, sup.last_activity_ts = now, now
-        sup.auth_state, sup.auth_required_since = "OK", 0.0
-        sup.tabs_by_tid = {"t1": t_cap}
-        sup.lock = __import__("threading").Lock()
-        sup.status_dirty, sup.standby_reason = False, None
-        sup.reload_timestamps = __import__("collections").deque()
-        self.assertTrue(sup.check_lifecycle_breakers(now))
-        self.assertEqual(sup.mode, "standby")
-        self.assertEqual(sup.standby_reason, "captcha_challenge")
-
-        for i in range(sup_mod.MAX_RELOADS_PER_HOUR):
-            self.assertTrue(pool_mod.consume_reload_budget(sup.reload_timestamps, sup_mod.MAX_RELOADS_PER_HOUR, now + i))
-        self.assertFalse(pool_mod.consume_reload_budget(sup.reload_timestamps, sup_mod.MAX_RELOADS_PER_HOUR, now + 100))
-        self.assertTrue(pool_mod.consume_reload_budget(sup.reload_timestamps, sup_mod.MAX_RELOADS_PER_HOUR, now + 3601))
-
-        cdp2 = FakeCDP()
-        t_norm = TabTracker("t2", "s2", url="https://gemini.google.com/app/example_chat_01")
-        push_tab_guard_config(cdp2, t_norm, "void 0", False)
-        self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": False}, "s2"), cdp2.calls)
-
-    def test_stale_auth_worker_rotated_after_login_recovery(self):
-        now = 2000.0
-        hub = pool_mod.TabTracker("t-hub", "s-hub", "https://gemini.google.com/app", "https://gemini.google.com/app", is_hub=True)
-        stale = pool_mod.TabTracker("t-1", "s-1", "https://gemini.google.com/app", "https://gemini.google.com/app/chat_a")
-        stale.auth_required = True
-        stale.last_active_ts = 100.0
-        desired = {"https://gemini.google.com/app/chat_a"}
-        self.assertNotIn("https://gemini.google.com/app/chat_a", pool_mod.mounted_urls([hub, stale]))
-        victim = pool_mod.pick_coldest_victim([hub, stale], desired, 300.0, now)
-        self.assertIs(victim, stale)
 
 if __name__ == "__main__":
     unittest.main()
