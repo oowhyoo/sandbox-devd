@@ -1,8 +1,19 @@
 import contextlib
+import dataclasses
 import json
 import threading
 import time
 from typing import Callable, Optional, Protocol
+
+
+@dataclasses.dataclass
+class TurnActuationSpec:
+    session_id: str
+    prompt: str
+    mode_id: str = ""
+    hub_session_id: str = ""
+    is_new_tab: bool = True
+    interrupt: bool = False
 
 
 class ActuationLock:
@@ -29,8 +40,7 @@ class ActuationLock:
     def send_turn(self):
         with self._lock:
             if self._last_send_ts is not None and self.min_send_interval_sec > 0:
-                elapsed = self._clock() - self._last_send_ts
-                wait_sec = self.min_send_interval_sec - elapsed
+                wait_sec = self.min_send_interval_sec - (self._clock() - self._last_send_ts)
                 if wait_sec > 0:
                     self._sleep(wait_sec)
             try:
@@ -51,6 +61,8 @@ class BrowserPort(Protocol):
     def navigate(self, session_id: str, url: str) -> None: ...
     def reload(self, session_id: str) -> None: ...
     def trusted_click(self, session_id: str, pid: str) -> bool: ...
+    def actuate_lease_turn(self, spec: TurnActuationSpec) -> dict: ...
+    def stop_generation(self, session_id: str) -> bool: ...
 
 
 class LiveCDPBrowserAdapter:
@@ -126,6 +138,14 @@ class LiveCDPBrowserAdapter:
     def reload(self, session_id: str) -> None:
         self.cdp.call("Page.reload", {"ignoreCache": False}, session_id=session_id)
 
+    def _dispatch_mouse_click(self, session_id: str, x: int, y: int) -> None:
+        for pkt in (
+            {"type": "mouseMoved", "x": x, "y": y, "button": "none"},
+            {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
+            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1},
+        ):
+            self.cdp.call("Input.dispatchMouseEvent", pkt, session_id=session_id)
+
     def trusted_click(self, session_id: str, pid: str) -> bool:
         if not pid:
             return False
@@ -135,11 +155,95 @@ class LiveCDPBrowserAdapter:
             pt = self.evaluate(session_id, f"window.__gautoCtl && window.__gautoCtl.prepareTrustedClick({json.dumps(pid)})", timeout=4.0)
             if not pt:
                 return False
-            for pkt in (
-                {"type": "mouseMoved", "x": pt["x"], "y": pt["y"], "button": "none"},
-                {"type": "mousePressed", "x": pt["x"], "y": pt["y"], "button": "left", "buttons": 1, "clickCount": 1},
-                {"type": "mouseReleased", "x": pt["x"], "y": pt["y"], "button": "left", "buttons": 0, "clickCount": 1},
-            ):
-                self.cdp.call("Input.dispatchMouseEvent", pkt, session_id=session_id)
+            self._dispatch_mouse_click(session_id, pt["x"], pt["y"])
             time.sleep(0.25)
-            return bool(self.evaluate(session_id, f"window.__gautoCtl ? window.__gautoCtl.isButtonCleared({json.dumps(pid)}) : true", timeout=3.0))
+            cleared = bool(self.evaluate(session_id, f"window.__gautoCtl ? window.__gautoCtl.isButtonCleared({json.dumps(pid)}) : true", timeout=3.0))
+            if cleared:
+                self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.noteApproved()", timeout=2.0)
+            return cleared
+
+    def _wait_for_composer(self, session_id: str, timeout_sec: float = 12.0) -> bool:
+        deadline = time.time() + timeout_sec
+        expr = "Boolean(window.__gautoCtl && document.querySelector('rich-textarea [contenteditable=\"true\"]'))"
+        while time.time() < deadline:
+            if self.evaluate(session_id, expr, timeout=3.0):
+                return True
+            time.sleep(0.2)
+        return False
+
+    def _select_tab_mode(self, session_id: str, mode_id: str, ensure_task: bool) -> str:
+        if ensure_task:
+            self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.ensureTaskMode()", timeout=3.0)
+            time.sleep(0.15)
+        if not mode_id:
+            return ""
+        opened = self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.openModeMenu()", timeout=3.0) or {}
+        time.sleep(0.18)
+        picked = self.evaluate(session_id, f"window.__gautoCtl && window.__gautoCtl.selectModeId({json.dumps(mode_id)})", timeout=3.0) or {}
+        time.sleep(0.12)
+        return str(opened.get("baselineModeId") or picked.get("baselineModeId") or "")
+
+    def _read_hub_baseline_mode(self, hub_session_id: str) -> str:
+        if not hub_session_id:
+            return ""
+        opened = self.evaluate(hub_session_id, "window.__gautoCtl && window.__gautoCtl.openModeMenu()", timeout=3.0) or {}
+        time.sleep(0.12)
+        base_id = str(opened.get("baselineModeId") or "")
+        if base_id:
+            self.evaluate(hub_session_id, f"window.__gautoCtl && window.__gautoCtl.selectModeId({json.dumps(base_id)})", timeout=3.0)
+        return base_id
+
+    def _await_post_submit_url(self, session_id: str, is_new_tab: bool) -> str:
+        deadline = time.time() + (6.0 if is_new_tab else 1.5)
+        last_url = ""
+        while time.time() < deadline:
+            snap = self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.getTurnSnapshot()", timeout=3.0) or {}
+            last_url = str(snap.get("url") or "")
+            if not is_new_tab and (snap.get("isGenerating") or snap.get("phase") in ("RUNNING", "SETTLING")):
+                return last_url
+            if is_new_tab and "/app/" in last_url:
+                return last_url
+            time.sleep(0.2)
+        return last_url
+
+    def _submit_composer_prompt(self, session_id: str, prompt: str) -> int:
+        filled = self.evaluate(session_id, f"window.__gautoCtl.fillComposer({json.dumps(prompt)})", timeout=4.0)
+        if not isinstance(filled, dict) or not filled.get("ok"):
+            raise RuntimeError("ERR_COMPOSER_FILL_FAILED")
+        time.sleep(0.12)
+        clicked = self.evaluate(session_id, "window.__gautoCtl.clickSubmit()", timeout=4.0)
+        if not isinstance(clicked, dict) or not clicked.get("ok"):
+            raise RuntimeError("ERR_SUBMIT_BUTTON_NOT_READY")
+        return int(filled.get("respCount") or 0)
+
+    def _restore_hub_default_if_needed(self, spec: TurnActuationSpec, baseline: str) -> None:
+        if not spec.is_new_tab or not spec.hub_session_id:
+            return
+        if baseline and spec.mode_id and baseline != spec.mode_id:
+            self._select_tab_mode(spec.hub_session_id, baseline, ensure_task=False)
+
+    def actuate_lease_turn(self, spec: TurnActuationSpec) -> dict:
+        with self.actuation_lock.send_turn():
+            if not self._wait_for_composer(spec.session_id):
+                raise RuntimeError("ERR_COMPOSER_NOT_READY")
+            self.cdp.call("Page.bringToFront", {}, session_id=spec.session_id, timeout=4.0)
+            if spec.interrupt:
+                self.stop_generation(spec.session_id)
+                time.sleep(0.25)
+            hub_base = self._read_hub_baseline_mode(spec.hub_session_id) if spec.is_new_tab else ""
+            tab_base = self._select_tab_mode(spec.session_id, spec.mode_id, ensure_task=spec.is_new_tab)
+            baseline = hub_base or tab_base
+            resp_before = self._submit_composer_prompt(spec.session_id, spec.prompt)
+            chat_url = self._await_post_submit_url(spec.session_id, spec.is_new_tab)
+            self._restore_hub_default_if_needed(spec, baseline)
+            return {
+                "ok": True,
+                "chat_url": chat_url,
+                "baseline_mode_id": baseline,
+                "selected_mode_id": spec.mode_id,
+                "resp_count_before": resp_before,
+            }
+
+    def stop_generation(self, session_id: str) -> bool:
+        res = self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.stopGeneration()", timeout=3.0) or {}
+        return bool(res.get("stopped"))

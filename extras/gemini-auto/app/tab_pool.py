@@ -40,6 +40,10 @@ class SessionPool:
     def list_leased_tabs(self) -> list:
         with self.lock:
             return [t for t in self._by_tid.values() if t.role == "LEASED"]
+    def hub_session_id(self) -> str:
+        with self.lock:
+            hub = next((t for t in self._by_tid.values() if t.role == "HUB"), None)
+            return hub.session_id if hub else "" 
     def _passive_budget(self, tabs: list) -> int:
         return max(self.cfg.max_tabs, 1 + MIN_PASSIVE_SLOTS) if any(t.role == "LEASED" for t in tabs) else self.cfg.max_tabs
     def set_counters(self, approved: int, refreshes: int): self.total_approved, self.total_refreshes = approved, refreshes
@@ -79,7 +83,11 @@ class SessionPool:
         if not tid:
             raise RuntimeError("ERR_CREATE_TARGET_FAILED")
         with self.lock:
-            self._pending_leases[tid] = {"lease_id": lease_id, "difficulty": difficulty}
+            cur = self._by_tid.get(tid)
+            if cur:
+                cur.role, cur.lease_id, cur.difficulty, self._dirty = "LEASED", lease_id, difficulty, True
+            else:
+                self._pending_leases[tid] = {"lease_id": lease_id, "difficulty": difficulty}
         self.attach_target_info({"targetId": tid, "type": "page", "url": self.cfg.hub_url, "title": ""}, now=ts)
         tab = self.get_leased_tab(lease_id)
         if not tab:
