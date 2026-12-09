@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 import ast
+import hashlib
 import pathlib
 import re
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PY_TARGETS = [REPO / "app" / "supervisor.py", REPO / "app" / "tab_pool.py", REPO / "app" / "state_store.py", REPO / "app" / "cdp_client.py", REPO / "gauto"]
-JS_TARGET = REPO / "app" / "page_reflex.js"
+CORE_APP_JS = REPO / "app" / "reflex_core.js"
+CORE_EXT_JS = REPO / "extension" / "reflex_core.js"
+BANNED_REGEX_RE = re.compile(r"DANGER_RE|DANGER_DIALOG_RE|PROMPT_CUE_RE|EXACT_CONFIRM_RE|NEGATIVE_BTN_RE|COMMAND_ONLY_CUE_RE")
 
 MAX_PY_FILE_LINES = 500
 MAX_JS_FILE_LINES = 400
@@ -75,16 +78,29 @@ def check_python_file(path: pathlib.Path, errs: list):
                 errs.append(f"{rel}:{node.lineno} {node.name}: nesting {nest} > {MAX_NESTING}")
 
 
-def check_js_file(path: pathlib.Path, errs: list):
+def check_js_file(path: pathlib.Path, require_structural: bool, errs: list):
     src = path.read_text(encoding="utf-8")
     lines = src.splitlines()
     rel = path.relative_to(REPO)
     if len(lines) > MAX_JS_FILE_LINES:
         errs.append(f"{rel}: {len(lines)} lines > {MAX_JS_FILE_LINES}")
-    if re.search(r"DANGER_RE|PROMPT_CUE_RE|EXACT_CONFIRM_RE|NEGATIVE_BTN_RE", src):
+    if BANNED_REGEX_RE.search(src):
         errs.append(f"{rel}: forbidden text-regex button heuristic detected (see ADR-001)")
-    if "remy-confirmation-card-v2" not in src or "primary-button" not in src:
+    if require_structural and ("remy-confirmation-card-v2" not in src or "primary-button" not in src):
         errs.append(f"{rel}: missing structural remy-confirmation-card-v2 primary-button locator")
+
+
+def check_all_js(errs: list):
+    js_files = sorted(list((REPO / "app").glob("*.js")) + list((REPO / "extension").glob("*.js")))
+    for p in js_files:
+        check_js_file(p, p in (CORE_APP_JS, CORE_EXT_JS), errs)
+    if not CORE_APP_JS.exists() or not CORE_EXT_JS.exists():
+        errs.append("missing app/reflex_core.js or extension/reflex_core.js")
+        return
+    h_app = hashlib.sha256(CORE_APP_JS.read_bytes()).hexdigest()
+    h_ext = hashlib.sha256(CORE_EXT_JS.read_bytes()).hexdigest()
+    if h_app != h_ext:
+        errs.append(f"reflex_core.js SHA-256 mismatch: app={h_app[:12]} extension={h_ext[:12]}")
 
 
 def check_agents_md(errs: list):
@@ -102,12 +118,12 @@ def main():
     check_agents_md(errs)
     for p in PY_TARGETS:
         check_python_file(p, errs)
-    check_js_file(JS_TARGET, errs)
+    check_all_js(errs)
     if errs:
         for e in errs:
             print("FAIL:", e)
         sys.exit(2)
-    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, structural JS locator, AGENTS.md budget).")
+    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, full-JS + reflex_core SHA-256 parity, AGENTS.md budget).")
 
 
 if __name__ == "__main__":

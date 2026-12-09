@@ -9,7 +9,7 @@ const DEFAULT_SETTINGS = {
 };
 
 const MAX_LOGS = 30;
-const CONTENT_FILES = ["content.js", "notifier.js"];
+const CONTENT_FILES = ["reflex_core.js", "content.js", "notifier.js"];
 const debuggerBusy = new Set();
 let logWriteQueue = Promise.resolve();
 

@@ -1,20 +1,16 @@
 (() => {
   'use strict';
 
+  const core = window.__GeminiReflexCore;
+  if (!core) return;
+
   const MY_GEN = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   if (document.documentElement) {
     document.documentElement.dataset.gaaNotifierGen = MY_GEN;
   }
 
   const DEFAULT_NOTIFY = { notifyOnComplete: true, notifyMinSec: 5 };
-  const STOP_BTN_SEL = 'gem-icon-button.send-button.stop button, button.stop-button';
-  const STOP_EXCLUDE_SEL = 'model-response, message-actions, user-query, conversations-list';
-  const THINKING_SEL = 'thinking-dots-animation, .thinking-dots-animation, mat-progress-spinner, mat-spinner, mat-progress-bar, bard-avatar[data-is-loading="true"], .avatar_spinner_animation, model-response [aria-busy="true"], model-response lottie-player';
-  const PENDING_CARD_SEL = 'remy-confirmation-card-v2 gem-button:not(.secondary-button) button:not([disabled]):not([aria-disabled="true"])';
   const FALLBACK_FAVICON = 'https://www.gstatic.com/lamda/images/gemini_sparkle_4g_512_lt_f94943af3be039176192d.png';
-  const SETTLE_MS = 4000;
-  const APPROVE_COOLDOWN_MS = 10000;
-  const RESPONSE_QUIET_MS = 3500;
   const FRAME_MS = 480;
   const TOAST_ID = 'gaa-task-alert-toast';
   const TITLE_FRAMES = {
@@ -26,6 +22,7 @@
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="${ringR}" fill="none" stroke="${color}" stroke-width="3" opacity="${ringOpacity}"/><circle cx="16" cy="16" r="8" fill="${color}"/></svg>`;
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   }
+
   const FAVICON_FRAMES = {
     completed: [
       makePulseSvg('#10b981', 10, 0.9), makePulseSvg('#10b981', 13, 0.55),
@@ -36,13 +33,8 @@
       makePulseSvg('#f59e0b', 15, 0.2), makePulseSvg('#fbbf24', 11, 0.8)
     ]
   };
+
   let settings = { ...DEFAULT_NOTIFY };
-  let phase = 'IDLE';
-  let runStartedAt = 0;
-  let settlingAt = 0;
-  let lastApproveAt = 0;
-  let lastRespSig = '';
-  let lastRespChangeAt = 0;
   let lastHref = location.href;
   let activeAlert = null;
   let animTimer = null;
@@ -85,67 +77,6 @@
     clearAlert(false);
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (obs) { obs.disconnect(); obs = null; }
-  }
-
-  function isLayoutVisible(el) {
-    if (!el || !el.isConnected) return false;
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      const cs = window.getComputedStyle(cur);
-      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return false;
-      if (cur === document.body) break;
-      cur = cur.parentElement;
-    }
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  }
-
-  function hasComposerStopButton() {
-    for (const b of document.querySelectorAll(STOP_BTN_SEL)) {
-      if (!b.disabled && !b.closest(STOP_EXCLUDE_SEL) && isLayoutVisible(b)) return true;
-    }
-    return false;
-  }
-
-  function hasThinkingIndicator() {
-    for (const el of document.querySelectorAll(THINKING_SEL)) {
-      if (!el.closest('conversations-list, side-navigation-content') && isLayoutVisible(el)) return true;
-    }
-    return false;
-  }
-
-  function hasPendingElement() {
-    if (document.querySelector('response-element.pending')) return true;
-    for (const b of document.querySelectorAll(PENDING_CARD_SEL)) {
-      if (!b.isConnected) continue;
-      const host = b.closest('gem-button');
-      if (host && (host.classList.contains('gem-button-disabled') || host.getAttribute('aria-disabled') === 'true')) continue;
-      return true;
-    }
-    return false;
-  }
-
-  function sampleLatestResponse(now) {
-    const resps = document.querySelectorAll('model-response');
-    if (!resps.length) return false;
-    const latest = resps[resps.length - 1];
-    const sig = `${resps.length}:${(latest.textContent || '').length}:${latest.querySelectorAll('*').length}`;
-    if (sig !== lastRespSig) {
-      lastRespSig = sig;
-      lastRespChangeAt = now;
-      return true;
-    }
-    return now - lastRespChangeAt < RESPONSE_QUIET_MS;
-  }
-
-  function getActiveReasons(now) {
-    const reasons = [];
-    if (hasComposerStopButton()) reasons.push('stop-btn');
-    if (hasThinkingIndicator()) reasons.push('thinking-indicator');
-    if (hasPendingElement()) reasons.push('pending-element');
-    if (lastApproveAt && now - lastApproveAt < APPROVE_COOLDOWN_MS) reasons.push('post-approve-cooldown');
-    if (phase !== 'IDLE' && sampleLatestResponse(now)) reasons.push('response-mutating');
-    return reasons;
   }
 
   function applyFaviconFrame(href) {
@@ -201,7 +132,6 @@
     subEl.textContent = subtitle || '点击任意处关闭提醒';
     textWrap.appendChild(titleEl);
     textWrap.appendChild(subEl);
-
     box.appendChild(dot);
     box.appendChild(textWrap);
     box.addEventListener('click', () => clearAlert(true));
@@ -222,7 +152,6 @@
       applyFaviconFrame(fFrames[animFrame % fFrames.length]);
       animFrame++;
     };
-
     tick();
     animTimer = setInterval(tick, FRAME_MS);
   }
@@ -251,7 +180,6 @@
       ? (meta.reason || '自动审批需要人工处理')
       : (meta.durationSec ? `耗时约 ${meta.durationSec} 秒 · 点击关闭` : '点击关闭提醒');
     showToast(kind, subtitle);
-
     if (chrome.runtime?.id) {
       chrome.runtime.sendMessage({
         type: 'GAA_TASK_ALERT',
@@ -264,15 +192,23 @@
     }
   }
 
+  const tracker = core.createPhaseTracker({
+    settleMs: 4000,
+    approveCooldownMs: 10000,
+    responseQuietMs: 3500,
+    onRunStart: () => clearAlert(true),
+    onComplete: ({ durationSec }) => {
+      const minSec = Math.max(0, Number(settings.notifyMinSec ?? 5));
+      if (settings.notifyOnComplete && durationSec >= minSec) {
+        triggerAlert('completed', { durationSec });
+      }
+    }
+  });
+
   function checkRouteReset() {
     if (location.href === lastHref) return;
     lastHref = location.href;
-    phase = 'IDLE';
-    runStartedAt = 0;
-    settlingAt = 0;
-    lastApproveAt = 0;
-    lastRespSig = '';
-    lastRespChangeAt = 0;
+    tracker.reset();
     clearAlert(true);
   }
 
@@ -280,40 +216,9 @@
     if (isStaleInstance()) { teardownStale(); return; }
     rememberCleanTitle();
     checkRouteReset();
-    const now = Date.now();
-    const reasons = getActiveReasons(now);
-    const active = reasons.length > 0;
-
-    if (phase === 'IDLE') {
-      if (reasons.includes('stop-btn') || reasons.includes('thinking-indicator')) {
-        phase = 'RUNNING';
-        runStartedAt = now;
-        settlingAt = 0;
-        sampleLatestResponse(now);
-        clearAlert(true);
-      }
-      return;
-    }
-
-    if (phase === 'RUNNING') {
-      if (!active) { phase = 'SETTLING'; settlingAt = now; }
-      return;
-    }
-
-    if (phase === 'SETTLING') {
-      if (active) { phase = 'RUNNING'; settlingAt = 0; return; }
-      if (now - settlingAt >= SETTLE_MS) {
-        const durationSec = Math.max(0, Math.round((settlingAt - runStartedAt) / 1000));
-        const minSec = Math.max(0, Number(settings.notifyMinSec ?? 5));
-        phase = 'IDLE';
-        runStartedAt = 0;
-        settlingAt = 0;
-        if (settings.notifyOnComplete && durationSec >= minSec) {
-          triggerAlert('completed', { durationSec });
-        }
-      }
-    }
+    tracker.tick(Date.now());
   }
+
   let checkScheduled = false;
   function scheduleCheck() {
     if (checkScheduled) return;
@@ -339,10 +244,8 @@
   obs = new MutationObserver(scheduleCheck);
   obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-busy', 'data-is-loading'] });
   pollTimer = setInterval(tickStateMachine, 1000);
-  window.addEventListener('gaa:approved', () => {
-    lastApproveAt = Date.now();
-    if (phase === 'SETTLING') { phase = 'RUNNING'; settlingAt = 0; }
-  });
+
+  window.addEventListener('gaa:approved', () => tracker.noteApproved(Date.now()));
   window.addEventListener('gaa:attention', (ev) => {
     if (settings.notifyOnComplete) triggerAlert('attention', ev?.detail || {});
   });
@@ -382,8 +285,8 @@
 
   window.__GAA_NOTIFIER__ = {
     getStatus: () => ({
-      phase,
-      activeReasons: getActiveReasons(Date.now()),
+      phase: tracker.getPhase(),
+      activeReasons: tracker.getActiveReasons(Date.now()),
       alertActive: !!activeAlert,
       notifyOnComplete: !!settings.notifyOnComplete
     }),

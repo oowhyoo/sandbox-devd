@@ -9,6 +9,119 @@ import time
 REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
 
 
+def _verify_reflex_core_and_notifier(cname: str):
+    notifier_js = (REPO_DIR / "extension" / "notifier.js").read_text(encoding="utf-8")
+    probe_script = r"""
+import json, sys
+from cdp_client import CDPConnection, discover_browser_ws
+
+notifier_src = sys.stdin.read()
+cdp = CDPConnection(discover_browser_ws())
+t = [x for x in cdp.call('Target.getTargets')['targetInfos'] if 'chat_idle_3333' in x['url']][0]
+sid = cdp.call('Target.attachToTarget', {'targetId': t['targetId'], 'flatten': True})['sessionId']
+
+js = f'''(() => {{
+  const core = window.__GeminiReflexCore;
+  if (!core) return {{ ok: false, err: 'missing core' }};
+
+  // 1. Structural onlyCommandCards + non-confirmation .cdk-overlay-container dialog safety
+  window.__dlgClicked = false;
+  const host = document.getElementById('mr');
+  const plainCard = document.createElement('remy-confirmation-card-v2');
+  plainCard.id = 'card-plain';
+  plainCard.innerHTML = 'Send email <gem-button class="primary-button"><button>Allow</button></gem-button>';
+  const cmdCard = document.createElement('remy-confirmation-card-v2');
+  cmdCard.id = 'card-cmd';
+  cmdCard.innerHTML = '<pre><code>devctl status</code></pre><gem-button class="primary-button"><button>Allow</button></gem-button>';
+  const overlay = document.createElement('div');
+  overlay.className = 'cdk-overlay-container';
+  overlay.innerHTML = '<mat-dialog-container><p>Delete conversation?</p><button id="dlg-confirm">Confirm</button></mat-dialog-container>';
+  host.appendChild(plainCard);
+  host.appendChild(cmdCard);
+  document.body.appendChild(overlay);
+  document.getElementById('dlg-confirm').addEventListener('click', () => {{ window.__dlgClicked = true; }});
+
+  const cmdOnly = core.findConfirmCandidates({{ onlyCommandCards: true, attrPrefix: 'selftest' }});
+  const allCards = core.findConfirmCandidates({{ onlyCommandCards: false, attrPrefix: 'selftest' }});
+  plainCard.remove();
+  cmdCard.remove();
+  if (window.__gautoCtl) window.__gautoCtl.scanNow();
+  const dlgClicked = window.__dlgClicked;
+  overlay.remove();
+
+  // 2. Thinking anti-false-positive (sidebar ignored, model-response tracked IDLE->RUNNING->SETTLING->COMPLETED)
+  const cl = document.querySelector('conversations-list');
+  const sideThink = document.createElement('thinking-dots-animation');
+  sideThink.style.cssText = 'display:block;width:16px;height:16px;';
+  cl.appendChild(sideThink);
+  const sideFalsePos = core.hasThinkingIndicator();
+  let completedCount = 0;
+  const tracker = core.createPhaseTracker({{ settleMs: 4000, responseQuietMs: 1000, onComplete: () => {{ completedCount++; }} }});
+  const pIdle = tracker.tick(1000).phase;
+  sideThink.remove();
+
+  const mrThink = document.createElement('thinking-dots-animation');
+  mrThink.style.cssText = 'display:block;width:16px;height:16px;';
+  host.appendChild(mrThink);
+  const pRun = tracker.tick(2000).phase;
+  mrThink.remove();
+  const pSettle = tracker.tick(6000).phase;
+  const pDone = tracker.tick(10500).phase;
+
+  // 3. Title & favicon restore via extension/notifier.js
+  const icon = document.createElement('link');
+  icon.rel = 'icon';
+  icon.href = 'https://example.test/orig.ico';
+  document.head.appendChild(icon);
+  document.title = 'Original Chat Title';
+  window.chrome = {{
+    runtime: {{ id: 'selftest-ext', sendMessage: () => Promise.resolve({{ ok: true }}), onMessage: {{ addListener: () => {{}} }} }},
+    storage: {{ local: {{ get: (_d, cb) => cb({{ settings: {{ notifyOnComplete: true, notifyMinSec: 0 }} }}) }}, onChanged: {{ addListener: () => {{}} }} }}
+  }};
+  (0, eval)({json.dumps(notifier_src)});
+  window.__GAA_NOTIFIER__.testAlert('completed');
+  const animTitle = document.title;
+  const animIcon = icon.getAttribute('href') || '';
+  window.__GAA_NOTIFIER__.clearAlert(false);
+  const restoredTitle = document.title;
+  const restoredIcon = icon.getAttribute('href') || '';
+
+  return {{
+    ok: true,
+    cmdOnlyIds: cmdOnly.targets.map(x => x.card.id),
+    allCount: allCards.targets.length,
+    dlgClicked,
+    sideFalsePos,
+    phases: [pIdle, pRun, pSettle, pDone],
+    completedCount,
+    animTitle,
+    animIconSvg: animIcon.startsWith('data:image/svg+xml'),
+    restoredTitle,
+    restoredIcon
+  }};
+}})()'''
+
+res = cdp.call('Runtime.evaluate', {'expression': js, 'returnByValue': True}, session_id=sid)
+print(json.dumps(res['result']['value']))
+"""
+    out = subprocess.check_output(
+        ["docker", "exec", "-i", cname, "python3", "-c", probe_script],
+        input=notifier_js,
+        text=True,
+    ).strip()
+    data = json.loads(out)
+    assert data.get("ok"), f"Reflex core probe failed: {data}"
+    assert data["cmdOnlyIds"] == ["card-cmd"], f"onlyCommandCards mismatch: {data}"
+    assert data["allCount"] == 2 and not data["dlgClicked"], f"Dialog safety or card count failed: {data}"
+    assert not data["sideFalsePos"], f"Sidebar thinking indicator false positive: {data}"
+    assert data["phases"] == ["IDLE", "RUNNING", "SETTLING", "COMPLETED"], f"Phase transitions mismatch: {data}"
+    assert data["completedCount"] == 1, f"Expected 1 completion callback: {data}"
+    assert "任务完成" in data["animTitle"] and data["animIconSvg"], f"Alert animation not applied: {data}"
+    assert data["restoredTitle"] == "Original Chat Title", f"Title not restored: {data}"
+    assert data["restoredIcon"] == "https://example.test/orig.ico", f"Favicon not restored: {data}"
+    print("[PASS] 7/7 Unified reflex_core (onlyCommandCards, dialog safety, thinking anti-FP, phase + title/favicon restore)")
+
+
 def run_selftest():
     tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="gauto-selftest-"))
     cname = "gemini-auto-selftest"
@@ -65,7 +178,7 @@ HTML_CHAT = (
     "window.__injectDynamicCard = () => {"
     "  const wrap = document.createElement('remy-confirmation-card-v2');"
     "  wrap.id = 'dyn-card';"
-    "  wrap.innerHTML = 'Run command <gem-button class="secondary-button"><button>Cancel</button></gem-button><gem-button class="primary-button"><button id=\"dyn-allow\">Allow</button></gem-button>';"
+    "  wrap.innerHTML = 'Run command <gem-button class=\"secondary-button\"><button>Cancel</button></gem-button><gem-button class=\"primary-button\"><button id=\"dyn-allow\">Allow</button></gem-button>';"
     "  document.getElementById('mr').appendChild(wrap);"
     "  wireCard('dyn-allow', 'dyn-card', 'chat_dynamic_realtime');"
     "  return Date.now();"
@@ -128,7 +241,6 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
             "started_at": time.time(),
         }))
 
-        # Note GAUTO_WATCHDOG_SEC=60: proves zero reliance on polling!
         subprocess.run([
             "docker", "run", "-d", "--rm",
             "--name", cname,
@@ -165,7 +277,7 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
         ms = get_mock_state()
         assert ms["clicked"].get("chat_dom_1111") == "0", f"Expected DOM-Instant click on chat_dom_1111, got {ms}"
         assert ms["clicked"].get("chat_trusted_2222") == "1", f"Expected CDP+Front isTrusted=1 click on chat_trusted_2222, got {ms}"
-        print("[PASS] 1/6 Reactive sidenav expand + Tier-1 DOM-Instant click + Tier-2 CDP+Front fallback (watchdog=60s)")
+        print("[PASS] 1/7 Reactive sidenav expand + Tier-1 DOM-Instant click + Tier-2 CDP+Front fallback (watchdog=60s)")
 
         idle_tab = None
         for _ in range(12):
@@ -175,9 +287,8 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
                 break
             time.sleep(0.4)
         assert idle_tab and idle_tab["state"] == "WATCHING", f"TTS Stop button falsely triggered thinking: {idle_tab}"
-        print("[PASS] 2/6 Scoped composer stopBtn ignores message-body TTS Stop button")
+        print("[PASS] 2/7 Scoped composer stopBtn ignores message-body TTS Stop button")
 
-        # Test 3/6: Dynamic DOM card injection into idle background tab -> pure reactive sub-250ms click!
         inj_ts_str = subprocess.check_output([
             "docker", "exec", cname, "python3", "-c",
             "from cdp_client import CDPConnection, discover_browser_ws; cdp=CDPConnection(discover_browser_ws()); "
@@ -192,7 +303,9 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
         assert "chat_dynamic_realtime" in ms_dyn["clicked"], f"Dynamic card was not clicked within 350ms: {ms_dyn}"
         e2e_latency_ms = ms_dyn["clicked_ts"]["chat_dynamic_realtime"] - inj_ms
         assert e2e_latency_ms < 250, f"Expected <250ms reactive click, got {e2e_latency_ms}ms"
-        print(f"[PASS] 3/6 Pure reactive background-tab click in {e2e_latency_ms}ms (zero polling, zero focus switch)")
+        print(f"[PASS] 3/7 Pure reactive background-tab click in {e2e_latency_ms}ms (zero polling, zero focus switch)")
+
+        _verify_reflex_core_and_notifier(cname)
 
         subprocess.run([
             "docker", "exec", cname, "python3", "-c",
@@ -215,7 +328,7 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
         assert "chat_fifth_5555" in ms["clicked"], f"Pool rotation failed to open & click 5th chat: {ms}"
         events_txt = (state_dir / "events.jsonl").read_text()
         assert "tab_rotated" in events_txt, "Expected tab_rotated event when pool was full"
-        print("[PASS] 4/6 Event-driven LRU tab-pool rotation + 5th chat auto-approval")
+        print("[PASS] 4/7 Event-driven LRU tab-pool rotation + 5th chat auto-approval")
 
         (state_dir / "control.json").write_text(json.dumps({
             "mode": "guard",
@@ -227,7 +340,7 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
         time.sleep(3.8)
         st = json.loads((state_dir / "status.json").read_text())
         assert st["mode"] == "standby" and st["stop_reason"] == "ttl_expired", f"Expected standby ttl_expired, got {st}"
-        print("[PASS] 5/6 Sub-second local TTL expiry enters standby and disables reflex")
+        print("[PASS] 5/7 Sub-second local TTL expiry enters standby and disables reflex")
 
         ev_before = (state_dir / "events.jsonl").read_text().count("entered_standby")
         subprocess.run(["docker", "pause", cname], check=True)
@@ -244,7 +357,7 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
         st2 = json.loads((state_dir / "status.json").read_text())
         ev_after = (state_dir / "events.jsonl").read_text().count("entered_standby")
         assert st2["mode"] == "guard" and ev_after == ev_before, f"Spurious standby after unpause: {st2}"
-        print("[PASS] 6/6 Pause/unpause resume + hot config broadcast zero race")
+        print("[PASS] 6/7 Pause/unpause resume + hot config broadcast zero race")
         print("ALL_SELFTESTS_PASSED")
     finally:
         subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
