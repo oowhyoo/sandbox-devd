@@ -1,0 +1,57 @@
+import http.client
+import json
+import pathlib
+import socket
+from typing import Optional
+
+
+class UnixLeaseClient:
+    def __init__(self, sock_path: pathlib.Path, timeout: float = 60.0):
+        self.sock_path = pathlib.Path(sock_path)
+        self.timeout = timeout
+
+    def _request(self, method: str, path: str, payload: Optional[dict] = None) -> tuple:
+        if not self.sock_path.exists():
+            return 503, {"ok": False, "error": {"code": "ERR_SUPERVISOR_OFFLINE", "message": f"missing socket: {self.sock_path}"}}
+        conn = http.client.HTTPConnection("localhost", timeout=self.timeout)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(str(self.sock_path))
+            conn.sock = sock
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+            headers = {"Content-Type": "application/json; charset=utf-8"} if body is not None else {}
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = resp.status
+        except OSError as exc:
+            return 503, {"ok": False, "error": {"code": "ERR_SUPERVISOR_UNREACHABLE", "message": str(exc)}}
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            doc = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            doc = {"ok": False, "error": {"code": "ERR_BAD_JSON", "message": raw[:240]}}
+        return status, doc
+
+    def create_lease(self, difficulty: str, prompt: str) -> tuple:
+        return self._request("POST", "/v1/leases", {"difficulty": difficulty, "prompt": prompt})
+
+    def send_turn(self, lease_id: str, prompt: str, difficulty: Optional[str] = None, interrupt: bool = False) -> tuple:
+        payload = {"prompt": prompt, "interrupt": bool(interrupt)}
+        if difficulty:
+            payload["difficulty"] = difficulty
+        return self._request("POST", f"/v1/leases/{lease_id}/send", payload)
+
+    def stop_turn(self, lease_id: str) -> tuple:
+        return self._request("POST", f"/v1/leases/{lease_id}/stop", {})
+
+    def get_lease(self, lease_id: str) -> tuple:
+        return self._request("GET", f"/v1/leases/{lease_id}")
+
+    def release_lease(self, lease_id: str) -> tuple:
+        return self._request("DELETE", f"/v1/leases/{lease_id}")

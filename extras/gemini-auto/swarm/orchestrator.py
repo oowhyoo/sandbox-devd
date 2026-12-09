@@ -1,0 +1,362 @@
+import dataclasses
+import json
+import os
+import pathlib
+import secrets
+import subprocess
+import tempfile
+import time
+from typing import Optional
+
+from swarm.git_ops import (
+    SwarmGitError,
+    auto_commit_stray_edits,
+    compute_tracked_status_digest,
+    create_task_worktree,
+    ensure_git_repo,
+    prune_worktree,
+    snapshot_dirty_baseline,
+)
+from swarm.lease_client import UnixLeaseClient
+
+MAX_CONCURRENT_LEASES = 5
+
+
+@dataclasses.dataclass
+class SteerRequest:
+    run_id: str
+    task_id: str
+    message: str
+    difficulty: str = ""
+    interrupt: bool = False
+    wait: bool = True
+    poll_interval: float = 1.0
+
+
+def atomic_write_json(path: pathlib.Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+            f.flush()
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def render_task_brief(task: dict, repo_name: str, wt_dir: pathlib.Path) -> str:
+    ownership = ", ".join(task.get("ownership") or ["(repository-wide as needed)"])
+    verify_cmd = task.get("verify_cmd") or "(none specified)"
+    return (
+        f"# Swarm Task: `{task['task_id']}` — {task.get('title', task['task_id'])}\n\n"
+        f"- **Repository:** `{repo_name}`\n"
+        f"- **Isolated Task Worktree:** `{wt_dir}`\n"
+        f"- **Branch:** `{task['branch']}`\n"
+        f"- **Advisory Ownership Scope:** `{ownership}`\n"
+        f"- **Verification Command:** `{verify_cmd}`\n\n"
+        "## Execution Rules\n"
+        f"1. Run all host commands inside `{wt_dir}` via `devctl -C {wt_dir} ...`.\n"
+        "2. Keep any local sandbox scratch files strictly inside your current `/working_dir` (never write shared `~` staging folders).\n"
+        "3. Commit your completed changes to the current worktree branch; NEVER run `git push` or modify the main checkout.\n"
+        f"4. Write final JSON status to `{wt_dir}/.swarm/result.json`: "
+        '`{"status": "done", "summary": "...", "commit": "<sha>"}` (or `"status": "blocked"` with reason).\n\n'
+        "## Task Instructions\n\n"
+        f"{task.get('instructions', '').strip()}\n"
+    )
+
+
+def build_pointer_prompt(repo_name: str, task: dict, wt_dir: pathlib.Path) -> str:
+    title = task.get("title") or task["task_id"]
+    return (
+        f"[Swarm:{repo_name}/{task['task_id']}] {title} — "
+        f"请通过 devctl 进入宿主机独立工作区 {wt_dir}，先读取 {wt_dir}/.swarm/task.md，"
+        f"按要求完成开发、验证并在当前分支 git commit（严禁 git push），"
+        f"最后将结果 JSON 写入 {wt_dir}/.swarm/result.json。"
+    )
+
+
+class SwarmOrchestrator:
+    def __init__(self, state_root: Optional[pathlib.Path] = None, sock_path: Optional[pathlib.Path] = None):
+        default_root = pathlib.Path(os.environ.get("GSWARM_STATE_DIR") or "~/.local/share/gemini-auto").expanduser()
+        self.state_root = pathlib.Path(state_root or default_root).resolve()
+        default_sock = pathlib.Path(os.environ.get("GSWARM_SOCK") or (self.state_root / "state" / "supervisor.sock")).expanduser()
+        self.sock_path = pathlib.Path(sock_path or default_sock).resolve()
+        self.client = UnixLeaseClient(self.sock_path)
+
+    def run_dir(self, run_id: str) -> pathlib.Path:
+        return self.state_root / "swarms" / run_id
+
+    def manifest_path(self, run_id: str) -> pathlib.Path:
+        return self.run_dir(run_id) / "manifest.json"
+
+    def load_manifest(self, run_id: str) -> dict:
+        mp = self.manifest_path(run_id)
+        if not mp.exists():
+            raise SwarmGitError("ERR_RUN_NOT_FOUND", f"unknown swarm run: {run_id}", exit_code=2)
+        return json.loads(mp.read_text(encoding="utf-8"))
+
+    def save_manifest(self, manifest: dict) -> None:
+        manifest["updated_at"] = round(time.time(), 2)
+        atomic_write_json(self.manifest_path(manifest["run_id"]), manifest)
+
+    def init_run(self, repo_path: pathlib.Path, run_id: str = "") -> dict:
+        repo = ensure_git_repo(repo_path)
+        rid = (run_id or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}").strip()
+        snap = snapshot_dirty_baseline(repo, rid)
+        manifest = {
+            "run_id": rid,
+            "repo": str(repo),
+            "repo_name": repo.name,
+            "target_branch": snap["target_branch"],
+            "orig_head_sha": snap["orig_head_sha"],
+            "baseline_sha": snap["baseline_sha"],
+            "has_dirty_baseline": snap["has_dirty_baseline"],
+            "pre_status_digest": compute_tracked_status_digest(repo),
+            "state": "INITIALIZED",
+            "created_at": round(time.time(), 2),
+            "tasks": {},
+            "task_order": [],
+        }
+        self.save_manifest(manifest)
+        return manifest
+
+    def _prepare_task_entry(self, manifest: dict, raw: dict) -> dict:
+        tid = str(raw["task_id"]).strip()
+        run_id = manifest["run_id"]
+        repo = pathlib.Path(manifest["repo"])
+        wt_dir = self.run_dir(run_id) / "wt" / tid
+        branch = f"swarm/{run_id}/{tid}"
+        create_task_worktree(repo, wt_dir, branch, manifest["baseline_sha"])
+        entry = {
+            "task_id": tid,
+            "title": raw.get("title") or tid,
+            "difficulty": (raw.get("difficulty") or "standard").lower(),
+            "depends_on": list(raw.get("depends_on") or []),
+            "ownership": list(raw.get("ownership") or []),
+            "verify_cmd": raw.get("verify_cmd") or "",
+            "instructions": raw.get("instructions") or "",
+            "worktree": str(wt_dir),
+            "branch": branch,
+            "status": "QUEUED",
+            "lease_id": "",
+            "chat_url": "",
+            "commit_sha": "",
+            "summary": "",
+            "latest_response": "",
+            "verify_output": "",
+        }
+        swarm_meta = wt_dir / ".swarm"
+        swarm_meta.mkdir(parents=True, exist_ok=True)
+        (swarm_meta / "task.md").write_text(render_task_brief(entry, manifest["repo_name"], wt_dir), encoding="utf-8")
+        return entry
+
+    def register_tasks(self, run_id: str, tasks_list: list) -> dict:
+        manifest = self.load_manifest(run_id)
+        for item in tasks_list:
+            tid = str(item["task_id"]).strip()
+            if tid not in manifest["tasks"]:
+                manifest["tasks"][tid] = self._prepare_task_entry(manifest, item)
+                manifest["task_order"].append(tid)
+        self.save_manifest(manifest)
+        return manifest
+
+    def _run_task_verify(self, task: dict) -> tuple:
+        cmd = (task.get("verify_cmd") or "").strip()
+        if not cmd:
+            return True, ""
+        proc = subprocess.run(cmd, shell=True, cwd=task["worktree"], capture_output=True, text=True)
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-4000:]
+        return proc.returncode == 0, combined
+
+    def _evaluate_completed_turn(self, task: dict, lease_doc: dict) -> None:
+        wt_dir = pathlib.Path(task["worktree"])
+        task["latest_response"] = lease_doc.get("latest_response") or ""
+        res_file = wt_dir / ".swarm" / "result.json"
+        if not res_file.exists():
+            task["status"] = "NEEDS_REPAIR"
+            task["verify_output"] = "missing .swarm/result.json after turn completion"
+            return
+        try:
+            res_doc = json.loads(res_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            task["status"] = "NEEDS_REPAIR"
+            task["verify_output"] = f"invalid .swarm/result.json: {exc}"
+            return
+        task["summary"] = str(res_doc.get("summary") or "")
+        if res_doc.get("status") != "done":
+            task["status"] = "NEEDS_REPAIR"
+            task["verify_output"] = f"worker reported status={res_doc.get('status')}: {task['summary']}"
+            return
+        head_sha = auto_commit_stray_edits(wt_dir, task["task_id"])
+        ok, out = self._run_task_verify(task)
+        task["commit_sha"] = head_sha
+        task["verify_output"] = out
+        if not ok:
+            task["status"] = "NEEDS_REPAIR"
+            return
+        task["status"] = "VERIFIED"
+        if task.get("lease_id"):
+            self.client.release_lease(task["lease_id"])
+            task["lease_id"] = ""
+
+    def _poll_running_tasks(self, manifest: dict) -> Optional[str]:
+        halt_reason = None
+        for tid in manifest["task_order"]:
+            task = manifest["tasks"][tid]
+            if task["status"] != "RUNNING":
+                continue
+            code, doc = self.client.get_lease(task["lease_id"])
+            if code == 503:
+                err_code = doc.get("error", {}).get("code", "ERR_SUPERVISOR_UNAVAILABLE")
+                task["status"], halt_reason = "HALTED", err_code
+                continue
+            if code == 404:
+                task["lease_id"], task["status"] = "", "NEEDS_REPAIR"
+                task["verify_output"] = "worker lease tab closed unexpectedly"
+                continue
+            lease = doc.get("lease") or {}
+            lstatus = lease.get("status", "")
+            if lstatus in ("AUTH_REQUIRED", "CAPTCHA_HALT"):
+                task["status"], halt_reason = "HALTED", lstatus
+            elif lstatus == "TAB_CLOSED":
+                task["lease_id"], task["status"] = "", "NEEDS_REPAIR"
+            elif lstatus == "TURN_COMPLETED":
+                self._evaluate_completed_turn(task, lease)
+        return halt_reason
+
+    def _deps_satisfied(self, manifest: dict, task: dict) -> bool:
+        for dep in task.get("depends_on") or []:
+            dep_task = manifest["tasks"].get(dep)
+            if not dep_task or dep_task["status"] != "VERIFIED":
+                return False
+        return True
+
+    def _launch_ready_tasks(self, manifest: dict) -> Optional[str]:
+        running_cnt = sum(1 for t in manifest["tasks"].values() if t["status"] == "RUNNING")
+        for tid in manifest["task_order"]:
+            if running_cnt >= MAX_CONCURRENT_LEASES:
+                break
+            task = manifest["tasks"][tid]
+            if task["status"] != "QUEUED" or not self._deps_satisfied(manifest, task):
+                continue
+            wt_dir = pathlib.Path(task["worktree"])
+            res_file = wt_dir / ".swarm" / "result.json"
+            if res_file.exists():
+                res_file.unlink()
+            prompt = build_pointer_prompt(manifest["repo_name"], task, wt_dir)
+            code, doc = self.client.create_lease(task["difficulty"], prompt)
+            if code == 201 and doc.get("ok"):
+                task["status"] = "RUNNING"
+                task["lease_id"] = doc["lease_id"]
+                task["chat_url"] = doc.get("chat_url", "")
+                running_cnt += 1
+            elif code == 429:
+                break
+            else:
+                err_code = doc.get("error", {}).get("code", f"HTTP_{code}")
+                task["status"] = "HALTED"
+                return err_code
+        return None
+
+    def run_waves(self, run_id: str, tasks_list: Optional[list] = None, poll_interval: float = 1.0) -> dict:
+        if tasks_list:
+            self.register_tasks(run_id, tasks_list)
+        manifest = self.load_manifest(run_id)
+        manifest["state"] = "RUNNING"
+        self.save_manifest(manifest)
+        while True:
+            halt = self._poll_running_tasks(manifest)
+            if not halt:
+                halt = self._launch_ready_tasks(manifest)
+            self.save_manifest(manifest)
+            if halt:
+                manifest["state"] = f"HALTED:{halt}"
+                self.save_manifest(manifest)
+                return self.summarize(manifest)
+            running = any(t["status"] == "RUNNING" for t in manifest["tasks"].values())
+            launchable = any(t["status"] == "QUEUED" and self._deps_satisfied(manifest, t) for t in manifest["tasks"].values())
+            if not running and not launchable:
+                break
+            time.sleep(max(0.02, poll_interval))
+        all_green = all(t["status"] in ("VERIFIED", "CANCELED") for t in manifest["tasks"].values())
+        manifest["state"] = "ALL_VERIFIED" if all_green else "NEEDS_ATTENTION"
+        self.save_manifest(manifest)
+        return self.summarize(manifest)
+
+    def _send_or_respawn_steer(self, manifest: dict, task: dict, prompt: str, req: SteerRequest) -> None:
+        if req.difficulty:
+            task["difficulty"] = req.difficulty.lower()
+        if task.get("lease_id"):
+            code, doc = self.client.send_turn(task["lease_id"], prompt, difficulty=req.difficulty or None, interrupt=req.interrupt)
+            if code == 200 and doc.get("ok"):
+                task["status"] = "RUNNING"
+                return
+            if code != 404:
+                raise SwarmGitError(doc.get("error", {}).get("code", "ERR_STEER_FAILED"), str(doc))
+        code, doc = self.client.create_lease(task["difficulty"], prompt)
+        if code != 201 or not doc.get("ok"):
+            raise SwarmGitError(doc.get("error", {}).get("code", "ERR_RESPAWN_FAILED"), str(doc))
+        task["lease_id"], task["chat_url"], task["status"] = doc["lease_id"], doc.get("chat_url", ""), "RUNNING"
+
+    def steer_task(self, req: SteerRequest) -> dict:
+        manifest = self.load_manifest(req.run_id)
+        task = manifest["tasks"].get(req.task_id)
+        if not task:
+            raise SwarmGitError("ERR_TASK_NOT_FOUND", f"unknown task_id: {req.task_id}", exit_code=2)
+        wt_dir = pathlib.Path(task["worktree"])
+        task_md = wt_dir / ".swarm" / "task.md"
+        prev = task_md.read_text(encoding="utf-8") if task_md.exists() else ""
+        task_md.write_text(f"{prev}\n## Hub Steering Addendum\n\n{req.message.strip()}\n", encoding="utf-8")
+        res_file = wt_dir / ".swarm" / "result.json"
+        if res_file.exists():
+            res_file.unlink()
+        steer_prompt = (
+            f"[Swarm:{manifest['repo_name']}/{req.task_id}] 中枢调整指令：{req.message.strip()} — "
+            f"请结合 {wt_dir}/.swarm/task.md 最新补充完成修改、验证与本地 git commit，并重写 {wt_dir}/.swarm/result.json。"
+        )
+        self._send_or_respawn_steer(manifest, task, steer_prompt, req)
+        self.save_manifest(manifest)
+        if not req.wait:
+            return self.summarize(manifest)
+        return self.run_waves(req.run_id, poll_interval=req.poll_interval)
+
+    def cancel(self, run_id: str, task_id: str = "") -> dict:
+        manifest = self.load_manifest(run_id)
+        repo = pathlib.Path(manifest["repo"])
+        targets = [task_id] if task_id else list(manifest["task_order"])
+        for tid in targets:
+            task = manifest["tasks"].get(tid)
+            if not task or task["status"] == "CANCELED":
+                continue
+            if task.get("lease_id"):
+                self.client.release_lease(task["lease_id"])
+                task["lease_id"] = ""
+            if not task_id or task["status"] != "VERIFIED":
+                prune_worktree(repo, pathlib.Path(task["worktree"]), task["branch"], delete_branch=True)
+                task["status"] = "CANCELED"
+        if not task_id:
+            manifest["state"] = "CANCELED"
+        self.save_manifest(manifest)
+        return self.summarize(manifest)
+
+    def summarize(self, manifest: dict) -> dict:
+        counts = {}
+        for t in manifest["tasks"].values():
+            counts[t["status"]] = counts.get(t["status"], 0) + 1
+        return {
+            "ok": True,
+            "run_id": manifest["run_id"],
+            "repo": manifest["repo"],
+            "state": manifest["state"],
+            "target_branch": manifest["target_branch"],
+            "orig_head_sha": manifest["orig_head_sha"],
+            "baseline_sha": manifest["baseline_sha"],
+            "has_dirty_baseline": manifest["has_dirty_baseline"],
+            "counts": counts,
+            "tasks": [manifest["tasks"][tid] for tid in manifest["task_order"]],
+        }
