@@ -11,12 +11,12 @@
   const STOP_EXCLUDE_SEL = 'model-response, message-actions, user-query, conversations-list';
   const THINKING_SEL = 'thinking-dots-animation, .thinking-dots-animation, mat-progress-spinner, mat-spinner, mat-progress-bar, bard-avatar[data-is-loading="true"], .avatar_spinner_animation, model-response [aria-busy="true"], model-response lottie-player';
   const PENDING_CARD_SEL = 'remy-confirmation-card-v2 gem-button:not(.secondary-button) button:not([disabled]):not([aria-disabled="true"])';
+  const FALLBACK_FAVICON = 'https://www.gstatic.com/lamda/images/gemini_sparkle_4g_512_lt_f94943af3be039176192d.png';
   const SETTLE_MS = 4000;
   const APPROVE_COOLDOWN_MS = 10000;
   const RESPONSE_QUIET_MS = 3500;
   const FRAME_MS = 480;
   const TOAST_ID = 'gaa-task-alert-toast';
-
   const TITLE_FRAMES = {
     completed: ['▶▶ 任务完成 ◀◀', '▷▶ 任务完成 ◀◁', '▷▷ 任务完成 ◁◁', '▶▷ 任务完成 ◁◀'],
     attention: ['▶▶ 需手动确认 ◀◀', '▷▶ 需手动确认 ◀◁', '▷▷ 需手动确认 ◁◁', '▶▷ 需手动确认 ◁◀']
@@ -26,7 +26,6 @@
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="${ringR}" fill="none" stroke="${color}" stroke-width="3" opacity="${ringOpacity}"/><circle cx="16" cy="16" r="8" fill="${color}"/></svg>`;
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   }
-
   const FAVICON_FRAMES = {
     completed: [
       makePulseSvg('#10b981', 10, 0.9), makePulseSvg('#10b981', 13, 0.55),
@@ -37,7 +36,6 @@
       makePulseSvg('#f59e0b', 15, 0.2), makePulseSvg('#fbbf24', 11, 0.8)
     ]
   };
-
   let settings = { ...DEFAULT_NOTIFY };
   let phase = 'IDLE';
   let runStartedAt = 0;
@@ -46,14 +44,12 @@
   let lastRespSig = '';
   let lastRespChangeAt = 0;
   let lastHref = location.href;
-
   let activeAlert = null;
   let animTimer = null;
   let pollTimer = null;
   let animFrame = 0;
   let savedTitle = null;
-  let lastCleanTitle = 'Google Gemini';
-  let savedFavicons = null;
+  let lastCleanTitle = document.documentElement?.dataset.gaaOrigTitle || 'Google Gemini';
   let injectedFavicon = null;
   let obs = null;
 
@@ -63,7 +59,21 @@
 
   function rememberCleanTitle() {
     const cur = (document.title || '').trim();
-    if (cur && !isAnimatedTitle(cur)) lastCleanTitle = cur;
+    if (cur && !isAnimatedTitle(cur)) {
+      lastCleanTitle = cur;
+      if (document.documentElement) document.documentElement.dataset.gaaOrigTitle = cur;
+    }
+  }
+
+  function rememberOrigFavicon() {
+    if (document.documentElement?.dataset.gaaOrigFavicon) return;
+    for (const el of document.querySelectorAll('link[rel*="icon"]')) {
+      const href = el.getAttribute('href') || '';
+      if (href && !href.startsWith('data:image/svg+xml')) {
+        if (document.documentElement) document.documentElement.dataset.gaaOrigFavicon = href;
+        return;
+      }
+    }
   }
 
   function isStaleInstance() {
@@ -139,8 +149,8 @@
   }
 
   function applyFaviconFrame(href) {
+    rememberOrigFavicon();
     const links = [...document.querySelectorAll('link[rel*="icon"]')];
-    if (!savedFavicons) savedFavicons = links.map((el) => ({ el, href: el.getAttribute('href') }));
     if (links.length === 0 && document.head) {
       injectedFavicon = document.createElement('link');
       injectedFavicon.rel = 'icon';
@@ -153,14 +163,11 @@
 
   function restoreFavicon() {
     if (injectedFavicon) { injectedFavicon.remove(); injectedFavicon = null; }
-    if (savedFavicons) {
-      for (const item of savedFavicons) {
-        if (item.el && item.el.isConnected) {
-          if (item.href === null) item.el.removeAttribute('href');
-          else item.el.setAttribute('href', item.href);
-        }
+    const orig = document.documentElement?.dataset.gaaOrigFavicon || FALLBACK_FAVICON;
+    for (const el of document.querySelectorAll('link[rel*="icon"]')) {
+      if ((el.getAttribute('href') || '').startsWith('data:image/svg+xml')) {
+        el.setAttribute('href', orig);
       }
-      savedFavicons = null;
     }
   }
 
@@ -184,7 +191,6 @@
       'color:#f8fafc', 'font:600 13px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif',
       'cursor:pointer', 'user-select:none'
     ].join(';');
-
     const dot = document.createElement('span');
     dot.style.cssText = `width:10px;height:10px;border-radius:50%;background:${accent};flex-shrink:0;box-shadow:0 0 8px ${accent};`;
     const textWrap = document.createElement('div');
@@ -207,7 +213,6 @@
     savedTitle = lastCleanTitle;
     if (animTimer) clearInterval(animTimer);
     animFrame = 0;
-
     const tick = () => {
       if (isStaleInstance()) { teardownStale(); return; }
       if (!activeAlert) return;
@@ -242,7 +247,6 @@
     const startedUnfocused = document.hidden || !document.hasFocus();
     activeAlert = { kind, startedAt: Date.now(), startedUnfocused };
     startAnimation(kind);
-
     const subtitle = kind === 'attention'
       ? (meta.reason || '自动审批需要人工处理')
       : (meta.durationSec ? `耗时约 ${meta.durationSec} 秒 · 点击关闭` : '点击关闭提醒');
@@ -310,7 +314,6 @@
       }
     }
   }
-
   let checkScheduled = false;
   function scheduleCheck() {
     if (checkScheduled) return;
@@ -319,6 +322,8 @@
   }
 
   rememberCleanTitle();
+  rememberOrigFavicon();
+  restoreFavicon();
   chrome.storage.local.get({ settings: DEFAULT_NOTIFY }, (res) => {
     settings = { ...DEFAULT_NOTIFY, ...(res?.settings || {}) };
     tickStateMachine();
@@ -334,12 +339,10 @@
   obs = new MutationObserver(scheduleCheck);
   obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-busy', 'data-is-loading'] });
   pollTimer = setInterval(tickStateMachine, 1000);
-
   window.addEventListener('gaa:approved', () => {
     lastApproveAt = Date.now();
     if (phase === 'SETTLING') { phase = 'RUNNING'; settlingAt = 0; }
   });
-
   window.addEventListener('gaa:attention', (ev) => {
     if (settings.notifyOnComplete) triggerAlert('attention', ev?.detail || {});
   });
@@ -349,9 +352,7 @@
       if (isAnimatedTitle(document.title)) clearAlert(true);
       return;
     }
-    if (activeAlert.startedUnfocused && !document.hidden) {
-      clearAlert(true);
-    }
+    if (activeAlert.startedUnfocused && !document.hidden) clearAlert(true);
   };
   document.addEventListener('visibilitychange', onReturnToTab);
   window.addEventListener('focus', onReturnToTab);
