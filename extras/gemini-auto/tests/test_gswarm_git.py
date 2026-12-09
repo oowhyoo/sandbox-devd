@@ -12,7 +12,7 @@ import unittest
 
 REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
 GSWARM_BIN = REPO_DIR / "gswarm"
-WT_RE = re.compile(r"(?:宿主机独立工作区\s+|工作区：)([^\s，（）]+)|结合\s+([^\s]+)/\.swarm/task\.md")
+WT_RE = re.compile(r"(?:宿主机独立工作区\s+|工作区[:：\s]+)([^\s，（）]+)|结合\s+([^\s]+)/\.swarm/task\.md")
 
 
 class _StubUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

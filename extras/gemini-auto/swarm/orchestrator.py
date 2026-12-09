@@ -88,10 +88,9 @@ def build_pointer_prompt(repo_name: str, task: dict, wt_dir: pathlib.Path) -> st
     skills = task.get("skills") or ["devctl"]
     skill_tags = " ".join(f"@{str(s).lstrip('@')}" for s in skills if str(s).strip())
     return (
-        f"{skill_tags}\n"
-        f"工作区：{wt_dir}（分支 {task['branch']}）\n"
-        f"请读取 {wt_dir}/.swarm/task.md 并完成开发、本地验证、git commit（禁止 git push），"
-        f"完成后将结果 JSON 写入 {wt_dir}/.swarm/result.json。"
+        f"{skill_tags} 请立即执行工作区 {wt_dir}（分支 {task['branch']}）的任务："
+        f"先读取 {wt_dir}/.swarm/task.md，按要求完成开发、本地验证并 git commit（禁止 git push），"
+        f"最后将结果 JSON 写入 {wt_dir}/.swarm/result.json。"
     )
 
 

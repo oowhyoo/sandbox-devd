@@ -21,7 +21,7 @@ def _make_orch(args) -> SwarmOrchestrator:
 
 def _cmd_init(args) -> tuple:
     orch = _make_orch(args)
-    manifest = orch.init_run(pathlib.Path(args.repo), run_id=args.run_id or "")
+    manifest = orch.init_run(pathlib.Path(args.repo), run_id=args.run_id or "", parent_title=args.parent_title or "")
     return 0, orch.summarize(manifest)
 
 
