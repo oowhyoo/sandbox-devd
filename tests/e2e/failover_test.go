@@ -281,3 +281,77 @@ func TestReplayablePushDoesNotMaskAuthErrors(t *testing.T) {
 		}
 	}
 }
+
+func filterEnvWithout(keys ...string) []string {
+	drop := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		drop[k] = true
+	}
+	out := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if !drop[k] {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func TestDefaultTempDirSocketIsolationAcrossSharedHome(t *testing.T) {
+	bin := buildDevdBinary(t)
+	urlA, tokA := initServerWithRoot(t, bin, t.TempDir())
+	urlB, tokB := initServerWithRoot(t, bin, t.TempDir())
+
+	baseEnv := setupFailoverEnv(t, urlA, urlA, tokA)
+	sharedHome := t.TempDir()
+	tmpDir := filepath.Join(t.TempDir(), "s")
+	_ = os.MkdirAll(tmpDir, 0o700)
+
+	cfgA := filepath.Join(sharedHome, "cfg-a.json")
+	cfgB := filepath.Join(sharedHome, "cfg-b.json")
+	rawA, _ := json.Marshal(map[string]any{"base_url": urlA, "token": tokA})
+	rawB, _ := json.Marshal(map[string]any{"base_url": urlB, "token": tokB})
+	_ = os.WriteFile(cfgA, rawA, 0o600)
+	_ = os.WriteFile(cfgB, rawB, 0o600)
+
+	runWithCfg := func(cfg string, args ...string) string {
+		cmd := exec.Command(baseEnv.devctlPath, args...)
+		cmd.Env = append(filterEnvWithout("DEVCTL_STATE_DIR", "DEVCTL_CONFIG", "HOME", "TMPDIR"),
+			"HOME="+sharedHome, "TMPDIR="+tmpDir, "DEVCTL_CONFIG="+cfg)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("devctl (%s) %v failed: %v\n%s", cfg, args, err, string(out))
+		}
+		return string(out)
+	}
+	t.Cleanup(func() {
+		for _, c := range []string{cfgA, cfgB} {
+			cmd := exec.Command(baseEnv.devctlPath, "pool-stop")
+			cmd.Env = append(filterEnvWithout("DEVCTL_STATE_DIR", "DEVCTL_CONFIG", "HOME", "TMPDIR"),
+				"HOME="+sharedHome, "TMPDIR="+tmpDir, "DEVCTL_CONFIG="+c)
+			_, _ = cmd.CombinedOutput()
+		}
+	})
+
+	outA := runWithCfg(cfgA, "status")
+	outB := runWithCfg(cfgB, "status")
+	if !strings.Contains(outA, "endpoint="+urlA) || !strings.Contains(outB, "endpoint="+urlB) {
+		t.Fatalf("expected isolated daemons per config, got A=%q B=%q", outA, outB)
+	}
+
+	if _, err := os.Stat(filepath.Join(sharedHome, ".cache", "devctl", "pool.sock")); !os.IsNotExist(err) {
+		t.Fatalf("expected no pool.sock in shared $HOME/.cache/devctl when DEVCTL_STATE_DIR is unset")
+	}
+	socks, _ := filepath.Glob(filepath.Join(tmpDir, "devctl-*.sock"))
+	if len(socks) != 2 {
+		t.Fatalf("expected 2 isolated temp sockets in TMPDIR, found %v", socks)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filepath.Join(sharedHome, ".cache", "devctl", "remote_home.txt")); err == nil {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("expected remote_home.txt persisted under shared $HOME/.cache/devctl")
+}

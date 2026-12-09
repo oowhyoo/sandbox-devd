@@ -26,8 +26,8 @@ const (
 var userAgent = resolveUserAgent()
 
 func resolveUserAgent() string {
-	if v := strings.TrimSpace(os.Getenv("DEVCTL_USER_AGENT")); v != "" {
-		return v
+	if v := os.Getenv("DEVCTL_USER_AGENT"); strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
 	}
 	return defaultUserAgent
 }
@@ -62,13 +62,29 @@ func stateDir() string {
 	return filepath.Join(home, ".cache", "devctl")
 }
 
-func sockPath() string {
-	p := filepath.Join(stateDir(), "pool.sock")
+func tempScopedSockPath(seed string) string {
+	uid := os.Getuid()
+	if uid < 0 {
+		uid = 0
+	}
+	sum := sha256.Sum256([]byte(seed))
+	name := fmt.Sprintf("devctl-%d-%s.sock", uid, hex.EncodeToString(sum[:4]))
+	p := filepath.Join(os.TempDir(), name)
 	if len(p) <= 106 {
 		return p
 	}
-	sum := sha256.Sum256([]byte(stateDir()))
-	return filepath.Join(os.TempDir(), "devctl-"+hex.EncodeToString(sum[:6])+".sock")
+	return filepath.Join("/tmp", name)
+}
+
+func sockPath() string {
+	if os.Getenv("DEVCTL_STATE_DIR") != "" {
+		p := filepath.Join(stateDir(), "pool.sock")
+		if len(p) <= 106 {
+			return p
+		}
+		return tempScopedSockPath(stateDir())
+	}
+	return tempScopedSockPath(configPath())
 }
 
 func endpointCachePath() string {
