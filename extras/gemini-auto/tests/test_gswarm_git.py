@@ -1,0 +1,236 @@
+import http.server
+import json
+import os
+import pathlib
+import re
+import shutil
+import socketserver
+import subprocess
+import tempfile
+import threading
+import unittest
+
+REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
+GSWARM_BIN = REPO_DIR / "gswarm"
+WT_RE = re.compile(r"宿主机独立工作区\s+([^\s，]+)|结合\s+([^\s]+)/\.swarm/task\.md")
+
+
+class _StubUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+class FakeSupervisorSocket:
+    """Local supervisor.sock stub simulating up to 5 concurrent Worker Leases modifying real Git worktrees."""
+
+    def __init__(self, sock_path: pathlib.Path, worker_fn):
+        self.sock_path = sock_path
+        self.worker_fn = worker_fn
+        self.lock = threading.Lock()
+        self.leases = {}
+        self.max_active_seen = 0
+        self.history = []
+        self._seq = 0
+        self._srv = None
+
+    def start(self):
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+
+            def _reply(self, code: int, doc: dict):
+                raw = json.dumps(doc).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                code, doc = stub.handle_post(self.path, body)
+                self._reply(code, doc)
+
+            def do_GET(self):
+                code, doc = stub.handle_get(self.path)
+                self._reply(code, doc)
+
+            def do_DELETE(self):
+                lid = self.path.rstrip("/").split("/")[-1]
+                with stub.lock:
+                    ok = stub.leases.pop(lid, None) is not None
+                self._reply(200 if ok else 404, {"ok": ok})
+
+        self._srv = _StubUnixServer(str(self.sock_path), Handler)
+        threading.Thread(target=self._srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        if self._srv:
+            self._srv.shutdown()
+            self._srv.server_close()
+
+    def _extract_wt(self, prompt: str) -> pathlib.Path:
+        m = WT_RE.search(prompt)
+        raw = (m.group(1) or m.group(2)) if m else ""
+        return pathlib.Path(raw)
+
+    def handle_post(self, path: str, body: dict) -> tuple:
+        clean = path.rstrip("/")
+        if clean == "/v1/leases":
+            with self.lock:
+                if len(self.leases) >= 5:
+                    return 429, {"ok": False, "error": {"code": "ERR_LEASE_CAPACITY", "message": "full"}}
+                self._seq += 1
+                lid = f"ls_stub_{self._seq}"
+                rec = {
+                    "lease_id": lid,
+                    "difficulty": body.get("difficulty", "standard"),
+                    "prompt": body.get("prompt", ""),
+                    "turn_seq": 1,
+                    "polls": 0,
+                    "latest_response": "",
+                }
+                self.leases[lid] = rec
+                self.max_active_seen = max(self.max_active_seen, len(self.leases))
+                self.history.append(("create", lid, rec["difficulty"], rec["prompt"]))
+            rec["latest_response"] = self.worker_fn(self._extract_wt(rec["prompt"]), rec["difficulty"], 1, False)
+            return 201, {"ok": True, "lease_id": lid, "chat_url": f"https://gemini.google.com/app/{lid}", "turn_seq": 1}
+        parts = [p for p in clean.split("/") if p]
+        if len(parts) == 4 and parts[3] == "send":
+            lid = parts[2]
+            with self.lock:
+                rec = self.leases.get(lid)
+                if not rec:
+                    return 404, {"ok": False, "error": {"code": "ERR_LEASE_NOT_FOUND"}}
+                if body.get("difficulty"):
+                    rec["difficulty"] = body["difficulty"]
+                rec["turn_seq"] += 1
+                rec["polls"] = 0
+                interrupt = bool(body.get("interrupt"))
+                self.history.append(("send", lid, rec["difficulty"], interrupt, body.get("prompt", "")))
+            rec["latest_response"] = self.worker_fn(self._extract_wt(body["prompt"]), rec["difficulty"], rec["turn_seq"], interrupt)
+            return 200, {"ok": True, "lease_id": lid, "turn_seq": rec["turn_seq"], "difficulty": rec["difficulty"]}
+        return 200, {"ok": True}
+
+    def handle_get(self, path: str) -> tuple:
+        lid = path.rstrip("/").split("/")[-1]
+        with self.lock:
+            rec = self.leases.get(lid)
+            if not rec:
+                return 404, {"ok": False}
+            rec["polls"] += 1
+            status = "RUNNING" if rec["polls"] == 1 else "TURN_COMPLETED"
+            return 200, {"ok": True, "lease": {**rec, "status": status}}
+
+
+class GswarmGitRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="gswarm-test-"))
+        self.state_dir = self.tmp / "state_root"
+        self.sock_path = self.tmp / "supervisor.sock"
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self._git(self.repo, "init", "-b", "main")
+        self._git(self.repo, "config", "user.email", "dev@example.test")
+        self._git(self.repo, "config", "user.name", "Dev")
+        (self.repo / "base.txt").write_text("committed-v1\n", encoding="utf-8")
+        self._git(self.repo, "add", "base.txt")
+        self._git(self.repo, "commit", "-m", "initial")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _git(self, cwd: pathlib.Path, *args: str) -> str:
+        proc = subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True)
+        return proc.stdout.strip()
+
+    def _run_cli(self, *args: str, expect_ok: bool = True):
+        cmd = ["python3", str(GSWARM_BIN), *args, "--state-dir", str(self.state_dir), "--sock", str(self.sock_path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if expect_ok and proc.returncode != 0:
+            self.fail(f"gswarm {args} failed ({proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        raw = proc.stdout.strip() if proc.returncode == 0 else proc.stderr.strip()
+        return proc.returncode, json.loads(raw)
+
+    def test_non_git_directory_rejected_cleanly(self):
+        non_git = self.tmp / "plain_dir"
+        non_git.mkdir()
+        code, err = self._run_cli("init", "--repo", str(non_git), expect_ok=False)
+        self.assertEqual(code, 2)
+        self.assertEqual(err["error"]["code"], "ERR_NOT_GIT_REPO")
+
+    def test_dirty_baseline_seven_task_wave_queue_and_carbon_repair_escalation(self):
+        # Uncommitted tracked edit in user's main checkout must be inherited without mutating user's index/tree
+        (self.repo / "base.txt").write_text("committed-v1\ndirty-local-line\n", encoding="utf-8")
+        _, init_doc = self._run_cli("init", "--repo", str(self.repo), "--run-id", "r_wave")
+        self.assertTrue(init_doc["has_dirty_baseline"])
+        self.assertNotEqual(init_doc["orig_head_sha"], init_doc["baseline_sha"])
+        self.assertIn("dirty-local-line", (self.repo / "base.txt").read_text(encoding="utf-8"))
+        self.assertEqual(self._git(self.repo, "diff", "--cached", "--name-only"), "")
+
+        def worker_fn(wt_dir: pathlib.Path, difficulty: str, turn_seq: int, _interrupt: bool) -> str:
+            tid = wt_dir.name
+            self.assertIn("dirty-local-line", (wt_dir / "base.txt").read_text(encoding="utf-8"))
+            if tid == "t7" and difficulty != "hard":
+                # Simulate missing result.json / failed attempt until escalated to Carbon ('hard')
+                return f"stuck on {tid} with {difficulty} at turn {turn_seq}"
+            (wt_dir / f"{tid}.txt").write_text(f"done by {tid} ({difficulty})\n", encoding="utf-8")
+            (wt_dir / ".swarm" / "result.json").write_text(
+                json.dumps({"status": "done", "summary": f"completed {tid}"}),
+                encoding="utf-8",
+            )
+            return f"finished {tid}"
+
+        stub = FakeSupervisorSocket(self.sock_path, worker_fn)
+        stub.start()
+        self.addCleanup(stub.close)
+
+        tasks = [
+            {
+                "task_id": f"t{i}",
+                "title": f"Slice {i}",
+                "difficulty": "simple" if i <= 2 else "standard",
+                "depends_on": ["t1"] if i == 7 else [],
+                "verify_cmd": f"test -f t{i}.txt",
+                "instructions": f"Create t{i}.txt",
+            }
+            for i in range(1, 8)
+        ]
+        plan_file = self.tmp / "plan.json"
+        plan_file.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+
+        _, run_doc = self._run_cli("run", "--run", "r_wave", "--plan", str(plan_file), "--poll-interval", "0.02")
+        self.assertLessEqual(stub.max_active_seen, 5)
+        self.assertEqual(run_doc["state"], "NEEDS_ATTENTION")
+        self.assertEqual(run_doc["counts"]["VERIFIED"], 6)
+        self.assertEqual(run_doc["counts"]["NEEDS_REPAIR"], 1)
+        t7 = next(t for t in run_doc["tasks"] if t["task_id"] == "t7")
+        self.assertIn("stuck on t7", t7["latest_response"])
+        self.assertTrue(all("[Swarm:repo/" in item[3] for item in stub.history if item[0] == "create"))
+
+        # Targeted repair with in-place escalation to Carbon (--difficulty hard --interrupt)
+        _, steered = self._run_cli(
+            "steer", "--run", "r_wave", "--task", "t7",
+            "--message", " Escalate and complete t7.txt ", "--difficulty", "hard",
+            "--interrupt", "--poll-interval", "0.02",
+        )
+        self.assertEqual(steered["state"], "ALL_VERIFIED")
+        self.assertEqual(steered["counts"]["VERIFIED"], 7)
+        send_events = [h for h in stub.history if h[0] == "send"]
+        self.assertEqual(len(send_events), 1)
+        self.assertEqual(send_events[0][2], "hard")
+        self.assertTrue(send_events[0][3])
+        self.assertEqual(len(stub.leases), 0)
+
+        # Verify .swarm/ was never committed into task branch git history
+        t1_wt = pathlib.Path(steered["tasks"][0]["worktree"])
+        tracked_files = self._git(t1_wt, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+        self.assertIn("t1.txt", tracked_files)
+        self.assertFalse(any(f.startswith(".swarm") for f in tracked_files))
+
+
+if __name__ == "__main__":
+    unittest.main()

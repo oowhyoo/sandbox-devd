@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import pathlib
+import sys
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from swarm.git_ops import SwarmGitError
+from swarm.orchestrator import SteerRequest, SwarmOrchestrator
+
+
+def _make_orch(args) -> SwarmOrchestrator:
+    sdir = pathlib.Path(args.state_dir).expanduser() if getattr(args, "state_dir", None) else None
+    sock = pathlib.Path(args.sock).expanduser() if getattr(args, "sock", None) else None
+    return SwarmOrchestrator(state_root=sdir, sock_path=sock)
+
+
+def _cmd_init(args) -> dict:
+    orch = _make_orch(args)
+    manifest = orch.init_run(pathlib.Path(args.repo), run_id=args.run_id or "")
+    return orch.summarize(manifest)
+
+
+def _cmd_run(args) -> dict:
+    orch = _make_orch(args)
+    tasks_list = None
+    if args.plan:
+        plan_doc = json.loads(pathlib.Path(args.plan).read_text(encoding="utf-8"))
+        tasks_list = plan_doc["tasks"] if isinstance(plan_doc, dict) else plan_doc
+    return orch.run_waves(args.run, tasks_list=tasks_list, poll_interval=args.poll_interval)
+
+
+def _cmd_steer(args) -> dict:
+    orch = _make_orch(args)
+    return orch.steer_task(SteerRequest(
+        run_id=args.run,
+        task_id=args.task,
+        message=args.message,
+        difficulty=args.difficulty or "",
+        interrupt=bool(args.interrupt),
+        wait=not bool(args.no_wait),
+        poll_interval=args.poll_interval,
+    ))
+
+
+def _cmd_status(args) -> dict:
+    orch = _make_orch(args)
+    return orch.summarize(orch.load_manifest(args.run))
+
+
+def _cmd_cancel(args) -> dict:
+    orch = _make_orch(args)
+    return orch.cancel(args.run, task_id=args.task or "")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="gswarm", description="Git worktree & Worker Lease swarm orchestrator")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--state-dir", default="", help="Override swarm state root directory")
+    common.add_argument("--sock", default="", help="Override supervisor.sock path")
+
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    p_init = sub.add_parser("init", parents=[common])
+    p_init.add_argument("--repo", required=True)
+    p_init.add_argument("--run-id", default="")
+    p_init.set_defaults(handler=_cmd_init)
+
+    p_run = sub.add_parser("run", parents=[common])
+    p_run.add_argument("--run", required=True)
+    p_run.add_argument("--plan", default="")
+    p_run.add_argument("--poll-interval", type=float, default=1.0)
+    p_run.set_defaults(handler=_cmd_run)
+
+    p_steer = sub.add_parser("steer", parents=[common])
+    p_steer.add_argument("--run", required=True)
+    p_steer.add_argument("--task", required=True)
+    p_steer.add_argument("--message", required=True)
+    p_steer.add_argument("--difficulty", choices=["", "simple", "standard", "hard"], default="")
+    p_steer.add_argument("--interrupt", action="store_true")
+    p_steer.add_argument("--no-wait", action="store_true")
+    p_steer.add_argument("--poll-interval", type=float, default=1.0)
+    p_steer.set_defaults(handler=_cmd_steer)
+
+    p_status = sub.add_parser("status", parents=[common])
+    p_status.add_argument("--run", required=True)
+    p_status.set_defaults(handler=_cmd_status)
+
+    p_cancel = sub.add_parser("cancel", parents=[common])
+    p_cancel.add_argument("--run", required=True)
+    p_cancel.add_argument("--task", default="")
+    p_cancel.set_defaults(handler=_cmd_cancel)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        out = args.handler(args)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    except SwarmGitError as exc:
+        print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, ensure_ascii=False), file=sys.stderr)
+        return exc.exit_code
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": {"code": "ERR_UNEXPECTED", "message": str(exc)}}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
