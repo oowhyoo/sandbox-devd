@@ -20,7 +20,6 @@ const (
 	idleTimeout         = 300 * time.Second
 	keepaliveInterval   = 12 * time.Second
 	defaultCooldownSec  = 180.0
-	minGzipBytes        = 4096
 	maxBufferedRetryLen = 4 << 20
 )
 
@@ -31,13 +30,6 @@ func resolveUserAgent() string {
 		return v
 	}
 	return defaultUserAgent
-}
-
-var precompressedExts = map[string]bool{
-	".gz": true, ".tgz": true, ".zip": true, ".zst": true, ".bz2": true,
-	".xz": true, ".7z": true, ".br": true, ".png": true, ".jpg": true,
-	".jpeg": true, ".webp": true, ".gif": true, ".mp4": true, ".mkv": true,
-	".mp3": true, ".flac": true, ".pdf": true, ".woff2": true,
 }
 
 type ClientConfig struct {

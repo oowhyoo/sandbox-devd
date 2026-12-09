@@ -1,25 +1,24 @@
 package main
 
 import (
-	"archive/tar"
 	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
+
+	"devd/internal/archiveio"
 )
 
 func shouldGzipFile(path string, size int64) bool {
-	if size < minGzipBytes {
+	if size < archiveio.MinGzipBytes {
 		return false
 	}
-	return !precompressedExts[strings.ToLower(filepath.Ext(path))]
+	return archiveio.ShouldCompressExt(path)
 }
 
 func openRawOrGzipReader(localPath string, size int64) (io.ReadCloser, bool, error) {
@@ -95,50 +94,66 @@ func putSingleFileViaPool(localPath, remotePath, mode, digest string, size int64
 	return resp, body, nil
 }
 
-func parsePushArgs(args []string) (string, string, string, error) {
-	mode := ""
+type pushOpts struct {
+	localPath  string
+	remotePath string
+	mode       string
+	includeAll bool
+}
+
+func parsePushArgs(args []string) (pushOpts, error) {
+	var opts pushOpts
 	var pos []string
 	for i := 0; i < len(args); {
-		if args[i] == "--mode" && i+1 < len(args) {
-			mode = args[i+1]
-			i += 2
-		} else if strings.HasPrefix(args[i], "--mode=") {
-			mode = strings.TrimPrefix(args[i], "--mode=")
+		switch {
+		case args[i] == "--include-all":
+			opts.includeAll = true
 			i++
-		} else {
+		case args[i] == "--mode" && i+1 < len(args):
+			opts.mode = args[i+1]
+			i += 2
+		case strings.HasPrefix(args[i], "--mode="):
+			opts.mode = strings.TrimPrefix(args[i], "--mode=")
+			i++
+		case strings.HasPrefix(args[i], "-"):
+			return opts, fmt.Errorf("unknown option %q", args[i])
+		default:
 			pos = append(pos, args[i])
 			i++
 		}
 	}
 	if len(pos) != 2 {
-		return "", "", "", errors.New("usage: devctl push <local_path> <remote_path> [--mode OCTAL]")
+		return opts, errors.New("usage: devctl push [--include-all] <local_path> <remote_path> [--mode OCTAL]")
 	}
-	return pos[0], normalizeRemotePath(pos[1]), mode, nil
+	opts.localPath = pos[0]
+	opts.remotePath = normalizeRemotePath(pos[1])
+	return opts, nil
 }
 
 func cmdPush(args []string) int {
-	localPath, remotePath, mode, err := parsePushArgs(args)
+	opts, err := parsePushArgs(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl push: %v\n", err)
 		return 2
 	}
-	info, err := os.Stat(localPath)
+	info, err := os.Stat(opts.localPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl push: path does not exist: %s\n", localPath)
+		fmt.Fprintf(os.Stderr, "devctl push: path does not exist: %s\n", opts.localPath)
 		return 1
 	}
 	if info.IsDir() {
-		return pushTarDirectory(localPath, remotePath)
+		return pushTarDirectory(opts.localPath, opts.remotePath, opts.includeAll)
 	}
-	digest, size, err := sha256File(localPath)
+	digest, size, err := sha256File(opts.localPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl push: %v\n", err)
 		return 1
 	}
+	mode := opts.mode
 	if mode == "" {
 		mode = fmt.Sprintf("%04o", info.Mode().Perm())
 	}
-	resp, body, err := putSingleFileViaPool(localPath, remotePath, mode, digest, size)
+	resp, body, err := putSingleFileViaPool(opts.localPath, opts.remotePath, mode, digest, size)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl push: %v\n", err)
 		return 1
@@ -151,7 +166,7 @@ func cmdPush(args []string) int {
 	return 0
 }
 
-func pushTarDirectory(localDir, remoteDir string) int {
+func pushTarDirectory(localDir, remoteDir string, includeAll bool) int {
 	tmpTar, err := os.CreateTemp("", "devctl-push-*.tar.gz")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl push: %v\n", err)
@@ -159,7 +174,7 @@ func pushTarDirectory(localDir, remoteDir string) int {
 	}
 	tarName := tmpTar.Name()
 	defer os.Remove(tarName)
-	if err := packDirectoryToTarGz(localDir, tmpTar); err != nil {
+	if err := archiveio.PackTarGzDir(tmpTar, localDir, includeAll); err != nil {
 		_ = tmpTar.Close()
 		fmt.Fprintf(os.Stderr, "devctl push: %v\n", err)
 		return 1
@@ -170,55 +185,6 @@ func pushTarDirectory(localDir, remoteDir string) int {
 		fmt.Printf("pushed directory %d bytes sha256=%s\n", size, digest)
 	}
 	return code
-}
-
-func packDirectoryToTarGz(localDir string, dst io.Writer) error {
-	gzw, _ := gzip.NewWriterLevel(dst, 3)
-	defer gzw.Close()
-	tw := tar.NewWriter(gzw)
-	defer tw.Close()
-	return filepath.WalkDir(localDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || path == localDir {
-			return walkErr
-		}
-		return writeLocalTarEntry(tw, localDir, path, d)
-	})
-}
-
-func writeLocalTarEntry(tw *tar.Writer, baseDir, fullPath string, d fs.DirEntry) error {
-	info, err := d.Info()
-	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(baseDir, fullPath)
-	if err != nil {
-		return err
-	}
-	linkTarget := ""
-	if info.Mode()&os.ModeSymlink != 0 {
-		linkTarget, _ = os.Readlink(fullPath)
-	}
-	hdr, err := tar.FileInfoHeader(info, linkTarget)
-	if err != nil {
-		return err
-	}
-	hdr.Name = filepath.ToSlash(rel)
-	if info.IsDir() && !strings.HasSuffix(hdr.Name, "/") {
-		hdr.Name += "/"
-	}
-	if err := tw.WriteHeader(hdr); err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return nil
-	}
-	f, err := os.Open(fullPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = io.Copy(tw, f)
-	return err
 }
 
 func sendTarPutOnce(tarPath, queryStr, digest string, size int64) (*http.Response, []byte, error) {

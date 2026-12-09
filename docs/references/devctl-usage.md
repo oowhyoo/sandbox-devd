@@ -5,19 +5,20 @@
 `devctl` acts as a transparent remote shell pipe backed by a persistent local HTTP/1.1 multiplexer (`pool.sock`), plus file transfer and detached job controls:
 
 ```bash
-devctl 'rg -n pattern && git status'          # Run shell command on remote host
-devctl -C projects/app << 'EOF' ... EOF       # Stream multi-step script in target directory
-devctl -C projects/app -- python3 -c '...'    # Direct argv execution without shell parsing
-devctl -w -C projects/app 'go test -race .'   # Detached job streamed to completion in 1 call
-devctl status                                 # Connectivity, host OS/arch, active endpoint
-devctl job start --label srv -- ./bin/server  # Persistent background daemon (prints job_id)
-devctl job list                               # Inspect running and recent background jobs
-devctl job logs <job_id> --follow             # Stream output and exit code of a background job
-devctl job cancel <job_id>                    # Terminate background job process group
-devctl push <local_path> <remote_path>        # Upload file or directory (gzip / tar.gz + SHA-256)
-devctl pull [--include-all] <remote>... <dst> # Download file(s) or filtered directory archive
+devctl 'rg -n pattern && git status'                # Run shell command on remote host
+devctl -C projects/app << 'EOF' ... EOF             # Stream multi-step script in target directory
+devctl -C projects/app -- python3 -c '...'          # Direct argv execution without shell parsing
+devctl -w -C projects/app 'go test -race .'         # Detached job streamed to completion in 1 call
+devctl status                                       # Connectivity, host OS/arch, active endpoint
+devctl job start --label srv -- ./bin/server        # Persistent background daemon (prints job_id)
+devctl job list                                     # Inspect running and recent background jobs
+devctl job logs <job_id> --follow                   # Stream output and exit code of a background job
+devctl job cancel <job_id>                          # Terminate background job process group
+devctl push [--include-all] <local> <remote>        # Upload file or filtered directory (gzip / tar.gz + SHA-256)
+devctl pull [--include-all] <remote>... <dst>       # Download file(s) or filtered directory archive
 ```
 
+- Directory `push` and `pull` symmetrically exclude `.git`, `node_modules`, `__pycache__`, `.venv`, and `target` by default; pass `--include-all` to include them.
 - Paths under the local container `$HOME` are automatically rewritten to `~/...` when targeting a remote host with a different home directory.
 - Protected host paths (`~/.config/devd`, `~/.local/bin/devd`, `~/.config/systemd/user/devd.service`) reject remote HTTP file writes; update via source repo and host installer instead.
 

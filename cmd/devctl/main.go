@@ -13,7 +13,7 @@ const topHelpText = `Usage:
 
 Subcommands:
   status   Verify connectivity, host OS/arch, and active endpoint
-  push     Upload file/dir:   devctl push <local> <remote> [--mode OCTAL]
+  push     Upload file/dir:   devctl push [--include-all] <local> <remote> [--mode OCTAL]
   pull     Download file/dir: devctl pull [--include-all] <remote>... <local>
   job      Background jobs:   devctl job <start|list|logs|cancel> [options]
 
@@ -21,7 +21,7 @@ Run 'devctl <subcommand> --help' for subcommand flags.`
 
 var subHelpText = map[string]string{
 	"status": "Usage: devctl status",
-	"push":   "Usage: devctl push <local_path> <remote_path> [--mode OCTAL]",
+	"push":   "Usage: devctl push [--include-all] <local_path> <remote_path> [--mode OCTAL]\n(Directory pushes exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
 	"pull":   "Usage: devctl pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
 	"job":    "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f]\n  devctl job cancel <job_id>",
 }
