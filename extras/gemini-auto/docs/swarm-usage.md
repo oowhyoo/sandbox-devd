@@ -12,7 +12,7 @@
 
 ```bash
 # 1. Snapshot repository baseline (automatically captures uncommitted tracked edits)
-~/projects/sandbox-devd/extras/gemini-auto/gswarm init --repo ~/projects/my-repo --run-id run_feat1
+gswarm init --repo ~/projects/my-repo --run-id run_feat1 --parent-title "Feature One"
 
 # 2. Write plan.json (up to N tasks; >5 tasks queue automatically across 5 lease slots)
 cat > /tmp/plan_feat1.json << 'EOF'
@@ -22,6 +22,7 @@ cat > /tmp/plan_feat1.json << 'EOF'
       "task_id": "t1-store",
       "title": "Refactor store adapter",
       "difficulty": "standard",
+      "skills": ["devctl"],
       "ownership": ["internal/store/"],
       "verify_cmd": "go test ./internal/store/...",
       "instructions": "Implement store adapter and unit tests."
@@ -40,14 +41,20 @@ cat > /tmp/plan_feat1.json << 'EOF'
 EOF
 
 # 3. Dispatch waves and wait for settlement
-devctl -w '~/projects/sandbox-devd/extras/gemini-auto/gswarm run --run run_feat1 --plan /tmp/plan_feat1.json'
+devctl -w 'gswarm run --run run_feat1 --plan /tmp/plan_feat1.json'
 
 # 4. Steer mid-flight or escalate a failing task unit in-place to 4 Carbon
-devctl -w '~/projects/sandbox-devd/extras/gemini-auto/gswarm steer --run run_feat1 --task t1-store --difficulty hard --message "Fix race in Close() and re-run go test -race"'
+devctl -w 'gswarm steer --run run_feat1 --task t1-store --difficulty hard --message "Fix race in Close() and re-run go test -race"'
 
 # 5. All-green integration into local target branch (never runs git push)
-devctl -w '~/projects/sandbox-devd/extras/gemini-auto/gswarm integrate --run run_feat1 --verify-cmd "go test -race ./..."'
+devctl -w 'gswarm integrate --run run_feat1 --verify-cmd "go test -race ./..."'
 
 # 6. If integrate reports CONFLICT, resolve conflicted files in integration_worktree, then finalize:
-devctl -w '~/projects/sandbox-devd/extras/gemini-auto/gswarm finalize --run run_feat1 --verify-cmd "go test -race ./..."'
+devctl -w 'gswarm finalize --run run_feat1 --verify-cmd "go test -race ./..."'
 ```
+
+## 3. Naming, Skill Wake-Up & Window Scheduling
+
+- **Async Cloud Naming:** Passing `--parent-title` to `gswarm init` asynchronously renames each worker's cloud chat to `[sub:<Model>] <ParentTask> · <SubTask>` (max 120 chars; updated to `[sub:Carbon]` on `steer --difficulty hard`) without blocking dispatch.
+- **Standard Skill Wake-Up:** Each task in `plan.json` supports an optional `"skills"` list (default `["devctl"]`). `gswarm` prepends space-joined `@<skill>` tokens on a single line at the start of the worker pointer prompt to avoid editor newline truncation.
+- **Additive Window Slots & Native Signals:** Up to 5 concurrent `LEASED` worker tabs run strictly additive on top of 8 `HUB`/`PASSIVE` monitoring windows (never deducting from passive capacity). Archived `[sub:` and `[Swarm]` cloud chats are kept in history without evicting passive user tabs, and tab scheduling relies on Gemini's native sidebar status icons (`flag` / `progress_activity`) rather than periodic HUB reloads.
