@@ -29,6 +29,7 @@ var skeletonSlices = map[string]bool{
 	"config":    true,
 	"auth":      true,
 	"pathguard": true,
+	"archiveio": true,
 }
 
 var capabilitySlices = map[string]bool{

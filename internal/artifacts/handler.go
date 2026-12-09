@@ -14,22 +14,16 @@ import (
 	"strconv"
 	"strings"
 
+	"devd/internal/archiveio"
 	"devd/internal/auth"
 	"devd/internal/pathguard"
 )
 
 const (
-	MaxUploadBytes          int64 = 2 << 30
+	MaxUploadBytes          int64 = archiveio.MaxArchiveBytes
 	MaxPrehashDownloadBytes int64 = 128 << 20
-	MinGzipBytes            int64 = 4096
+	MinGzipBytes            int64 = archiveio.MinGzipBytes
 )
-
-var precompressedExts = map[string]bool{
-	".gz": true, ".tgz": true, ".zip": true, ".zst": true, ".bz2": true,
-	".xz": true, ".7z": true, ".br": true, ".png": true, ".jpg": true,
-	".jpeg": true, ".webp": true, ".gif": true, ".mp4": true, ".mkv": true,
-	".mp3": true, ".flac": true, ".pdf": true, ".woff2": true,
-}
 
 type Handler struct {
 	guard *pathguard.Guard
@@ -111,7 +105,7 @@ func putRawFile(w http.ResponseWriter, body io.Reader, opts putOptions) {
 			return
 		}
 	}
-	written, status, code, msg := stageAndAtomicReplace(body, parent, opts, perm)
+	written, status, code, msg := stageAndAtomicReplace(body, opts, perm)
 	if status != 0 {
 		auth.WriteError(w, status, code, msg)
 		return
@@ -145,47 +139,29 @@ func resolveTargetFilePerm(canon, modeStr string) (os.FileMode, int, string, str
 	return 0o644, 0, "", ""
 }
 
-func stageAndAtomicReplace(body io.Reader, parent string, opts putOptions, perm os.FileMode) (int64, int, string, string) {
-	tmpFile, err := os.CreateTemp(parent, ".devd-tmp-*")
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, http.StatusNotFound, "ERR_NOT_FOUND", "parent directory does not exist"
-		}
-		return 0, http.StatusInternalServerError, "ERR_INTERNAL", err.Error()
+func stageAndAtomicReplace(body io.Reader, opts putOptions, perm os.FileMode) (int64, int, string, string) {
+	written, _, err := archiveio.WriteAtomicVerified(body, archiveio.WriteAtomicOpts{
+		TargetPath:  opts.canon,
+		Perm:        perm,
+		ExpectedSHA: opts.expectedSHA,
+		MaxBytes:    MaxUploadBytes,
+		TempPrefix:  ".devd-tmp-*",
+	})
+	if err == nil {
+		return written, 0, "", ""
 	}
-	tmpPath := tmpFile.Name()
-	committed := false
-	defer func() {
-		_ = tmpFile.Close()
-		if !committed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	hasher := sha256.New()
-	limited := io.LimitReader(body, MaxUploadBytes+1)
-	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
-	if copyErr != nil {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return 0, http.StatusNotFound, "ERR_NOT_FOUND", "parent directory does not exist"
+	case errors.Is(err, archiveio.ErrStreamInterrupted):
 		return 0, http.StatusUnprocessableEntity, "ERR_CHECKSUM_MISMATCH", "upload stream interrupted"
-	}
-	if written > MaxUploadBytes {
+	case errors.Is(err, archiveio.ErrTooLarge):
 		return 0, http.StatusRequestEntityTooLarge, "ERR_PAYLOAD_TOO_LARGE", "artifact exceeds 2 GiB limit"
-	}
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if actualSHA != opts.expectedSHA {
+	case errors.Is(err, archiveio.ErrChecksumMismatch):
 		return 0, http.StatusUnprocessableEntity, "ERR_CHECKSUM_MISMATCH", "uploaded stream sha256 does not match X-Content-Sha256"
-	}
-	if err := tmpFile.Close(); err != nil {
+	default:
 		return 0, http.StatusInternalServerError, "ERR_INTERNAL", err.Error()
 	}
-	if err := os.Chmod(tmpPath, perm); err != nil {
-		return 0, http.StatusInternalServerError, "ERR_INTERNAL", err.Error()
-	}
-	if err := os.Rename(tmpPath, opts.canon); err != nil {
-		return 0, http.StatusInternalServerError, "ERR_INTERNAL", err.Error()
-	}
-	committed = true
-	return written, 0, "", ""
 }
 
 func (h *Handler) HandleGet(w http.ResponseWriter, r *http.Request) {
@@ -232,7 +208,7 @@ func shouldGzipResponse(r *http.Request, path string, size int64) bool {
 	if !strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
 		return false
 	}
-	return !precompressedExts[strings.ToLower(filepath.Ext(path))]
+	return archiveio.ShouldCompressExt(path)
 }
 
 func serveRawFile(w http.ResponseWriter, r *http.Request, canon string, info os.FileInfo) {
