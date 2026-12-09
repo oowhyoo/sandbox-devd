@@ -357,5 +357,34 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         self.assertTrue(received[0]["params"]["ok"])
 
 
+    def test_rpc_health_and_wake_endpoints_handle_standby_and_captcha(self):
+        t0 = 8000.0
+        pool, _, _ = self._make_pool([{"targetId": "t-hub", "type": "page", "url": self.HUB}], max_tabs=4)
+        pool.reconcile_targets(now=t0)
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "hasAppShell": True}, now=t0)
+        pool.set_guard_mode("standby", force=True, now=t0)
+
+        sock_path = pathlib.Path(tempfile.mkdtemp(prefix="gauto-wake-")) / "supervisor.sock"
+        rpc = LeaseRPCServer(LeaseManager(pool), sock_path)
+        rpc.start()
+        self.addCleanup(rpc.close)
+
+        code, h1 = self._unix_json(sock_path, "GET", "/v1/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(h1["mode"], "standby")
+        self.assertFalse(h1["woke"])
+
+        code, w1 = self._unix_json(sock_path, "POST", "/v1/wake", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(w1["mode"], "guard")
+        self.assertTrue(w1["woke"])
+        self.assertTrue(pool.guard_active())
+
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "captchaChallenge": True}, now=t0 + 5)
+        code, cap = self._unix_json(sock_path, "POST", "/v1/wake", {})
+        self.assertEqual(code, 503)
+        self.assertEqual(cap["error"]["code"], "ERR_CAPTCHA_HALT")
+
+
 if __name__ == "__main__":
     unittest.main()

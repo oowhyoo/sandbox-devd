@@ -212,6 +212,25 @@ class LeaseManager:
             raise LeaseError(404, "ERR_LEASE_NOT_FOUND", f"unknown lease_id: {lease_id}")
         return {"ok": True, "lease": self.serialize_lease(tab, refresh_dom=refresh_dom)}
 
+    def ensure_ready(self, wake: bool = True) -> dict:
+        if any(t.captcha_challenge or is_captcha_url(t.url) for t in self.pool._tabs()):
+            raise LeaseError(503, "ERR_CAPTCHA_HALT", "captcha challenge active")
+        if self.pool.auth_state == "AUTH_REQUIRED":
+            raise LeaseError(503, "ERR_AUTH_REQUIRED", "Google session signed out")
+        woke = False
+        if wake and self.pool.mode == "standby":
+            self.pool.set_guard_mode("guard", force=True, now=time.time())
+            self.pool._emit("rpc_auto_woke_guard")
+            self._notify()
+            woke = True
+        return {
+            "ok": True,
+            "mode": self.pool.mode,
+            "woke": woke,
+            "auth_state": self.pool.auth_state,
+            "active_leases": self.pool.active_lease_count(),
+        }
+
     def list_leases(self, refresh_dom: bool = False) -> dict:
         leases = [self.serialize_lease(t, refresh_dom=refresh_dom) for t in self.pool.list_leased_tabs()]
         return {"ok": True, "leases": leases}
@@ -264,9 +283,14 @@ def _dispatch_member_route(manager: LeaseManager, method: str, tail: list, body:
     return None
 
 
+_SYS_WAKE_ROUTES = {("GET", "health"): False, ("POST", "wake"): True}
+
+
 def _dispatch_lease_route(manager: LeaseManager, method: str, path: str, body: dict) -> tuple:
     clean = path.split("?", 1)[0].rstrip("/")
     parts = [p for p in clean.split("/") if p]
+    if len(parts) == 2 and parts[0] == "v1" and (method, parts[1]) in _SYS_WAKE_ROUTES:
+        return 200, manager.ensure_ready(wake=_SYS_WAKE_ROUTES[(method, parts[1])])
     if parts == ["v1", "leases"]:
         if method == "GET":
             return 200, manager.list_leases(refresh_dom=False)

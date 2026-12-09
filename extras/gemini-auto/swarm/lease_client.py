@@ -38,6 +38,12 @@ class UnixLeaseClient:
             doc = {"ok": False, "error": {"code": "ERR_BAD_JSON", "message": raw[:240]}}
         return status, doc
 
+    def health(self) -> tuple:
+        return self._request("GET", "/v1/health")
+
+    def wake_supervisor(self) -> tuple:
+        return self._request("POST", "/v1/wake", {})
+
     def create_lease(self, difficulty: str, prompt: str, title: str = "") -> tuple:
         payload = {"difficulty": difficulty, "prompt": prompt}
         if title:

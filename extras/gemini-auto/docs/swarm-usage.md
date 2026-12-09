@@ -8,14 +8,11 @@
 - `standard` -> `4 Neon` (`797f3d0293f288ad`): Standard feature slices, module refactors, unit/E2E tests.
 - `hard` -> `4 Carbon` (`95a4c0abcba24364`): Complex state machines, subtle bug diagnosis, targeted repair escalation.
 
-## 2. Standard Hub Session Workflow
+## 2. Standard Single-Step Hub Workflow (`gswarm launch --plan -`)
 
 ```bash
-# 1. Snapshot repository baseline (automatically captures uncommitted tracked edits)
-gswarm init --repo ~/projects/my-repo --run-id run_feat1 --parent-title "Feature One"
-
-# 2. Write plan.json (up to N tasks; >5 tasks queue automatically across 5 lease slots)
-cat > /tmp/plan_feat1.json << 'EOF'
+# 1. Atomically preflight/wake gauto, snapshot dirty baseline, create worktrees, and run waves
+devctl -w -- gswarm launch --repo ~/projects/my-repo --run-id run_feat1 --parent-title "Feature One" --plan - << 'PLAN_EOF'
 {
   "tasks": [
     {
@@ -38,23 +35,21 @@ cat > /tmp/plan_feat1.json << 'EOF'
     }
   ]
 }
-EOF
+PLAN_EOF
 
-# 3. Dispatch waves and wait for settlement
-devctl -w 'gswarm run --run run_feat1 --plan /tmp/plan_feat1.json'
-
-# 4. Steer mid-flight or escalate a failing task unit in-place to 4 Carbon
+# 2. Steer mid-flight or escalate a failing task unit in-place to 4 Carbon
 devctl -w 'gswarm steer --run run_feat1 --task t1-store --difficulty hard --message "Fix race in Close() and re-run go test -race"'
 
-# 5. All-green integration into local target branch (never runs git push)
+# 3. All-green integration into local target branch (never runs git push)
 devctl -w 'gswarm integrate --run run_feat1 --verify-cmd "go test -race ./..."'
 
-# 6. If integrate reports CONFLICT, resolve conflicted files in integration_worktree, then finalize:
+# 4. If integrate reports CONFLICT, resolve conflicted files in integration_worktree, then finalize:
 devctl -w 'gswarm finalize --run run_feat1 --verify-cmd "go test -race ./..."'
 ```
 
-## 3. Naming, Skill Wake-Up & Window Scheduling
+## 3. Reliability Guarantees, Naming & Window Scheduling
 
-- **Async Cloud Naming:** Passing `--parent-title` to `gswarm init` asynchronously renames each worker's cloud chat to `[sub:<Model>] <ParentTask> · <SubTask>` (max 120 chars; updated to `[sub:Carbon]` on `steer --difficulty hard`) without blocking dispatch.
-- **Standard Skill Wake-Up:** Each task in `plan.json` supports an optional `"skills"` list (default `["devctl"]`). `gswarm` prepends space-joined `@<skill>` tokens on a single line at the start of the worker pointer prompt to avoid editor newline truncation.
-- **Additive Window Slots & Native Signals:** Up to 5 concurrent `LEASED` worker tabs run strictly additive on top of 8 `HUB`/`PASSIVE` monitoring windows (never deducting from passive capacity). Archived `[sub:` and `[Swarm]` cloud chats are kept in history without evicting passive user tabs, and tab scheduling relies on Gemini's native sidebar status icons (`flag` / `progress_activity`) rather than periodic HUB reloads.
+- **Atomic Preflight & Standby Auto-Wake:** `gswarm launch` validates plan schema and wakes `gemini-auto` (`POST /v1/wake` + `control.json` TTL renewal) *before* creating any snapshot or `manifest.json` (rolling back on preflight error and auto-pruning stale `>30m` empty `INITIALIZED` shells).
+- **Output Truncation Guard:** CLI JSON summaries omit bulky `instructions` and cap `verify_output` (1200 chars) and `latest_response` (800 chars) while writing full untruncated verification logs to `<worktree>/.swarm/verify.log` (`verify_log`).
+- **Async Cloud Naming & Skill Wake-Up:** `--parent-title` asynchronously renames each worker chat to `[sub:<Model>] <ParentTask> · <SubTask>` (max 120 chars; updated to `[sub:Carbon]` on `steer --difficulty hard`). Optional `"skills"` (default `["devctl"]`) prepends single-line `@<skill>` tokens to the worker pointer prompt.
+- **Additive Window Slots & Native Signals:** Up to 5 concurrent `LEASED` worker tabs run strictly additive on top of 8 `HUB`/`PASSIVE` monitoring windows without periodic HUB reloads.

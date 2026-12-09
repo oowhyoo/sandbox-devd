@@ -130,7 +130,7 @@ class Supervisor:
 
     def check_lifecycle_breakers(self, now: float) -> bool:
         if self.pool.guard_active() and self.mode == "standby":
-            self.mode, self.standby_reason = "guard", None
+            self.mode, self.standby_reason, self.mode_started_ts = "guard", None, now
         reason = self.pool.check_breakers(now, self.ttl_sec, self.idle_sec, self.mode_started_ts)
         if not reason:
             return False

@@ -10,13 +10,28 @@ if str(REPO_ROOT) not in sys.path:
 
 from swarm.git_ops import SwarmGitError
 from swarm.integrate import finalize_run, integrate_run
-from swarm.orchestrator import SteerRequest, SwarmOrchestrator
+from swarm.orchestrator import LaunchRequest, SteerRequest, SwarmOrchestrator
+from swarm.preflight import load_and_validate_plan
 
 
 def _make_orch(args) -> SwarmOrchestrator:
     sdir = pathlib.Path(args.state_dir).expanduser() if getattr(args, "state_dir", None) else None
     sock = pathlib.Path(args.sock).expanduser() if getattr(args, "sock", None) else None
     return SwarmOrchestrator(state_root=sdir, sock_path=sock)
+
+
+def _cmd_launch(args) -> tuple:
+    tasks_list = load_and_validate_plan(args.plan)
+    orch = _make_orch(args)
+    doc = orch.launch_run(LaunchRequest(
+        repo_path=pathlib.Path(args.repo),
+        tasks_list=tasks_list,
+        run_id=args.run_id or "",
+        parent_title=args.parent_title or "",
+        poll_interval=args.poll_interval,
+    ))
+    code = 1 if str(doc.get("state") or "").startswith("HALTED") else 0
+    return code, doc
 
 
 def _cmd_init(args) -> tuple:
@@ -27,11 +42,10 @@ def _cmd_init(args) -> tuple:
 
 def _cmd_run(args) -> tuple:
     orch = _make_orch(args)
-    tasks_list = None
-    if args.plan:
-        plan_doc = json.loads(pathlib.Path(args.plan).read_text(encoding="utf-8"))
-        tasks_list = plan_doc["tasks"] if isinstance(plan_doc, dict) else plan_doc
-    return 0, orch.run_waves(args.run, tasks_list=tasks_list, poll_interval=args.poll_interval)
+    tasks_list = load_and_validate_plan(args.plan) if args.plan else None
+    doc = orch.run_waves(args.run, tasks_list=tasks_list, poll_interval=args.poll_interval)
+    code = 1 if str(doc.get("state") or "").startswith("HALTED") else 0
+    return code, doc
 
 
 def _cmd_steer(args) -> tuple:
@@ -45,7 +59,8 @@ def _cmd_steer(args) -> tuple:
         wait=not bool(args.no_wait),
         poll_interval=args.poll_interval,
     ))
-    return 0, doc
+    code = 1 if str(doc.get("state") or "").startswith("HALTED") else 0
+    return code, doc
 
 
 def _cmd_status(args) -> tuple:
@@ -76,6 +91,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="subcmd", required=True)
 
+    p_launch = sub.add_parser("launch", parents=[common], help="Atomically preflight, snapshot, register tasks, and run waves")
+    p_launch.add_argument("--repo", required=True)
+    p_launch.add_argument("--plan", default="-", help="Path to plan.json, or '-' to read JSON from stdin (default: '-')")
+    p_launch.add_argument("--run-id", default="")
+    p_launch.add_argument("--parent-title", default="", help="Parent task description included in worker chat title")
+    p_launch.add_argument("--poll-interval", type=float, default=1.0)
+    p_launch.set_defaults(handler=_cmd_launch)
+
     p_init = sub.add_parser("init", parents=[common])
     p_init.add_argument("--repo", required=True)
     p_init.add_argument("--run-id", default="")
@@ -84,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", parents=[common])
     p_run.add_argument("--run", required=True)
-    p_run.add_argument("--plan", default="")
+    p_run.add_argument("--plan", default="", help="Path to plan.json, or '-' to read JSON from stdin")
     p_run.add_argument("--poll-interval", type=float, default=1.0)
     p_run.set_defaults(handler=_cmd_run)
 

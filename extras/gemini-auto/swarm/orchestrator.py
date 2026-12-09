@@ -4,7 +4,6 @@ import os
 import pathlib
 import secrets
 import subprocess
-import tempfile
 import time
 from typing import Optional
 
@@ -18,6 +17,14 @@ from swarm.git_ops import (
     snapshot_dirty_baseline,
 )
 from swarm.lease_client import UnixLeaseClient
+from swarm.preflight import (
+    atomic_write_json,
+    discard_empty_run,
+    ensure_supervisor_awake,
+    format_task_summary,
+    prune_stale_empty_runs,
+    validate_tasks_schema,
+)
 
 MAX_CONCURRENT_LEASES = 5
 MODEL_DISPLAY_NAMES = {"simple": "Hydrogen", "standard": "Neon", "hard": "Carbon"}
@@ -37,6 +44,15 @@ def _task_worker_title(manifest: dict, task: dict) -> str:
 
 
 @dataclasses.dataclass
+class LaunchRequest:
+    repo_path: pathlib.Path
+    tasks_list: list
+    run_id: str = ""
+    parent_title: str = ""
+    poll_interval: float = 1.0
+
+
+@dataclasses.dataclass
 class SteerRequest:
     run_id: str
     task_id: str
@@ -45,22 +61,6 @@ class SteerRequest:
     interrupt: bool = False
     wait: bool = True
     poll_interval: float = 1.0
-
-
-def atomic_write_json(path: pathlib.Path, doc: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(doc, f, ensure_ascii=False, indent=2)
-            f.flush()
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 def render_task_brief(task: dict, repo_name: str, wt_dir: pathlib.Path) -> str:
@@ -120,7 +120,11 @@ class SwarmOrchestrator:
 
     def init_run(self, repo_path: pathlib.Path, run_id: str = "", parent_title: str = "") -> dict:
         repo = ensure_git_repo(repo_path)
+        ensure_supervisor_awake(self.state_root, self.client, require_online=False)
+        prune_stale_empty_runs(self.state_root / "swarms")
         rid = (run_id or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}").strip()
+        if self.manifest_path(rid).exists():
+            raise SwarmGitError("ERR_RUN_EXISTS", f"swarm run already exists: {rid}", exit_code=2)
         snap = snapshot_dirty_baseline(repo, rid)
         manifest = {
             "run_id": rid,
@@ -139,6 +143,19 @@ class SwarmOrchestrator:
         }
         self.save_manifest(manifest)
         return manifest
+
+    def launch_run(self, req: LaunchRequest) -> dict:
+        validate_tasks_schema(req.tasks_list)
+        repo = ensure_git_repo(req.repo_path)
+        ensure_supervisor_awake(self.state_root, self.client, require_online=True)
+        manifest = self.init_run(repo, run_id=req.run_id, parent_title=req.parent_title)
+        rid = manifest["run_id"]
+        try:
+            self.register_tasks(rid, req.tasks_list)
+        except Exception:
+            discard_empty_run(manifest, self.run_dir(rid))
+            raise
+        return self.run_waves(rid, poll_interval=req.poll_interval)
 
     def _prepare_task_entry(self, manifest: dict, raw: dict) -> dict:
         tid = str(raw["task_id"]).strip()
@@ -165,6 +182,7 @@ class SwarmOrchestrator:
             "summary": "",
             "latest_response": "",
             "verify_output": "",
+            "verify_log": "",
         }
         swarm_meta = wt_dir / ".swarm"
         swarm_meta.mkdir(parents=True, exist_ok=True)
@@ -173,11 +191,11 @@ class SwarmOrchestrator:
 
     def register_tasks(self, run_id: str, tasks_list: list) -> dict:
         manifest = self.load_manifest(run_id)
+        validate_tasks_schema(tasks_list, existing_ids=set(manifest["tasks"]))
         for item in tasks_list:
             tid = str(item["task_id"]).strip()
-            if tid not in manifest["tasks"]:
-                manifest["tasks"][tid] = self._prepare_task_entry(manifest, item)
-                manifest["task_order"].append(tid)
+            manifest["tasks"][tid] = self._prepare_task_entry(manifest, item)
+            manifest["task_order"].append(tid)
         self.save_manifest(manifest)
         return manifest
 
@@ -186,8 +204,12 @@ class SwarmOrchestrator:
         if not cmd:
             return True, ""
         proc = subprocess.run(cmd, shell=True, cwd=task["worktree"], capture_output=True, text=True)
-        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-4000:]
-        return proc.returncode == 0, combined
+        full_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        log_path = pathlib.Path(task["worktree"]) / ".swarm" / "verify.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(full_out + ("\n" if full_out else ""), encoding="utf-8")
+        task["verify_log"] = str(log_path)
+        return proc.returncode == 0, full_out[-4000:]
 
     def _evaluate_completed_turn(self, task: dict, lease_doc: dict) -> None:
         wt_dir = pathlib.Path(task["worktree"])
@@ -281,9 +303,12 @@ class SwarmOrchestrator:
         return None
 
     def run_waves(self, run_id: str, tasks_list: Optional[list] = None, poll_interval: float = 1.0) -> dict:
-        if tasks_list:
+        ensure_supervisor_awake(self.state_root, self.client, require_online=True)
+        if tasks_list is not None:
             self.register_tasks(run_id, tasks_list)
         manifest = self.load_manifest(run_id)
+        if not manifest["tasks"]:
+            raise SwarmGitError("ERR_EMPTY_PLAN", f"run {run_id} has no registered tasks; pass --plan", exit_code=2)
         manifest["state"] = "RUNNING"
         self.save_manifest(manifest)
         while True:
@@ -327,6 +352,7 @@ class SwarmOrchestrator:
         task = manifest["tasks"].get(req.task_id)
         if not task:
             raise SwarmGitError("ERR_TASK_NOT_FOUND", f"unknown task_id: {req.task_id}", exit_code=2)
+        ensure_supervisor_awake(self.state_root, self.client, require_online=True)
         wt_dir = pathlib.Path(task["worktree"])
         task_md = wt_dir / ".swarm" / "task.md"
         prev = task_md.read_text(encoding="utf-8") if task_md.exists() else ""
@@ -346,6 +372,10 @@ class SwarmOrchestrator:
 
     def cancel(self, run_id: str, task_id: str = "") -> dict:
         manifest = self.load_manifest(run_id)
+        if not task_id and not manifest["tasks"]:
+            discard_empty_run(manifest, self.run_dir(run_id))
+            manifest["state"] = "CANCELED"
+            return self.summarize(manifest)
         repo = pathlib.Path(manifest["repo"])
         targets = [task_id] if task_id else list(manifest["task_order"])
         for tid in targets:
@@ -377,5 +407,5 @@ class SwarmOrchestrator:
             "baseline_sha": manifest["baseline_sha"],
             "has_dirty_baseline": manifest["has_dirty_baseline"],
             "counts": counts,
-            "tasks": [manifest["tasks"][tid] for tid in manifest["task_order"]],
+            "tasks": [format_task_summary(manifest["tasks"][tid]) for tid in manifest["task_order"]],
         }

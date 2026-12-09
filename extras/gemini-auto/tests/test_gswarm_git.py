@@ -147,9 +147,9 @@ class GswarmGitRunnerTests(unittest.TestCase):
         proc = subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True)
         return proc.stdout.strip()
 
-    def _run_cli(self, *args: str, expect_ok: bool = True):
+    def _run_cli(self, *args: str, expect_ok: bool = True, stdin_text: str = None):
         cmd = ["python3", str(GSWARM_BIN), *args, "--state-dir", str(self.state_dir), "--sock", str(self.sock_path)]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True)
         if expect_ok and proc.returncode != 0:
             self.fail(f"gswarm {args} failed ({proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}")
         raw = proc.stdout.strip() if proc.returncode == 0 else proc.stderr.strip()
@@ -330,6 +330,72 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertEqual((self.repo / "conflict.txt").read_text(encoding="utf-8"), "user-concurrent-unsaved-edit\n")
         saved_content = self._git(self.repo, "show", "swarm/ready/r_conf:conflict.txt")
         self.assertEqual(saved_content, "resolved-c1-and-c2")
+
+
+    def test_atomic_launch_stdin_auto_wakes_standby_rolls_back_bad_preflight_and_caps_logs(self):
+        ctl_dir = self.state_dir / "state"
+        ctl_dir.mkdir(parents=True, exist_ok=True)
+        ctl_file = ctl_dir / "control.json"
+        ctl_file.write_text(json.dumps({"mode": "standby", "ttl_sec": 36000, "idle_sec": 0, "max_tabs": 8, "started_at": 10.0}), encoding="utf-8")
+        (ctl_dir / "status.json").write_text(json.dumps({"mode": "standby", "stop_reason": "ttl_expired"}), encoding="utf-8")
+
+        # Stale empty INITIALIZED shell (>30m old) should be auto-pruned on next init/launch
+        stale_dir = self.state_dir / "swarms" / "run_stale_empty"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "manifest.json").write_text(json.dumps({
+            "run_id": "run_stale_empty", "repo": str(self.repo), "state": "INITIALIZED",
+            "created_at": 10.0, "updated_at": 10.0, "tasks": {},
+        }), encoding="utf-8")
+
+        # Offline supervisor or invalid schema during launch must leave zero new run directories
+        bad_plan = json.dumps({"tasks": [{"task_id": "dup"}, {"task_id": "dup"}]})
+        code, err = self._run_cli("launch", "--repo", str(self.repo), "--run-id", "r_bad", "--plan", "-", expect_ok=False, stdin_text=bad_plan)
+        self.assertEqual(code, 2)
+        self.assertEqual(err["error"]["code"], "ERR_DUPLICATE_TASK_ID")
+        self.assertFalse((self.state_dir / "swarms" / "r_bad").exists())
+
+        good_plan = json.dumps({"tasks": [
+            {
+                "task_id": "t_noisy",
+                "title": "Noisy verify",
+                "difficulty": "simple",
+                "verify_cmd": "python3 -c 'print(\"X\" * 2500)'",
+                "instructions": "LONG_INSTRUCTIONS_OMITTED_FROM_SUMMARY " * 30,
+            }
+        ]})
+        code, err_off = self._run_cli("launch", "--repo", str(self.repo), "--run-id", "r_off", "--plan", "-", expect_ok=False, stdin_text=good_plan)
+        self.assertEqual(code, 2)
+        self.assertEqual(err_off["error"]["code"], "ERR_SUPERVISOR_OFFLINE")
+        self.assertFalse((self.state_dir / "swarms" / "r_off").exists())
+
+        def worker_fn(wt_dir: pathlib.Path, _diff: str, _seq: int, _intr: bool) -> str:
+            (wt_dir / "noisy.txt").write_text("ok\n", encoding="utf-8")
+            (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "noisy ok"}), encoding="utf-8")
+            return "R" * 1500
+
+        stub = FakeSupervisorSocket(self.sock_path, worker_fn)
+        stub.start()
+        self.addCleanup(stub.close)
+
+        code, doc = self._run_cli(
+            "launch", "--repo", str(self.repo), "--run-id", "r_launch",
+            "--parent-title", "Atomic Suite", "--plan", "-", "--poll-interval", "0.02",
+            stdin_text=good_plan,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["state"], "ALL_VERIFIED")
+        self.assertFalse(stale_dir.exists())
+
+        woken_ctl = json.loads(ctl_file.read_text(encoding="utf-8"))
+        self.assertEqual(woken_ctl["mode"], "guard")
+        self.assertGreater(woken_ctl["started_at"], 1000.0)
+
+        t_out = doc["tasks"][0]
+        self.assertNotIn("instructions", t_out)
+        self.assertIn("...[truncated ", t_out["verify_output"])
+        self.assertIn("...[truncated ", t_out["latest_response"])
+        full_log = pathlib.Path(t_out["verify_log"]).read_text(encoding="utf-8").strip()
+        self.assertEqual(len(full_log), 2500)
 
 
 if __name__ == "__main__":
