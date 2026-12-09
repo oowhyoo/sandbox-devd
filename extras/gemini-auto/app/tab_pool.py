@@ -105,29 +105,37 @@ class SessionPool:
         self.browser.close_target(tab.target_id)
         self._emit("lease_released", lease_id=lease_id, url=tab.url)
         return True
+    def _commit_attached_tab(self, info: dict, sid: str, bsid: str, ts: float, lease_meta: Optional[dict]):
+        tid, url, title = info.get("targetId", ""), info.get("url", ""), info.get("title", "")
+        with self.lock:
+            meta = self._pending_leases.pop(tid, None) or lease_meta
+            old = self._by_tid.get(tid)
+            if old:
+                if meta and old.role != "LEASED":
+                    old.role, old.lease_id, old.difficulty, self._dirty = "LEASED", meta["lease_id"], meta["difficulty"], True
+                return
+            has_hub = any(t.is_hub for t in self._by_tid.values())
+            role = resolve_initial_role(url, self.cfg.hub_url, has_hub, meta is not None)
+            meta_d = meta or {}
+            tab = _TabState(
+                target_id=tid, session_id=sid, boot_script_id=bsid, url=url, intended_url=url, title=title,
+                role=role, lease_id=meta_d.get("lease_id", ""), difficulty=meta_d.get("difficulty", ""),
+                captcha_challenge=is_captcha_url(url), attached_ts=ts, last_active_ts=ts, last_body_change_ts=ts,
+            )
+            self._by_sid[sid] = self._by_tid[tid] = tab
+            self._dirty = True
+
     def attach_target_info(self, info: dict, now: Optional[float] = None):
         tid, url = info.get("targetId", ""), info.get("url", "")
         if info.get("type") != "page" or not tid or not is_watchable_url(url, self.cfg.app_origin): return
         with self.lock:
             if tid in self._by_tid: return
-            lease_meta = self._pending_leases.pop(tid, None)
-            has_hub = any(t.is_hub for t in self._by_tid.values())
+            lease_meta = self._pending_leases.get(tid)
         try:
             sid, bsid = self.browser.attach_target(tid, self._boot_js_fn(self.guard_active()))
         except Exception:
             return
-        ts = now if now is not None else time.time()
-        role = resolve_initial_role(url, self.cfg.hub_url, has_hub, lease_meta is not None)
-        tab = _TabState(
-            target_id=tid, session_id=sid, boot_script_id=bsid, url=url, intended_url=url, title=info.get("title", ""),
-            role=role, lease_id=(lease_meta or {}).get("lease_id", ""), difficulty=(lease_meta or {}).get("difficulty", ""),
-            captcha_challenge=is_captcha_url(url), attached_ts=ts, last_active_ts=ts, last_body_change_ts=ts,
-        )
-        with self.lock:
-            old = self._by_tid.get(tid)
-            if old: self._by_sid.pop(old.session_id, None)
-            self._by_sid[sid] = self._by_tid[tid] = tab
-            self._dirty = True
+        self._commit_attached_tab(info, sid, bsid, now if now is not None else time.time(), lease_meta)
     def reconcile_targets(self, now: Optional[float] = None):
         infos = self.browser.list_page_targets()
         live_tids = {i["targetId"] for i in infos if i.get("type") == "page"}

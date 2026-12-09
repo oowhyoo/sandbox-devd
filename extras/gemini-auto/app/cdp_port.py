@@ -162,18 +162,34 @@ class LiveCDPBrowserAdapter:
                 self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.noteApproved()", timeout=2.0)
             return cleared
 
-    def _wait_for_composer(self, session_id: str, timeout_sec: float = 12.0) -> bool:
+    def _wait_for_composer(self, session_id: str, timeout_sec: float = 12.0, require_task_toggle: bool = False) -> bool:
         deadline = time.time() + timeout_sec
-        expr = "Boolean(window.__gautoCtl && document.querySelector('rich-textarea [contenteditable=\"true\"]'))"
+        composer_expr = "Boolean(window.__gautoCtl && document.querySelector('rich-textarea [contenteditable=\"true\"]'))"
+        task_expr = "Boolean(document.querySelector('gem-segmented-button[data-value=\"40\"] button'))"
+        composer_seen_at = 0.0
         while time.time() < deadline:
-            if self.evaluate(session_id, expr, timeout=3.0):
-                return True
+            if self.evaluate(session_id, composer_expr, timeout=3.0):
+                if not require_task_toggle:
+                    return True
+                if self.evaluate(session_id, task_expr, timeout=2.0):
+                    return True
+                composer_seen_at = composer_seen_at or time.time()
+                if (time.time() - composer_seen_at) >= 4.0:
+                    return True
             time.sleep(0.2)
         return False
 
+    def _ensure_task_mode_ready(self, session_id: str, timeout_sec: float = 3.0) -> None:
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            res = self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.ensureTaskMode()", timeout=3.0) or {}
+            if isinstance(res, dict) and res.get("present") and res.get("ok"):
+                return
+            time.sleep(0.2)
+
     def _select_tab_mode(self, session_id: str, mode_id: str, ensure_task: bool) -> str:
         if ensure_task:
-            self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.ensureTaskMode()", timeout=3.0)
+            self._ensure_task_mode_ready(session_id)
             time.sleep(0.15)
         if not mode_id:
             return ""
@@ -224,7 +240,7 @@ class LiveCDPBrowserAdapter:
 
     def actuate_lease_turn(self, spec: TurnActuationSpec) -> dict:
         with self.actuation_lock.send_turn():
-            if not self._wait_for_composer(spec.session_id):
+            if not self._wait_for_composer(spec.session_id, require_task_toggle=spec.is_new_tab):
                 raise RuntimeError("ERR_COMPOSER_NOT_READY")
             self.cdp.call("Page.bringToFront", {}, session_id=spec.session_id, timeout=4.0)
             if spec.interrupt:
