@@ -37,7 +37,7 @@ class PoolConfig:
     dead_stream_grace: float = 15.0
     remote_stall_sec: float = 120.0
     max_reloads_per_hour: int = 6
-    hot_pin_sec: float = 180.0
+    hot_pin_sec: float = 600.0
     tab_open_stagger_sec: float = 10.0
 
     @property
@@ -86,6 +86,7 @@ class _TabState:
     guard_sync_pending: bool = False
     state_label: str = "INIT"
     desired_title: str = ""
+    sidebar_fresh_ts: float = 0.0
     reload_ts: collections.deque = field(default_factory=collections.deque)
 
     @property
@@ -132,8 +133,10 @@ def select_desired_links(links: list, hub_url: str, limit: int, skip_urls: Optio
     return desired
 
 
-def is_evictable_worker(t: _TabState, desired_set: set, now: float) -> bool:
+def is_evictable_worker(t: _TabState, desired_set: set, now: float, hot_pin_sec: float = 0.0) -> bool:
     if t.role != "PASSIVE" or t.is_generating or t.active_streams or t.auth_required or t.captcha_challenge or is_captcha_url(t.url):
+        return False
+    if hot_pin_sec > 0 and t.last_hot_ts > 0 and (now - t.last_hot_ts) < hot_pin_sec:
         return False
     if t.off_domain and (now - t.last_active_ts) < 60.0:
         return False
@@ -144,8 +147,8 @@ def pick_coldest_victim(tabs: list, desired_set: set, hot_pin_sec: float, now: f
     stale_auth = [t for t in tabs if t.role == "PASSIVE" and t.auth_required and not t.captcha_challenge and not is_captcha_url(t.url)]
     if stale_auth:
         return min(stale_auth, key=lambda x: x.last_active_ts)
-    candidates = [t for t in tabs if is_evictable_worker(t, desired_set, now)]
-    return min(candidates, key=lambda x: (1 if (now - x.last_hot_ts) < hot_pin_sec else 0, x.last_hot_ts, x.last_active_ts)) if candidates else None
+    candidates = [t for t in tabs if is_evictable_worker(t, desired_set, now, hot_pin_sec)]
+    return min(candidates, key=lambda x: (x.last_hot_ts, x.last_active_ts)) if candidates else None
 
 
 def eval_remote_stall(tab: _TabState, remote_stall: float, now: float):

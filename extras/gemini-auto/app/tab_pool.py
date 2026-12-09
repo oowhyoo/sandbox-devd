@@ -153,6 +153,7 @@ class SessionPool:
     def on_page_loaded(self, session_id: str):
         with self.lock: tab = self._by_sid.get(session_id)
         if not tab: return
+        tab.sidebar_fresh_ts = time.time()
         try:
             self.browser.set_active(session_id, self.guard_active() and not tab.captcha_challenge)
             self.browser.evaluate(session_id, self._boot_js_fn(self.guard_active()), timeout=3.0)
@@ -230,7 +231,10 @@ class SessionPool:
     def _apply_state_push(self, tab: _TabState, payload: dict, now: float):
         tab.off_domain, tab.auth_required = bool(payload.get("offDomain")), bool(payload.get("authRequired"))
         tab.has_app_shell, tab.is_generating = bool(payload.get("hasAppShell")), bool(payload.get("isGenerating"))
-        tab.loop_paused, tab.sidebar_links = bool(payload.get("loopPaused")), (payload.get("sidebarLinks") or [])
+        tab.loop_paused = bool(payload.get("loopPaused"))
+        new_links = payload.get("sidebarLinks") or []
+        if new_links and new_links != tab.sidebar_links:
+            tab.sidebar_links, tab.sidebar_fresh_ts = new_links, now
         tab.has_pending_card, tab.doc_hidden = bool(payload.get("anyPendingCardVisible")), bool(payload.get("docHidden"))
         tab.captcha_challenge = bool(payload.get("captchaChallenge")) or is_captcha_url(tab.url)
         self._apply_lease_phase_fields(tab, payload)
@@ -352,7 +356,20 @@ class SessionPool:
             elif tab.state_label.startswith("APPROVED") and (ts - tab.last_active_ts) >= 4.0 and not tab.loop_paused:
                 tab.state_label = "WATCHING"; self.mark_dirty()
         if self.guard_active() and self.auth_state == "OK":
+            self._maybe_refresh_hub_sidebar(tabs, ts)
             self._sync_workers(tabs, authoritative_sidebar_links(tabs, self.cfg.hub_url), ts)
+    def _maybe_refresh_hub_sidebar(self, tabs: list, now: float):
+        if self.active_lease_count() > 0:
+            return
+        hub = next((t for t in tabs if t.role == "HUB" and not t.is_generating and not t.captcha_challenge), None)
+        if not hub or (now - max(hub.last_refresh_ts, hub.attached_ts)) < 90.0:
+            return
+        try:
+            self.browser.reload(hub.session_id)
+            hub.last_refresh_ts = hub.sidebar_fresh_ts = now
+        except Exception:
+            pass
+
     def watchdog_sweep(self, want_ver: str, now: Optional[float] = None):
         self.reconcile_targets(now=now)
         want_guard, boot_js = self.guard_active(), self._boot_js_fn(self.guard_active())

@@ -51,7 +51,7 @@ class Supervisor:
             dead_stream_grace=float(_env("GAUTO_DEAD_STREAM_SEC", "15")),
             remote_stall_sec=float(_env("GAUTO_REMOTE_STALL_SEC", "120")),
             max_reloads_per_hour=int(_env("GAUTO_MAX_RELOADS_PER_HOUR", "6")),
-            hot_pin_sec=float(_env("GAUTO_PIN_ACTIVE_SEC", "180")),
+            hot_pin_sec=float(_env("GAUTO_PIN_ACTIVE_SEC", "600")),
             tab_open_stagger_sec=float(_env("GAUTO_TAB_STAGGER_SEC", "10")),
         )
 
