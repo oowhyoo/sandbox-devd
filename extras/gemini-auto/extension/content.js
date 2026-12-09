@@ -39,6 +39,10 @@
     }));
   }
 
+  function emitApproved() {
+    window.dispatchEvent(new CustomEvent('gaa:approved', { detail: { ts: Date.now() } }));
+  }
+
   function syncPendingRevealCss() {
     const id = 'gaa-pending-reveal-css';
     let st = document.getElementById(id);
@@ -177,6 +181,7 @@
         if (!btn.isConnected || !isButtonEnabled(btn)) {
           state.pending = false;
           state.done = true;
+          emitApproved();
           chrome.runtime.sendMessage({
             type: 'GAA_RECORD_CLICK',
             mode: 'DOM',
@@ -208,7 +213,9 @@
             state.pending = false;
             state.done = true;
             state.ts = Date.now();
-            if (!res?.ok && tries >= 2) {
+            if (res?.ok || res?.reason === 'button_gone_or_hidden') {
+              emitApproved();
+            } else if (tries >= 2) {
               emitAttention('CDP 兜底点击失败，需要人工确认', match.snippet);
             }
           }

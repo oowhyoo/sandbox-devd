@@ -4,9 +4,13 @@
   if (window.__GAA_NOTIFIER__) return;
 
   const DEFAULT_NOTIFY = { notifyOnComplete: true, notifyMinSec: 5 };
-  const STOP_BTN_SEL = 'gem-icon-button.send-button.stop button, button.stop-button, button[aria-label*="Stop"], button[aria-label*="停止"]';
-  const CARD_BTN_SEL = 'remy-confirmation-card-v2 gem-button:not(.secondary-button) button:not([disabled]):not([aria-disabled="true"])';
-  const SETTLE_MS = 2000;
+  const STOP_BTN_SEL = 'gem-icon-button.send-button.stop button, button.stop-button';
+  const STOP_EXCLUDE_SEL = 'model-response, message-actions, user-query, conversations-list';
+  const THINKING_SEL = 'thinking-dots-animation, .thinking-dots-animation, mat-progress-spinner, mat-spinner, mat-progress-bar, bard-avatar[data-is-loading="true"], .avatar_spinner_animation, model-response [aria-busy="true"], model-response lottie-player';
+  const PENDING_CARD_SEL = 'remy-confirmation-card-v2 gem-button:not(.secondary-button) button:not([disabled]):not([aria-disabled="true"])';
+  const SETTLE_MS = 4000;
+  const APPROVE_COOLDOWN_MS = 10000;
+  const RESPONSE_QUIET_MS = 3500;
   const FRAME_MS = 480;
   const TOAST_ID = 'gaa-task-alert-toast';
 
@@ -16,35 +20,31 @@
   };
 
   function makePulseSvg(color, ringR, ringOpacity) {
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">` +
-      `<circle cx="16" cy="16" r="${ringR}" fill="none" stroke="${color}" stroke-width="3" opacity="${ringOpacity}"/>` +
-      `<circle cx="16" cy="16" r="8" fill="${color}"/>` +
-      `</svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="${ringR}" fill="none" stroke="${color}" stroke-width="3" opacity="${ringOpacity}"/><circle cx="16" cy="16" r="8" fill="${color}"/></svg>`;
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   }
 
   const FAVICON_FRAMES = {
     completed: [
-      makePulseSvg('#10b981', 10, 0.9),
-      makePulseSvg('#10b981', 13, 0.55),
-      makePulseSvg('#10b981', 15, 0.2),
-      makePulseSvg('#34d399', 11, 0.75)
+      makePulseSvg('#10b981', 10, 0.9), makePulseSvg('#10b981', 13, 0.55),
+      makePulseSvg('#10b981', 15, 0.2), makePulseSvg('#34d399', 11, 0.75)
     ],
     attention: [
-      makePulseSvg('#f59e0b', 10, 0.95),
-      makePulseSvg('#f59e0b', 13, 0.55),
-      makePulseSvg('#f59e0b', 15, 0.2),
-      makePulseSvg('#fbbf24', 11, 0.8)
+      makePulseSvg('#f59e0b', 10, 0.95), makePulseSvg('#f59e0b', 13, 0.55),
+      makePulseSvg('#f59e0b', 15, 0.2), makePulseSvg('#fbbf24', 11, 0.8)
     ]
   };
 
   let settings = { ...DEFAULT_NOTIFY };
-  let phase = 'IDLE'; // IDLE | RUNNING | SETTLING
+  let phase = 'IDLE';
   let runStartedAt = 0;
   let settlingAt = 0;
+  let lastApproveAt = 0;
+  let lastRespSig = '';
+  let lastRespChangeAt = 0;
   let lastHref = location.href;
 
-  let activeAlert = null; // { kind, startedAt, startedHidden }
+  let activeAlert = null;
   let animTimer = null;
   let animFrame = 0;
   let savedTitle = null;
@@ -64,20 +64,52 @@
     return r.width > 0 && r.height > 0;
   }
 
-  function isGenerating() {
-    const btns = document.querySelectorAll(STOP_BTN_SEL);
-    for (const b of btns) {
-      if (isLayoutVisible(b)) return true;
+  function hasComposerStopButton() {
+    for (const b of document.querySelectorAll(STOP_BTN_SEL)) {
+      if (!b.disabled && !b.closest(STOP_EXCLUDE_SEL) && isLayoutVisible(b)) return true;
     }
     return false;
   }
 
-  function hasPendingCard() {
-    const btns = document.querySelectorAll(CARD_BTN_SEL);
-    for (const b of btns) {
-      if (isLayoutVisible(b)) return true;
+  function hasThinkingIndicator() {
+    for (const el of document.querySelectorAll(THINKING_SEL)) {
+      if (!el.closest('conversations-list, side-navigation-content') && isLayoutVisible(el)) return true;
     }
     return false;
+  }
+
+  function hasPendingElement() {
+    if (document.querySelector('response-element.pending')) return true;
+    for (const b of document.querySelectorAll(PENDING_CARD_SEL)) {
+      if (!b.isConnected) continue;
+      const host = b.closest('gem-button');
+      if (host && (host.classList.contains('gem-button-disabled') || host.getAttribute('aria-disabled') === 'true')) continue;
+      return true;
+    }
+    return false;
+  }
+
+  function sampleLatestResponse(now) {
+    const resps = document.querySelectorAll('model-response');
+    if (!resps.length) return false;
+    const latest = resps[resps.length - 1];
+    const sig = `${resps.length}:${(latest.textContent || '').length}:${latest.querySelectorAll('*').length}`;
+    if (sig !== lastRespSig) {
+      lastRespSig = sig;
+      lastRespChangeAt = now;
+      return true;
+    }
+    return now - lastRespChangeAt < RESPONSE_QUIET_MS;
+  }
+
+  function getActiveReasons(now) {
+    const reasons = [];
+    if (hasComposerStopButton()) reasons.push('stop-btn');
+    if (hasThinkingIndicator()) reasons.push('thinking-indicator');
+    if (hasPendingElement()) reasons.push('pending-element');
+    if (lastApproveAt && now - lastApproveAt < APPROVE_COOLDOWN_MS) reasons.push('post-approve-cooldown');
+    if (phase !== 'IDLE' && sampleLatestResponse(now)) reasons.push('response-mutating');
+    return reasons;
   }
 
   function isAnimatedTitle(t) {
@@ -86,9 +118,7 @@
 
   function applyFaviconFrame(href) {
     const links = [...document.querySelectorAll('link[rel*="icon"]')];
-    if (!savedFavicons) {
-      savedFavicons = links.map((el) => ({ el, href: el.getAttribute('href') }));
-    }
+    if (!savedFavicons) savedFavicons = links.map((el) => ({ el, href: el.getAttribute('href') }));
     if (links.length === 0 && document.head) {
       injectedFavicon = document.createElement('link');
       injectedFavicon.rel = 'icon';
@@ -96,9 +126,7 @@
       document.head.appendChild(injectedFavicon);
       return;
     }
-    for (const el of links) {
-      el.setAttribute('href', href);
-    }
+    for (const el of links) el.setAttribute('href', href);
   }
 
   function restoreFavicon() {
@@ -131,8 +159,7 @@
     box.id = TOAST_ID;
     box.style.cssText = [
       'position:fixed', 'top:16px', 'right:16px', 'z-index:2147483647',
-      'display:flex', 'align-items:center', 'gap:10px',
-      'padding:10px 14px', 'border-radius:10px',
+      'display:flex', 'align-items:center', 'gap:10px', 'padding:10px 14px', 'border-radius:10px',
       'background:rgba(15,23,42,0.95)', `border:1.5px solid ${accent}`,
       `box-shadow:0 8px 24px rgba(0,0,0,0.35), 0 0 12px ${accent}55`,
       'color:#f8fafc', 'font:600 13px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif',
@@ -141,7 +168,6 @@
 
     const dot = document.createElement('span');
     dot.style.cssText = `width:10px;height:10px;border-radius:50%;background:${accent};flex-shrink:0;box-shadow:0 0 8px ${accent};`;
-
     const textWrap = document.createElement('div');
     const titleEl = document.createElement('div');
     titleEl.textContent = isWarn ? '▶▶ 需要手动确认 ◀◀' : '▶▶ Gemini 任务已完成 ◀◀';
@@ -158,9 +184,7 @@
   }
 
   function startAnimation(kind) {
-    if (!isAnimatedTitle(document.title)) {
-      savedTitle = document.title;
-    }
+    if (!isAnimatedTitle(document.title)) savedTitle = document.title;
     if (animTimer) clearInterval(animTimer);
     animFrame = 0;
 
@@ -184,15 +208,11 @@
       clearInterval(animTimer);
       animTimer = null;
     }
-    if (savedTitle !== null && isAnimatedTitle(document.title)) {
-      document.title = savedTitle;
-    }
+    if (savedTitle !== null && isAnimatedTitle(document.title)) document.title = savedTitle;
     savedTitle = null;
     restoreFavicon();
     removeToast();
-    if (notifyBg) {
-      chrome.runtime.sendMessage({ type: 'GAA_CLEAR_ALERT' }).catch(() => {});
-    }
+    if (notifyBg) chrome.runtime.sendMessage({ type: 'GAA_CLEAR_ALERT' }).catch(() => {});
   }
 
   function triggerAlert(kind, meta = {}) {
@@ -221,26 +241,31 @@
     phase = 'IDLE';
     runStartedAt = 0;
     settlingAt = 0;
+    lastApproveAt = 0;
+    lastRespSig = '';
+    lastRespChangeAt = 0;
     clearAlert(true);
   }
 
   function tickStateMachine() {
     checkRouteReset();
-    const generating = isGenerating();
     const now = Date.now();
+    const reasons = getActiveReasons(now);
+    const active = reasons.length > 0;
 
     if (phase === 'IDLE') {
-      if (generating) {
+      if (reasons.includes('stop-btn') || reasons.includes('thinking-indicator')) {
         phase = 'RUNNING';
         runStartedAt = now;
         settlingAt = 0;
+        sampleLatestResponse(now);
         clearAlert(true);
       }
       return;
     }
 
     if (phase === 'RUNNING') {
-      if (!generating) {
+      if (!active) {
         phase = 'SETTLING';
         settlingAt = now;
       }
@@ -248,13 +273,9 @@
     }
 
     if (phase === 'SETTLING') {
-      if (generating) {
+      if (active) {
         phase = 'RUNNING';
         settlingAt = 0;
-        return;
-      }
-      if (hasPendingCard()) {
-        settlingAt = now;
         return;
       }
       if (now - settlingAt >= SETTLE_MS) {
@@ -293,8 +314,16 @@
   });
 
   const obs = new MutationObserver(scheduleCheck);
-  obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-label'] });
+  obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-busy', 'data-is-loading'] });
   setInterval(tickStateMachine, 1000);
+
+  window.addEventListener('gaa:approved', () => {
+    lastApproveAt = Date.now();
+    if (phase === 'SETTLING') {
+      phase = 'RUNNING';
+      settlingAt = 0;
+    }
+  });
 
   window.addEventListener('gaa:attention', (ev) => {
     if (!settings.notifyOnComplete) return;
@@ -310,8 +339,7 @@
   });
 
   const onUserInteract = () => {
-    if (!activeAlert) return;
-    if (Date.now() - activeAlert.startedAt < 600) return;
+    if (!activeAlert || Date.now() - activeAlert.startedAt < 600) return;
     clearAlert(true);
   };
   window.addEventListener('pointerdown', onUserInteract, true);
@@ -332,7 +360,12 @@
   });
 
   window.__GAA_NOTIFIER__ = {
-    getStatus: () => ({ phase, alertActive: !!activeAlert, notifyOnComplete: !!settings.notifyOnComplete }),
+    getStatus: () => ({
+      phase,
+      activeReasons: getActiveReasons(Date.now()),
+      alertActive: !!activeAlert,
+      notifyOnComplete: !!settings.notifyOnComplete
+    }),
     testAlert: (kind = 'completed') => triggerAlert(kind, { durationSec: 12, reason: '测试提醒' }),
     clearAlert
   };
