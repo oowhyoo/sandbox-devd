@@ -121,15 +121,17 @@ def _is_subagent_label(label: str) -> bool:
     return low.startswith("[sub:") or low.startswith("[sub ") or low.startswith("[swarm]")
 
 
-def select_desired_links(links: list, hub_url: str, limit: int, skip_urls: Optional[set] = None) -> list:
-    hub_norm, eligible, seen, skipped = norm_url(hub_url), [], set(), (skip_urls or set())
+def select_desired_links(links: list, hub_url: str, limit: int, skip_urls: Optional[set] = None, priority_overrides: Optional[dict] = None) -> list:
+    hub_norm, eligible, seen = norm_url(hub_url), [], set()
+    skipped, overrides = (skip_urls or set()), (priority_overrides or {})
     for item in links:
         nu = norm_url(item["url"])
         if nu and nu != hub_norm and nu not in seen and nu not in skipped and not _is_subagent_label(item.get("label", "")):
             seen.add(nu)
-            eligible.append((nu, item))
-    eligible.sort(key=lambda pair: -int(pair[1].get("priority") or 0))
-    return eligible[:limit]
+            prio = overrides[nu] if nu in overrides else int(item.get("priority") or 0)
+            eligible.append((nu, item, prio))
+    eligible.sort(key=lambda row: -row[2])
+    return [(nu, item) for nu, item, _ in eligible[:limit]]
 
 
 def is_evictable_worker(t: _TabState, desired_set: set, now: float, hot_pin_sec: float = 0.0) -> bool:

@@ -19,7 +19,7 @@ class SessionPool:
         self.auth_required_since = self.last_tab_open_ts = 0.0
         self.last_activity_ts, self.last_pushed_guard = time.time(), None
         self.total_approved = self.total_refreshes = 0
-        self._last_worker_sync_ts, self._dirty = 0.0, True
+        self._last_worker_sync_ts, self._cleared_flags, self._dirty = 0.0, {}, True
     def guard_active(self) -> bool: return self.mode == "guard"
     def mark_dirty(self):
         with self.lock: self._dirty = True
@@ -211,6 +211,8 @@ class SessionPool:
             tab.last_active_ts = tab.last_hot_ts = tab.last_click_ts = self.last_activity_ts = now
             tab.has_pending_card, self.total_approved = False, self.total_approved + 1
             tab.approvals_count += 1
+            nu = norm_url(tab.url)
+            if nu: self._cleared_flags[nu] = now
             tab.state_label, self._dirty = f"APPROVED ({label}, {latency_ms}ms)", True
         self._emit("auto_approved", url=tab.url, title=tab.title, button=label, mode=mode, latency_ms=latency_ms, snippet=payload.get("snippet", ""))
     def _handle_trusted_escalation(self, tab: _TabState, payload: dict, now: float):
@@ -337,13 +339,40 @@ class SessionPool:
             return
         with self.lock: victim = pick_coldest_victim(tabs, desired_set, self.cfg.hot_pin_sec, now)
         if victim: self._rotate_victim(victim, item, now)
+    def _effective_link_priority(self, nu: str, raw: int, tab: Optional[_TabState], now: float) -> Optional[int]:
+        if raw < 2:
+            self._cleared_flags.pop(nu, None)
+        if not tab:
+            return 0 if (raw >= 2 and (now - self._cleared_flags.get(nu, 0.0)) < 120.0) else None
+        if tab.has_pending_card:
+            return 2
+        if tab.is_generating or tab.active_streams:
+            return 1
+        if raw >= 2:
+            self._cleared_flags[nu] = now
+            return 0
+        return None
+
+    def _compute_priority_overrides(self, tabs: list, links: list, now: float) -> dict:
+        mounted = {norm_url(t.url): t for t in tabs if t.role == "PASSIVE" and norm_url(t.url)}
+        overrides = {}
+        for item in links:
+            nu = norm_url(item.get("url", ""))
+            if not nu:
+                continue
+            prio = self._effective_link_priority(nu, int(item.get("priority") or 0), mounted.get(nu), now)
+            if prio is not None:
+                overrides[nu] = prio
+        return overrides
+
     def _sync_workers(self, tabs: list, links: list, now: float):
         if any(t.captcha_challenge or is_captcha_url(t.url) for t in tabs): return
         passive_budget = self._passive_budget(tabs)
         self._maybe_open_hub(tabs, passive_budget, now)
         if not links or (now - self.last_tab_open_ts) < self.cfg.tab_open_stagger_sec: return
         leased_urls = {norm_url(t.url) for t in tabs if t.role == "LEASED" and norm_url(t.url)}
-        mounted, desired = mounted_urls(tabs), select_desired_links(links, self.cfg.hub_url, max(1, passive_budget - 1), skip_urls=leased_urls)
+        overrides = self._compute_priority_overrides(tabs, links, now)
+        mounted, desired = mounted_urls(tabs), select_desired_links(links, self.cfg.hub_url, max(1, passive_budget - 1), skip_urls=leased_urls, priority_overrides=overrides)
         desired_set = {nu for nu, _ in desired}
         for nu, item in desired:
             if nu not in mounted:
