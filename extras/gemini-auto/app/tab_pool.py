@@ -343,14 +343,14 @@ class SessionPool:
         if raw < 2:
             self._cleared_flags.pop(nu, None)
         if not tab:
-            return 0 if (raw >= 2 and (now - self._cleared_flags.get(nu, 0.0)) < 120.0) else None
+            return 1 if (raw >= 2 and (now - self._cleared_flags.get(nu, 0.0)) < 120.0) else None
         if tab.has_pending_card:
             return 2
-        if tab.is_generating or tab.active_streams:
+        if tab.is_generating or tab.active_streams or (tab.last_click_ts > 0 and (now - tab.last_click_ts) < 30.0):
             return 1
         if raw >= 2:
             self._cleared_flags[nu] = now
-            return 0
+            return 1
         return None
 
     def _compute_priority_overrides(self, tabs: list, links: list, now: float) -> dict:
