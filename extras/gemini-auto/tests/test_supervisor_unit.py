@@ -9,7 +9,12 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "app"))
 import cdp_client
 import state_store
-from cdp_port import ActuationLock
+import http.client
+import os
+import socket
+import time
+from cdp_port import ActuationLock, TurnActuationSpec
+from lease_rpc import DIFFICULTY_MODE_IDS, LeaseManager, LeaseRPCServer
 from tab_pool import PoolConfig, SessionPool, is_captcha_url
 
 
@@ -66,6 +71,15 @@ class FakeBrowserPort:
     def trusted_click(self, session_id: str, pid: str) -> bool:
         self.calls.append(("trusted_click", session_id, pid))
         return self.trusted_click_ok
+
+    def actuate_lease_turn(self, spec: TurnActuationSpec) -> dict:
+        self.calls.append(("actuate_lease_turn", spec.session_id, spec.mode_id, spec.hub_session_id, spec.is_new_tab, spec.interrupt, spec.prompt))
+        chat_url = f"https://gemini.google.com/app/sw_{spec.session_id}" if spec.is_new_tab else ""
+        return {"ok": True, "chat_url": chat_url, "baseline_mode_id": "797f3d0293f288ad", "selected_mode_id": spec.mode_id, "resp_count_before": 0}
+
+    def stop_generation(self, session_id: str) -> bool:
+        self.calls.append(("stop_generation", session_id))
+        return True
 
 
 class FakeSock:
@@ -249,6 +263,74 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         with lock.send_turn():
             pass
         self.assertEqual(slept, [2.0])
+
+
+    def _unix_json(self, sock_path: pathlib.Path, method: str, path: str, payload=None):
+        conn = http.client.HTTPConnection("localhost")
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(str(sock_path))
+        conn.sock = s
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        doc = json.loads(resp.read().decode("utf-8"))
+        status = resp.status
+        conn.close()
+        return status, doc
+
+    def test_lease_rpc_unix_socket_lifecycle_carbon_upgrade_and_turn_settlement(self):
+        t0 = 7000.0
+        pool, browser, _ = self._make_pool([{"targetId": "t-hub", "type": "page", "url": self.HUB}], max_tabs=4)
+        pool.reconcile_targets(now=t0)
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "hasAppShell": True}, now=t0)
+
+        sock_path = pathlib.Path(tempfile.mkdtemp(prefix="gauto-rpc-")) / "supervisor.sock"
+        rpc = LeaseRPCServer(LeaseManager(pool), sock_path)
+        rpc.start()
+        self.addCleanup(rpc.close)
+        self.assertEqual(os.stat(sock_path).st_mode & 0o777, 0o600)
+
+        code, created = self._unix_json(sock_path, "POST", "/v1/leases", {"difficulty": "simple", "prompt": "[Swarm:repo/t1] run task"})
+        self.assertEqual(code, 201)
+        lid = created["lease_id"]
+        tab = pool.get_leased_tab(lid)
+        self.assertEqual(created["chat_url"], f"https://gemini.google.com/app/sw_{tab.session_id}")
+        act_calls = [c for c in browser.calls if c[0] == "actuate_lease_turn"]
+        self.assertEqual(act_calls[-1][2], DIFFICULTY_MODE_IDS["simple"])
+        self.assertEqual(act_calls[-1][3], "s-1")
+
+        # Turn settlement gate: active stream, pending card, or <10s post-click cooldown blocks TURN_COMPLETED
+        now_now = time.time()
+        browser.eval_results[tab.session_id] = {
+            "url": tab.url, "title": "[Swarm:repo/t1]", "phase": "COMPLETED",
+            "isGenerating": False, "anyPendingCard": False, "respCount": 1, "latestResponse": "done-v1",
+        }
+        pool.on_network_event(tab.session_id, "Network.requestWillBeSent", {"requestId": "r1", "request": {"url": "https://gemini.google.com/StreamGenerate"}}, now=now_now)
+        self.assertEqual(self._unix_json(sock_path, "GET", f"/v1/leases/{lid}")[1]["lease"]["status"], "RUNNING")
+
+        pool.on_network_event(tab.session_id, "Network.loadingFinished", {"requestId": "r1"}, now=now_now)
+        pool.on_page_push(tab.session_id, {"type": "approved", "label": "Allow", "latencyMs": 10}, now=now_now)
+        self.assertEqual(self._unix_json(sock_path, "GET", f"/v1/leases/{lid}")[1]["lease"]["status"], "RUNNING")
+
+        tab.last_click_ts = now_now - 12.0
+        _, done_doc = self._unix_json(sock_path, "GET", f"/v1/leases/{lid}")
+        self.assertEqual(done_doc["lease"]["status"], "TURN_COMPLETED")
+        self.assertEqual(done_doc["lease"]["latest_response"], "done-v1")
+        self.assertEqual(done_doc["lease"]["approvals"], 1)
+
+        # In-place escalation to Carbon (hard) with interrupt=True
+        code, sent = self._unix_json(sock_path, "POST", f"/v1/leases/{lid}/send", {"prompt": "fix failing test", "difficulty": "hard", "interrupt": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(sent["turn_seq"], 2)
+        self.assertEqual(sent["difficulty"], "hard")
+        act_calls = [c for c in browser.calls if c[0] == "actuate_lease_turn"]
+        self.assertEqual(act_calls[-1][2], DIFFICULTY_MODE_IDS["hard"])
+        self.assertTrue(act_calls[-1][5])
+
+        self.assertEqual(self._unix_json(sock_path, "POST", f"/v1/leases/{lid}/stop", {})[0], 200)
+        self.assertEqual(self._unix_json(sock_path, "DELETE", f"/v1/leases/{lid}")[0], 200)
+        self.assertEqual(self._unix_json(sock_path, "GET", f"/v1/leases/{lid}")[0], 404)
 
     def test_reflex_bundle_control_dedup_and_ws_reassembly(self):
         expr = state_store.build_reflex_call(self.ORIGIN, True)

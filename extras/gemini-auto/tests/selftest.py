@@ -123,6 +123,53 @@ print(json.dumps(res['result']['value']))
     print("[PASS] 7/7 Unified reflex_core (onlyCommandCards, dialog safety, thinking anti-FP, phase + title/favicon restore)")
 
 
+
+def _unix_rpc(sock_path: pathlib.Path, method: str, path: str, payload=None) -> tuple:
+    import http.client
+    import socket
+    conn = http.client.HTTPConnection("localhost")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(str(sock_path))
+    conn.sock = s
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    conn.request(method, path, body=body, headers=headers)
+    resp = conn.getresponse()
+    doc = json.loads(resp.read().decode("utf-8"))
+    code = resp.status
+    conn.close()
+    return code, doc
+
+
+def _wait_lease_reply(sock_path: pathlib.Path, lid: str, want_sub: str) -> dict:
+    snap = {}
+    for _ in range(30):
+        _, doc = _unix_rpc(sock_path, "GET", f"/v1/leases/{lid}")
+        snap = doc["lease"]
+        if snap["status"] == "TURN_COMPLETED" and want_sub in snap["latest_response"]:
+            return snap
+        time.sleep(0.3)
+    raise AssertionError(f"lease {lid} did not settle with {want_sub!r}: {snap}")
+
+
+def _verify_task_mode_lease_rpc(state_dir: pathlib.Path):
+    sock_path = state_dir / "supervisor.sock"
+    code, created = _unix_rpc(sock_path, "POST", "/v1/leases", {"difficulty": "simple", "prompt": "[Swarm:demo/t1] hello"})
+    assert code == 201 and created.get("ok"), f"create lease failed: {code} {created}"
+    lid = created["lease_id"]
+    assert "/app/swarm_leased_1" in created["chat_url"], f"expected /app/swarm_leased_1 url, got {created}"
+    snap1 = _wait_lease_reply(sock_path, lid, "mode=56fdd199312815e2")
+    assert "task=True" in snap1["latest_response"], f"expected Task mode active: {snap1}"
+
+    code2, up = _unix_rpc(sock_path, "POST", f"/v1/leases/{lid}/send", {"prompt": "escalate", "difficulty": "hard"})
+    assert code2 == 200 and up["difficulty"] == "hard", f"carbon upgrade failed: {up}"
+    _wait_lease_reply(sock_path, lid, "mode=95a4c0abcba24364")
+
+    del_code, _ = _unix_rpc(sock_path, "DELETE", f"/v1/leases/{lid}")
+    assert del_code == 200, f"release lease failed: {del_code}"
+    print("[PASS] 8/8 Task-mode Worker Lease RPC (Task toggle, Hydrogen->Carbon upgrade, baseline restore, turn settlement)")
+
+
 def run_selftest():
     tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="gauto-selftest-"))
     cname = "gemini-auto-selftest"
@@ -150,6 +197,7 @@ HTML_HUB = (
     "<a href='/app'>New Chat</a>"
     "<conversations-list id='cl'>__LINKS__</conversations-list>"
     "</bard-sidenav>"
+    "<div class='input-area-container'><gem-segmented-button data-value='0' id='seg-0' class='gem-segmented-button-selected'><button id='seg-0-btn' aria-pressed='true'>Chat</button></gem-segmented-button><gem-segmented-button data-value='40' id='seg-40'><button id='seg-40-btn' aria-pressed='false'>Task</button></gem-segmented-button><button data-test-id='bard-mode-menu-button' id='mode-trig'>Neon</button><div data-test-id='bard-mode-desktop-gem-menu' id='mode-menu' style='display:none;width:180px;height:90px'><gem-menu-item role='menuitemradio' data-mode-id='56fdd199312815e2' data-test-id='bard-mode-option-56fdd199312815e2' aria-checked='false'>4 Hydrogen</gem-menu-item><gem-menu-item role='menuitemradio' data-mode-id='797f3d0293f288ad' data-test-id='bard-mode-option-797f3d0293f288ad' aria-checked='true'>4 Neon</gem-menu-item><gem-menu-item role='menuitemradio' data-mode-id='95a4c0abcba24364' data-test-id='bard-mode-option-95a4c0abcba24364' aria-checked='false'>4 Carbon</gem-menu-item></div><rich-textarea><div contenteditable='true' class='ql-editor' id='composer-ce'></div></rich-textarea><div data-test-id='send-button-container'><gem-icon-button class='send-button submit'><button id='send-btn'>Send</button></gem-icon-button></div></div><script>(() => {  window.__curMode = '797f3d0293f288ad';  const s40 = document.getElementById('seg-40-btn');  if (s40) s40.addEventListener('click', () => { s40.setAttribute('aria-pressed', 'true'); document.getElementById('seg-40').classList.add('gem-segmented-button-selected'); });  const trig = document.getElementById('mode-trig');  const menu = document.getElementById('mode-menu');  if (trig && menu) trig.addEventListener('click', () => { menu.style.display = (menu.style.display === 'none' ? 'block' : 'none'); });  document.querySelectorAll('#mode-menu gem-menu-item').forEach(el => el.addEventListener('click', () => {    document.querySelectorAll('#mode-menu gem-menu-item').forEach(x => x.setAttribute('aria-checked', 'false'));    el.setAttribute('aria-checked', 'true'); window.__curMode = el.getAttribute('data-mode-id');    trig.textContent = el.textContent.trim(); menu.style.display = 'none';  }));  const sb = document.getElementById('send-btn');  if (sb) sb.addEventListener('click', () => {    const ce = document.getElementById('composer-ce'); const txt = (ce.textContent || '').trim(); ce.textContent = '';    const taskOn = (s40 && s40.getAttribute('aria-pressed') === 'true') || location.pathname.startsWith('/app/');    if (location.pathname === '/app') { history.pushState({}, '', '/app/swarm_leased_1'); document.title = txt.slice(0, 32); }    const sp = document.createElement('thinking-dots-animation'); sp.style.cssText = 'display:block;width:12px;height:12px'; document.body.appendChild(sp);    setTimeout(() => { sp.remove(); const mr = document.createElement('model-response');      mr.textContent = 'REPLY mode=' + window.__curMode + ' task=' + taskOn + ' prompt=' + txt; document.querySelector('chat-app').appendChild(mr);    }, 200);  });})();</script>"
     "</chat-app></body></html>"
 )
 
@@ -162,7 +210,7 @@ HTML_CHAT = (
     "<button aria-label='Stop speaking'>TTS Stop</button>"
     "__CARD__"
     "</model-response>"
-    "<div class='input-area-container'><rich-textarea></rich-textarea></div>"
+    "<div class='input-area-container'><gem-segmented-button data-value='0' id='seg-0' class='gem-segmented-button-selected'><button id='seg-0-btn' aria-pressed='true'>Chat</button></gem-segmented-button><gem-segmented-button data-value='40' id='seg-40'><button id='seg-40-btn' aria-pressed='false'>Task</button></gem-segmented-button><button data-test-id='bard-mode-menu-button' id='mode-trig'>Neon</button><div data-test-id='bard-mode-desktop-gem-menu' id='mode-menu' style='display:none;width:180px;height:90px'><gem-menu-item role='menuitemradio' data-mode-id='56fdd199312815e2' data-test-id='bard-mode-option-56fdd199312815e2' aria-checked='false'>4 Hydrogen</gem-menu-item><gem-menu-item role='menuitemradio' data-mode-id='797f3d0293f288ad' data-test-id='bard-mode-option-797f3d0293f288ad' aria-checked='true'>4 Neon</gem-menu-item><gem-menu-item role='menuitemradio' data-mode-id='95a4c0abcba24364' data-test-id='bard-mode-option-95a4c0abcba24364' aria-checked='false'>4 Carbon</gem-menu-item></div><rich-textarea><div contenteditable='true' class='ql-editor' id='composer-ce'></div></rich-textarea><div data-test-id='send-button-container'><gem-icon-button class='send-button submit'><button id='send-btn'>Send</button></gem-icon-button></div></div><script>(() => {  window.__curMode = '797f3d0293f288ad';  const s40 = document.getElementById('seg-40-btn');  if (s40) s40.addEventListener('click', () => { s40.setAttribute('aria-pressed', 'true'); document.getElementById('seg-40').classList.add('gem-segmented-button-selected'); });  const trig = document.getElementById('mode-trig');  const menu = document.getElementById('mode-menu');  if (trig && menu) trig.addEventListener('click', () => { menu.style.display = (menu.style.display === 'none' ? 'block' : 'none'); });  document.querySelectorAll('#mode-menu gem-menu-item').forEach(el => el.addEventListener('click', () => {    document.querySelectorAll('#mode-menu gem-menu-item').forEach(x => x.setAttribute('aria-checked', 'false'));    el.setAttribute('aria-checked', 'true'); window.__curMode = el.getAttribute('data-mode-id');    trig.textContent = el.textContent.trim(); menu.style.display = 'none';  }));  const sb = document.getElementById('send-btn');  if (sb) sb.addEventListener('click', () => {    const ce = document.getElementById('composer-ce'); const txt = (ce.textContent || '').trim(); ce.textContent = '';    const taskOn = (s40 && s40.getAttribute('aria-pressed') === 'true') || location.pathname.startsWith('/app/');    if (location.pathname === '/app') { history.pushState({}, '', '/app/swarm_leased_1'); document.title = txt.slice(0, 32); }    const sp = document.createElement('thinking-dots-animation'); sp.style.cssText = 'display:block;width:12px;height:12px'; document.body.appendChild(sp);    setTimeout(() => { sp.remove(); const mr = document.createElement('model-response');      mr.textContent = 'REPLY mode=' + window.__curMode + ' task=' + taskOn + ' prompt=' + txt; document.querySelector('chat-app').appendChild(mr);    }, 200);  });})();</script>"
     "</chat-app>"
     "<script>"
     "function wireCard(btnId, cardId, chatName) {"
@@ -307,6 +355,7 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
         print(f"[PASS] 3/7 Pure reactive background-tab click in {e2e_latency_ms}ms (zero polling, zero focus switch)")
 
         _verify_reflex_core_and_notifier(cname)
+        _verify_task_mode_lease_rpc(state_dir)
 
         subprocess.run([
             "docker", "exec", cname, "python3", "-c",

@@ -1,12 +1,15 @@
 import collections
 import json
 import os
+import pathlib
 import signal
 import threading
 import time
 
 from cdp_client import CDPConnection, discover_browser_ws
+from lease_rpc import LeaseManager, LeaseRPCServer
 from state_store import (
+    STATE_DIR,
     build_reflex_call,
     load_saved_counters,
     log_event,
@@ -19,6 +22,7 @@ from tab_pool import LiveCDPBrowserAdapter, PoolConfig, SessionPool
 _env = os.environ.get
 APP_ORIGIN = _env("GAUTO_APP_ORIGIN", "https://gemini.google.com").rstrip("/")
 WATCHDOG_INTERVAL_SEC = float(_env("GAUTO_WATCHDOG_SEC", _env("GAUTO_POLL_SEC", "15.0")))
+LEASE_SOCK_PATH = pathlib.Path(_env("GAUTO_LEASE_SOCK", str(STATE_DIR / "supervisor.sock")))
 
 
 class Supervisor:
@@ -35,6 +39,7 @@ class Supervisor:
         self.stop_flag = False
         self.cdp = None
         self.pool = None
+        self.rpc_server = None
         self.event_queue = collections.deque()
         self.wakeup = threading.Event()
         self.reload_control()
@@ -112,7 +117,7 @@ class Supervisor:
     def drain_events(self):
         while self.event_queue:
             kind, sid, payload = self.event_queue.popleft()
-            if kind == "target_event" and self.mode != "standby":
+            if kind == "target_event" and (self.mode != "standby" or self.pool.active_lease_count() > 0):
                 self.pool.attach_target_info(payload)
             elif kind == "page_loaded":
                 self.pool.on_page_loaded(sid)
@@ -120,6 +125,8 @@ class Supervisor:
                 self.pool.on_page_push(sid, payload)
 
     def check_lifecycle_breakers(self, now: float) -> bool:
+        if self.pool.guard_active() and self.mode == "standby":
+            self.mode, self.standby_reason = "guard", None
         reason = self.pool.check_breakers(now, self.ttl_sec, self.idle_sec, self.mode_started_ts)
         if not reason:
             return False
@@ -135,9 +142,9 @@ class Supervisor:
         if self.mode == "standby":
             return 1.5 if snap["has_pending_sync"] else 3.0
         delays = [max(0.5, WATCHDOG_INTERVAL_SEC - (now - self.last_watchdog_ts)), 2.5]
-        if self.ttl_sec > 0:
+        if self.ttl_sec > 0 and snap["active_leases"] == 0:
             delays.append(max(0.2, self.ttl_sec - (now - self.mode_started_ts)))
-        if self.idle_sec > 0:
+        if self.idle_sec > 0 and snap["active_leases"] == 0:
             delays.append(max(0.2, self.idle_sec - (now - snap["last_activity_ts"])))
         if snap["has_busy_tabs"]:
             delays.append(1.0)
@@ -155,6 +162,7 @@ class Supervisor:
             "running": not self.stop_flag and stop_reason is None,
             "stop_reason": stop_reason,
             "auth_state": snap["auth_state"],
+            "active_leases": snap["active_leases"],
             "total_approved": snap["total_approved"],
             "total_dead_stream_refreshes": snap["total_refreshes"],
             "tabs": snap["tabs"],
@@ -193,18 +201,24 @@ class Supervisor:
         self.pool.set_counters(*load_saved_counters())
         self.pool.set_guard_mode(self.mode, max_tabs=self.max_tabs, force=True)
         self.pool.reconcile_targets()
+        self.rpc_server = LeaseRPCServer(LeaseManager(self.pool, self.wakeup.set), LEASE_SOCK_PATH)
+        self.rpc_server.start()
         self.last_watchdog_ts = time.time()
         log_event("supervisor_started", mode=self.mode, engine="reactive-v3", ttl_sec=self.ttl_sec, idle_sec=self.idle_sec, max_tabs=self.max_tabs)
         stop_reason = None
-        while not self.stop_flag:
-            if self.cdp.closed or not self._run_cycle():
-                stop_reason = "browser_closed"
-                break
-            if self.pool.is_dirty():
-                self.write_status(stop_reason=self.standby_reason)
-            timeout = self.next_wakeup_timeout(time.time())
-            if timeout > 0:
-                self.wakeup.wait(timeout=timeout)
+        try:
+            while not self.stop_flag:
+                if self.cdp.closed or not self._run_cycle():
+                    stop_reason = "browser_closed"
+                    break
+                if self.pool.is_dirty():
+                    self.write_status(stop_reason=self.standby_reason)
+                timeout = self.next_wakeup_timeout(time.time())
+                if timeout > 0:
+                    self.wakeup.wait(timeout=timeout)
+        finally:
+            if self.rpc_server:
+                self.rpc_server.close()
         snap = self.pool.summary()
         log_event("supervisor_stopped", reason=stop_reason or "signal", total_approved=snap["total_approved"])
         self.write_status(stop_reason=stop_reason or "stopped")
