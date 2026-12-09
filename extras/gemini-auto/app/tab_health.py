@@ -122,15 +122,14 @@ def _is_subagent_label(label: str) -> bool:
 
 
 def select_desired_links(links: list, hub_url: str, limit: int, skip_urls: Optional[set] = None) -> list:
-    hub_norm, desired, seen, skipped = norm_url(hub_url), [], set(), (skip_urls or set())
+    hub_norm, eligible, seen, skipped = norm_url(hub_url), [], set(), (skip_urls or set())
     for item in links:
         nu = norm_url(item["url"])
         if nu and nu != hub_norm and nu not in seen and nu not in skipped and not _is_subagent_label(item.get("label", "")):
             seen.add(nu)
-            desired.append((nu, item))
-        if len(desired) >= limit:
-            break
-    return desired
+            eligible.append((nu, item))
+    eligible.sort(key=lambda pair: -int(pair[1].get("priority") or 0))
+    return eligible[:limit]
 
 
 def is_evictable_worker(t: _TabState, desired_set: set, now: float, hot_pin_sec: float = 0.0) -> bool:

@@ -95,7 +95,10 @@
         const u = new URL(a.href, location.origin);
         if (u.origin === APP_ORIGIN && /^\/app\/[a-zA-Z0-9_-]{4,}$/.test(u.pathname) && !seen.has(u.href)) {
           seen.add(u.href);
-          links.push({ url: u.href, label: (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60) });
+          const row = a.closest('gem-nav-list-item') || a.parentElement;
+          const icons = row ? Array.from(row.querySelectorAll('mat-icon')).map(i => (i.getAttribute('fonticon') || i.getAttribute('data-mat-icon-name') || '').trim()) : [];
+          const priority = icons.includes('flag') ? 2 : (icons.includes('progress_activity') ? 1 : 0);
+          links.push({ url: u.href, label: (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60), priority });
         }
       } catch (_) {}
     });

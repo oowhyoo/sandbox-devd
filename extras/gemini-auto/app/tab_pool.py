@@ -356,20 +356,7 @@ class SessionPool:
             elif tab.state_label.startswith("APPROVED") and (ts - tab.last_active_ts) >= 4.0 and not tab.loop_paused:
                 tab.state_label = "WATCHING"; self.mark_dirty()
         if self.guard_active() and self.auth_state == "OK":
-            self._maybe_refresh_hub_sidebar(tabs, ts)
             self._sync_workers(tabs, authoritative_sidebar_links(tabs, self.cfg.hub_url), ts)
-    def _maybe_refresh_hub_sidebar(self, tabs: list, now: float):
-        if self.active_lease_count() > 0:
-            return
-        hub = next((t for t in tabs if t.role == "HUB" and not t.is_generating and not t.captcha_challenge), None)
-        if not hub or (now - max(hub.last_refresh_ts, hub.attached_ts)) < 90.0:
-            return
-        try:
-            self.browser.reload(hub.session_id)
-            hub.last_refresh_ts = hub.sidebar_fresh_ts = now
-        except Exception:
-            pass
-
     def watchdog_sweep(self, want_ver: str, now: Optional[float] = None):
         self.reconcile_targets(now=now)
         want_guard, boot_js = self.guard_active(), self._boot_js_fn(self.guard_active())
