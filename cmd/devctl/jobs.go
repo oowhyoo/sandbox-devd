@@ -48,7 +48,7 @@ func extractJobStartWait(args []string) ([]string, bool) {
 
 func jobStart(args []string) int {
 	cleanArgs, wait := extractJobStartWait(args)
-	spec, err := parseTaskWithStdinFallback(cleanArgs, true, false)
+	spec, err := parseTaskWithStdinFallback(cleanArgs, true, true)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl job start: %v\n", err)
 		return 1

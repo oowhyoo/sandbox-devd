@@ -1,10 +1,13 @@
 package e2e_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,10 +44,10 @@ func initServerWithRoot(t *testing.T, bin, srvDir string) (string, string) {
 	return startDevdServer(t, bin, srvCfg), tok
 }
 
-func setupFailoverEnv(t *testing.T, primaryURL, fallbackURL, tok string) failoverEnv {
+func setupMultiFailoverEnv(t *testing.T, primaryURL string, fallbackURLs []string, downloadFrom, tok string) failoverEnv {
 	t.Helper()
 	workDir := t.TempDir()
-	req, _ := http.NewRequest(http.MethodGet, fallbackURL+"/v1/client", nil)
+	req, _ := http.NewRequest(http.MethodGet, downloadFrom+"/v1/client", nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -59,7 +62,7 @@ func setupFailoverEnv(t *testing.T, primaryURL, fallbackURL, tok string) failove
 	cfgPath := filepath.Join(workDir, "client.json")
 	rawCfg, _ := json.Marshal(map[string]any{
 		"base_url":              primaryURL,
-		"fallback_urls":         []string{fallbackURL},
+		"fallback_urls":         fallbackURLs,
 		"token":                 tok,
 		"failover_cooldown_sec": 1.0,
 	})
@@ -78,6 +81,11 @@ func setupFailoverEnv(t *testing.T, primaryURL, fallbackURL, tok string) failove
 	return env
 }
 
+func setupFailoverEnv(t *testing.T, primaryURL, fallbackURL, tok string) failoverEnv {
+	t.Helper()
+	return setupMultiFailoverEnv(t, primaryURL, []string{fallbackURL}, fallbackURL, tok)
+}
+
 func (e failoverEnv) runIgnoringErr(args ...string) string {
 	cmd := exec.Command(e.devctlPath, args...)
 	cmd.Env = append(os.Environ(), "DEVCTL_CONFIG="+e.cfgPath, "DEVCTL_STATE_DIR="+e.stateDir)
@@ -94,6 +102,37 @@ func (e failoverEnv) mustRun(t *testing.T, args ...string) string {
 		t.Fatalf("devctl %v failed: %v\n%s", args, err, string(out))
 	}
 	return string(out)
+}
+
+func newStatusStubServer(status int, body string) (*httptest.Server, *atomic.Int32) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	return srv, &hits
+}
+
+func newHeaderInspectingProxy(t *testing.T, targetURL string) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		t.Fatalf("parse target url: %v", err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(parsed)
+	var hits, leaked atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		for k := range r.Header {
+			if strings.HasPrefix(strings.ToLower(k), "x-devctl-") {
+				leaked.Add(1)
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	return srv, &hits, &leaked
 }
 
 func TestFailoverStickyCooldownAndRecovery(t *testing.T) {
@@ -153,15 +192,92 @@ func TestFailoverDoesNotMaskAuthErrors(t *testing.T) {
 	bin := buildDevdBinary(t)
 	fallbackURL, tok := initServerWithRoot(t, bin, t.TempDir())
 
-	authRejectPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"ok":false,"error":{"code":"ERR_UNAUTHORIZED","message":"expired"}}`))
-	}))
+	authRejectPrimary, _ := newStatusStubServer(http.StatusUnauthorized, `{"ok":false,"error":{"code":"ERR_UNAUTHORIZED","message":"expired"}}`)
 	defer authRejectPrimary.Close()
 
 	env := setupFailoverEnv(t, authRejectPrimary.URL, fallbackURL, tok)
 	out := env.runIgnoringErr("status")
 	if !strings.Contains(out, "HTTP 401") {
 		t.Fatalf("expected 401 auth error without failing over to fallback, got: %s", out)
+	}
+}
+
+func TestReplayableStreamPushFailoverAcrossThreeEndpoints(t *testing.T) {
+	bin := buildDevdBinary(t)
+	srvDir := t.TempDir()
+	liveURL, tok := initServerWithRoot(t, bin, srvDir)
+
+	dead1, dead1Hits := newStatusStubServer(522, "origin timed out")
+	defer dead1.Close()
+	dead2, dead2Hits := newStatusStubServer(http.StatusServiceUnavailable, "backend unavailable")
+	defer dead2.Close()
+	liveProxy, liveHits, leakedHdrs := newHeaderInspectingProxy(t, liveURL)
+	defer liveProxy.Close()
+
+	env := setupMultiFailoverEnv(t, dead1.URL, []string{dead2.URL, liveProxy.URL}, liveURL, tok)
+
+	// 1. Single push of a >64 KiB compressible file across [dead1, dead2, live3]
+	largePayload := []byte(strings.Repeat("replayable-failover-compressible-line-0123456789\n", 1800))
+	localFile := filepath.Join(env.workDir, "large.txt")
+	_ = os.WriteFile(localFile, largePayload, 0o644)
+	remoteFile := filepath.Join(srvDir, "large-remote.txt")
+	env.mustRun(t, "push", localFile, remoteFile)
+
+	gotFile, err := os.ReadFile(remoteFile)
+	if err != nil || !bytes.Equal(gotFile, largePayload) {
+		t.Fatalf("remote file mismatch after 3-endpoint failover: err=%v len=%d want=%d", err, len(gotFile), len(largePayload))
+	}
+	if dead1Hits.Load() == 0 || dead2Hits.Load() == 0 || liveHits.Load() == 0 {
+		t.Fatalf("expected all 3 endpoints visited (dead1=%d dead2=%d live3=%d)", dead1Hits.Load(), dead2Hits.Load(), liveHits.Load())
+	}
+
+	// 2. Fresh daemon stateDir pushes a directory across [dead1, dead2, live3]
+	dirEnv := env
+	dirEnv.stateDir = filepath.Join(env.workDir, "state-dir-push")
+	t.Cleanup(func() { _ = dirEnv.runIgnoringErr("pool-stop") })
+	d1Before, d2Before := dead1Hits.Load(), dead2Hits.Load()
+
+	localDir := filepath.Join(env.workDir, "dir-src")
+	_ = os.MkdirAll(filepath.Join(localDir, "nested"), 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, "nested", "big.txt"), largePayload, 0o644)
+	remoteDir := filepath.Join(srvDir, "dir-dst")
+	dirEnv.mustRun(t, "push", localDir, remoteDir)
+
+	gotDirFile, err := os.ReadFile(filepath.Join(remoteDir, "nested", "big.txt"))
+	if err != nil || !bytes.Equal(gotDirFile, largePayload) {
+		t.Fatalf("remote dir file mismatch after 3-endpoint failover: err=%v", err)
+	}
+	if dead1Hits.Load() <= d1Before || dead2Hits.Load() <= d2Before {
+		t.Fatalf("expected directory push to traverse dead1 & dead2 before live3")
+	}
+	if leakedHdrs.Load() != 0 {
+		t.Fatalf("expected zero X-Devctl-* headers forwarded upstream, got %d", leakedHdrs.Load())
+	}
+}
+
+func TestReplayablePushDoesNotMaskAuthErrors(t *testing.T) {
+	bin := buildDevdBinary(t)
+	srvDir := t.TempDir()
+	liveURL, tok := initServerWithRoot(t, bin, srvDir)
+
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		authSrv, _ := newStatusStubServer(code, `{"ok":false,"error":{"code":"ERR_AUTH","message":"denied"}}`)
+		liveProxy, liveHits, _ := newHeaderInspectingProxy(t, liveURL)
+
+		env := setupMultiFailoverEnv(t, authSrv.URL, []string{liveProxy.URL}, liveURL, tok)
+		localFile := filepath.Join(env.workDir, "payload.txt")
+		_ = os.WriteFile(localFile, []byte(strings.Repeat("auth-check-data\n", 5000)), 0o644)
+
+		out := env.runIgnoringErr("push", localFile, filepath.Join(srvDir, "blocked.txt"))
+		authSrv.Close()
+		liveProxy.Close()
+
+		wantCode := http.StatusText(code)
+		if !strings.Contains(out, "HTTP 401") && !strings.Contains(out, "HTTP 403") {
+			t.Fatalf("expected %s error without failover, got: %s", wantCode, out)
+		}
+		if liveHits.Load() != 0 {
+			t.Fatalf("expected fallback never hit on HTTP %d, got %d hits", code, liveHits.Load())
+		}
 	}
 }

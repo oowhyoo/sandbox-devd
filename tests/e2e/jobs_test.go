@@ -289,3 +289,45 @@ func TestAsyncJobsPersistAndRecoverAcrossDevdRestart(t *testing.T) {
 		t.Fatalf("expected recovered job (%d) and grandchild (%d) terminated", pids[runID], gcPID)
 	}
 }
+
+func TestJobStartPositionalCommandAndLegacyForms(t *testing.T) {
+	env := setupRunEnv(t)
+
+	// 1. Positional shell command with -w
+	out, errOut, code := env.runDevctl(nil, "job", "start", "-w", "--label", "pos-wait", `printf 'pos-wait-ok\n'`)
+	if code != 0 || string(out) != "pos-wait-ok\n" {
+		t.Fatalf("positional -w failed: code=%d out=%q err=%q", code, string(out), string(errOut))
+	}
+
+	// 2. Positional shell command detached (returns job_id)
+	bgIDOut, bgErr, code := env.runDevctl(nil, "job", "start", "--label", "pos-bg", `printf 'pos-bg-ok\n'`)
+	if code != 0 || !strings.HasPrefix(strings.TrimSpace(string(bgIDOut)), "job_") {
+		t.Fatalf("positional detached failed: code=%d out=%q err=%q", code, string(bgIDOut), string(bgErr))
+	}
+	logOut, logErr, code := env.runDevctl(nil, "job", "logs", strings.TrimSpace(string(bgIDOut)), "--follow")
+	if code != 0 || string(logOut) != "pos-bg-ok\n" {
+		t.Fatalf("positional detached logs failed: code=%d out=%q err=%q", code, string(logOut), string(logErr))
+	}
+
+	// 3. Preserved forms: -- <prog> [args...], --shell, -f, and stdin heredoc
+	scriptFile := filepath.Join(t.TempDir(), "job-script.sh")
+	_ = os.WriteFile(scriptFile, []byte("printf 'file-ok\\n'\n"), 0o600)
+
+	cases := []struct {
+		name  string
+		stdin []byte
+		args  []string
+		want  string
+	}{
+		{"argv", nil, []string{"job", "start", "-w", "--", "python3", "-c", `print("argv-ok")`}, "argv-ok\n"},
+		{"shell", nil, []string{"job", "start", "-w", "--shell", `printf 'shell-ok\n'`}, "shell-ok\n"},
+		{"file", nil, []string{"job", "start", "-w", "-f", scriptFile}, "file-ok\n"},
+		{"stdin", []byte("printf 'stdin-ok\\n'\n"), []string{"job", "start", "-w"}, "stdin-ok\n"},
+	}
+	for _, tc := range cases {
+		o, e, c := env.runDevctl(tc.stdin, tc.args...)
+		if c != 0 || string(o) != tc.want {
+			t.Fatalf("%s form failed: code=%d out=%q want=%q err=%q", tc.name, c, string(o), tc.want, string(e))
+		}
+	}
+}

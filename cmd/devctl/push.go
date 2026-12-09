@@ -1,13 +1,13 @@
 package main
 
 import (
-	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -21,76 +21,30 @@ func shouldGzipFile(path string, size int64) bool {
 	return archiveio.ShouldCompressExt(path)
 }
 
-func openRawOrGzipReader(localPath string, size int64) (io.ReadCloser, bool, error) {
-	f, err := os.Open(localPath)
-	if err != nil {
-		return nil, false, err
+func putLocalFileViaPool(localPath, queryStr, digest string, gzipBody bool, timeout time.Duration) (*http.Response, []byte, error) {
+	if err := ensurePoolDaemon(); err != nil {
+		return nil, nil, err
 	}
-	if !shouldGzipFile(localPath, size) {
-		return f, false, nil
-	}
-	pr, pw := io.Pipe()
-	go func() {
-		defer f.Close()
-		gzw, _ := gzip.NewWriterLevel(pw, 3)
-		_, copyErr := io.Copy(gzw, f)
-		closeErr := gzw.Close()
-		if copyErr != nil {
-			_ = pw.CloseWithError(copyErr)
-			return
-		}
-		_ = pw.CloseWithError(closeErr)
-	}()
-	return pr, true, nil
-}
-
-type singleUploadSpec struct {
-	localPath  string
-	remotePath string
-	mode       string
-	digest     string
-	size       int64
-}
-
-func sendSinglePutOnce(spec singleUploadSpec, queryStr string) (*http.Response, []byte, error) {
-	rc, gz, err := openRawOrGzipReader(spec.localPath, spec.size)
+	absPath, err := filepath.Abs(localPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	req, err := http.NewRequest(http.MethodPut, "http://unix/v1/artifacts?"+queryStr, rc)
+	req, err := http.NewRequest(http.MethodPut, "http://unix/v1/artifacts?"+queryStr, nil)
 	if err != nil {
-		_ = rc.Close()
 		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("X-Content-Sha256", spec.digest)
-	if gz {
-		req.Header.Set("Content-Encoding", "gzip")
-	} else {
-		req.ContentLength = spec.size
+	req.Header.Set("X-Content-Sha256", digest)
+	req.Header.Set(hdrLocalBodyFile, absPath)
+	if gzipBody {
+		req.Header.Set(hdrBodyGzip, "1")
 	}
-	resp, err := newUnixPoolClient(180 * time.Second).Do(req)
+	resp, err := newUnixPoolClient(timeout).Do(req)
 	if err != nil {
 		return nil, nil, err
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	return resp, body, nil
-}
-
-func putSingleFileViaPool(localPath, remotePath, mode, digest string, size int64) (*http.Response, []byte, error) {
-	if err := ensurePoolDaemon(); err != nil {
-		return nil, nil, err
-	}
-	q := url.Values{}
-	q.Set("path", remotePath)
-	q.Set("format", "raw")
-	q.Set("mode", mode)
-	spec := singleUploadSpec{localPath: localPath, remotePath: remotePath, mode: mode, digest: digest, size: size}
-	resp, body, err := sendSinglePutOnce(spec, q.Encode())
-	if err != nil || isFailoverStatus(resp.StatusCode) {
-		return sendSinglePutOnce(spec, q.Encode())
-	}
 	return resp, body, nil
 }
 
@@ -153,7 +107,11 @@ func cmdPush(args []string) int {
 	if mode == "" {
 		mode = fmt.Sprintf("%04o", info.Mode().Perm())
 	}
-	resp, body, err := putSingleFileViaPool(opts.localPath, opts.remotePath, mode, digest, size)
+	q := url.Values{}
+	q.Set("path", opts.remotePath)
+	q.Set("format", "raw")
+	q.Set("mode", mode)
+	resp, body, err := putLocalFileViaPool(opts.localPath, q.Encode(), digest, shouldGzipFile(opts.localPath, size), 180*time.Second)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl push: %v\n", err)
 		return 1
@@ -187,33 +145,7 @@ func pushTarDirectory(localDir, remoteDir string, includeAll bool) int {
 	return code
 }
 
-func sendTarPutOnce(tarPath, queryStr, digest string, size int64) (*http.Response, []byte, error) {
-	f, err := os.Open(tarPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer f.Close()
-	req, err := http.NewRequest(http.MethodPut, "http://unix/v1/artifacts?"+queryStr, f)
-	if err != nil {
-		return nil, nil, err
-	}
-	req.ContentLength = size
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("X-Content-Sha256", digest)
-	resp, err := newUnixPoolClient(240 * time.Second).Do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	return resp, body, nil
-}
-
 func uploadStagedTarGz(tarPath, remoteDir, errPrefix string) (int, int64, string) {
-	if err := ensurePoolDaemon(); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", errPrefix, err)
-		return 1, 0, ""
-	}
 	digest, size, err := sha256File(tarPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", errPrefix, err)
@@ -222,11 +154,7 @@ func uploadStagedTarGz(tarPath, remoteDir, errPrefix string) (int, int64, string
 	q := url.Values{}
 	q.Set("path", remoteDir)
 	q.Set("format", "tar.gz")
-	qStr := q.Encode()
-	resp, body, err := sendTarPutOnce(tarPath, qStr, digest, size)
-	if err != nil || isFailoverStatus(resp.StatusCode) {
-		resp, body, err = sendTarPutOnce(tarPath, qStr, digest, size)
-	}
+	resp, body, err := putLocalFileViaPool(tarPath, q.Encode(), digest, false, 240*time.Second)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", errPrefix, err)
 		return 1, 0, ""

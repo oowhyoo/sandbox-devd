@@ -10,7 +10,8 @@ devctl -C projects/app << 'EOF' ... EOF             # Stream multi-step script i
 devctl -C projects/app -- python3 -c '...'          # Direct argv execution without shell parsing
 devctl -w -C projects/app 'go test -race .'         # Detached job streamed to completion in 1 call
 devctl status                                       # Connectivity, host OS/arch, active endpoint
-devctl job start --label srv -- ./bin/server        # Persistent background daemon (prints job_id)
+devctl job start [-w] --label srv 'cmd'             # Persistent background job (positional cmd, -f, --shell, stdin, or -- prog args)
+devctl job start --label srv -- ./bin/server        # Direct argv background daemon (prints job_id)
 devctl job list                                     # Inspect running and recent background jobs
 devctl job logs <job_id> --follow                   # Stream output and exit code of a background job
 devctl job cancel <job_id>                          # Terminate background job process group

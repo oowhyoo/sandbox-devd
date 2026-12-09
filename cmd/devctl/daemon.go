@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -180,11 +179,6 @@ type attemptSlot struct {
 	hasAlt  bool
 }
 
-type bufferedBody struct {
-	data       []byte
-	replayable bool
-}
-
 func (d *poolDaemon) buildAttemptPlan(replayable bool) []attemptSlot {
 	eps := orderedEndpoints(d.currentConfig())
 	if !replayable {
@@ -257,22 +251,8 @@ func (d *poolDaemon) onRequestDone() {
 	}
 }
 
-func readSmallBody(r *http.Request) (bufferedBody, error) {
-	if r.Body == nil || (r.ContentLength == 0 && r.Method == http.MethodGet) {
-		return bufferedBody{replayable: true}, nil
-	}
-	if r.ContentLength < 0 || r.ContentLength > maxBufferedRetryLen {
-		return bufferedBody{replayable: false}, nil
-	}
-	buf, err := io.ReadAll(io.LimitReader(r.Body, maxBufferedRetryLen+1))
-	if err != nil {
-		return bufferedBody{}, err
-	}
-	return bufferedBody{data: buf, replayable: int64(len(buf)) <= maxBufferedRetryLen}, nil
-}
-
 func (d *poolDaemon) proxyUpstream(w http.ResponseWriter, r *http.Request) {
-	body, err := readSmallBody(r)
+	body, err := readReplayBody(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -294,28 +274,31 @@ func (d *poolDaemon) proxyUpstream(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, msg, http.StatusBadGateway)
 }
 
-func buildUpstreamRequest(r *http.Request, baseURL, token string, body bufferedBody) (*http.Request, error) {
-	var reader io.Reader = r.Body
-	if body.replayable {
-		reader = nil
-		if len(body.data) > 0 {
-			reader = bytes.NewReader(body.data)
-		}
-	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, baseURL+r.URL.RequestURI(), reader)
+func buildUpstreamRequest(r *http.Request, baseURL, token string, body replayBody) (*http.Request, error) {
+	reader, contentLen, gzipped, err := body.openForAttempt(r.Body)
 	if err != nil {
 		return nil, err
 	}
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, baseURL+r.URL.RequestURI(), reader)
+	if err != nil {
+		if rc, ok := reader.(io.Closer); ok && reader != r.Body {
+			_ = rc.Close()
+		}
+		return nil, err
+	}
 	copyRequestHeaders(upReq.Header, r.Header, token)
-	if body.replayable {
-		upReq.ContentLength = int64(len(body.data))
+	if gzipped {
+		upReq.Header.Set("Content-Encoding", "gzip")
+		upReq.ContentLength = -1
+	} else if contentLen >= 0 {
+		upReq.ContentLength = contentLen
 	} else if r.ContentLength > 0 {
 		upReq.ContentLength = r.ContentLength
 	}
 	return upReq, nil
 }
 
-func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot attemptSlot, body bufferedBody) (bool, error) {
+func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot attemptSlot, body replayBody) (bool, error) {
 	upReq, err := buildUpstreamRequest(r, slot.baseURL, d.currentConfig().Token, body)
 	if err != nil {
 		return false, err
@@ -362,12 +345,6 @@ func copyNonHopHeaders(dst, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
-}
-
-func copyRequestHeaders(dst, src http.Header, token string) {
-	copyNonHopHeaders(dst, src)
-	dst.Set("User-Agent", userAgent)
-	dst.Set("Authorization", "Bearer "+token)
 }
 
 func (d *poolDaemon) streamResponseBack(w http.ResponseWriter, resp *http.Response, endpoint string) {
