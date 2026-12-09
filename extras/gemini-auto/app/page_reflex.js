@@ -1,5 +1,6 @@
 ((APP_ORIGIN, INITIAL_ENABLED, SCRIPT_VER) => {
   'use strict';
+  if (window.top !== window) return;
 
   function pushMsg(payload) {
     if (typeof window.__gautoPush === 'function') {
