@@ -52,7 +52,7 @@ js = f'''(() => {{
   // 2. Thinking anti-false-positive (sidebar ignored, model-response tracked IDLE->RUNNING->SETTLING->COMPLETED)
   const cl = document.querySelector('conversations-list');
   const sideThink = document.createElement('thinking-dots-animation');
-  sideThink.style.cssText = 'display:block;width:16px;height:16px;';
+  sideThink.style.cssText = 'display:block !important;width:16px;height:16px;';
   cl.appendChild(sideThink);
   const sideFalsePos = core.hasThinkingIndicator();
   let completedCount = 0;
@@ -61,12 +61,13 @@ js = f'''(() => {{
   sideThink.remove();
 
   const mrThink = document.createElement('thinking-dots-animation');
-  mrThink.style.cssText = 'display:block;width:16px;height:16px;';
+  mrThink.style.cssText = 'display:block !important;width:16px;height:16px;';
   host.appendChild(mrThink);
   const pRun = tracker.tick(2000).phase;
   mrThink.remove();
-  const pSettle = tracker.tick(6000).phase;
-  const pDone = tracker.tick(10500).phase;
+  tracker.tick(3000);
+  const pSettle = tracker.tick(4500).phase;
+  const pDone = tracker.tick(9000).phase;
 
   // 3. Title & favicon restore via extension/notifier.js
   const icon = document.createElement('link');
