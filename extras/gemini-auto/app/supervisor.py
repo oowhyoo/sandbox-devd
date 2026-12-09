@@ -315,7 +315,7 @@ class Supervisor:
             log_event("hub_tab_opened", url=HUB_URL, target_id=tid)
         if not discovered_links or (now - self.last_tab_open_ts) < TAB_OPEN_STAGGER_SEC:
             return
-        mounted = {u for t in tabs for u in (tp.norm_url(t.url), tp.norm_url(t.intended_url)) if u}
+        mounted = tp.mounted_urls(tabs)
         desired = tp.select_desired_links(discovered_links, HUB_URL, max(1, self.max_tabs - 1))
         desired_set = {nu for nu, _ in desired}
         for nu, item in desired:

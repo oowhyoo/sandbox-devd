@@ -170,5 +170,16 @@ class SupervisorUnitTests(unittest.TestCase):
         push_tab_guard_config(cdp2, t_norm, "void 0", False)
         self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": False}, "s2"), cdp2.calls)
 
+    def test_stale_auth_worker_rotated_after_login_recovery(self):
+        now = 2000.0
+        hub = pool_mod.TabTracker("t-hub", "s-hub", "https://gemini.google.com/app", "https://gemini.google.com/app", is_hub=True)
+        stale = pool_mod.TabTracker("t-1", "s-1", "https://gemini.google.com/app", "https://gemini.google.com/app/chat_a")
+        stale.auth_required = True
+        stale.last_active_ts = 100.0
+        desired = {"https://gemini.google.com/app/chat_a"}
+        self.assertNotIn("https://gemini.google.com/app/chat_a", pool_mod.mounted_urls([hub, stale]))
+        victim = pool_mod.pick_coldest_victim([hub, stale], desired, 300.0, now)
+        self.assertIs(victim, stale)
+
 if __name__ == "__main__":
     unittest.main()

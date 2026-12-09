@@ -71,6 +71,10 @@ def authoritative_sidebar_links(tabs: list, hub_url: str) -> list:
     return list(newest[0].sidebar_links) if newest else []
 
 
+def mounted_urls(tabs: list) -> set:
+    return {u for t in tabs if not t.auth_required for u in (norm_url(t.url), norm_url(t.intended_url)) if u}
+
+
 def select_desired_links(discovered_links: list, hub_url: str, limit: int) -> list:
     hub_norm = norm_url(hub_url)
     desired, seen = [], set()
@@ -84,14 +88,21 @@ def select_desired_links(discovered_links: list, hub_url: str, limit: int) -> li
     return desired
 
 
+def _is_evictable_worker(t: TabTracker, desired_set: set, now: float) -> bool:
+    if t.is_hub or t.is_generating or t.active_streams or t.auth_required:
+        return False
+    if t.captcha_challenge or is_captcha_url(t.url):
+        return False
+    if t.off_domain and (now - t.last_active_ts) < 60.0:
+        return False
+    return norm_url(t.url) not in desired_set and norm_url(t.intended_url) not in desired_set
+
+
 def pick_coldest_victim(tabs: list, desired_set: set, hot_pin_sec: float, now: float):
-    candidates = [
-        t for t in tabs
-        if not t.is_hub and not t.is_generating and not t.active_streams and not t.auth_required
-        and not t.captcha_challenge and not is_captcha_url(t.url)
-        and (not t.off_domain or (now - t.last_active_ts) >= 60.0)
-        and norm_url(t.url) not in desired_set and norm_url(t.intended_url) not in desired_set
-    ]
+    stale_auth = [t for t in tabs if not t.is_hub and t.auth_required and not t.captcha_challenge and not is_captcha_url(t.url)]
+    if stale_auth:
+        return min(stale_auth, key=lambda x: x.last_active_ts)
+    candidates = [t for t in tabs if _is_evictable_worker(t, desired_set, now)]
     if not candidates:
         return None
     return min(candidates, key=lambda x: (1 if (now - x.last_hot_ts) < hot_pin_sec else 0, x.last_hot_ts, x.last_active_ts))
@@ -214,6 +225,8 @@ def rotate_tab_to_item(cdp, victim: TabTracker, item: dict, now: float):
         victim.intended_url = victim.url = item["url"]
         victim.last_active_ts = now
         victim.last_hot_ts = 0.0
+        victim.auth_required = False
+        victim.state_label = "WATCHING"
         reset_tab_chat_state(victim, now)
         return old_url
     except Exception:
