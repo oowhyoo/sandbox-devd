@@ -232,5 +232,105 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertFalse(any(f.startswith(".swarm") for f in tracked_files))
 
 
+    def test_all_green_gate_soft_ownership_dirty_reparent_and_zero_git_push(self):
+        bare_remote = self.tmp / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(bare_remote)], check=True, capture_output=True)
+        self._git(self.repo, "remote", "add", "origin", str(bare_remote))
+        self._git(self.repo, "push", "-u", "origin", "main")
+        remote_before = self._git(self.repo, "ls-remote", "origin", "refs/heads/main")
+
+        # Dirty tracked file in main checkout prior to init
+        (self.repo / "base.txt").write_text("committed-v1\nuser-dirty-kept\n", encoding="utf-8")
+        _, init_doc = self._run_cli("init", "--repo", str(self.repo), "--run-id", "r_int")
+
+        def worker_fn(wt_dir: pathlib.Path, difficulty: str, _turn_seq: int, _intr: bool) -> str:
+            tid = wt_dir.name
+            if tid == "t_alpha":
+                (wt_dir / "alpha").mkdir(exist_ok=True)
+                (wt_dir / "alpha" / "a.py").write_text("A = 1\n", encoding="utf-8")
+                # Incidental cross-file edit outside advisory ownership ["alpha/"]
+                (wt_dir / "shared").mkdir(exist_ok=True)
+                (wt_dir / "shared" / "helper.py").write_text("HELPER = True\n", encoding="utf-8")
+                (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "alpha ok"}), encoding="utf-8")
+            elif tid == "t_beta":
+                if difficulty != "hard":
+                    (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "blocked", "summary": "need carbon"}), encoding="utf-8")
+                    return "beta blocked"
+                (wt_dir / "beta").mkdir(exist_ok=True)
+                (wt_dir / "beta" / "b.py").write_text("B = 2\n", encoding="utf-8")
+                (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "beta ok"}), encoding="utf-8")
+            return "ok"
+
+        stub = FakeSupervisorSocket(self.sock_path, worker_fn)
+        stub.start()
+        self.addCleanup(stub.close)
+
+        plan_file = self.tmp / "plan_int.json"
+        plan_file.write_text(json.dumps({"tasks": [
+            {"task_id": "t_alpha", "ownership": ["alpha/"], "verify_cmd": "test -f alpha/a.py", "instructions": "build alpha"},
+            {"task_id": "t_beta", "ownership": ["beta/"], "verify_cmd": "test -f beta/b.py", "instructions": "build beta"},
+        ]}), encoding="utf-8")
+
+        self._run_cli("run", "--run", "r_int", "--plan", str(plan_file), "--poll-interval", "0.02")
+        code, blocked_err = self._run_cli("integrate", "--run", "r_int", expect_ok=False)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(blocked_err["error"]["code"], "ERR_TASKS_NOT_GREEN")
+
+        self._run_cli("steer", "--run", "r_int", "--task", "t_beta", "--message", "finish beta", "--difficulty", "hard", "--poll-interval", "0.02")
+        _, int_doc = self._run_cli("integrate", "--run", "r_int", "--verify-cmd", "test -f alpha/a.py && test -f shared/helper.py && test -f beta/b.py")
+        self.assertEqual(int_doc["status"], "INTEGRATED")
+        self.assertTrue((self.repo / "alpha" / "a.py").exists())
+        self.assertTrue((self.repo / "shared" / "helper.py").exists())
+        self.assertTrue((self.repo / "beta" / "b.py").exists())
+        self.assertIn("user-dirty-kept", (self.repo / "base.txt").read_text(encoding="utf-8"))
+
+        log_subjects = self._git(self.repo, "log", "--format=%s")
+        self.assertNotIn("swarm-baseline:", log_subjects)
+        self.assertEqual(self._git(self.repo, "rev-parse", "HEAD~1"), init_doc["orig_head_sha"])
+        self.assertEqual(self._git(self.repo, "ls-remote", "origin", "refs/heads/main"), remote_before)
+
+    def test_overlapping_conflict_finalize_and_concurrent_checkout_edit_guard(self):
+        self._git(self.repo, "checkout", "-f", "HEAD")
+        (self.repo / "conflict.txt").write_text("line-0\n", encoding="utf-8")
+        self._git(self.repo, "add", "conflict.txt")
+        self._git(self.repo, "commit", "-m", "add conflict target")
+
+        self._run_cli("init", "--repo", str(self.repo), "--run-id", "r_conf")
+
+        def worker_fn(wt_dir: pathlib.Path, _diff: str, _seq: int, _intr: bool) -> str:
+            tid = wt_dir.name
+            (wt_dir / "conflict.txt").write_text(f"change-from-{tid}\n", encoding="utf-8")
+            (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": tid}), encoding="utf-8")
+            return "ok"
+
+        stub = FakeSupervisorSocket(self.sock_path, worker_fn)
+        stub.start()
+        self.addCleanup(stub.close)
+
+        plan_file = self.tmp / "plan_conf.json"
+        plan_file.write_text(json.dumps({"tasks": [
+            {"task_id": "c1", "instructions": "edit conflict.txt"},
+            {"task_id": "c2", "instructions": "edit conflict.txt"},
+        ]}), encoding="utf-8")
+        self._run_cli("run", "--run", "r_conf", "--plan", str(plan_file), "--poll-interval", "0.02")
+
+        code, conf_doc = self._run_cli("integrate", "--run", "r_conf", "--verify-cmd", "grep -q resolved conflict.txt", expect_ok=False)
+        self.assertEqual(code, 1)
+        self.assertEqual(conf_doc["status"], "CONFLICT")
+        self.assertIn("conflict.txt", conf_doc["conflicts"])
+
+        # Hub resolves conflict inside Integration Worktree while user concurrently edits conflict.txt in main checkout
+        int_wt = pathlib.Path(conf_doc["integration_worktree"])
+        (int_wt / "conflict.txt").write_text("resolved-c1-and-c2\n", encoding="utf-8")
+        (self.repo / "conflict.txt").write_text("user-concurrent-unsaved-edit\n", encoding="utf-8")
+
+        _, fin_doc = self._run_cli("finalize", "--run", "r_conf")
+        self.assertEqual(fin_doc["status"], "READY_BRANCH_SAVED")
+        self.assertEqual(fin_doc["ready_branch"], "swarm/ready/r_conf")
+        self.assertEqual((self.repo / "conflict.txt").read_text(encoding="utf-8"), "user-concurrent-unsaved-edit\n")
+        saved_content = self._git(self.repo, "show", "swarm/ready/r_conf:conflict.txt")
+        self.assertEqual(saved_content, "resolved-c1-and-c2")
+
+
 if __name__ == "__main__":
     unittest.main()

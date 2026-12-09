@@ -9,6 +9,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from swarm.git_ops import SwarmGitError
+from swarm.integrate import finalize_run, integrate_run
 from swarm.orchestrator import SteerRequest, SwarmOrchestrator
 
 
@@ -18,24 +19,24 @@ def _make_orch(args) -> SwarmOrchestrator:
     return SwarmOrchestrator(state_root=sdir, sock_path=sock)
 
 
-def _cmd_init(args) -> dict:
+def _cmd_init(args) -> tuple:
     orch = _make_orch(args)
     manifest = orch.init_run(pathlib.Path(args.repo), run_id=args.run_id or "")
-    return orch.summarize(manifest)
+    return 0, orch.summarize(manifest)
 
 
-def _cmd_run(args) -> dict:
+def _cmd_run(args) -> tuple:
     orch = _make_orch(args)
     tasks_list = None
     if args.plan:
         plan_doc = json.loads(pathlib.Path(args.plan).read_text(encoding="utf-8"))
         tasks_list = plan_doc["tasks"] if isinstance(plan_doc, dict) else plan_doc
-    return orch.run_waves(args.run, tasks_list=tasks_list, poll_interval=args.poll_interval)
+    return 0, orch.run_waves(args.run, tasks_list=tasks_list, poll_interval=args.poll_interval)
 
 
-def _cmd_steer(args) -> dict:
+def _cmd_steer(args) -> tuple:
     orch = _make_orch(args)
-    return orch.steer_task(SteerRequest(
+    doc = orch.steer_task(SteerRequest(
         run_id=args.run,
         task_id=args.task,
         message=args.message,
@@ -44,16 +45,27 @@ def _cmd_steer(args) -> dict:
         wait=not bool(args.no_wait),
         poll_interval=args.poll_interval,
     ))
+    return 0, doc
 
 
-def _cmd_status(args) -> dict:
+def _cmd_status(args) -> tuple:
     orch = _make_orch(args)
-    return orch.summarize(orch.load_manifest(args.run))
+    return 0, orch.summarize(orch.load_manifest(args.run))
 
 
-def _cmd_cancel(args) -> dict:
+def _cmd_cancel(args) -> tuple:
     orch = _make_orch(args)
-    return orch.cancel(args.run, task_id=args.task or "")
+    return 0, orch.cancel(args.run, task_id=args.task or "")
+
+
+def _cmd_integrate(args) -> tuple:
+    doc = integrate_run(_make_orch(args), args.run, verify_cmd=args.verify_cmd or "")
+    return (0 if doc.get("ok") else 1), doc
+
+
+def _cmd_finalize(args) -> tuple:
+    doc = finalize_run(_make_orch(args), args.run, verify_cmd=args.verify_cmd or "")
+    return (0 if doc.get("ok") else 1), doc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -85,6 +97,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_steer.add_argument("--poll-interval", type=float, default=1.0)
     p_steer.set_defaults(handler=_cmd_steer)
 
+    p_int = sub.add_parser("integrate", parents=[common])
+    p_int.add_argument("--run", required=True)
+    p_int.add_argument("--verify-cmd", default="")
+    p_int.set_defaults(handler=_cmd_integrate)
+
+    p_fin = sub.add_parser("finalize", parents=[common])
+    p_fin.add_argument("--run", required=True)
+    p_fin.add_argument("--verify-cmd", default="")
+    p_fin.set_defaults(handler=_cmd_finalize)
+
     p_status = sub.add_parser("status", parents=[common])
     p_status.add_argument("--run", required=True)
     p_status.set_defaults(handler=_cmd_status)
@@ -101,9 +123,10 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        out = args.handler(args)
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        code, out = args.handler(args)
+        stream = sys.stdout if code == 0 else sys.stderr
+        print(json.dumps(out, ensure_ascii=False, indent=2), file=stream)
+        return code
     except SwarmGitError as exc:
         print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, ensure_ascii=False), file=sys.stderr)
         return exc.exit_code
