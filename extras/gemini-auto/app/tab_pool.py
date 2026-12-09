@@ -365,12 +365,41 @@ class SessionPool:
                 overrides[nu] = prio
         return overrides
 
+    def _is_sidebar_desynced(self, tab: _TabState, raw_prio: int, now: float) -> bool:
+        if raw_prio < 1 or tab.has_pending_card or tab.is_generating or tab.active_streams:
+            return False
+        if tab.captcha_challenge or tab.auth_required or tab.off_domain:
+            return False
+        if (now - tab.last_click_ts) < 25.0 or (now - tab.last_body_change_ts) < 25.0:
+            return False
+        return (now - tab.last_refresh_ts) >= 45.0
+
+    def _heal_sidebar_desyncs(self, tabs: list, links: list, now: float):
+        mounted = {norm_url(t.url): t for t in tabs if t.role == "PASSIVE" and norm_url(t.url)}
+        for item in links:
+            nu, raw = norm_url(item.get("url", "")), int(item.get("priority") or 0)
+            tab = mounted.get(nu)
+            if not tab or not self._is_sidebar_desynced(tab, raw, now):
+                continue
+            if not self._consume_reload_budget(tab, now):
+                continue
+            try:
+                self.browser.reload(tab.session_id)
+                tab.last_refresh_ts = tab.last_body_change_ts = now
+                tab.state_label = "REFRESHED_SIDEBAR_DESYNC"
+                self.total_refreshes += 1
+                self._dirty = True
+                self._emit("sidebar_desync_refreshed", url=tab.url, title=tab.title, sidebar_priority=raw)
+            except Exception as e:
+                self._emit("refresh_error", url=tab.url, error=str(e))
+
     def _sync_workers(self, tabs: list, links: list, now: float):
         if any(t.captcha_challenge or is_captcha_url(t.url) for t in tabs): return
         passive_budget = self._passive_budget(tabs)
         self._maybe_open_hub(tabs, passive_budget, now)
         if not links or (now - self.last_tab_open_ts) < self.cfg.tab_open_stagger_sec: return
         leased_urls = {norm_url(t.url) for t in tabs if t.role == "LEASED" and norm_url(t.url)}
+        self._heal_sidebar_desyncs(tabs, links, now)
         overrides = self._compute_priority_overrides(tabs, links, now)
         mounted, desired = mounted_urls(tabs), select_desired_links(links, self.cfg.hub_url, max(1, passive_budget - 1), skip_urls=leased_urls, priority_overrides=overrides)
         desired_set = {nu for nu, _ in desired}
