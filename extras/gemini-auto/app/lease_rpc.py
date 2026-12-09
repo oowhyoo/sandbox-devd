@@ -72,7 +72,35 @@ class LeaseManager:
         self.pool.mark_dirty()
         self._wakeup()
 
-    def create_lease(self, difficulty: str, prompt: str) -> dict:
+    def _schedule_async_rename(self, lease_id: str, title: str) -> None:
+        clean = (title or "").strip()[:120]
+        if not clean:
+            return
+        tab = self.pool.get_leased_tab(lease_id)
+        if tab:
+            tab.desired_title = clean
+        threading.Thread(target=self._async_rename_loop, args=(lease_id, clean), daemon=True).start()
+
+    def _async_rename_loop(self, lease_id: str, target_title: str) -> None:
+        deadline = time.time() + 45.0
+        renamed_once = False
+        while time.time() < deadline:
+            tab = self.pool.get_leased_tab(lease_id)
+            if not tab or tab.desired_title != target_title:
+                return
+            if "/app/" not in (tab.url or ""):
+                self._refresh_from_dom(tab)
+            if "/app/" in (tab.url or "") and self.pool.browser.rename_chat(tab.session_id, tab.url, target_title):
+                tab.title = target_title
+                self._notify()
+                if renamed_once:
+                    return
+                renamed_once = True
+                time.sleep(8.0)
+                continue
+            time.sleep(1.5)
+
+    def create_lease(self, difficulty: str, prompt: str, title: str = "") -> dict:
         diff = self._validate_difficulty(difficulty)
         clean_prompt = self._require_prompt(prompt)
         lease_id = f"ls_{secrets.token_hex(6)}"
@@ -97,10 +125,12 @@ class LeaseManager:
         if act.get("chat_url"):
             tab.url = tab.intended_url = str(act["chat_url"])
         self._baseline_resp[lease_id] = int(act.get("resp_count_before") or 0)
+        if title:
+            self._schedule_async_rename(lease_id, title)
         self._notify()
-        return {"ok": True, "lease_id": lease_id, "target_id": tab.target_id, "chat_url": tab.url, "difficulty": diff, "turn_seq": tab.turn_seq}
+        return {"ok": True, "lease_id": lease_id, "target_id": tab.target_id, "chat_url": tab.url, "difficulty": diff, "turn_seq": tab.turn_seq, "desired_title": tab.desired_title}
 
-    def send_turn(self, lease_id: str, prompt: str, difficulty: Optional[str] = None, interrupt: bool = False) -> dict:
+    def send_turn(self, lease_id: str, prompt: str, difficulty: Optional[str] = None, interrupt: bool = False, title: str = "") -> dict:
         clean_prompt = self._require_prompt(prompt)
         tab = self.pool.get_leased_tab(lease_id)
         if not tab:
@@ -123,8 +153,10 @@ class LeaseManager:
         except Exception as exc:
             raise LeaseError(502, "ERR_ACTUATION_FAILED", str(exc)) from exc
         self._baseline_resp[lease_id] = int(act.get("resp_count_before") or 0)
+        if title:
+            self._schedule_async_rename(lease_id, title)
         self._notify()
-        return {"ok": True, "lease_id": lease_id, "turn_seq": tab.turn_seq, "difficulty": tab.difficulty}
+        return {"ok": True, "lease_id": lease_id, "turn_seq": tab.turn_seq, "difficulty": tab.difficulty, "desired_title": tab.desired_title}
 
     def stop_turn(self, lease_id: str) -> dict:
         tab = self.pool.get_leased_tab(lease_id)
@@ -224,7 +256,7 @@ def _dispatch_member_route(manager: LeaseManager, method: str, tail: list, body:
         return fn() if fn else None
     if len(tail) == 2 and method == "POST":
         actions = {
-            "send": lambda: (200, manager.send_turn(lid, body.get("prompt", ""), body.get("difficulty"), bool(body.get("interrupt")))),
+            "send": lambda: (200, manager.send_turn(lid, body.get("prompt", ""), body.get("difficulty"), bool(body.get("interrupt")), title=str(body.get("title") or ""))),
             "stop": lambda: (200, manager.stop_turn(lid)),
         }
         fn = actions.get(tail[1])
@@ -239,7 +271,7 @@ def _dispatch_lease_route(manager: LeaseManager, method: str, path: str, body: d
         if method == "GET":
             return 200, manager.list_leases(refresh_dom=False)
         if method == "POST":
-            return 201, manager.create_lease(body.get("difficulty", "standard"), body.get("prompt", ""))
+            return 201, manager.create_lease(body.get("difficulty", "standard"), body.get("prompt", ""), title=str(body.get("title") or ""))
     elif len(parts) in (3, 4) and parts[:2] == ["v1", "leases"]:
         out = _dispatch_member_route(manager, method, parts[2:], body)
         if out is not None:

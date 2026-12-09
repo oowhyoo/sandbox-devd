@@ -314,6 +314,37 @@
       scheduleStateSync(60);
       return { ok: true, stopped: true };
     },
+    openChatRenameMenu(chatPath) {
+      const a = document.querySelector(`a[href="${chatPath}"]`);
+      if (!a) return { ok: false, reason: "not_in_sidebar" };
+      const cur = (a.innerText || "").trim();
+      const item = a.closest("gem-nav-list-item") || a.parentElement;
+      const btn = item ? item.querySelector("button") : null;
+      if (!btn) return { ok: false, reason: "no_menu_btn", currentTitle: cur };
+      btn.click();
+      return { ok: true, currentTitle: cur };
+    },
+    clickRenameMenuItem() {
+      const r = document.querySelector("button[data-test-id=\"rename-button\"]");
+      if (!r) return { ok: false };
+      r.click();
+      return { ok: true };
+    },
+    submitRenameDialog(newTitle) {
+      const dlgs = Array.from(document.querySelectorAll("mat-dialog-container, [role=\"dialog\"]"));
+      const dlg = dlgs.find(d => d.querySelector("input[type=\"text\"]"));
+      if (!dlg) return { ok: false, reason: "no_dialog" };
+      const inp = dlg.querySelector("input[type=\"text\"]");
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(inp, newTitle);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+      inp.dispatchEvent(new Event("change", { bubbles: true }));
+      const btns = Array.from(dlg.querySelectorAll("button"));
+      const confirm = btns.find(b => /^(重命名|Rename|保存|Save)$/i.test((b.innerText || "").trim())) || btns[btns.length - 1];
+      if (!confirm || confirm.disabled) return { ok: false, reason: "confirm_disabled" };
+      confirm.click();
+      return { ok: true };
+    },
     getTurnSnapshot() {
       const pt = phaseTracker.tick();
       armPhaseTickIfActive(pt.phase);

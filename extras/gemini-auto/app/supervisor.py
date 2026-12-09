@@ -29,7 +29,7 @@ class Supervisor:
     def __init__(self):
         now = time.time()
         self.mode = _env("GAUTO_MODE", "guard")
-        self.max_tabs = max(2, int(_env("GAUTO_MAX_TABS", "6")))
+        self.max_tabs = max(2, int(_env("GAUTO_MAX_TABS", "8")))
         self.ttl_sec = int(_env("GAUTO_TTL_SEC", "7200"))
         self.idle_sec = int(_env("GAUTO_IDLE_SEC", "2700"))
         self.mode_started_ts = now
@@ -115,14 +115,18 @@ class Supervisor:
         raise RuntimeError("Failed to connect to Chromium CDP on 127.0.0.1:9222")
 
     def drain_events(self):
+        deferred = []
         while self.event_queue:
-            kind, sid, payload = self.event_queue.popleft()
+            ev = self.event_queue.popleft()
+            if ev[0] == "page_push":
+                self.pool.on_page_push(ev[1], ev[2])
+            else:
+                deferred.append(ev)
+        for kind, sid, payload in deferred:
             if kind == "target_event" and (self.mode != "standby" or self.pool.active_lease_count() > 0):
                 self.pool.attach_target_info(payload)
             elif kind == "page_loaded":
                 self.pool.on_page_loaded(sid)
-            elif kind == "page_push":
-                self.pool.on_page_push(sid, payload)
 
     def check_lifecycle_breakers(self, now: float) -> bool:
         if self.pool.guard_active() and self.mode == "standby":

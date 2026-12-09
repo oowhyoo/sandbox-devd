@@ -79,6 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", parents=[common])
     p_init.add_argument("--repo", required=True)
     p_init.add_argument("--run-id", default="")
+    p_init.add_argument("--parent-title", default="", help="Parent task description included in worker chat title")
     p_init.set_defaults(handler=_cmd_init)
 
     p_run = sub.add_parser("run", parents=[common])

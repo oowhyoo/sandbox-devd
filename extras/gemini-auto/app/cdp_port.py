@@ -63,6 +63,7 @@ class BrowserPort(Protocol):
     def trusted_click(self, session_id: str, pid: str) -> bool: ...
     def actuate_lease_turn(self, spec: TurnActuationSpec) -> dict: ...
     def stop_generation(self, session_id: str) -> bool: ...
+    def rename_chat(self, session_id: str, chat_url: str, title: str) -> bool: ...
 
 
 class LiveCDPBrowserAdapter:
@@ -263,3 +264,24 @@ class LiveCDPBrowserAdapter:
     def stop_generation(self, session_id: str) -> bool:
         res = self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.stopGeneration()", timeout=3.0) or {}
         return bool(res.get("stopped"))
+
+    def rename_chat(self, session_id: str, chat_url: str, title: str) -> bool:
+        idx = (chat_url or "").find("/app/")
+        clean = (title or "").strip()[:120]
+        if idx < 0 or not clean:
+            return False
+        chat_path = chat_url[idx:].split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        with self.actuation_lock.send_turn():
+            opened = self.evaluate(session_id, f"window.__gautoCtl && window.__gautoCtl.openChatRenameMenu({json.dumps(chat_path)})", timeout=3.0) or {}
+            if not opened.get("ok"):
+                return False
+            if opened.get("currentTitle") == clean:
+                self.cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}, session_id=session_id, timeout=2.0)
+                return True
+            time.sleep(0.25)
+            clicked = self.evaluate(session_id, "window.__gautoCtl && window.__gautoCtl.clickRenameMenuItem()", timeout=3.0) or {}
+            if not clicked.get("ok"):
+                return False
+            time.sleep(0.25)
+            done = self.evaluate(session_id, f"window.__gautoCtl && window.__gautoCtl.submitRenameDialog({json.dumps(clean)})", timeout=3.0) or {}
+            return bool(done.get("ok"))

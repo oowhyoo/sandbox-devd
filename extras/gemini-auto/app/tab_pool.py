@@ -19,7 +19,7 @@ class SessionPool:
         self.auth_required_since = self.last_tab_open_ts = 0.0
         self.last_activity_ts, self.last_pushed_guard = time.time(), None
         self.total_approved = self.total_refreshes = 0
-        self._reload_ts, self._dirty = collections.deque(), True
+        self._last_worker_sync_ts, self._dirty = 0.0, True
     def guard_active(self) -> bool: return self.mode == "guard"
     def mark_dirty(self):
         with self.lock: self._dirty = True
@@ -256,15 +256,16 @@ class SessionPool:
             with self.lock: tab.dead_spinner_since, tab.saw_local_stream, tab.remote_refresh_count = 0.0, False, 0
             tab.state_label = "LOOP_PAUSED" if tab.loop_paused else "WATCHING"; return
         self._check_stall(tab, now)
-    def _consume_reload_budget(self, now: float) -> bool:
-        while self._reload_ts and (now - self._reload_ts[0]) >= 3600.0: self._reload_ts.popleft()
-        if len(self._reload_ts) >= self.cfg.max_reloads_per_hour: return False
-        self._reload_ts.append(now)
+    def _consume_reload_budget(self, tab: _TabState, now: float) -> bool:
+        per_tab_limit = max(1, self.cfg.max_reloads_per_hour)
+        while tab.reload_ts and (now - tab.reload_ts[0]) >= 3600.0: tab.reload_ts.popleft()
+        if len(tab.reload_ts) >= per_tab_limit: return False
+        tab.reload_ts.append(now)
         return True
     def _check_stall(self, tab: _TabState, now: float):
         with self.lock: action = evaluate_generating_state(tab, self.cfg.dead_stream_grace, self.cfg.remote_stall_sec, now)
         if not action: return
-        if not self._consume_reload_budget(now): tab.state_label = "RELOAD_BUDGET_PAUSED"; return
+        if not self._consume_reload_budget(tab, now): tab.state_label = "RELOAD_BUDGET_PAUSED"; return
         event_kind, label, meta = action
         try:
             self.browser.reload(tab.session_id)
@@ -288,7 +289,8 @@ class SessionPool:
             self.auth_state = "AUTH_REQUIRED"
         elif saw_ok:
             self.auth_state, self.auth_required_since = "OK", 0.0
-        if self.guard_active() and self.auth_state == "OK":
+        if self.guard_active() and self.auth_state == "OK" and (now - self._last_worker_sync_ts) >= 1.5:
+            self._last_worker_sync_ts = now
             self._sync_workers(tabs, authoritative_sidebar_links(tabs, self.cfg.hub_url), now)
     def _maybe_open_hub(self, tabs: list, passive_budget: int, now: float):
         hub_norm = norm_url(self.cfg.hub_url)
@@ -336,7 +338,8 @@ class SessionPool:
         passive_budget = self._passive_budget(tabs)
         self._maybe_open_hub(tabs, passive_budget, now)
         if not links or (now - self.last_tab_open_ts) < self.cfg.tab_open_stagger_sec: return
-        mounted, desired = mounted_urls(tabs), select_desired_links(links, self.cfg.hub_url, max(1, passive_budget - 1))
+        leased_urls = {norm_url(t.url) for t in tabs if t.role == "LEASED" and norm_url(t.url)}
+        mounted, desired = mounted_urls(tabs), select_desired_links(links, self.cfg.hub_url, max(1, passive_budget - 1), skip_urls=leased_urls)
         desired_set = {nu for nu, _ in desired}
         for nu, item in desired:
             if nu not in mounted:

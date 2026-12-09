@@ -12,7 +12,7 @@ import unittest
 
 REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
 GSWARM_BIN = REPO_DIR / "gswarm"
-WT_RE = re.compile(r"宿主机独立工作区\s+([^\s，]+)|结合\s+([^\s]+)/\.swarm/task\.md")
+WT_RE = re.compile(r"(?:宿主机独立工作区\s+|工作区：)([^\s，（）]+)|结合\s+([^\s]+)/\.swarm/task\.md")
 
 
 class _StubUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -209,7 +209,7 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertEqual(run_doc["counts"]["NEEDS_REPAIR"], 1)
         t7 = next(t for t in run_doc["tasks"] if t["task_id"] == "t7")
         self.assertIn("stuck on t7", t7["latest_response"])
-        self.assertTrue(all("[Swarm:repo/" in item[3] for item in stub.history if item[0] == "create"))
+        self.assertTrue(all(item[3].startswith("@devctl") for item in stub.history if item[0] == "create"))
 
         # Targeted repair with in-place escalation to Carbon (--difficulty hard --interrupt)
         _, steered = self._run_cli(

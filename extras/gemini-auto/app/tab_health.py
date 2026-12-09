@@ -1,3 +1,5 @@
+from typing import Optional
+import collections
 import time
 from dataclasses import dataclass, field
 
@@ -31,7 +33,7 @@ def resolve_initial_role(url: str, hub_url: str, has_hub: bool, is_leased: bool)
 @dataclass
 class PoolConfig:
     app_origin: str = "https://gemini.google.com"
-    max_tabs: int = 6
+    max_tabs: int = 8
     dead_stream_grace: float = 15.0
     remote_stall_sec: float = 120.0
     max_reloads_per_hour: int = 6
@@ -83,6 +85,8 @@ class _TabState:
     loop_paused: bool = False
     guard_sync_pending: bool = False
     state_label: str = "INIT"
+    desired_title: str = ""
+    reload_ts: collections.deque = field(default_factory=collections.deque)
 
     @property
     def is_hub(self) -> bool:
@@ -111,11 +115,16 @@ def mounted_urls(tabs: list) -> set:
     return {u for t in tabs if not t.auth_required for u in (norm_url(t.url), norm_url(t.intended_url)) if u}
 
 
-def select_desired_links(links: list, hub_url: str, limit: int) -> list:
-    hub_norm, desired, seen = norm_url(hub_url), [], set()
+def _is_subagent_label(label: str) -> bool:
+    low = (label or "").strip().lower()
+    return low.startswith("[sub:") or low.startswith("[sub ") or low.startswith("[swarm]")
+
+
+def select_desired_links(links: list, hub_url: str, limit: int, skip_urls: Optional[set] = None) -> list:
+    hub_norm, desired, seen, skipped = norm_url(hub_url), [], set(), (skip_urls or set())
     for item in links:
         nu = norm_url(item["url"])
-        if nu and nu != hub_norm and nu not in seen:
+        if nu and nu != hub_norm and nu not in seen and nu not in skipped and not _is_subagent_label(item.get("label", "")):
             seen.add(nu)
             desired.append((nu, item))
         if len(desired) >= limit:

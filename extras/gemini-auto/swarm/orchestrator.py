@@ -20,6 +20,20 @@ from swarm.git_ops import (
 from swarm.lease_client import UnixLeaseClient
 
 MAX_CONCURRENT_LEASES = 5
+MODEL_DISPLAY_NAMES = {"simple": "Hydrogen", "standard": "Neon", "hard": "Carbon"}
+
+
+def format_worker_title(difficulty: str, parent_title: str, task_title: str) -> str:
+    model = MODEL_DISPLAY_NAMES.get((difficulty or "standard").lower(), "Neon")
+    parent = (parent_title or "").strip()
+    sub = (task_title or "").strip()
+    body = f"{parent} · {sub}" if (parent and sub and parent != sub) else (sub or parent or "task")
+    return f"[sub:{model}] {body}"[:120]
+
+
+def _task_worker_title(manifest: dict, task: dict) -> str:
+    parent = manifest.get("parent_title") or manifest.get("repo_name") or ""
+    return format_worker_title(task.get("difficulty") or "standard", parent, task.get("title") or task["task_id"])
 
 
 @dataclasses.dataclass
@@ -71,12 +85,13 @@ def render_task_brief(task: dict, repo_name: str, wt_dir: pathlib.Path) -> str:
 
 
 def build_pointer_prompt(repo_name: str, task: dict, wt_dir: pathlib.Path) -> str:
-    title = task.get("title") or task["task_id"]
+    skills = task.get("skills") or ["devctl"]
+    skill_tags = " ".join(f"@{str(s).lstrip('@')}" for s in skills if str(s).strip())
     return (
-        f"[Swarm:{repo_name}/{task['task_id']}] {title} — "
-        f"请通过 devctl 进入宿主机独立工作区 {wt_dir}，先读取 {wt_dir}/.swarm/task.md，"
-        f"按要求完成开发、验证并在当前分支 git commit（严禁 git push），"
-        f"最后将结果 JSON 写入 {wt_dir}/.swarm/result.json。"
+        f"{skill_tags}\n"
+        f"工作区：{wt_dir}（分支 {task['branch']}）\n"
+        f"请读取 {wt_dir}/.swarm/task.md 并完成开发、本地验证、git commit（禁止 git push），"
+        f"完成后将结果 JSON 写入 {wt_dir}/.swarm/result.json。"
     )
 
 
@@ -104,7 +119,7 @@ class SwarmOrchestrator:
         manifest["updated_at"] = round(time.time(), 2)
         atomic_write_json(self.manifest_path(manifest["run_id"]), manifest)
 
-    def init_run(self, repo_path: pathlib.Path, run_id: str = "") -> dict:
+    def init_run(self, repo_path: pathlib.Path, run_id: str = "", parent_title: str = "") -> dict:
         repo = ensure_git_repo(repo_path)
         rid = (run_id or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}").strip()
         snap = snapshot_dirty_baseline(repo, rid)
@@ -112,6 +127,7 @@ class SwarmOrchestrator:
             "run_id": rid,
             "repo": str(repo),
             "repo_name": repo.name,
+            "parent_title": (parent_title or repo.name).strip(),
             "target_branch": snap["target_branch"],
             "orig_head_sha": snap["orig_head_sha"],
             "baseline_sha": snap["baseline_sha"],
@@ -138,6 +154,7 @@ class SwarmOrchestrator:
             "difficulty": (raw.get("difficulty") or "standard").lower(),
             "depends_on": list(raw.get("depends_on") or []),
             "ownership": list(raw.get("ownership") or []),
+            "skills": list(raw.get("skills") or ["devctl"]),
             "verify_cmd": raw.get("verify_cmd") or "",
             "instructions": raw.get("instructions") or "",
             "worktree": str(wt_dir),
@@ -249,7 +266,8 @@ class SwarmOrchestrator:
             if res_file.exists():
                 res_file.unlink()
             prompt = build_pointer_prompt(manifest["repo_name"], task, wt_dir)
-            code, doc = self.client.create_lease(task["difficulty"], prompt)
+            wtitle = _task_worker_title(manifest, task)
+            code, doc = self.client.create_lease(task["difficulty"], prompt, title=wtitle)
             if code == 201 and doc.get("ok"):
                 task["status"] = "RUNNING"
                 task["lease_id"] = doc["lease_id"]
@@ -292,13 +310,15 @@ class SwarmOrchestrator:
         if req.difficulty:
             task["difficulty"] = req.difficulty.lower()
         if task.get("lease_id"):
-            code, doc = self.client.send_turn(task["lease_id"], prompt, difficulty=req.difficulty or None, interrupt=req.interrupt)
+            wtitle = _task_worker_title(manifest, task) if req.difficulty else ""
+            code, doc = self.client.send_turn(task["lease_id"], prompt, difficulty=req.difficulty or None, interrupt=req.interrupt, title=wtitle)
             if code == 200 and doc.get("ok"):
                 task["status"] = "RUNNING"
                 return
             if code != 404:
                 raise SwarmGitError(doc.get("error", {}).get("code", "ERR_STEER_FAILED"), str(doc))
-        code, doc = self.client.create_lease(task["difficulty"], prompt)
+        wtitle = _task_worker_title(manifest, task)
+        code, doc = self.client.create_lease(task["difficulty"], prompt, title=wtitle)
         if code != 201 or not doc.get("ok"):
             raise SwarmGitError(doc.get("error", {}).get("code", "ERR_RESPAWN_FAILED"), str(doc))
         task["lease_id"], task["chat_url"], task["status"] = doc["lease_id"], doc.get("chat_url", ""), "RUNNING"

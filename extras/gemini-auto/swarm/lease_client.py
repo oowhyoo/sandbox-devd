@@ -38,13 +38,18 @@ class UnixLeaseClient:
             doc = {"ok": False, "error": {"code": "ERR_BAD_JSON", "message": raw[:240]}}
         return status, doc
 
-    def create_lease(self, difficulty: str, prompt: str) -> tuple:
-        return self._request("POST", "/v1/leases", {"difficulty": difficulty, "prompt": prompt})
+    def create_lease(self, difficulty: str, prompt: str, title: str = "") -> tuple:
+        payload = {"difficulty": difficulty, "prompt": prompt}
+        if title:
+            payload["title"] = title
+        return self._request("POST", "/v1/leases", payload)
 
-    def send_turn(self, lease_id: str, prompt: str, difficulty: Optional[str] = None, interrupt: bool = False) -> tuple:
+    def send_turn(self, lease_id: str, prompt: str, difficulty: Optional[str] = None, interrupt: bool = False, title: str = "") -> tuple:
         payload = {"prompt": prompt, "interrupt": bool(interrupt)}
         if difficulty:
             payload["difficulty"] = difficulty
+        if title:
+            payload["title"] = title
         return self._request("POST", f"/v1/leases/{lease_id}/send", payload)
 
     def stop_turn(self, lease_id: str) -> tuple:

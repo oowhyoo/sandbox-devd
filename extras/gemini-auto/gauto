@@ -292,6 +292,21 @@ def _print_timers_line(st: dict, running: bool):
     )
 
 
+def _print_status_tabs(tabs: list, agg: dict):
+    passive = [t for t in tabs if t.get("role") != "LEASED"]
+    leased = [t for t in tabs if t.get("role") == "LEASED"]
+    print(f"Tabs ({len(passive)} passive/hub, {len(leased)} leased):")
+    for i, t in enumerate(passive, 1):
+        title = (t.get("title") or t.get("url") or "untitled")[:44]
+        rec = agg.get(norm_url(t.get("url", "")), {})
+        print(f"  [{i}] {t.get('state', '-'):32s} | clicks={rec.get('clicks', 0):<2d} ref={rec.get('refreshes', 0):<2d} | {title}")
+    for i, t in enumerate(leased, 1):
+        title = (t.get("title") or t.get("url") or "untitled")[:44]
+        rec = agg.get(norm_url(t.get("url", "")), {})
+        lid = t.get("lease_id") or "-"
+        print(f"  [L{i}] {t.get('state', '-'):31s} | clicks={rec.get('clicks', 0):<2d} ref={rec.get('refreshes', 0):<2d} | {lid} | {title}")
+
+
 def cmd_status(args):
     cinfo = container_info()
     running = bool(cinfo and cinfo["status"] == "running")
@@ -308,12 +323,7 @@ def cmd_status(args):
     tot_clicks = sum(r["clicks"] for r in agg.values())
     tot_refs = sum(r["refreshes"] for r in agg.values())
     print(f"Counters  : auto_approved={tot_clicks} | dead_stream_refreshes={tot_refs}")
-    tabs = st.get("tabs") or []
-    print(f"Tabs ({len(tabs)})  :")
-    for i, t in enumerate(tabs, 1):
-        title = (t.get("title") or t.get("url") or "untitled")[:44]
-        rec = agg.get(norm_url(t.get("url", "")), {})
-        print(f"  [{i}] {t.get('state', '-'):32s} | clicks={rec.get('clicks', 0):<2d} ref={rec.get('refreshes', 0):<2d} | {title}")
+    _print_status_tabs(st.get("tabs") or [], agg)
 
 
 def cmd_stats(args):
