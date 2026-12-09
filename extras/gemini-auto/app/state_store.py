@@ -66,22 +66,12 @@ def read_control_if_changed(last_sig):
         return None, last_sig
 
 
-def write_supervisor_status(sup, tabs_snapshot: list, stop_reason=None):
+def write_supervisor_status(snapshot: dict):
     doc = {
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "pid": os.getpid(),
-        "mode": sup.mode,
         "engine": "reactive-v3",
-        "started_at": sup.mode_started_ts,
-        "last_activity_ts": sup.last_activity_ts,
-        "ttl_sec": sup.ttl_sec,
-        "idle_limit_sec": sup.idle_sec if sup.idle_sec > 0 else None,
-        "running": not sup.stop_flag and stop_reason is None,
-        "stop_reason": stop_reason,
-        "auth_state": sup.auth_state,
-        "total_approved": sup.total_approved,
-        "total_dead_stream_refreshes": sup.total_refreshes,
-        "tabs": tabs_snapshot,
+        **snapshot,
     }
     _atomic_write_text(STATUS_FILE, json.dumps(doc, ensure_ascii=False, indent=2))
 
