@@ -1,0 +1,170 @@
+import time
+from dataclasses import dataclass, field
+
+MAX_WORKER_LEASES = 5
+MIN_PASSIVE_SLOTS = 3
+
+
+def norm_url(u: str) -> str:
+    return (u or "").split("?")[0].rstrip("/")
+
+
+def is_captcha_url(u: str) -> bool:
+    low = (u or "").lower()
+    return "/sorry/" in low or "/sorry?" in low or "recaptcha" in low
+
+
+def is_watchable_url(url: str, app_origin: str) -> bool:
+    if not url or url.startswith(("devtools://", "chrome-extension://")):
+        return False
+    return url.startswith(app_origin) or "accounts.google.com" in url or is_captcha_url(url) or url == "about:blank"
+
+
+def resolve_initial_role(url: str, hub_url: str, has_hub: bool, is_leased: bool) -> str:
+    if is_leased:
+        return "LEASED"
+    if not has_hub and norm_url(url) == norm_url(hub_url):
+        return "HUB"
+    return "PASSIVE"
+
+
+@dataclass
+class PoolConfig:
+    app_origin: str = "https://gemini.google.com"
+    max_tabs: int = 6
+    dead_stream_grace: float = 15.0
+    remote_stall_sec: float = 120.0
+    max_reloads_per_hour: int = 6
+    hot_pin_sec: float = 180.0
+    tab_open_stagger_sec: float = 10.0
+
+    @property
+    def hub_url(self) -> str:
+        return f"{self.app_origin.rstrip('/')}/app"
+
+
+@dataclass
+class _TabState:
+    target_id: str
+    session_id: str
+    boot_script_id: str = ""
+    url: str = ""
+    intended_url: str = ""
+    title: str = ""
+    role: str = "PASSIVE"
+    lease_id: str = ""
+    difficulty: str = ""
+    turn_seq: int = 0
+    saw_turn_activity: bool = False
+    page_phase: str = "IDLE"
+    approvals_count: int = 0
+    latest_response: str = ""
+    attached_ts: float = field(default_factory=time.time)
+    last_active_ts: float = field(default_factory=time.time)
+    last_hot_ts: float = 0.0
+    remote_refresh_count: int = 0
+    active_streams: dict = field(default_factory=dict)
+    bytes_rx: int = 0
+    last_byte_ts: float = 0.0
+    saw_local_stream: bool = False
+    is_generating: bool = False
+    auth_required: bool = False
+    off_domain: bool = False
+    captcha_challenge: bool = False
+    has_app_shell: bool = False
+    sidebar_links: list = field(default_factory=list)
+    last_resp_len: int = 0
+    last_body_change_ts: float = field(default_factory=time.time)
+    dead_spinner_since: float = 0.0
+    last_refresh_ts: float = 0.0
+    has_pending_card: bool = False
+    last_click_ts: float = 0.0
+    doc_hidden: bool = False
+    loop_paused: bool = False
+    guard_sync_pending: bool = False
+    state_label: str = "INIT"
+
+    @property
+    def is_hub(self) -> bool:
+        return self.role == "HUB"
+
+
+def reset_chat_state(tab: _TabState, now: float):
+    tab.active_streams.clear()
+    tab.bytes_rx = tab.remote_refresh_count = tab.last_resp_len = 0
+    tab.last_byte_ts = tab.dead_spinner_since = 0.0
+    tab.saw_local_stream = tab.has_pending_card = tab.loop_paused = False
+    tab.last_body_change_ts = now
+
+
+def authoritative_sidebar_links(tabs: list, hub_url: str) -> list:
+    hub_norm = norm_url(hub_url)
+    non_leased = [t for t in tabs if t.role != "LEASED"]
+    hub = next((t for t in non_leased if (t.is_hub or norm_url(t.url) == hub_norm) and t.sidebar_links), None)
+    if hub:
+        return list(hub.sidebar_links)
+    newest = sorted((t for t in non_leased if t.sidebar_links), key=lambda x: x.attached_ts, reverse=True)
+    return list(newest[0].sidebar_links) if newest else []
+
+
+def mounted_urls(tabs: list) -> set:
+    return {u for t in tabs if not t.auth_required for u in (norm_url(t.url), norm_url(t.intended_url)) if u}
+
+
+def select_desired_links(links: list, hub_url: str, limit: int) -> list:
+    hub_norm, desired, seen = norm_url(hub_url), [], set()
+    for item in links:
+        nu = norm_url(item["url"])
+        if nu and nu != hub_norm and nu not in seen:
+            seen.add(nu)
+            desired.append((nu, item))
+        if len(desired) >= limit:
+            break
+    return desired
+
+
+def is_evictable_worker(t: _TabState, desired_set: set, now: float) -> bool:
+    if t.role != "PASSIVE" or t.is_generating or t.active_streams or t.auth_required or t.captcha_challenge or is_captcha_url(t.url):
+        return False
+    if t.off_domain and (now - t.last_active_ts) < 60.0:
+        return False
+    return norm_url(t.url) not in desired_set and norm_url(t.intended_url) not in desired_set
+
+
+def pick_coldest_victim(tabs: list, desired_set: set, hot_pin_sec: float, now: float):
+    stale_auth = [t for t in tabs if t.role == "PASSIVE" and t.auth_required and not t.captcha_challenge and not is_captcha_url(t.url)]
+    if stale_auth:
+        return min(stale_auth, key=lambda x: x.last_active_ts)
+    candidates = [t for t in tabs if is_evictable_worker(t, desired_set, now)]
+    return min(candidates, key=lambda x: (1 if (now - x.last_hot_ts) < hot_pin_sec else 0, x.last_hot_ts, x.last_active_ts)) if candidates else None
+
+
+def eval_remote_stall(tab: _TabState, remote_stall: float, now: float):
+    if tab.has_pending_card or (now - tab.last_click_ts) < 25.0:
+        tab.state_label = "WAITING_CARD_COMMIT"
+        return None
+    frozen = now - tab.last_body_change_ts
+    threshold = remote_stall * (2 ** min(tab.remote_refresh_count, 2))
+    if frozen >= threshold and (now - tab.last_refresh_ts) >= threshold:
+        return ("remote_stall_refreshed", "REFRESHED_REMOTE_STALL", {"frozen_sec": round(frozen, 1)})
+    tab.state_label = f"REMOTE_THINKING (idle {frozen:.0f}s/{threshold:.0f}s)"
+    return None
+
+
+def evaluate_generating_state(tab: _TabState, dead_grace: float, remote_stall: float, now: float):
+    if tab.active_streams:
+        tab.dead_spinner_since = 0.0
+        ago = (now - tab.last_byte_ts) if tab.last_byte_ts > 0 else 0.0
+        half_open = max(180.0, remote_stall)
+        if ago >= half_open and (now - tab.last_refresh_ts) >= half_open:
+            return ("dead_stream_refreshed", "REFRESHED_HALF_OPEN_STREAM", {"quiet_sec": round(ago, 1)})
+        tab.state_label = f"THINKING_LIVE (rx {ago:.0f}s ago)" if ago < 30 else f"WAITING_TOOL (stream open, quiet {int(ago)}s)"
+        return None
+    if tab.saw_local_stream:
+        tab.dead_spinner_since = tab.dead_spinner_since or now
+        stuck = now - tab.dead_spinner_since
+        if stuck >= dead_grace and (now - tab.last_refresh_ts) >= 60.0:
+            return ("dead_stream_refreshed", "REFRESHED_DEAD_STREAM", {"stuck_sec": round(stuck, 1)})
+        tab.state_label = f"SPINNER_DEAD_STREAM ({stuck:.0f}s/{dead_grace:.0f}s)"
+        return None
+    return eval_remote_stall(tab, remote_stall, now)

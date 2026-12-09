@@ -9,6 +9,7 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "app"))
 import cdp_client
 import state_store
+from cdp_port import ActuationLock
 from tab_pool import PoolConfig, SessionPool, is_captcha_url
 
 
@@ -33,6 +34,10 @@ class FakeBrowserPort:
     def detach_target(self, session_id: str) -> None:
         self.calls.append(("detach_target", session_id))
 
+    def close_target(self, target_id: str) -> None:
+        self.calls.append(("close_target", target_id))
+        self.targets = [t for t in self.targets if t.get("targetId") != target_id]
+
     def set_active(self, session_id: str, active: bool) -> None:
         self.calls.append(("set_active", session_id, active))
 
@@ -42,7 +47,8 @@ class FakeBrowserPort:
 
     def evaluate(self, session_id: str, expression: str, timeout: float = 3.0):
         self.calls.append(("evaluate", session_id, expression[:40]))
-        return self.eval_results.get(session_id, "")
+        val = self.eval_results.get(session_id, "")
+        return val(expression) if callable(val) else val
 
     def create_target(self, url: str) -> str:
         self._tid_seq += 1
@@ -177,6 +183,72 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         pool.set_guard_mode("standby", force=True)
         self.assertIn(("set_active", "s-1", False), browser.calls)
         self.assertEqual([c for c in browser.calls if c[0] == "create_target"], [])
+
+    def test_leased_tabs_cap_at_five_immune_from_lru_and_coexist_with_passive_slots(self):
+        t0 = 5000.0
+        pool, browser, _ = self._make_pool([
+            {"targetId": "t-hub", "type": "page", "url": self.HUB},
+            {"targetId": "t-p1", "type": "page", "url": f"{self.ORIGIN}/app/p1"},
+        ], max_tabs=2)
+        pool.reconcile_targets(now=t0)
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "hasAppShell": True}, now=t0)
+
+        leased_sids = []
+        for idx in range(1, 6):
+            tab = pool.reserve_lease_tab(f"ls-{idx}", difficulty="standard", now=t0 + idx)
+            self.assertEqual(tab.role, "LEASED")
+            self.assertFalse(tab.is_hub)
+            leased_sids.append(tab.session_id)
+        with self.assertRaises(BufferError):
+            pool.reserve_lease_tab("ls-6", now=t0 + 6)
+
+        sidebar = [{"url": f"{self.ORIGIN}/app/manual_{i}"} for i in range(1, 5)]
+        for step in range(4):
+            pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "hasAppShell": True, "sidebarLinks": sidebar}, now=t0 + 10 + step)
+            pool.reconcile_targets(now=t0 + 10 + step)
+
+        leased_navs = [c for c in browser.calls if c[0] == "navigate" and c[1] in leased_sids]
+        self.assertEqual(leased_navs, [])
+        snap = pool.summary(t0 + 20)
+        self.assertEqual(snap["active_leases"], 5)
+        passive_count = sum(1 for t in snap["tabs"] if t["role"] == "PASSIVE")
+        self.assertGreaterEqual(passive_count, 3)
+
+        self.assertTrue(pool.release_lease_tab("ls-1"))
+        self.assertEqual(pool.active_lease_count(), 4)
+        tab6 = pool.reserve_lease_tab("ls-6", difficulty="hard", now=t0 + 25)
+        self.assertEqual(tab6.difficulty, "hard")
+
+    def test_leased_tabs_auto_wake_standby_and_defer_ttl_idle_breakers(self):
+        t0 = 6000.0
+        pool, _, _ = self._make_pool([{"targetId": "t-hub", "type": "page", "url": self.HUB}], max_tabs=4)
+        pool.reconcile_targets(now=t0)
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "hasAppShell": True}, now=t0)
+        pool.set_guard_mode("standby", force=True, now=t0)
+        self.assertFalse(pool.guard_active())
+
+        pool.reserve_lease_tab("ls-wake", now=t0 + 1)
+        self.assertTrue(pool.guard_active())
+        self.assertIsNone(pool.check_breakers(t0 + 9999, ttl_sec=10, idle_sec=10, mode_started_ts=t0))
+
+        pool.release_lease_tab("ls-wake")
+        self.assertEqual(pool.check_breakers(t0 + 9999, ttl_sec=10, idle_sec=10, mode_started_ts=t0), "ttl_expired")
+
+    def test_actuation_lock_staggers_send_turns_without_delaying_focus(self):
+        now_box = [100.0]
+        slept = []
+        lock = ActuationLock(
+            min_send_interval_sec=2.5,
+            clock=lambda: now_box[0],
+            sleep_fn=lambda s: (slept.append(round(s, 2)), now_box.__setitem__(0, now_box[0] + s)),
+        )
+        with lock.send_turn():
+            now_box[0] += 0.5
+        with lock.focus():
+            now_box[0] += 0.5
+        with lock.send_turn():
+            pass
+        self.assertEqual(slept, [2.0])
 
     def test_reflex_bundle_control_dedup_and_ws_reassembly(self):
         expr = state_store.build_reflex_call(self.ORIGIN, True)

@@ -1,208 +1,20 @@
-import collections, json, threading, time
-from dataclasses import dataclass, field
-from typing import Callable, Optional, Protocol
+import collections, threading, time
+from typing import Callable, Optional
 
-def norm_url(u: str) -> str: return (u or "").split("?")[0].rstrip("/")
+from cdp_port import ActuationLock, BrowserPort, LiveCDPBrowserAdapter
+from tab_health import (
+    MAX_WORKER_LEASES, MIN_PASSIVE_SLOTS, PoolConfig, _TabState,
+    authoritative_sidebar_links, evaluate_generating_state, is_captcha_url,
+    is_watchable_url, mounted_urls, norm_url, pick_coldest_victim,
+    reset_chat_state, resolve_initial_role, select_desired_links,
+)
 
-def is_captcha_url(u: str) -> bool:
-    low = (u or "").lower()
-    return "/sorry/" in low or "/sorry?" in low or "recaptcha" in low
-
-def _is_watchable_url(url: str, app_origin: str) -> bool:
-    if not url or url.startswith(("devtools://", "chrome-extension://")):
-        return False
-    return url.startswith(app_origin) or "accounts.google.com" in url or is_captcha_url(url) or url == "about:blank"
-
-@dataclass
-class PoolConfig:
-    app_origin: str = "https://gemini.google.com"
-    max_tabs: int = 6
-    dead_stream_grace: float = 15.0
-    remote_stall_sec: float = 120.0
-    max_reloads_per_hour: int = 6
-    hot_pin_sec: float = 180.0
-    tab_open_stagger_sec: float = 10.0
-    @property
-    def hub_url(self) -> str: return f"{self.app_origin.rstrip('/')}/app"
-
-class BrowserPort(Protocol):
-    def list_page_targets(self) -> list: ...
-    def attach_target(self, target_id: str, boot_js: str) -> tuple: ...
-    def detach_target(self, session_id: str) -> None: ...
-    def set_active(self, session_id: str, active: bool) -> None: ...
-    def update_boot_script(self, session_id: str, old_id: str, boot_js: str, want_guard: bool) -> str: ...
-    def evaluate(self, session_id: str, expression: str, timeout: float = 3.0): ...
-    def create_target(self, url: str) -> str: ...
-    def navigate(self, session_id: str, url: str) -> None: ...
-    def reload(self, session_id: str) -> None: ...
-    def trusted_click(self, session_id: str, pid: str) -> bool: ...
-
-class LiveCDPBrowserAdapter:
-    def __init__(self, cdp): self.cdp = cdp
-    def list_page_targets(self) -> list: return [i for i in self.cdp.call("Target.getTargets").get("targetInfos", []) if i.get("type") == "page"]
-    def set_active(self, session_id: str, active: bool) -> None:
-        calls = [("Emulation.setFocusEmulationEnabled", {"enabled": bool(active)})]
-        if active:
-            calls.append(("Page.setWebLifecycleState", {"state": "active"}))
-        for m, p in calls:
-            try:
-                self.cdp.call(m, p, session_id=session_id, timeout=2.0)
-            except Exception:
-                pass
-    def attach_target(self, target_id: str, boot_js: str) -> tuple:
-        sid = self.cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
-        try:
-            for m, p in (("Runtime.enable", {}), ("Runtime.addBinding", {"name": "__gautoPush"}), ("Network.enable", {"maxPostDataSize": 1024}), ("Page.enable", {})):
-                self.cdp.call(m, p, session_id=sid)
-            self.set_active(sid, True)
-            reg = self.cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": boot_js}, session_id=sid)
-            self.cdp.call("Runtime.evaluate", {"expression": boot_js}, session_id=sid, timeout=4.0)
-            return sid, reg.get("identifier", "")
-        except Exception:
-            self.detach_target(sid)
-            raise
-    def detach_target(self, session_id: str) -> None:
-        try:
-            self.cdp.call("Target.detachFromTarget", {"sessionId": session_id}, timeout=2.0)
-        except Exception:
-            pass
-    def update_boot_script(self, session_id: str, old_id: str, boot_js: str, want_guard: bool) -> str:
-        if old_id:
-            self.cdp.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": old_id}, session_id=session_id, timeout=3.0)
-        reg = self.cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": boot_js}, session_id=session_id, timeout=3.0)
-        self.cdp.call("Runtime.evaluate", {"expression": f"window.__gautoCtl && window.__gautoCtl.setConfig({json.dumps({'enabled': want_guard})})"}, session_id=session_id, timeout=3.0)
-        return reg.get("identifier", "")
-    def evaluate(self, session_id: str, expression: str, timeout: float = 3.0): return self.cdp.call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, session_id=session_id, timeout=timeout).get("result", {}).get("value")
-    def create_target(self, url: str) -> str: return self.cdp.call("Target.createTarget", {"url": url, "background": True}).get("targetId", "")
-    def navigate(self, session_id: str, url: str) -> None: self.cdp.call("Page.navigate", {"url": url}, session_id=session_id)
-    def reload(self, session_id: str) -> None: self.cdp.call("Page.reload", {"ignoreCache": False}, session_id=session_id)
-    def trusted_click(self, session_id: str, pid: str) -> bool:
-        if not pid:
-            return False
-        self.cdp.call("Page.bringToFront", {}, session_id=session_id, timeout=4.0)
-        time.sleep(0.05)
-        pt = self.evaluate(session_id, f"window.__gautoCtl && window.__gautoCtl.prepareTrustedClick({json.dumps(pid)})", timeout=4.0)
-        if not pt:
-            return False
-        for pkt in (
-            {"type": "mouseMoved", "x": pt["x"], "y": pt["y"], "button": "none"},
-            {"type": "mousePressed", "x": pt["x"], "y": pt["y"], "button": "left", "buttons": 1, "clickCount": 1},
-            {"type": "mouseReleased", "x": pt["x"], "y": pt["y"], "button": "left", "buttons": 0, "clickCount": 1},
-        ):
-            self.cdp.call("Input.dispatchMouseEvent", pkt, session_id=session_id)
-        time.sleep(0.25)
-        return bool(self.evaluate(session_id, f"window.__gautoCtl ? window.__gautoCtl.isButtonCleared({json.dumps(pid)}) : true", timeout=3.0))
-
-@dataclass
-class _TabState:
-    target_id: str
-    session_id: str
-    boot_script_id: str = ""
-    url: str = ""
-    intended_url: str = ""
-    title: str = ""
-    is_hub: bool = False
-    attached_ts: float = field(default_factory=time.time)
-    last_active_ts: float = field(default_factory=time.time)
-    last_hot_ts: float = 0.0
-    remote_refresh_count: int = 0
-    active_streams: dict = field(default_factory=dict)
-    bytes_rx: int = 0
-    last_byte_ts: float = 0.0
-    saw_local_stream: bool = False
-    is_generating: bool = False
-    auth_required: bool = False
-    off_domain: bool = False
-    captcha_challenge: bool = False
-    has_app_shell: bool = False
-    sidebar_links: list = field(default_factory=list)
-    last_resp_len: int = 0
-    last_body_change_ts: float = field(default_factory=time.time)
-    dead_spinner_since: float = 0.0
-    last_refresh_ts: float = 0.0
-    has_pending_card: bool = False
-    last_click_ts: float = 0.0
-    doc_hidden: bool = False
-    loop_paused: bool = False
-    guard_sync_pending: bool = False
-    state_label: str = "INIT"
-
-def _reset_chat_state(tab: _TabState, now: float):
-    tab.active_streams.clear()
-    tab.bytes_rx = tab.remote_refresh_count = tab.last_resp_len = 0
-    tab.last_byte_ts = tab.dead_spinner_since = 0.0
-    tab.saw_local_stream = tab.has_pending_card = tab.loop_paused = False
-    tab.last_body_change_ts = now
-
-def _authoritative_sidebar_links(tabs: list, hub_url: str) -> list:
-    hub_norm = norm_url(hub_url)
-    hub = next((t for t in tabs if (t.is_hub or norm_url(t.url) == hub_norm) and t.sidebar_links), None)
-    if hub:
-        return list(hub.sidebar_links)
-    newest = sorted((t for t in tabs if t.sidebar_links), key=lambda x: x.attached_ts, reverse=True)
-    return list(newest[0].sidebar_links) if newest else []
-
-def _mounted_urls(tabs: list) -> set: return {u for t in tabs if not t.auth_required for u in (norm_url(t.url), norm_url(t.intended_url)) if u}
-
-def _select_desired_links(links: list, hub_url: str, limit: int) -> list:
-    hub_norm, desired, seen = norm_url(hub_url), [], set()
-    for item in links:
-        nu = norm_url(item["url"])
-        if nu and nu != hub_norm and nu not in seen:
-            seen.add(nu)
-            desired.append((nu, item))
-        if len(desired) >= limit:
-            break
-    return desired
-
-def _is_evictable_worker(t: _TabState, desired_set: set, now: float) -> bool:
-    if t.is_hub or t.is_generating or t.active_streams or t.auth_required or t.captcha_challenge or is_captcha_url(t.url):
-        return False
-    if t.off_domain and (now - t.last_active_ts) < 60.0:
-        return False
-    return norm_url(t.url) not in desired_set and norm_url(t.intended_url) not in desired_set
-
-def _pick_coldest_victim(tabs: list, desired_set: set, hot_pin_sec: float, now: float):
-    stale_auth = [t for t in tabs if not t.is_hub and t.auth_required and not t.captcha_challenge and not is_captcha_url(t.url)]
-    if stale_auth:
-        return min(stale_auth, key=lambda x: x.last_active_ts)
-    candidates = [t for t in tabs if _is_evictable_worker(t, desired_set, now)]
-    return min(candidates, key=lambda x: (1 if (now - x.last_hot_ts) < hot_pin_sec else 0, x.last_hot_ts, x.last_active_ts)) if candidates else None
-
-def _eval_remote_stall(tab: _TabState, remote_stall: float, now: float):
-    if tab.has_pending_card or (now - tab.last_click_ts) < 25.0:
-        tab.state_label = "WAITING_CARD_COMMIT"
-        return None
-    frozen = now - tab.last_body_change_ts
-    threshold = remote_stall * (2 ** min(tab.remote_refresh_count, 2))
-    if frozen >= threshold and (now - tab.last_refresh_ts) >= threshold:
-        return ("remote_stall_refreshed", "REFRESHED_REMOTE_STALL", {"frozen_sec": round(frozen, 1)})
-    tab.state_label = f"REMOTE_THINKING (idle {frozen:.0f}s/{threshold:.0f}s)"
-    return None
-
-def _evaluate_generating_state(tab: _TabState, dead_grace: float, remote_stall: float, now: float):
-    if tab.active_streams:
-        tab.dead_spinner_since = 0.0
-        ago = (now - tab.last_byte_ts) if tab.last_byte_ts > 0 else 0.0
-        half_open = max(180.0, remote_stall)
-        if ago >= half_open and (now - tab.last_refresh_ts) >= half_open:
-            return ("dead_stream_refreshed", "REFRESHED_HALF_OPEN_STREAM", {"quiet_sec": round(ago, 1)})
-        tab.state_label = f"THINKING_LIVE (rx {ago:.0f}s ago)" if ago < 30 else f"WAITING_TOOL (stream open, quiet {int(ago)}s)"
-        return None
-    if tab.saw_local_stream:
-        tab.dead_spinner_since = tab.dead_spinner_since or now
-        stuck = now - tab.dead_spinner_since
-        if stuck >= dead_grace and (now - tab.last_refresh_ts) >= 60.0:
-            return ("dead_stream_refreshed", "REFRESHED_DEAD_STREAM", {"stuck_sec": round(stuck, 1)})
-        tab.state_label = f"SPINNER_DEAD_STREAM ({stuck:.0f}s/{dead_grace:.0f}s)"
-        return None
-    return _eval_remote_stall(tab, remote_stall, now)
 
 class SessionPool:
     def __init__(self, browser: BrowserPort, config: PoolConfig, boot_js_fn: Callable[[bool], str], event_cb: Optional[Callable] = None):
         self.browser, self.cfg, self._boot_js_fn = browser, config, boot_js_fn
         self._emit = event_cb or (lambda _k, **_kw: None)
-        self.lock, self._by_sid, self._by_tid = threading.Lock(), {}, {}
+        self.lock, self._by_sid, self._by_tid, self._pending_leases = threading.Lock(), {}, {}, {}
         self.mode, self.auth_state = "guard", "CHECKING"
         self.auth_required_since = self.last_tab_open_ts = 0.0
         self.last_activity_ts, self.last_pushed_guard = time.time(), None
@@ -219,6 +31,17 @@ class SessionPool:
             return val
     def _tabs(self) -> list:
         with self.lock: return list(self._by_tid.values())
+    def active_lease_count(self) -> int:
+        with self.lock:
+            return sum(1 for t in self._by_tid.values() if t.role == "LEASED") + len(self._pending_leases)
+    def get_leased_tab(self, lease_id: str) -> Optional[_TabState]:
+        with self.lock:
+            return next((t for t in self._by_tid.values() if t.role == "LEASED" and t.lease_id == lease_id), None)
+    def list_leased_tabs(self) -> list:
+        with self.lock:
+            return [t for t in self._by_tid.values() if t.role == "LEASED"]
+    def _passive_budget(self, tabs: list) -> int:
+        return max(self.cfg.max_tabs, 1 + MIN_PASSIVE_SLOTS) if any(t.role == "LEASED" for t in tabs) else self.cfg.max_tabs
     def set_counters(self, approved: int, refreshes: int): self.total_approved, self.total_refreshes = approved, refreshes
     def set_guard_mode(self, mode: str, max_tabs: Optional[int] = None, force: bool = False, now: Optional[float] = None):
         self.mode = mode
@@ -241,21 +64,56 @@ class SessionPool:
             tab.guard_sync_pending = True
             self._emit("guard_sync_retry_queued", url=tab.url, want_guard=want)
             return False
+    def reserve_lease_tab(self, lease_id: str, difficulty: str = "standard", now: Optional[float] = None) -> _TabState:
+        ts = now if now is not None else time.time()
+        if any(t.captcha_challenge or is_captcha_url(t.url) for t in self._tabs()):
+            raise PermissionError("ERR_CAPTCHA_HALT")
+        if self.auth_state == "AUTH_REQUIRED":
+            raise PermissionError("ERR_AUTH_REQUIRED")
+        if self.active_lease_count() >= MAX_WORKER_LEASES:
+            raise BufferError("ERR_LEASE_CAPACITY")
+        if self.mode == "standby":
+            self.set_guard_mode("guard", force=True, now=ts)
+            self._emit("lease_auto_woke_guard", lease_id=lease_id)
+        tid = self.browser.create_target(self.cfg.hub_url)
+        if not tid:
+            raise RuntimeError("ERR_CREATE_TARGET_FAILED")
+        with self.lock:
+            self._pending_leases[tid] = {"lease_id": lease_id, "difficulty": difficulty}
+        self.attach_target_info({"targetId": tid, "type": "page", "url": self.cfg.hub_url, "title": ""}, now=ts)
+        tab = self.get_leased_tab(lease_id)
+        if not tab:
+            with self.lock: self._pending_leases.pop(tid, None)
+            self.browser.close_target(tid)
+            raise RuntimeError("ERR_ATTACH_LEASE_FAILED")
+        return tab
+    def release_lease_tab(self, lease_id: str) -> bool:
+        tab = self.get_leased_tab(lease_id)
+        if not tab: return False
+        with self.lock:
+            self._by_tid.pop(tab.target_id, None)
+            self._by_sid.pop(tab.session_id, None)
+            self._dirty = True
+        self.browser.close_target(tab.target_id)
+        self._emit("lease_released", lease_id=lease_id, url=tab.url)
+        return True
     def attach_target_info(self, info: dict, now: Optional[float] = None):
         tid, url = info.get("targetId", ""), info.get("url", "")
-        if info.get("type") != "page" or not tid or not _is_watchable_url(url, self.cfg.app_origin): return
+        if info.get("type") != "page" or not tid or not is_watchable_url(url, self.cfg.app_origin): return
         with self.lock:
             if tid in self._by_tid: return
+            lease_meta = self._pending_leases.pop(tid, None)
             has_hub = any(t.is_hub for t in self._by_tid.values())
         try:
             sid, bsid = self.browser.attach_target(tid, self._boot_js_fn(self.guard_active()))
         except Exception:
             return
         ts = now if now is not None else time.time()
+        role = resolve_initial_role(url, self.cfg.hub_url, has_hub, lease_meta is not None)
         tab = _TabState(
             target_id=tid, session_id=sid, boot_script_id=bsid, url=url, intended_url=url, title=info.get("title", ""),
-            is_hub=(norm_url(url) == norm_url(self.cfg.hub_url) and not has_hub), captcha_challenge=is_captcha_url(url),
-            attached_ts=ts, last_active_ts=ts, last_body_change_ts=ts,
+            role=role, lease_id=(lease_meta or {}).get("lease_id", ""), difficulty=(lease_meta or {}).get("difficulty", ""),
+            captcha_challenge=is_captcha_url(url), attached_ts=ts, last_active_ts=ts, last_body_change_ts=ts,
         )
         with self.lock:
             old = self._by_tid.get(tid)
@@ -289,6 +147,7 @@ class SessionPool:
         if method == "Network.requestWillBeSent":
             if "StreamGenerate" in params.get("request", {}).get("url", ""):
                 tab.active_streams[req_id], tab.saw_local_stream, tab.dead_spinner_since = ts, True, 0.0
+                tab.saw_turn_activity = True
                 tab.last_byte_ts = tab.last_active_ts = tab.last_hot_ts = self.last_activity_ts = ts
                 self._dirty = True
             return
@@ -307,9 +166,11 @@ class SessionPool:
             if tab: self._apply_stream_event(tab, method, params, ts)
     def on_page_push(self, session_id: str, payload: dict, now: Optional[float] = None):
         ts = now if now is not None else time.time()
-        with self.lock: tab, tab_count = self._by_sid.get(session_id), len(self._by_tid)
+        with self.lock:
+            tab = self._by_sid.get(session_id)
+            non_leased_count = sum(1 for t in self._by_tid.values() if t.role != "LEASED")
         if not tab: return
-        self._sync_tab_meta(tab, payload, tab_count, ts)
+        self._sync_tab_meta(tab, payload, non_leased_count, ts)
         ptype = payload.get("type")
         if ptype == "state": self._apply_state_push(tab, payload, ts)
         elif ptype == "fuse_tripped":
@@ -320,18 +181,19 @@ class SessionPool:
             self._record_approval(tab, payload, payload.get("mode", "DOM-Instant"), int(payload.get("latencyMs") or 1), ts)
         elif ptype == "need_trusted_click" and self.guard_active() and not tab.loop_paused:
             self._handle_trusted_escalation(tab, payload, ts)
-    def _sync_tab_meta(self, tab: _TabState, payload: dict, tab_count: int, now: float):
+    def _sync_tab_meta(self, tab: _TabState, payload: dict, non_leased_count: int, now: float):
         new_url = payload.get("url") or tab.url
         if new_url and tab.url and norm_url(new_url) != norm_url(tab.url):
-            with self.lock: _reset_chat_state(tab, now)
+            with self.lock: reset_chat_state(tab, now)
         tab.url, tab.title = new_url, (payload.get("title") or tab.title)
         if is_captcha_url(new_url): tab.captcha_challenge = True
-        if tab.is_hub and tab_count > 1 and norm_url(tab.url) != norm_url(self.cfg.hub_url): tab.is_hub = False
+        if tab.role == "HUB" and non_leased_count > 1 and norm_url(tab.url) != norm_url(self.cfg.hub_url): tab.role = "PASSIVE"
     def _record_approval(self, tab: _TabState, payload: dict, mode: str, latency_ms: int, now: float):
         label = payload.get("label", "Confirm")
         with self.lock:
             tab.last_active_ts = tab.last_hot_ts = tab.last_click_ts = self.last_activity_ts = now
             tab.has_pending_card, self.total_approved = False, self.total_approved + 1
+            tab.approvals_count += 1
             tab.state_label, self._dirty = f"APPROVED ({label}, {latency_ms}ms)", True
         self._emit("auto_approved", url=tab.url, title=tab.title, button=label, mode=mode, latency_ms=latency_ms, snippet=payload.get("snippet", ""))
     def _handle_trusted_escalation(self, tab: _TabState, payload: dict, now: float):
@@ -345,12 +207,17 @@ class SessionPool:
             self._record_approval(tab, payload, "CDP+Front", max(1, int(time.time() * 1000) - det_ms), time.time())
         else:
             self._emit("trusted_click_unverified", url=tab.url, button=payload.get("label", ""))
+    def _apply_lease_phase_fields(self, tab: _TabState, payload: dict):
+        if payload.get("phase"): tab.page_phase = str(payload["phase"])
+        if tab.is_generating or tab.page_phase in ("RUNNING", "SETTLING"): tab.saw_turn_activity = True
+        if payload.get("latestResponse") is not None: tab.latest_response = str(payload["latestResponse"])
     def _apply_state_push(self, tab: _TabState, payload: dict, now: float):
         tab.off_domain, tab.auth_required = bool(payload.get("offDomain")), bool(payload.get("authRequired"))
         tab.has_app_shell, tab.is_generating = bool(payload.get("hasAppShell")), bool(payload.get("isGenerating"))
         tab.loop_paused, tab.sidebar_links = bool(payload.get("loopPaused")), (payload.get("sidebarLinks") or [])
         tab.has_pending_card, tab.doc_hidden = bool(payload.get("anyPendingCardVisible")), bool(payload.get("docHidden"))
         tab.captcha_challenge = bool(payload.get("captchaChallenge")) or is_captcha_url(tab.url)
+        self._apply_lease_phase_fields(tab, payload)
         if self.guard_active() and tab.doc_hidden and not tab.captcha_challenge:
             self.browser.set_active(tab.session_id, True)
         resp_len = int(payload.get("respLen") or 0)
@@ -379,7 +246,7 @@ class SessionPool:
         self._reload_ts.append(now)
         return True
     def _check_stall(self, tab: _TabState, now: float):
-        with self.lock: action = _evaluate_generating_state(tab, self.cfg.dead_stream_grace, self.cfg.remote_stall_sec, now)
+        with self.lock: action = evaluate_generating_state(tab, self.cfg.dead_stream_grace, self.cfg.remote_stall_sec, now)
         if not action: return
         if not self._consume_reload_budget(now): tab.state_label = "RELOAD_BUDGET_PAUSED"; return
         event_kind, label, meta = action
@@ -406,23 +273,24 @@ class SessionPool:
         elif saw_ok:
             self.auth_state, self.auth_required_since = "OK", 0.0
         if self.guard_active() and self.auth_state == "OK":
-            self._sync_workers(tabs, _authoritative_sidebar_links(tabs, self.cfg.hub_url), now)
-    def _maybe_open_hub(self, tabs: list, now: float):
+            self._sync_workers(tabs, authoritative_sidebar_links(tabs, self.cfg.hub_url), now)
+    def _maybe_open_hub(self, tabs: list, passive_budget: int, now: float):
         hub_norm = norm_url(self.cfg.hub_url)
-        if any(t.is_hub and norm_url(t.url) == hub_norm for t in tabs): return
-        for t in tabs:
-            if norm_url(t.url) == hub_norm: t.is_hub = True; return
+        non_leased = [t for t in tabs if t.role != "LEASED"]
+        if any(t.is_hub and norm_url(t.url) == hub_norm for t in non_leased): return
+        for t in non_leased:
+            if norm_url(t.url) == hub_norm: t.role = "HUB"; return
         if (now - self.last_tab_open_ts) < self.cfg.tab_open_stagger_sec: return
-        if len(tabs) < self.cfg.max_tabs:
+        if len(non_leased) < passive_budget:
             try:
                 tid = self.browser.create_target(self.cfg.hub_url)
                 self.last_tab_open_ts = now; self._emit("hub_tab_opened", url=self.cfg.hub_url, target_id=tid)
             except Exception:
                 pass
             return
-        victim = _pick_coldest_victim(tabs, set(), 0.0, now)
+        victim = pick_coldest_victim(tabs, set(), 0.0, now)
         if victim and self._rotate_victim(victim, {"url": self.cfg.hub_url, "label": "hub"}, now):
-            victim.is_hub = True; self._emit("hub_tab_opened", url=self.cfg.hub_url, target_id=victim.target_id)
+            victim.role = "HUB"; self._emit("hub_tab_opened", url=self.cfg.hub_url, target_id=victim.target_id)
     def _rotate_victim(self, victim: _TabState, item: dict, now: float) -> bool:
         old_url = victim.url
         try:
@@ -431,31 +299,32 @@ class SessionPool:
                 victim.intended_url = victim.url = item["url"]
                 victim.last_active_ts, victim.last_hot_ts = now, 0.0
                 victim.auth_required, victim.state_label = False, "WATCHING"
-                _reset_chat_state(victim, now); self._dirty = True
+                reset_chat_state(victim, now); self._dirty = True
             self.last_tab_open_ts = now
             self._emit("tab_rotated", old_url=old_url, new_url=item["url"], label=item.get("label", ""))
             return True
         except Exception:
             return False
-    def _open_or_rotate_worker(self, tabs: list, desired_set: set, item: dict, now: float):
-        if len(tabs) < self.cfg.max_tabs:
+    def _open_or_rotate_worker(self, tabs: list, passive_budget: int, desired_set: set, item: dict, now: float):
+        if sum(1 for t in tabs if t.role != "LEASED") < passive_budget:
             try:
                 self.browser.create_target(item["url"])
                 self.last_tab_open_ts = now; self._emit("tab_opened", url=item["url"], label=item.get("label", ""))
             except Exception as e:
                 self._emit("tab_open_error", url=item["url"], error=str(e))
             return
-        with self.lock: victim = _pick_coldest_victim(tabs, desired_set, self.cfg.hot_pin_sec, now)
+        with self.lock: victim = pick_coldest_victim(tabs, desired_set, self.cfg.hot_pin_sec, now)
         if victim: self._rotate_victim(victim, item, now)
     def _sync_workers(self, tabs: list, links: list, now: float):
         if any(t.captcha_challenge or is_captcha_url(t.url) for t in tabs): return
-        self._maybe_open_hub(tabs, now)
+        passive_budget = self._passive_budget(tabs)
+        self._maybe_open_hub(tabs, passive_budget, now)
         if not links or (now - self.last_tab_open_ts) < self.cfg.tab_open_stagger_sec: return
-        mounted, desired = _mounted_urls(tabs), _select_desired_links(links, self.cfg.hub_url, max(1, self.cfg.max_tabs - 1))
+        mounted, desired = mounted_urls(tabs), select_desired_links(links, self.cfg.hub_url, max(1, passive_budget - 1))
         desired_set = {nu for nu, _ in desired}
         for nu, item in desired:
             if nu not in mounted:
-                self._open_or_rotate_worker(tabs, desired_set, item, now)
+                self._open_or_rotate_worker(tabs, passive_budget, desired_set, item, now)
                 return
     def tick(self, now: Optional[float] = None):
         ts, tabs = (now if now is not None else time.time()), self._tabs()
@@ -464,7 +333,7 @@ class SessionPool:
             elif tab.state_label.startswith("APPROVED") and (ts - tab.last_active_ts) >= 4.0 and not tab.loop_paused:
                 tab.state_label = "WATCHING"; self.mark_dirty()
         if self.guard_active() and self.auth_state == "OK":
-            self._sync_workers(tabs, _authoritative_sidebar_links(tabs, self.cfg.hub_url), ts)
+            self._sync_workers(tabs, authoritative_sidebar_links(tabs, self.cfg.hub_url), ts)
     def watchdog_sweep(self, want_ver: str, now: Optional[float] = None):
         self.reconcile_targets(now=now)
         want_guard, boot_js = self.guard_active(), self._boot_js_fn(self.guard_active())
@@ -481,18 +350,19 @@ class SessionPool:
                 tab.state_label = f"EVAL_ERR ({type(e).__name__})"; self.mark_dirty()
     def check_breakers(self, now: float, ttl_sec: int, idle_sec: int, mode_started_ts: float) -> Optional[str]:
         if not self.guard_active(): return None
-        if ttl_sec > 0 and (now - mode_started_ts) >= ttl_sec: return "ttl_expired"
-        if idle_sec > 0 and (now - self.last_activity_ts) >= idle_sec: return "idle_timeout"
         if any(t.captcha_challenge or is_captcha_url(t.url) for t in self._tabs()): return "captcha_challenge"
         if self.auth_state == "AUTH_REQUIRED" and self.auth_required_since > 0 and (now - self.auth_required_since) > 25:
             return "auth_required"
+        if self.active_lease_count() > 0: return None
+        if ttl_sec > 0 and (now - mode_started_ts) >= ttl_sec: return "ttl_expired"
+        if idle_sec > 0 and (now - self.last_activity_ts) >= idle_sec: return "idle_timeout"
         return None
     def summary(self, now: Optional[float] = None) -> dict:
         ts, tabs = (now if now is not None else time.time()), self._tabs()
         return {
-            "tabs": [{"url": t.url, "intended_url": t.intended_url, "title": t.title, "is_hub": t.is_hub, "state": t.state_label, "active_streams": len(t.active_streams), "bytes_rx": t.bytes_rx, "quiet_sec": round(ts - t.last_byte_ts, 1) if t.last_byte_ts > 0 else None} for t in tabs],
+            "tabs": [{"url": t.url, "intended_url": t.intended_url, "title": t.title, "is_hub": t.is_hub, "role": t.role, "lease_id": t.lease_id or None, "state": t.state_label, "active_streams": len(t.active_streams), "bytes_rx": t.bytes_rx, "quiet_sec": round(ts - t.last_byte_ts, 1) if t.last_byte_ts > 0 else None} for t in tabs],
             "auth_state": self.auth_state, "total_approved": self.total_approved, "total_refreshes": self.total_refreshes,
-            "last_activity_ts": self.last_activity_ts,
+            "active_leases": self.active_lease_count(), "last_activity_ts": self.last_activity_ts,
             "has_busy_tabs": any(t.is_generating or t.state_label.startswith("APPROVED") or t.guard_sync_pending for t in tabs),
             "has_pending_sync": any(t.guard_sync_pending for t in tabs),
         }
