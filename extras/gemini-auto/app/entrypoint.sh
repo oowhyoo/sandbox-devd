@@ -29,7 +29,7 @@ chromium \
     --disable-quic \
     --disable-gpu \
     --num-raster-threads=2 \
-    --renderer-process-limit=5 \
+    --renderer-process-limit=12 \
     --disable-background-timer-throttling \
     --disable-backgrounding-occluded-windows \
     --disable-renderer-backgrounding \

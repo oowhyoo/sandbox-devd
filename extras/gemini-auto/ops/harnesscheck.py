@@ -6,7 +6,6 @@ import re
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-PY_TARGETS = [REPO / "app" / "supervisor.py", REPO / "app" / "tab_pool.py", REPO / "app" / "state_store.py", REPO / "app" / "cdp_client.py", REPO / "gauto"]
 CORE_APP_JS = REPO / "app" / "reflex_core.js"
 CORE_EXT_JS = REPO / "extension" / "reflex_core.js"
 BANNED_REGEX_RE = re.compile(r"DANGER_RE|DANGER_DIALOG_RE|PROMPT_CUE_RE|EXACT_CONFIRM_RE|NEGATIVE_BTN_RE|COMMAND_ONLY_CUE_RE")
@@ -17,6 +16,18 @@ MAX_CYCLO = 15
 MAX_COGNITIVE = 15
 MAX_NESTING = 4
 MAX_PARAMS = 5
+
+
+def discover_py_targets() -> list:
+    targets = sorted((REPO / "app").glob("*.py"))
+    swarm_dir = REPO / "swarm"
+    if swarm_dir.is_dir():
+        targets.extend(sorted(swarm_dir.glob("*.py")))
+    for cli_name in ("gauto", "gswarm"):
+        cli_path = REPO / cli_name
+        if cli_path.is_file():
+            targets.append(cli_path)
+    return targets
 
 
 def calc_complexity(fn: ast.AST):
@@ -116,7 +127,7 @@ def check_agents_md(errs: list):
 def main():
     errs = []
     check_agents_md(errs)
-    for p in PY_TARGETS:
+    for p in discover_py_targets():
         check_python_file(p, errs)
     check_all_js(errs)
     if errs:
