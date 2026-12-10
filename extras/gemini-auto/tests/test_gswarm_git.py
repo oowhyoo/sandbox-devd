@@ -226,7 +226,7 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertEqual(len(stub.leases), 0)
 
         # Verify .swarm/ was never committed into task branch git history
-        t1_wt = pathlib.Path(steered["tasks"][0]["worktree"])
+        t1_wt = self.state_dir / "swarms" / "r_wave" / "wt" / "t1"
         tracked_files = self._git(t1_wt, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
         self.assertIn("t1.txt", tracked_files)
         self.assertFalse(any(f.startswith(".swarm") for f in tracked_files))
@@ -390,12 +390,78 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertEqual(woken_ctl["mode"], "guard")
         self.assertGreater(woken_ctl["started_at"], 1000.0)
 
+        # VERIFIED task must return slim final report only (no diagnostic noise)
         t_out = doc["tasks"][0]
-        self.assertNotIn("instructions", t_out)
-        self.assertIn("...[truncated ", t_out["verify_output"])
-        self.assertIn("...[truncated ", t_out["latest_response"])
-        full_log = pathlib.Path(t_out["verify_log"]).read_text(encoding="utf-8").strip()
+        self.assertEqual(
+            set(t_out.keys()),
+            {"task_id", "title", "status", "difficulty", "branch", "commit_sha", "summary", "chat_url"},
+        )
+        self.assertEqual(t_out["summary"], "noisy ok")
+        self.assertTrue(t_out["commit_sha"])
+        # Full verify.log must still be persisted on disk for audit
+        full_log = (self.state_dir / "swarms" / "r_launch" / "wt" / "t_noisy" / ".swarm" / "verify.log").read_text(encoding="utf-8").strip()
         self.assertEqual(len(full_log), 2500)
+
+    def test_state_aware_summary_diagnostics_on_repair_halt_and_cancel(self):
+        def worker_fn(wt_dir: pathlib.Path, _diff: str, _seq: int, _intr: bool) -> str:
+            tid = wt_dir.name
+            if tid == "t_pass":
+                (wt_dir / "pass.txt").write_text("ok\n", encoding="utf-8")
+                (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "pass report"}), encoding="utf-8")
+                return "P" * 1500
+            if tid == "t_fail_verify":
+                (wt_dir / "fail.txt").write_text("bad\n", encoding="utf-8")
+                (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "claimed done"}), encoding="utf-8")
+                return "V" * 1500
+            # t_no_result: omits .swarm/result.json
+            return "M" * 1500
+
+        stub = FakeSupervisorSocket(self.sock_path, worker_fn)
+        stub.start()
+        self.addCleanup(stub.close)
+
+        plan = json.dumps({"tasks": [
+            {"task_id": "t_pass", "title": "Pass slice", "difficulty": "simple", "verify_cmd": "python3 -c 'print(\"G\" * 2000)'", "instructions": "pass"},
+            {"task_id": "t_fail_verify", "title": "Fail verify", "difficulty": "standard", "verify_cmd": "python3 -c 'import sys; print(\"E\" * 2400); sys.exit(1)'", "instructions": "fail"},
+            {"task_id": "t_no_result", "title": "Missing result", "difficulty": "standard", "instructions": "missing"},
+            {"task_id": "t_blocked_dep", "title": "Queued dep", "depends_on": ["t_fail_verify"], "instructions": "dep"},
+        ]})
+
+        code, doc = self._run_cli("launch", "--repo", str(self.repo), "--run-id", "r_diag", "--plan", "-", "--poll-interval", "0.02", stdin_text=plan)
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["state"], "NEEDS_ATTENTION")
+        by_id = {t["task_id"]: t for t in doc["tasks"]}
+
+        # 1. VERIFIED & QUEUED stay strictly slim
+        for tid in ("t_pass", "t_blocked_dep"):
+            self.assertNotIn("verify_output", by_id[tid])
+            self.assertNotIn("latest_response", by_id[tid])
+            self.assertNotIn("worktree", by_id[tid])
+            self.assertNotIn("instructions", by_id[tid])
+        self.assertEqual(by_id["t_pass"]["summary"], "pass report")
+
+        # 2. NEEDS_REPAIR (verify failed) includes capped verify_output, verify_log, latest_response, worktree
+        fv = by_id["t_fail_verify"]
+        self.assertEqual(fv["status"], "NEEDS_REPAIR")
+        self.assertIn("...[truncated ", fv["verify_output"])
+        self.assertIn(fv["verify_log"], fv["verify_output"])
+        self.assertIn("...[truncated ", fv["latest_response"])
+        self.assertTrue(pathlib.Path(fv["worktree"]).is_dir())
+        self.assertEqual(len(pathlib.Path(fv["verify_log"]).read_text(encoding="utf-8").strip()), 2400)
+
+        # 3. NEEDS_REPAIR (missing result.json) includes capped latest_response and diagnostic message
+        nr = by_id["t_no_result"]
+        self.assertEqual(nr["status"], "NEEDS_REPAIR")
+        self.assertIn("missing .swarm/result.json", nr["verify_output"])
+        self.assertIn("...[truncated ", nr["latest_response"])
+        self.assertNotIn("verify_log", nr)
+
+        # 4. CANCELED stays strictly slim
+        _, canceled = self._run_cli("cancel", "--run", "r_diag")
+        for t in canceled["tasks"]:
+            self.assertNotIn("verify_output", t)
+            self.assertNotIn("latest_response", t)
+            self.assertNotIn("worktree", t)
 
 
 if __name__ == "__main__":

@@ -41,10 +41,28 @@ def truncate_tail(text: str, limit: int, log_path: str = "") -> str:
     return f"...[truncated {omitted} chars{hint}]\n{raw[-limit:]}"
 
 
+BASE_SUMMARY_FIELDS = (
+    "task_id",
+    "title",
+    "status",
+    "difficulty",
+    "branch",
+    "commit_sha",
+    "summary",
+    "chat_url",
+)
+DIAGNOSTIC_STATUSES = {"NEEDS_REPAIR", "HALTED"}
+
+
 def format_task_summary(task: dict) -> dict:
-    out = {k: v for k, v in task.items() if k != "instructions"}
-    out["verify_output"] = truncate_tail(str(task.get("verify_output") or ""), VERIFY_SUMMARY_CAP, str(task.get("verify_log") or ""))
-    out["latest_response"] = truncate_tail(str(task.get("latest_response") or ""), RESPONSE_SUMMARY_CAP)
+    out = {k: task.get(k, "") for k in BASE_SUMMARY_FIELDS}
+    if task.get("status") in DIAGNOSTIC_STATUSES:
+        out["worktree"] = str(task.get("worktree") or "")
+        vlog = str(task.get("verify_log") or "")
+        if vlog:
+            out["verify_log"] = vlog
+        out["verify_output"] = truncate_tail(str(task.get("verify_output") or ""), VERIFY_SUMMARY_CAP, vlog)
+        out["latest_response"] = truncate_tail(str(task.get("latest_response") or ""), RESPONSE_SUMMARY_CAP)
     return out
 
 
