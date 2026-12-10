@@ -151,9 +151,9 @@
       return;
     }
     const signInLink = document.querySelector('a[href*="accounts.google.com/ServiceLogin"]');
-    const accountBtn = document.querySelector('a[href*="SignOutOptions"]');
-    const hasAppShell = !!document.querySelector('chat-app, bard-sidenav-container, conversations-list, rich-textarea') && !signInLink;
-    if (signInLink && !accountBtn) {
+    const hasAuthedUi = !!document.querySelector('a[href*="SignOutOptions"], conversations-list a[href*="/app/"]');
+    const hasAppShell = !!document.querySelector('chat-app, bard-sidenav-container, conversations-list, rich-textarea') && (!signInLink || hasAuthedUi);
+    if (signInLink && !hasAuthedUi) {
       pushMsg({ type: 'state', authRequired: true, offDomain: false, url: curHref, title });
       return;
     }

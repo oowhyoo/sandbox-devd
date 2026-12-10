@@ -98,6 +98,23 @@ def write_control(mode: str, ttl_sec: int, idle_sec: int, max_tabs: int, started
     tmp.replace(CONTROL_FILE)
 
 
+def toggle_vnc(enable: bool):
+    action = "start" if enable else "stop"
+    run_cmd(["docker", "exec", CONTAINER_NAME, "/opt/gauto/vnc-ctl.sh", action], check=False, capture=True)
+
+
+def _graceful_remove_container(info: dict):
+    if not info:
+        return
+    status = info.get("status")
+    if status == "paused":
+        run_cmd(["docker", "unpause", CONTAINER_NAME], check=False, capture=True)
+    if status in ("running", "paused"):
+        toggle_vnc(False)
+        run_cmd(["docker", "stop", "-t", "15", CONTAINER_NAME], check=False, capture=True)
+    run_cmd(["docker", "rm", "-f", CONTAINER_NAME], check=False, capture=True)
+
+
 def ensure_container_running(port: int = 6080):
     ensure_dirs()
     if not image_exists():
@@ -109,13 +126,13 @@ def ensure_container_running(port: int = 6080):
             check=False, capture=True,
         ).stdout.strip()
         if cur_mount != str((REPO_DIR / "app").resolve()):
-            run_cmd(["docker", "rm", "-f", CONTAINER_NAME], check=False, capture=True)
+            _graceful_remove_container(info)
             info = None
     if info and info["status"] == "paused":
         run_cmd(["docker", "unpause", CONTAINER_NAME], capture=True)
-        return False  # Instant resume from freeze, zero Chromium restart
+        return False
     if info and info["status"] == "running":
-        return False  # Already running (hot switch)
+        return False
     if info:
         run_cmd(["docker", "start", CONTAINER_NAME], capture=True)
         return True
@@ -136,17 +153,8 @@ def ensure_container_running(port: int = 6080):
     return True
 
 
-def toggle_vnc(enable: bool):
-    action = "start" if enable else "stop"
-    run_cmd(["docker", "exec", CONTAINER_NAME, "/opt/gauto/vnc-ctl.sh", action], check=False, capture=True)
-
-
 def cmd_build(_args):
-    # Remove stopped/running persistent container so next launch uses the rebuilt image
-    info = container_info()
-    if info:
-        run_cmd(["docker", "stop", "-t", "10", CONTAINER_NAME], check=False, capture=True)
-        run_cmd(["docker", "rm", "-f", CONTAINER_NAME], check=False, capture=True)
+    _graceful_remove_container(container_info())
     print(f"[gauto] Building sandbox image {IMAGE_NAME} ...")
     run_cmd(["docker", "build", "-t", IMAGE_NAME, str(REPO_DIR)])
     print(f"[gauto] Build complete: {IMAGE_NAME}")
@@ -184,7 +192,6 @@ def cmd_start(args):
     cmd_status(argparse.Namespace(json=False))
 
 
-
 def cmd_reload(_args):
     info = container_info()
     if not info or info["status"] != "running":
@@ -210,11 +217,7 @@ def cmd_stop(args):
         print("[gauto] Already stopped.")
         return
     if args.kill:
-        if info["status"] == "paused":
-            run_cmd(["docker", "unpause", CONTAINER_NAME], check=False, capture=True)
-        toggle_vnc(False)
-        run_cmd(["docker", "stop", "-t", "10", CONTAINER_NAME], check=False, capture=True)
-        run_cmd(["docker", "rm", "-f", CONTAINER_NAME], check=False, capture=True)
+        _graceful_remove_container(info)
         print("[gauto] Fully stopped and removed gemini-auto container (RAM released).")
         return
     if info["status"] == "paused":
@@ -223,7 +226,6 @@ def cmd_stop(args):
     toggle_vnc(False)
     run_cmd(["docker", "pause", CONTAINER_NAME], check=True, capture=True)
     print("[gauto] Paused gemini-auto sandbox (0% CPU, 0 network, instant resume with zero re-login).")
-
 
 
 def norm_url(url: str) -> str:

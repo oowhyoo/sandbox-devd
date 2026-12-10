@@ -17,7 +17,7 @@ HUB_ACTIVE_WINDOW_SEC = 1800.0
 HUB_KEEPALIVE_MIN_SEC = 600.0
 HUB_KEEPALIVE_JITTER_SEC = 300.0
 TOOL_STALL_MIN_SEC = 600.0
-APPROVAL_SYNC_INTERVAL_SEC = 25.0
+APPROVAL_SYNC_INTERVAL_SEC = 35.0
 
 
 def norm_url(u: str) -> str:
@@ -133,7 +133,7 @@ def resolve_dom_state(payload: dict) -> str:
 def is_waiting_approval(tab: _TabState, now: float) -> bool:
     if tab.has_pending_card or tab.dom_state == "WAITING_APPROVAL":
         return True
-    return tab.sidebar_prio >= 2 and (now - tab.last_click_ts) >= 15.0
+    return tab.sidebar_prio >= 2 and (now - tab.last_click_ts) >= 25.0
 
 
 def authoritative_sidebar_links(tabs: list, hub_url: str) -> list:
@@ -153,6 +153,29 @@ def mounted_urls(tabs: list) -> set:
 def _is_subagent_label(label: str) -> bool:
     low = (label or "").strip().lower()
     return low.startswith("[sub:") or low.startswith("[sub ") or low.startswith("[swarm]")
+
+
+def _effective_link_priority(nu: str, raw: int, tab: Optional[_TabState], cleared_flags: dict, now: float) -> Optional[int]:
+    if raw < 2:
+        cleared_flags.pop(nu, None)
+    if not tab:
+        return 1 if (raw >= 2 and (now - cleared_flags.get(nu, 0.0)) < 120.0) else None
+    if tab.has_pending_card or raw >= 2:
+        return 2
+    if tab.is_generating or tab.active_streams or (tab.last_click_ts > 0 and (now - tab.last_click_ts) < 35.0):
+        return 1
+    return None
+
+
+def compute_priority_overrides(tabs: list, links: list, cleared_flags: dict, now: float) -> dict:
+    mounted = {norm_url(t.url): t for t in tabs if norm_url(t.url)}
+    overrides = {}
+    for item in links:
+        nu = norm_url(item.get("url", ""))
+        prio = _effective_link_priority(nu, int(item.get("priority") or 0), mounted.get(nu), cleared_flags, now)
+        if nu and prio is not None:
+            overrides[nu] = prio
+    return overrides
 
 
 def select_desired_links(links: list, hub_url: str, limit: int, skip_urls: Optional[set] = None, priority_overrides: Optional[dict] = None) -> list:
@@ -230,7 +253,7 @@ def _eval_dead_spinner(tab: _TabState, dead_grace: float, now: float):
 def evaluate_generating_state(tab: _TabState, dead_grace: float, remote_stall: float, now: float):
     if is_waiting_approval(tab, now):
         tab.dead_spinner_since = 0.0
-        tab.state_label = "WAITING_CARD_COMMIT" if (now - tab.last_click_ts) < 15.0 else "WAITING_APPROVAL"
+        tab.state_label = "WAITING_CARD_COMMIT" if (now - tab.last_click_ts) < 25.0 else "WAITING_APPROVAL"
         return None
     if tab.active_streams:
         return _eval_active_stream(tab, remote_stall, now)
@@ -244,7 +267,7 @@ def needs_flagged_approval_sync(tab: _TabState, raw_prio: int, now: float) -> bo
         return False
     if tab.captcha_challenge or tab.auth_required or tab.off_domain:
         return False
-    if (now - tab.last_click_ts) < 20.0:
+    if (now - tab.last_click_ts) < 35.0:
         return False
     last_attempt = max(tab.last_sync_ts, tab.last_refresh_ts)
     return (now - last_attempt) >= APPROVAL_SYNC_INTERVAL_SEC
@@ -272,3 +295,16 @@ def is_soft_sync_bounce(tab: _TabState, new_url: str, hub_url: str, now: float) 
     if tab.role != "PASSIVE" or (now - tab.last_sync_ts) >= 5.0:
         return False
     return norm_url(new_url) == norm_url(hub_url)
+
+
+def pick_auth_probe_tab(tabs: list, auth_state: str, auth_since: float, probe_sent: bool, now: float) -> Optional[_TabState]:
+    if auth_state != "AUTH_REQUIRED" or probe_sent or auth_since <= 0.0:
+        return None
+    if not (5.0 <= (now - auth_since) < 20.0):
+        return None
+    if any(t.captcha_challenge or is_captcha_url(t.url) for t in tabs):
+        return None
+    hub = next((t for t in tabs if t.role == "HUB"), None)
+    if hub:
+        return hub
+    return next((t for t in tabs if t.role != "LEASED" and t.auth_required), None)

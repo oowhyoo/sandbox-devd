@@ -11,6 +11,7 @@ from lease_rpc import LeaseManager, LeaseRPCServer
 from state_store import (
     STATE_DIR,
     build_reflex_call,
+    load_recent_approvals,
     load_saved_counters,
     log_event,
     read_control_if_changed,
@@ -203,6 +204,7 @@ class Supervisor:
         adapter = LiveCDPBrowserAdapter(self.cdp)
         self.pool = SessionPool(adapter, self._make_pool_config(), lambda en: build_reflex_call(APP_ORIGIN, en), log_event)
         self.pool.set_counters(*load_saved_counters())
+        self.pool.seed_recent_approvals(load_recent_approvals())
         self.pool.set_guard_mode(self.mode, max_tabs=self.max_tabs, force=True)
         self.pool.reconcile_targets()
         self.rpc_server = LeaseRPCServer(LeaseManager(self.pool, self.wakeup.set), LEASE_SOCK_PATH)

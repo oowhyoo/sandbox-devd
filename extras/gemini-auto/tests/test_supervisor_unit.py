@@ -299,10 +299,55 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         self.assertEqual(pool.summary(t0 + 630)["tabs"][1]["state"], "SYNCING_APPROVAL_CARD")
         self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [])
 
-        # If flag is still stuck 30s later without surfacing card, fallback reload fires once
-        pool.tick(now=t0 + 665)
+        # When SPA soft_sync_chat succeeds, it repeats soft sync after 35s interval without Page.reload
+        pool.tick(now=t0 + 670)
+        self.assertEqual(len(soft_calls), 2)
+        self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [])
+        # Only if soft_sync_chat returns False (e.g. sidebar unavailable) does fallback reload fire
+        browser.soft_sync_ok = False
+        pool.tick(now=t0 + 710)
         self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [("reload", "s-2")])
         self.assertIn("sidebar_flag_soft_synced", [k for k, _ in events])
+
+    def test_seeded_recent_approvals_suppress_post_reload_resync_and_silent_auth_probe_recovers_cookie(self):
+        td = pathlib.Path(tempfile.mkdtemp())
+        ev_file = td / "events.jsonl"
+        t0 = 8000.0
+        ev_file.write_text(
+            json.dumps({"kind": "auto_approved", "epoch": t0 - 10.0, "url": f"{self.ORIGIN}/app/c1?hl=zh"}) + "\n",
+            encoding="utf-8",
+        )
+        old_ev = state_store.EVENTS_FILE
+        state_store.EVENTS_FILE = ev_file
+        try:
+            recent = state_store.load_recent_approvals(max_age_sec=180.0, now=t0)
+        finally:
+            state_store.EVENTS_FILE = old_ev
+        self.assertEqual(recent, {f"{self.ORIGIN}/app/c1": t0 - 10.0})
+
+        pool, browser, events = self._make_pool([
+            {"targetId": "t-hub", "type": "page", "url": self.HUB},
+            {"targetId": "t-1", "type": "page", "url": f"{self.ORIGIN}/app/c1"},
+        ], max_tabs=4)
+        pool.seed_recent_approvals(recent)
+        pool.reconcile_targets(now=t0)
+        # Immediately after supervisor hot-reload (t0 + 5, only 15s since approval), stale HUB flag must NOT reload c1
+        pool.on_page_push("s-1", {
+            "type": "state", "url": self.HUB, "hasAppShell": True,
+            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/c1", "label": "c1", "priority": 2}],
+        }, now=t0 + 5)
+        self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [])
+
+        # Transient AUTH_REQUIRED triggers one silent HUB re-navigation at +8s to refresh SIDTS cookie before 25s breaker
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "authRequired": True, "hasAppShell": False}, now=t0 + 20)
+        self.assertEqual(pool.summary(t0 + 20)["auth_state"], "AUTH_REQUIRED")
+        pool.tick(now=t0 + 28)
+        self.assertIn(("navigate", "s-1", self.HUB), browser.calls)
+        self.assertIn("auth_silent_refresh_probed", [k for k, _ in events])
+        # Silent refresh succeeds -> auth_state recovers to OK and breaker stays clear
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "authRequired": False, "hasAppShell": True}, now=t0 + 30)
+        self.assertEqual(pool.summary(t0 + 30)["auth_state"], "OK")
+        self.assertIsNone(pool.check_breakers(t0 + 50, 3600, 0, t0))
 
     def test_captcha_breaker_halts_guard_and_releases_focus(self):
         self.assertTrue(is_captcha_url("https://www.google.com/sorry/index?continue=https://gemini.google.com/app"))

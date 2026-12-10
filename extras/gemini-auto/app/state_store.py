@@ -52,6 +52,34 @@ def load_saved_counters():
         return 0, 0
 
 
+def _extract_recent_approval(line: str, cutoff: float):
+    try:
+        ev = json.loads(line)
+    except Exception:
+        return None
+    if ev.get("kind") != "auto_approved":
+        return None
+    ep = float(ev.get("epoch") or 0.0)
+    url = str(ev.get("url") or "").split("?", 1)[0].rstrip("/")
+    return (url, ep) if (url and ep >= cutoff) else None
+
+
+def load_recent_approvals(max_age_sec: float = 180.0, now: float = None) -> dict:
+    if not EVENTS_FILE.exists():
+        return {}
+    cutoff = (now if now is not None else time.time()) - max_age_sec
+    recent = {}
+    try:
+        lines = EVENTS_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
+    except OSError:
+        return {}
+    for line in lines:
+        hit = _extract_recent_approval(line, cutoff)
+        if hit:
+            recent[hit[0]] = max(recent.get(hit[0], 0.0), hit[1])
+    return recent
+
+
 def read_control_if_changed(last_sig):
     if not CONTROL_FILE.exists():
         return None, last_sig
