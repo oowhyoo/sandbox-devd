@@ -246,6 +246,64 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         reasons = [kw.get("reason") for k, kw in events if k == "hub_keepalive_refreshed"]
         self.assertEqual(reasons, ["net_drop", "active_keepalive"])
 
+    def test_explicit_dom_states_prevent_approval_thinking_confusion_and_prefer_spa_soft_sync(self):
+        t0 = 6000.0
+        pool, browser, events = self._make_pool([
+            {"targetId": "t-hub", "type": "page", "url": f"{self.ORIGIN}/app"},
+            {"targetId": "t-1", "type": "page", "url": f"{self.ORIGIN}/app/c1"},
+        ], max_tabs=4, max_reloads=2)
+        soft_calls = []
+        browser.soft_sync_ok = True
+        browser.soft_sync_chat = lambda sid, url: (soft_calls.append((sid, url)), browser.soft_sync_ok)[1]
+        pool.reconcile_targets(now=t0)
+
+        # 1) Stop button visible + pending card -> WAITING_APPROVAL (never REMOTE_THINKING, zero stall reloads)
+        pool.on_page_push("s-2", {
+            "type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True,
+            "domState": "WAITING_APPROVAL", "isGenerating": True, "hasStopButton": True,
+            "anyPendingCardVisible": True, "respLen": 100,
+        }, now=t0)
+        self.assertEqual(pool.summary(t0)["tabs"][1]["state"], "WAITING_APPROVAL")
+        pool.tick(now=t0 + 400)
+        self.assertEqual(pool.summary(t0 + 400)["tabs"][1]["state"], "WAITING_APPROVAL")
+        self.assertEqual([c for c in browser.calls if c[0] == "reload"], [])
+
+        # 2) Post-approval tool execution (stop button only, no thinking spinner) -> TOOL_RUNNING, no 120s stall reload
+        pool.on_page_push("s-2", {
+            "type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True,
+            "domState": "TOOL_RUNNING", "isGenerating": True, "hasStopButton": True,
+            "anyPendingCardVisible": False, "respLen": 120,
+        }, now=t0 + 410)
+        pool.tick(now=t0 + 560)
+        self.assertTrue(pool.summary(t0 + 560)["tabs"][1]["state"].startswith("TOOL_RUNNING"))
+        self.assertEqual([c for c in browser.calls if c[0] == "reload"], [])
+
+        # 3) Sidebar priority=1 (progress_activity) on idle-looking tab must NOT spam reloads
+        pool.on_page_push("s-2", {
+            "type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True,
+            "domState": "IDLE", "isGenerating": False, "anyPendingCardVisible": False, "respLen": 120,
+        }, now=t0 + 570)
+        pool.on_page_push("s-1", {
+            "type": "state", "url": f"{self.ORIGIN}/app", "hasAppShell": True,
+            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/c1", "label": "ddt mod", "priority": 1}],
+        }, now=t0 + 620)
+        self.assertEqual(soft_calls, [])
+        self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [])
+
+        # 4) Sidebar priority=2 (flag = waiting approval) prefers SPA soft_sync_chat first, then falls back to reload if still stuck
+        pool.on_page_push("s-1", {
+            "type": "state", "url": f"{self.ORIGIN}/app", "hasAppShell": True,
+            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/c1", "label": "ddt mod", "priority": 2}],
+        }, now=t0 + 630)
+        self.assertEqual(soft_calls, [("s-2", f"{self.ORIGIN}/app/c1")])
+        self.assertEqual(pool.summary(t0 + 630)["tabs"][1]["state"], "SYNCING_APPROVAL_CARD")
+        self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [])
+
+        # If flag is still stuck 30s later without surfacing card, fallback reload fires once
+        pool.tick(now=t0 + 665)
+        self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [("reload", "s-2")])
+        self.assertIn("sidebar_flag_soft_synced", [k for k, _ in events])
+
     def test_captcha_breaker_halts_guard_and_releases_focus(self):
         self.assertTrue(is_captcha_url("https://www.google.com/sorry/index?continue=https://gemini.google.com/app"))
         self.assertFalse(is_captcha_url(f"{self.ORIGIN}/app/chat1"))

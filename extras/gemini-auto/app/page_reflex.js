@@ -35,11 +35,8 @@
   const core = window.__GeminiReflexCore;
   if (!core) return;
 
-  const STATE_SEL = 'bard-sidenav, side-navigation-content, mat-sidenav, conversations-list, gem-icon-button.send-button, input-container, a[href*="/app/"]';
-  const CALM_CSS =
-    '*, *::before, *::after { animation-duration: 0.001s !important; animation-iteration-count: 1 !important; transition-duration: 0.001s !important; scroll-behavior: auto !important; caret-color: transparent !important; } ' +
-    'thinking-dots-animation, .thinking-dots-animation, mat-progress-spinner, mat-spinner, lottie-player { animation: none !important; transition: none !important; } .lm-glow { display: none !important; } ' +
-    'chat-window, conversation-container, model-response, user-query, remy-confirmation-card-v2 { content-visibility: visible !important; }';
+  const STATE_SEL = 'bard-sidenav, side-navigation-content, mat-sidenav, conversations-list, gem-icon-button.send-button, input-container, .response-container-header-processing-state, a[href*="/app/"]';
+  const LAYOUT_CSS = 'chat-window, conversation-container, model-response, user-query, remy-confirmation-card-v2 { content-visibility: visible !important; }';
 
   let stateTimer = null;
   let phaseTickTimer = null;
@@ -102,7 +99,7 @@
           const low = label.toLowerCase();
           if (low.startsWith('[sub:') || low.startsWith('[sub ') || low.startsWith('[swarm]')) return;
           const row = a.closest('gem-nav-list-item') || a.parentElement;
-          const icons = row ? Array.from(row.querySelectorAll('mat-icon')).map(i => (i.getAttribute('fonticon') || i.getAttribute('data-mat-icon-name') || '').trim()) : [];
+          const icons = row ? Array.from(row.querySelectorAll('mat-icon')).map((i) => (i.getAttribute('fonticon') || i.getAttribute('data-mat-icon-name') || i.textContent || '').trim()) : [];
           const priority = icons.includes('flag') ? 2 : (icons.includes('progress_activity') ? 1 : 0);
           links.push({ url: u.href, label, priority });
         }
@@ -166,6 +163,7 @@
     const lastResp = responses.length ? responses[responses.length - 1] : null;
     const respLen = lastResp ? (lastResp.textContent || '').length : 0;
     const { anyPending } = core.findConfirmCandidates({ attrPrefix: 'gauto', cooldownMs: 5000 });
+    const act = core.classifyDomActivity(anyPending);
     const pt = phaseTracker.tick();
     armPhaseTickIfActive(pt.phase);
     pushMsg({
@@ -177,13 +175,16 @@
       loopPaused: st.loopPaused,
       url: curHref,
       title,
-      isGenerating: core.hasComposerStopButton(),
+      domState: act.domState,
+      hasThinking: act.hasThinking,
+      hasStopButton: act.hasStopButton,
+      isGenerating: act.hasStopButton || act.hasThinking,
       phase: pt.phase,
       respCount: responses.length,
       respLen,
       latestResponse: extractLatestResponse(8192),
       chatIdleMs: Math.max(0, Date.now() - lastChatMutTs),
-      anyPendingCardVisible: anyPending,
+      anyPendingCardVisible: act.hasPendingCard,
       docHidden: document.hidden || !document.hasFocus(),
       sidebarLinks: collectSidebarLinks()
     });
@@ -194,8 +195,8 @@
     if (legacy) legacy.remove();
     reflex = core.mount({
       namespace: 'gauto',
-      styleId: 'gauto-calm-css',
-      extraCss: CALM_CSS,
+      styleId: 'gauto-layout-css',
+      extraCss: LAYOUT_CSS,
       enabled: INITIAL_ENABLED,
       delayMs: 0,
       verifyDelayMs: 200,
@@ -264,6 +265,20 @@
       return pt ? { x: pt.x, y: pt.y } : null;
     },
     isButtonCleared(pid) { return reflex ? reflex.isButtonCleared(pid) : true; },
+    softSyncChat(chatPath) {
+      const want = chatPath || location.pathname;
+      if (!want || !want.startsWith('/app/')) return { ok: false };
+      const home = document.querySelector('a[href="/app"], [data-test-id="new-chat-button"] a, [data-test-id="new-chat-button"]');
+      const target = document.querySelector(`a[href="${want}"], a[href$="${want}"]`);
+      if (!home || !target) return { ok: false };
+      core.dispatchSyntheticClick(home);
+      addTimer(() => {
+        const link = document.querySelector(`a[href="${want}"], a[href$="${want}"]`) || target;
+        core.dispatchSyntheticClick(link);
+        addTimer(() => { if (reflex) reflex.scanNow(); pushStateNow(); }, 400);
+      }, 120);
+      return { ok: true };
+    },
     ensureTaskMode() {
       const seg = document.querySelector('gem-segmented-button[data-value="40"]');
       const btn = seg ? seg.querySelector('button') : null;
@@ -358,12 +373,14 @@
       const pt = phaseTracker.tick();
       armPhaseTickIfActive(pt.phase);
       const { anyPending } = core.findConfirmCandidates({ attrPrefix: 'gauto', cooldownMs: 5000 });
+      const act = core.classifyDomActivity(anyPending);
       return {
         url: location.href || '',
         title: document.title || '',
         phase: pt.phase,
-        isGenerating: core.hasComposerStopButton() || core.hasThinkingIndicator(),
-        anyPendingCard: anyPending,
+        domState: act.domState,
+        isGenerating: act.hasStopButton || act.hasThinking,
+        anyPendingCard: act.hasPendingCard,
         respCount: document.querySelectorAll('model-response').length,
         latestResponse: extractLatestResponse(8192)
       };

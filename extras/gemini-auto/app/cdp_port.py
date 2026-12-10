@@ -60,10 +60,18 @@ class BrowserPort(Protocol):
     def create_target(self, url: str) -> str: ...
     def navigate(self, session_id: str, url: str) -> None: ...
     def reload(self, session_id: str) -> None: ...
+    def soft_sync_chat(self, session_id: str, chat_url: str) -> bool: ...
     def trusted_click(self, session_id: str, pid: str) -> bool: ...
     def actuate_lease_turn(self, spec: TurnActuationSpec) -> dict: ...
     def stop_generation(self, session_id: str) -> bool: ...
     def rename_chat(self, session_id: str, chat_url: str, title: str) -> bool: ...
+
+
+def _extract_chat_path(chat_url: str) -> str:
+    idx = (chat_url or "").find("/app/")
+    if idx < 0:
+        return ""
+    return chat_url[idx:].split("?", 1)[0].split("#", 1)[0].rstrip("/")
 
 
 class LiveCDPBrowserAdapter:
@@ -139,6 +147,13 @@ class LiveCDPBrowserAdapter:
 
     def reload(self, session_id: str) -> None:
         self.cdp.call("Page.reload", {"ignoreCache": False}, session_id=session_id)
+
+    def soft_sync_chat(self, session_id: str, chat_url: str) -> bool:
+        chat_path = _extract_chat_path(chat_url)
+        if not chat_path:
+            return False
+        res = self.evaluate(session_id, f"window.__gautoCtl && window.__gautoCtl.softSyncChat({json.dumps(chat_path)})", timeout=3.0) or {}
+        return bool(isinstance(res, dict) and res.get("ok"))
 
     def _dispatch_mouse_click(self, session_id: str, x: int, y: int) -> None:
         for pkt in (
@@ -272,11 +287,10 @@ class LiveCDPBrowserAdapter:
         return bool(res.get("stopped"))
 
     def rename_chat(self, session_id: str, chat_url: str, title: str) -> bool:
-        idx = (chat_url or "").find("/app/")
+        chat_path = _extract_chat_path(chat_url)
         clean = (title or "").strip()[:120]
-        if idx < 0 or not clean:
+        if not chat_path or not clean:
             return False
-        chat_path = chat_url[idx:].split("?", 1)[0].split("#", 1)[0].rstrip("/")
         with self.actuation_lock.focus():
             opened = self.evaluate(session_id, f"window.__gautoCtl && window.__gautoCtl.openChatRenameMenu({json.dumps(chat_path)})", timeout=3.0) or {}
             if not opened.get("ok"):
