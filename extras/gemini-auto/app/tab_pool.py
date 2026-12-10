@@ -5,7 +5,7 @@ from cdp_port import ActuationLock, BrowserPort, LiveCDPBrowserAdapter
 from tab_health import (
     HUB_KEEPALIVE_JITTER_SEC, HUB_KEEPALIVE_MIN_SEC, MAX_WORKER_LEASES,
     MIN_PASSIVE_SLOTS, NET_RECOVER_COOLDOWN_SEC, NET_RECOVER_DELAY_SEC,
-    PoolConfig, _TabState, authoritative_sidebar_links,
+    PoolConfig, _TabState, authoritative_sidebar_links, classify_pool_auth,
     compute_priority_overrides, evaluate_generating_state,
     hub_refresh_reason, is_captcha_url, is_network_drop_error,
     is_soft_sync_bounce, is_waiting_approval, is_watchable_url,
@@ -220,7 +220,7 @@ class SessionPool:
             with self.lock: reset_chat_state(tab, now)
         tab.url, tab.title = new_url, (payload.get("title") or tab.title)
         if is_captcha_url(new_url): tab.captcha_challenge = True
-        if tab.role == "HUB" and non_leased_count > 1 and norm_url(tab.url) != norm_url(self.cfg.hub_url): tab.role = "PASSIVE"
+        if tab.role == "HUB" and not payload.get("authRequired") and non_leased_count > 1 and norm_url(tab.url) != norm_url(self.cfg.hub_url): tab.role = "PASSIVE"
     def _record_approval(self, tab: _TabState, payload: dict, mode: str, latency_ms: int, now: float):
         label = payload.get("label", "Confirm")
         with self.lock:
@@ -319,14 +319,13 @@ class SessionPool:
             self._emit("refresh_error", url=tab.url, error=str(e))
     def _recompute_auth_and_workers(self, now: float):
         tabs = self._tabs()
-        saw_auth = any(t.auth_required for t in tabs)
-        saw_ok = any(t.has_app_shell and not t.auth_required and not t.off_domain for t in tabs)
-        if saw_auth and not saw_ok:
+        verdict = classify_pool_auth(tabs)
+        if verdict == "AUTH_REQUIRED":
             if self.auth_state != "AUTH_REQUIRED":
                 self.auth_required_since, self._auth_probe_sent = now, False
                 if self.mode != "login": self._emit("auth_required_halt", note="Google session signed out; run ./gauto login")
             self.auth_state = "AUTH_REQUIRED"
-        elif saw_ok:
+        elif verdict == "OK":
             self.auth_state, self.auth_required_since, self._auth_probe_sent = "OK", 0.0, False
         if self.guard_active() and self.auth_state == "OK" and (now - self._last_worker_sync_ts) >= 1.5:
             self._last_worker_sync_ts = now
@@ -344,7 +343,7 @@ class SessionPool:
     def _maybe_open_hub(self, tabs: list, passive_budget: int, now: float):
         hub_norm = norm_url(self.cfg.hub_url)
         non_leased = [t for t in tabs if t.role != "LEASED"]
-        if any(t.is_hub and norm_url(t.url) == hub_norm for t in non_leased): return
+        if any(t.is_hub and (norm_url(t.url) == hub_norm or t.auth_required) for t in non_leased): return
         for t in non_leased:
             if norm_url(t.url) == hub_norm: t.role = "HUB"; return
         if (now - self.last_tab_open_ts) < self.cfg.tab_open_stagger_sec: return

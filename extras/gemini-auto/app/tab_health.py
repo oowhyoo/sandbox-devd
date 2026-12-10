@@ -308,3 +308,13 @@ def pick_auth_probe_tab(tabs: list, auth_state: str, auth_since: float, probe_se
     if hub:
         return hub
     return next((t for t in tabs if t.role != "LEASED" and t.auth_required), None)
+
+
+def classify_pool_auth(tabs: list) -> Optional[str]:
+    if any(t.is_hub and t.auth_required for t in tabs):
+        return "AUTH_REQUIRED"
+    saw_auth = any(t.auth_required for t in tabs)
+    saw_ok = any(t.has_app_shell and not t.auth_required and not t.off_domain for t in tabs)
+    if saw_auth and not saw_ok:
+        return "AUTH_REQUIRED"
+    return "OK" if saw_ok else None
