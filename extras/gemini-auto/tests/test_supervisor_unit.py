@@ -201,13 +201,13 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         pool.on_page_push("s-2", {"type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True, "isGenerating": True, "respLen": 50}, now=t0 + 131)
         # At +125s after reload #1 (t0 + 256), threshold is now 240s so it must NOT reload yet
         pool.tick(now=t0 + 256)
-        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 1)
+        self.assertEqual(len([c for c in browser.calls if c == ("reload", "s-2")]), 1)
         # At +250s after reload #1 (t0 + 385), reload #2 fires (exhausting max_reloads=2 stall budget)
         pool.tick(now=t0 + 385)
-        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 2)
+        self.assertEqual(len([c for c in browser.calls if c == ("reload", "s-2")]), 2)
         # At +490s after reload #2 (t0 + 880), stall budget is exhausted -> RELOAD_BUDGET_PAUSED
         pool.tick(now=t0 + 880)
-        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 2)
+        self.assertEqual(len([c for c in browser.calls if c == ("reload", "s-2")]), 2)
         self.assertEqual(pool.summary(t0 + 880)["tabs"][1]["state"], "RELOAD_BUDGET_PAUSED")
         # Now hub sidebar reports flag (priority=2) on c1 while c1 is stuck generating & stall-budget-paused:
         # isolated desync budget must still heal c1 to reveal the pending approval card!
@@ -215,8 +215,36 @@ class SessionPoolIntegrationTests(unittest.TestCase):
             "type": "state", "url": f"{self.ORIGIN}/app", "hasAppShell": True, "isGenerating": False,
             "sidebarLinks": [{"url": f"{self.ORIGIN}/app/c1", "label": "ddt mod", "priority": 2}],
         }, now=t0 + 900)
-        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 3)
+        self.assertEqual(len([c for c in browser.calls if c == ("reload", "s-2")]), 3)
         self.assertEqual(pool.summary(t0 + 900)["tabs"][1]["state"], "REFRESHED_SIDEBAR_DESYNC")
+
+    def test_hub_event_driven_net_drop_recovery_and_active_only_keepalive(self):
+        t0 = 5000.0
+        pool, browser, events = self._make_pool([
+            {"targetId": "t-hub", "type": "page", "url": f"{self.ORIGIN}/app"},
+            {"targetId": "t-1", "type": "page", "url": f"{self.ORIGIN}/app/c1"},
+        ], max_tabs=4)
+        pool.reconcile_targets(now=t0)
+        pool.on_page_push("s-1", {"type": "state", "url": f"{self.ORIGIN}/app", "hasAppShell": True, "isGenerating": False}, now=t0)
+        # Network drop triggers a single debounced HUB reload after 4s, then cools down for 300s
+        pool.on_network_event("s-2", "Network.loadingFailed", {"requestId": "bg-1", "errorText": "net::ERR_NETWORK_CHANGED"}, now=t0 + 10)
+        pool.tick(now=t0 + 12)
+        self.assertEqual([c for c in browser.calls if c[0] == "reload"], [])
+        pool.tick(now=t0 + 15)
+        self.assertEqual([c for c in browser.calls if c[0] == "reload"], [("reload", "s-1")])
+        # Second drop inside 300s cooldown is suppressed
+        pool.on_network_event("s-2", "Network.loadingFailed", {"requestId": "bg-2", "errorText": "net::ERR_CONNECTION_RESET"}, now=t0 + 50)
+        pool.tick(now=t0 + 60)
+        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 1)
+        # Active keepalive fires after 900s when last_activity_ts is recent (< 1800s)
+        pool.last_activity_ts = t0 + 800
+        pool.tick(now=t0 + 950)
+        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 2)
+        # When fully idle (> 1800s since last_activity_ts), zero keepalive reloads occur
+        pool.tick(now=t0 + 4000)
+        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 2)
+        reasons = [kw.get("reason") for k, kw in events if k == "hub_keepalive_refreshed"]
+        self.assertEqual(reasons, ["net_drop", "active_keepalive"])
 
     def test_captcha_breaker_halts_guard_and_releases_focus(self):
         self.assertTrue(is_captcha_url("https://www.google.com/sorry/index?continue=https://gemini.google.com/app"))

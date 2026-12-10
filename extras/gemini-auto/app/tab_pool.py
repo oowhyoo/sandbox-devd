@@ -1,12 +1,15 @@
-import collections, threading, time
+import collections, random, threading, time
 from typing import Callable, Optional
 
 from cdp_port import ActuationLock, BrowserPort, LiveCDPBrowserAdapter
 from tab_health import (
-    MAX_WORKER_LEASES, MIN_PASSIVE_SLOTS, PoolConfig, _TabState,
-    authoritative_sidebar_links, evaluate_generating_state, is_captcha_url,
-    is_watchable_url, mounted_urls, norm_url, pick_coldest_victim,
-    reset_chat_state, resolve_initial_role, select_desired_links,
+    HUB_KEEPALIVE_JITTER_SEC, HUB_KEEPALIVE_MIN_SEC, MAX_WORKER_LEASES,
+    MIN_PASSIVE_SLOTS, NET_RECOVER_COOLDOWN_SEC, NET_RECOVER_DELAY_SEC,
+    PoolConfig, _TabState, authoritative_sidebar_links,
+    evaluate_generating_state, hub_refresh_reason, is_captcha_url,
+    is_network_drop_error, is_watchable_url, mounted_urls, norm_url,
+    pick_coldest_victim, reset_chat_state, resolve_initial_role,
+    select_desired_links,
 )
 
 
@@ -20,6 +23,8 @@ class SessionPool:
         self.last_activity_ts, self.last_pushed_guard = time.time(), None
         self.total_approved = self.total_refreshes = 0
         self._last_worker_sync_ts, self._cleared_flags, self._dirty = 0.0, {}, True
+        self._net_recover_at = self._last_net_recover_ts = 0.0
+        self._hub_keepalive_sec = HUB_KEEPALIVE_MIN_SEC + random.uniform(0.0, HUB_KEEPALIVE_JITTER_SEC)
     def guard_active(self) -> bool: return self.mode == "guard"
     def mark_dirty(self):
         with self.lock: self._dirty = True
@@ -175,10 +180,14 @@ class SessionPool:
         elif method in ("Network.loadingFinished", "Network.loadingFailed"):
             tab.active_streams.pop(req_id, None)
             self._dirty = self._dirty or (not tab.active_streams)
+    def _note_network_drop(self, method: str, params: dict, ts: float):
+        if is_network_drop_error(method, params) and self._net_recover_at == 0.0 and (ts - self._last_net_recover_ts) >= NET_RECOVER_COOLDOWN_SEC:
+            self._net_recover_at = ts + NET_RECOVER_DELAY_SEC
     def on_network_event(self, session_id: str, method: str, params: dict, now: Optional[float] = None):
         if not params.get("requestId"): return
         ts = now if now is not None else time.time()
         with self.lock:
+            self._note_network_drop(method, params, ts)
             tab = self._by_sid.get(session_id)
             if tab: self._apply_stream_event(tab, method, params, ts)
     def on_page_push(self, session_id: str, payload: dict, now: Optional[float] = None):
@@ -422,6 +431,22 @@ class SessionPool:
             if nu not in mounted:
                 self._open_or_rotate_worker(tabs, passive_budget, desired_set, item, now)
                 return
+    def _maybe_refresh_hub(self, tabs: list, now: float):
+        if self.active_lease_count() > 0: return
+        hub = next((t for t in tabs if t.role == "HUB"), None)
+        reason = hub_refresh_reason(hub, now, self._net_recover_at, self.last_activity_ts, self._hub_keepalive_sec) if hub else ""
+        if not hub or not reason: return
+        try:
+            self.browser.reload(hub.session_id)
+            with self.lock:
+                hub.last_refresh_ts = hub.sidebar_fresh_ts = now
+                self._net_recover_at = 0.0
+                if reason == "net_drop": self._last_net_recover_ts = now
+                self._hub_keepalive_sec = HUB_KEEPALIVE_MIN_SEC + random.uniform(0.0, HUB_KEEPALIVE_JITTER_SEC)
+                self._dirty = True
+            self._emit("hub_keepalive_refreshed", url=hub.url, reason=reason)
+        except Exception as e:
+            self._emit("refresh_error", url=hub.url, error=str(e))
     def tick(self, now: Optional[float] = None):
         ts, tabs = (now if now is not None else time.time()), self._tabs()
         for tab in tabs:
@@ -429,6 +454,7 @@ class SessionPool:
             elif tab.state_label.startswith("APPROVED") and (ts - tab.last_active_ts) >= 4.0 and not tab.loop_paused:
                 tab.state_label = "WATCHING"; self.mark_dirty()
         if self.guard_active() and self.auth_state == "OK":
+            self._maybe_refresh_hub(tabs, ts)
             self._sync_workers(tabs, authoritative_sidebar_links(tabs, self.cfg.hub_url), ts)
     def watchdog_sweep(self, want_ver: str, now: Optional[float] = None):
         self.reconcile_targets(now=now)

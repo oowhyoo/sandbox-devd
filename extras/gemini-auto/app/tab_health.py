@@ -182,3 +182,31 @@ def evaluate_generating_state(tab: _TabState, dead_grace: float, remote_stall: f
         tab.state_label = f"SPINNER_DEAD_STREAM ({stuck:.0f}s/{dead_grace:.0f}s)"
         return None
     return eval_remote_stall(tab, remote_stall, now)
+
+NET_DROP_ERRORS = (
+    "ERR_NETWORK_CHANGED", "ERR_INTERNET_DISCONNECTED", "ERR_CONNECTION_RESET",
+    "ERR_CONNECTION_CLOSED", "ERR_QUIC_PROTOCOL_ERROR", "ERR_ADDRESS_UNREACHABLE",
+)
+NET_RECOVER_DELAY_SEC = 4.0
+NET_RECOVER_COOLDOWN_SEC = 300.0
+HUB_ACTIVE_WINDOW_SEC = 1800.0
+HUB_KEEPALIVE_MIN_SEC = 600.0
+HUB_KEEPALIVE_JITTER_SEC = 300.0
+
+
+def is_network_drop_error(method: str, params: dict) -> bool:
+    if method != "Network.loadingFailed" or params.get("canceled"):
+        return False
+    err = str(params.get("errorText") or "")
+    return any(tok in err for tok in NET_DROP_ERRORS)
+
+
+def hub_refresh_reason(hub: _TabState, now: float, net_recover_at: float, last_activity_ts: float, keepalive_sec: float) -> str:
+    if hub.captcha_challenge or hub.auth_required or hub.off_domain or hub.is_generating or hub.active_streams:
+        return ""
+    if net_recover_at > 0.0 and now >= net_recover_at:
+        return "net_drop"
+    if (now - last_activity_ts) > HUB_ACTIVE_WINDOW_SEC:
+        return ""
+    freshest = max(hub.sidebar_fresh_ts, hub.last_refresh_ts, hub.attached_ts)
+    return "active_keepalive" if (now - freshest) >= keepalive_sec else ""
