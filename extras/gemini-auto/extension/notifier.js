@@ -207,6 +207,10 @@
 
   function checkRouteReset() {
     if (location.href === lastHref) return;
+    if ((window.__gaaSoftSyncUntil || 0) > Date.now()) {
+      lastHref = location.href;
+      return;
+    }
     lastHref = location.href;
     tracker.reset();
     clearAlert(true);
@@ -242,7 +246,12 @@
   });
 
   obs = new MutationObserver(scheduleCheck);
-  obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-busy', 'data-is-loading'] });
+  obs.observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['class', 'hidden', 'aria-busy', 'data-is-loading', 'disabled', 'aria-disabled']
+  });
   pollTimer = setInterval(tickStateMachine, 1000);
 
   window.addEventListener('gaa:approved', () => tracker.noteApproved(Date.now()));
@@ -286,6 +295,7 @@
   window.__GAA_NOTIFIER__ = {
     getStatus: () => ({
       phase: tracker.getPhase(),
+      domState: core.classifyDomActivity().domState,
       activeReasons: tracker.getActiveReasons(Date.now()),
       alertActive: !!activeAlert,
       notifyOnComplete: !!settings.notifyOnComplete
