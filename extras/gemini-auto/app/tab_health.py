@@ -115,7 +115,7 @@ class _TabState:
 def reset_chat_state(tab: _TabState, now: float):
     tab.active_streams.clear()
     tab.bytes_rx = tab.remote_refresh_count = tab.last_resp_len = tab.soft_sync_count = tab.sidebar_prio = 0
-    tab.last_byte_ts = tab.dead_spinner_since = tab.last_sync_ts = 0.0
+    tab.last_byte_ts = tab.dead_spinner_since = 0.0
     tab.saw_local_stream = tab.has_pending_card = tab.loop_paused = False
     tab.dom_state = "IDLE"
     tab.last_body_change_ts = now
@@ -266,3 +266,9 @@ def hub_refresh_reason(hub: _TabState, now: float, net_recover_at: float, last_a
         return ""
     freshest = max(hub.sidebar_fresh_ts, hub.last_refresh_ts, hub.attached_ts)
     return "active_keepalive" if (now - freshest) >= keepalive_sec else ""
+
+
+def is_soft_sync_bounce(tab: _TabState, new_url: str, hub_url: str, now: float) -> bool:
+    if tab.role != "PASSIVE" or (now - tab.last_sync_ts) >= 5.0:
+        return False
+    return norm_url(new_url) == norm_url(hub_url)

@@ -7,7 +7,7 @@ from tab_health import (
     MIN_PASSIVE_SLOTS, NET_RECOVER_COOLDOWN_SEC, NET_RECOVER_DELAY_SEC,
     PoolConfig, _TabState, authoritative_sidebar_links,
     evaluate_generating_state, hub_refresh_reason, is_captcha_url,
-    is_network_drop_error, is_waiting_approval, is_watchable_url,
+    is_network_drop_error, is_soft_sync_bounce, is_waiting_approval, is_watchable_url,
     mounted_urls, needs_flagged_approval_sync, norm_url,
     pick_coldest_victim, reset_chat_state, resolve_dom_state,
     resolve_initial_role, select_desired_links,
@@ -209,6 +209,8 @@ class SessionPool:
             self._handle_trusted_escalation(tab, payload, ts)
     def _sync_tab_meta(self, tab: _TabState, payload: dict, non_leased_count: int, now: float):
         new_url = payload.get("url") or tab.url
+        if is_soft_sync_bounce(tab, new_url, self.cfg.hub_url, now):
+            return
         if new_url and tab.url and norm_url(new_url) != norm_url(tab.url):
             with self.lock: reset_chat_state(tab, now)
         tab.url, tab.title = new_url, (payload.get("title") or tab.title)
