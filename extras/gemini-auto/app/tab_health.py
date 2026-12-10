@@ -88,6 +88,7 @@ class _TabState:
     desired_title: str = ""
     sidebar_fresh_ts: float = 0.0
     reload_ts: collections.deque = field(default_factory=collections.deque)
+    desync_reload_ts: collections.deque = field(default_factory=collections.deque)
 
     @property
     def is_hub(self) -> bool:

@@ -209,7 +209,7 @@ class SessionPool:
         label = payload.get("label", "Confirm")
         with self.lock:
             tab.last_active_ts = tab.last_hot_ts = tab.last_click_ts = self.last_activity_ts = now
-            tab.has_pending_card, self.total_approved = False, self.total_approved + 1
+            tab.has_pending_card, tab.remote_refresh_count, self.total_approved = False, 0, self.total_approved + 1
             tab.approvals_count += 1
             nu = norm_url(tab.url)
             if nu: self._cleared_flags[nu] = now
@@ -246,11 +246,19 @@ class SessionPool:
         if resp_len != tab.last_resp_len:
             tab.last_resp_len, tab.last_body_change_ts = resp_len, now
             tab.last_active_ts = tab.last_hot_ts = self.last_activity_ts = now
+            if resp_len > 0 and (now - tab.last_refresh_ts) >= 20.0:
+                tab.remote_refresh_count = 0
         if payload.get("enabled") is not None and bool(payload.get("enabled")) != self.guard_active():
             self._push_tab_guard(tab, self._boot_js_fn(self.guard_active()), self.guard_active())
         self._update_tab_label(tab, now)
         self._recompute_auth_and_workers(now)
         self.mark_dirty()
+    def _mark_tab_idle(self, tab: _TabState, now: float):
+        with self.lock:
+            tab.dead_spinner_since, tab.saw_local_stream = 0.0, False
+            if tab.has_app_shell and (now - tab.last_refresh_ts) >= 20.0:
+                tab.remote_refresh_count = 0
+        tab.state_label = "LOOP_PAUSED" if tab.loop_paused else "WATCHING"
     def _update_tab_label(self, tab: _TabState, now: float):
         if tab.captcha_challenge or is_captcha_url(tab.url): tab.state_label = "CAPTCHA_HALT"; return
         if tab.off_domain: tab.state_label = "PAUSED_OFF_DOMAIN"; return
@@ -259,14 +267,19 @@ class SessionPool:
         if self.mode == "login":
             tab.state_label = "LOGIN_READY" if tab.has_app_shell else "SIGNING_IN"; return
         if not tab.is_generating:
-            with self.lock: tab.dead_spinner_since, tab.saw_local_stream, tab.remote_refresh_count = 0.0, False, 0
-            tab.state_label = "LOOP_PAUSED" if tab.loop_paused else "WATCHING"; return
+            self._mark_tab_idle(tab, now); return
         self._check_stall(tab, now)
     def _consume_reload_budget(self, tab: _TabState, now: float) -> bool:
         per_tab_limit = max(1, self.cfg.max_reloads_per_hour)
         while tab.reload_ts and (now - tab.reload_ts[0]) >= 3600.0: tab.reload_ts.popleft()
         if len(tab.reload_ts) >= per_tab_limit: return False
         tab.reload_ts.append(now)
+        return True
+    def _consume_desync_reload_budget(self, tab: _TabState, now: float) -> bool:
+        per_tab_limit = max(6, self.cfg.max_reloads_per_hour)
+        while tab.desync_reload_ts and (now - tab.desync_reload_ts[0]) >= 3600.0: tab.desync_reload_ts.popleft()
+        if len(tab.desync_reload_ts) >= per_tab_limit: return False
+        tab.desync_reload_ts.append(now)
         return True
     def _check_stall(self, tab: _TabState, now: float):
         with self.lock: action = evaluate_generating_state(tab, self.cfg.dead_stream_grace, self.cfg.remote_stall_sec, now)
@@ -366,7 +379,9 @@ class SessionPool:
         return overrides
 
     def _is_sidebar_desynced(self, tab: _TabState, raw_prio: int, now: float) -> bool:
-        if raw_prio < 1 or tab.has_pending_card or tab.is_generating or tab.active_streams:
+        if raw_prio < 1 or tab.has_pending_card or tab.active_streams:
+            return False
+        if raw_prio < 2 and tab.is_generating:
             return False
         if tab.captcha_challenge or tab.auth_required or tab.off_domain:
             return False
@@ -381,7 +396,7 @@ class SessionPool:
             tab = mounted.get(nu)
             if not tab or not self._is_sidebar_desynced(tab, raw, now):
                 continue
-            if not self._consume_reload_budget(tab, now):
+            if not self._consume_desync_reload_budget(tab, now):
                 continue
             try:
                 self.browser.reload(tab.session_id)

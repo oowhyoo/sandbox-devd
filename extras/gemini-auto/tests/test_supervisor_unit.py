@@ -185,6 +185,39 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 2)
         self.assertEqual(pool.summary(t0 + 380)["tabs"][0]["state"], "RELOAD_BUDGET_PAUSED")
 
+    def test_remote_stall_backoff_survives_hydration_and_flag_desync_bypasses_stall_budget(self):
+        t0 = 3500.0
+        pool, browser, _ = self._make_pool([
+            {"targetId": "t-hub", "type": "page", "url": f"{self.ORIGIN}/app"},
+            {"targetId": "t-1", "type": "page", "url": f"{self.ORIGIN}/app/c1"},
+        ], max_tabs=4, max_reloads=2)
+        pool.reconcile_targets(now=t0)
+        # Initial generating state; after 125s remote_stall triggers reload #1 (remote_refresh_count -> 1)
+        pool.on_page_push("s-2", {"type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True, "isGenerating": True, "respLen": 50}, now=t0)
+        pool.tick(now=t0 + 125)
+        self.assertEqual([c for c in browser.calls if c[0] == "reload"], [("reload", "s-2")])
+        # Post-reload hydration briefly reports isGenerating=False and respLen=0->50; backoff must NOT reset
+        pool.on_page_push("s-2", {"type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True, "isGenerating": False, "respLen": 0}, now=t0 + 128)
+        pool.on_page_push("s-2", {"type": "state", "url": f"{self.ORIGIN}/app/c1", "hasAppShell": True, "isGenerating": True, "respLen": 50}, now=t0 + 131)
+        # At +125s after reload #1 (t0 + 256), threshold is now 240s so it must NOT reload yet
+        pool.tick(now=t0 + 256)
+        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 1)
+        # At +250s after reload #1 (t0 + 385), reload #2 fires (exhausting max_reloads=2 stall budget)
+        pool.tick(now=t0 + 385)
+        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 2)
+        # At +490s after reload #2 (t0 + 880), stall budget is exhausted -> RELOAD_BUDGET_PAUSED
+        pool.tick(now=t0 + 880)
+        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 2)
+        self.assertEqual(pool.summary(t0 + 880)["tabs"][1]["state"], "RELOAD_BUDGET_PAUSED")
+        # Now hub sidebar reports flag (priority=2) on c1 while c1 is stuck generating & stall-budget-paused:
+        # isolated desync budget must still heal c1 to reveal the pending approval card!
+        pool.on_page_push("s-1", {
+            "type": "state", "url": f"{self.ORIGIN}/app", "hasAppShell": True, "isGenerating": False,
+            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/c1", "label": "ddt mod", "priority": 2}],
+        }, now=t0 + 900)
+        self.assertEqual(len([c for c in browser.calls if c[0] == "reload"]), 3)
+        self.assertEqual(pool.summary(t0 + 900)["tabs"][1]["state"], "REFRESHED_SIDEBAR_DESYNC")
+
     def test_captcha_breaker_halts_guard_and_releases_focus(self):
         self.assertTrue(is_captcha_url("https://www.google.com/sorry/index?continue=https://gemini.google.com/app"))
         self.assertFalse(is_captcha_url(f"{self.ORIGIN}/app/chat1"))
