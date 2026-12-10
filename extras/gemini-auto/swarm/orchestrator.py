@@ -18,10 +18,15 @@ from swarm.git_ops import (
 )
 from swarm.lease_client import UnixLeaseClient
 from swarm.preflight import (
+    RESPONSE_HEAD_LINES,
+    RESPONSE_TAIL_LINES,
+    VERIFY_HEAD_LINES,
+    VERIFY_TAIL_LINES,
     atomic_write_json,
     discard_empty_run,
     ensure_supervisor_awake,
     format_task_summary,
+    middle_out_lines,
     prune_stale_empty_runs,
     validate_tasks_schema,
 )
@@ -199,6 +204,17 @@ class SwarmOrchestrator:
         self.save_manifest(manifest)
         return manifest
 
+    def _persist_response_artifact(self, task: dict, text: str) -> str:
+        raw = (text or "").strip()
+        if not raw:
+            task["response_log"] = ""
+            return ""
+        rpath = pathlib.Path(task["worktree"]) / ".swarm" / "last_response.txt"
+        rpath.parent.mkdir(parents=True, exist_ok=True)
+        rpath.write_text(raw + "\n", encoding="utf-8")
+        task["response_log"] = str(rpath)
+        return middle_out_lines(raw, RESPONSE_HEAD_LINES, RESPONSE_TAIL_LINES, str(rpath))
+
     def _run_task_verify(self, task: dict) -> tuple:
         cmd = (task.get("verify_cmd") or "").strip()
         if not cmd:
@@ -209,11 +225,14 @@ class SwarmOrchestrator:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(full_out + ("\n" if full_out else ""), encoding="utf-8")
         task["verify_log"] = str(log_path)
-        return proc.returncode == 0, full_out[-4000:]
+        task["verify_lines"] = len(full_out.splitlines()) if full_out else 0
+        preview = middle_out_lines(full_out, VERIFY_HEAD_LINES, VERIFY_TAIL_LINES, str(log_path))
+        return proc.returncode == 0, preview
 
     def _evaluate_completed_turn(self, task: dict, lease_doc: dict) -> None:
         wt_dir = pathlib.Path(task["worktree"])
-        task["latest_response"] = lease_doc.get("latest_response") or ""
+        raw_resp = lease_doc.get("latest_response") or ""
+        task["latest_response"] = self._persist_response_artifact(task, raw_resp)
         res_file = wt_dir / ".swarm" / "result.json"
         if not res_file.exists():
             task["status"] = "NEEDS_REPAIR"

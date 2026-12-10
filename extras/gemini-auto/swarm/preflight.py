@@ -11,9 +11,24 @@ from swarm.git_ops import SwarmGitError, run_git
 from swarm.lease_client import UnixLeaseClient
 
 VALID_DIFFICULTIES = {"", "simple", "standard", "hard"}
-VERIFY_SUMMARY_CAP = 1200
-RESPONSE_SUMMARY_CAP = 800
+VERIFY_HEAD_LINES = 20
+VERIFY_TAIL_LINES = 25
+RESPONSE_HEAD_LINES = 10
+RESPONSE_TAIL_LINES = 15
+MAX_PREVIEW_LINE_CHARS = 400
 TTL_RENEW_FLOOR_SEC = 1800
+
+BASE_SUMMARY_FIELDS = (
+    "task_id",
+    "title",
+    "status",
+    "difficulty",
+    "branch",
+    "commit_sha",
+    "summary",
+    "chat_url",
+)
+DIAGNOSTIC_STATUSES = {"NEEDS_REPAIR", "HALTED"}
 
 
 def atomic_write_json(path: pathlib.Path, doc: dict) -> None:
@@ -32,26 +47,28 @@ def atomic_write_json(path: pathlib.Path, doc: dict) -> None:
         raise
 
 
-def truncate_tail(text: str, limit: int, log_path: str = "") -> str:
-    raw = text or ""
-    if len(raw) <= limit:
-        return raw
-    omitted = len(raw) - limit
-    hint = f"; full log: {log_path}" if log_path else ""
-    return f"...[truncated {omitted} chars{hint}]\n{raw[-limit:]}"
+def _cap_single_line(line: str, limit: int = MAX_PREVIEW_LINE_CHARS) -> str:
+    if len(line) <= limit:
+        return line
+    half = max(16, limit // 2)
+    omitted = len(line) - (half * 2)
+    return f"{line[:half]} ...[omitted {omitted} chars]... {line[-half:]}"
 
 
-BASE_SUMMARY_FIELDS = (
-    "task_id",
-    "title",
-    "status",
-    "difficulty",
-    "branch",
-    "commit_sha",
-    "summary",
-    "chat_url",
-)
-DIAGNOSTIC_STATUSES = {"NEEDS_REPAIR", "HALTED"}
+def middle_out_lines(text: str, head_lines: int, tail_lines: int, log_path: str = "") -> str:
+    norm = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if not norm:
+        return ""
+    lines = norm.split("\n")
+    total = len(lines)
+    if total <= head_lines + tail_lines:
+        return "\n".join(_cap_single_line(ln) for ln in lines)
+    head = [_cap_single_line(ln) for ln in lines[:head_lines]]
+    tail = [_cap_single_line(ln) for ln in lines[-tail_lines:]]
+    omitted = total - head_lines - tail_lines
+    hint = f"; inspect {log_path}" if log_path else ""
+    marker = f"... [omitted {omitted} lines ({total} total){hint}] ..."
+    return "\n".join(head + [marker] + tail)
 
 
 def format_task_summary(task: dict) -> dict:
@@ -61,8 +78,13 @@ def format_task_summary(task: dict) -> dict:
         vlog = str(task.get("verify_log") or "")
         if vlog:
             out["verify_log"] = vlog
-        out["verify_output"] = truncate_tail(str(task.get("verify_output") or ""), VERIFY_SUMMARY_CAP, vlog)
-        out["latest_response"] = truncate_tail(str(task.get("latest_response") or ""), RESPONSE_SUMMARY_CAP)
+            if task.get("verify_lines"):
+                out["verify_lines"] = int(task["verify_lines"])
+        out["verify_output"] = str(task.get("verify_output") or "")
+        rlog = str(task.get("response_log") or "")
+        if rlog:
+            out["response_log"] = rlog
+        out["latest_response"] = str(task.get("latest_response") or "")
     return out
 
 

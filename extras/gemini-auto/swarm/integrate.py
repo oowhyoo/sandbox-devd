@@ -12,7 +12,7 @@ from swarm.git_ops import (
     snapshot_dirty_baseline,
 )
 from swarm.orchestrator import SwarmOrchestrator
-from swarm.preflight import truncate_tail
+from swarm.preflight import VERIFY_HEAD_LINES, VERIFY_TAIL_LINES, middle_out_lines
 
 
 def _verified_active_tasks(manifest: dict) -> list:
@@ -161,11 +161,12 @@ def _complete_verified_integration(orch: SwarmOrchestrator, manifest: dict, int_
     if not ok:
         log_path = int_wt / ".swarm-integrate-verify.log"
         log_path.write_text(out + ("\n" if out else ""), encoding="utf-8")
-        short_out = truncate_tail(out, 1500, str(log_path))
+        vlines = len(out.splitlines()) if out else 0
+        short_out = middle_out_lines(out, VERIFY_HEAD_LINES, VERIFY_TAIL_LINES, str(log_path))
         manifest["state"] = "INTEGRATION_VERIFY_FAILED"
-        manifest["integration"] = {"worktree": str(int_wt), "pending_branches": [], "verify_cmd": verify_cmd, "verify_output": short_out, "verify_log": str(log_path)}
+        manifest["integration"] = {"worktree": str(int_wt), "pending_branches": [], "verify_cmd": verify_cmd, "verify_output": short_out, "verify_log": str(log_path), "verify_lines": vlines}
         orch.save_manifest(manifest)
-        return {"ok": False, "run_id": manifest["run_id"], "status": "VERIFY_FAILED", "integration_worktree": str(int_wt), "verify_output": short_out, "verify_log": str(log_path)}
+        return {"ok": False, "run_id": manifest["run_id"], "status": "VERIFY_FAILED", "integration_worktree": str(int_wt), "verify_output": short_out, "verify_log": str(log_path), "verify_lines": vlines}
     repo = pathlib.Path(manifest["repo"])
     task_ids = [t["task_id"] for t in active_tasks]
     ready_sha = _build_ready_branch(repo, int_wt, manifest, task_ids)

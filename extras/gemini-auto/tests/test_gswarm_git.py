@@ -402,29 +402,36 @@ class GswarmGitRunnerTests(unittest.TestCase):
         full_log = (self.state_dir / "swarms" / "r_launch" / "wt" / "t_noisy" / ".swarm" / "verify.log").read_text(encoding="utf-8").strip()
         self.assertEqual(len(full_log), 2500)
 
-    def test_state_aware_summary_diagnostics_on_repair_halt_and_cancel(self):
+    def test_state_aware_middle_out_artifacts_on_repair_integrate_and_cancel(self):
         def worker_fn(wt_dir: pathlib.Path, _diff: str, _seq: int, _intr: bool) -> str:
             tid = wt_dir.name
             if tid == "t_pass":
                 (wt_dir / "pass.txt").write_text("ok\n", encoding="utf-8")
                 (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "pass report"}), encoding="utf-8")
                 return "P" * 1500
-            if tid == "t_fail_verify":
+            if tid == "t_fail_multiline":
                 (wt_dir / "fail.txt").write_text("bad\n", encoding="utf-8")
                 (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "claimed done"}), encoding="utf-8")
-                return "V" * 1500
-            # t_no_result: omits .swarm/result.json
-            return "M" * 1500
+                return "\n".join([f"RESP_LINE_{i}" for i in range(1, 51)])
+            if tid == "t_fail_oneline":
+                (wt_dir / "one.txt").write_text("bad\n", encoding="utf-8")
+                (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "one line"}), encoding="utf-8")
+                return "SINGLE_RESP_OK"
+            # t_no_result: omits .swarm/result.json with 40-line response
+            return "\n".join(["HEAD_DIAG_REASON"] + [f"MID_{i}" for i in range(2, 40)] + ["TAIL_DIAG_CONCLUSION"])
 
         stub = FakeSupervisorSocket(self.sock_path, worker_fn)
         stub.start()
         self.addCleanup(stub.close)
 
+        multi_cmd = 'python3 -c "import sys; print(\'ROOT_CAUSE_LINE_1\'); [print(f\'noise_{i}\') for i in range(2, 80)]; print(\'FINAL_TAIL_LINE_80\'); sys.exit(1)"'
+        one_cmd = 'python3 -c "import sys; print(\'HEAD_MARK_\' + \'E\' * 2400 + \'_TAIL_MARK\'); sys.exit(1)"'
         plan = json.dumps({"tasks": [
-            {"task_id": "t_pass", "title": "Pass slice", "difficulty": "simple", "verify_cmd": "python3 -c 'print(\"G\" * 2000)'", "instructions": "pass"},
-            {"task_id": "t_fail_verify", "title": "Fail verify", "difficulty": "standard", "verify_cmd": "python3 -c 'import sys; print(\"E\" * 2400); sys.exit(1)'", "instructions": "fail"},
+            {"task_id": "t_pass", "title": "Pass slice", "difficulty": "simple", "verify_cmd": 'python3 -c "print(\'G\' * 2000)"', "instructions": "pass"},
+            {"task_id": "t_fail_multiline", "title": "Multi-line fail", "difficulty": "standard", "verify_cmd": multi_cmd, "instructions": "fail multi"},
+            {"task_id": "t_fail_oneline", "title": "One-line fail", "difficulty": "standard", "verify_cmd": one_cmd, "instructions": "fail one"},
             {"task_id": "t_no_result", "title": "Missing result", "difficulty": "standard", "instructions": "missing"},
-            {"task_id": "t_blocked_dep", "title": "Queued dep", "depends_on": ["t_fail_verify"], "instructions": "dep"},
+            {"task_id": "t_blocked_dep", "title": "Queued dep", "depends_on": ["t_fail_multiline"], "instructions": "dep"},
         ]})
 
         code, doc = self._run_cli("launch", "--repo", str(self.repo), "--run-id", "r_diag", "--plan", "-", "--poll-interval", "0.02", stdin_text=plan)
@@ -437,31 +444,53 @@ class GswarmGitRunnerTests(unittest.TestCase):
             self.assertNotIn("verify_output", by_id[tid])
             self.assertNotIn("latest_response", by_id[tid])
             self.assertNotIn("worktree", by_id[tid])
-            self.assertNotIn("instructions", by_id[tid])
+            self.assertNotIn("response_log", by_id[tid])
         self.assertEqual(by_id["t_pass"]["summary"], "pass report")
 
-        # 2. NEEDS_REPAIR (verify failed) includes capped verify_output, verify_log, latest_response, worktree
-        fv = by_id["t_fail_verify"]
-        self.assertEqual(fv["status"], "NEEDS_REPAIR")
-        self.assertIn("...[truncated ", fv["verify_output"])
-        self.assertIn(fv["verify_log"], fv["verify_output"])
-        self.assertIn("...[truncated ", fv["latest_response"])
-        self.assertTrue(pathlib.Path(fv["worktree"]).is_dir())
-        self.assertEqual(len(pathlib.Path(fv["verify_log"]).read_text(encoding="utf-8").strip()), 2400)
+        # 2. Multi-line verify failure preserves BOTH head (ROOT_CAUSE_LINE_1) and tail (FINAL_TAIL_LINE_80)
+        fm = by_id["t_fail_multiline"]
+        self.assertEqual(fm["status"], "NEEDS_REPAIR")
+        self.assertEqual(fm["verify_lines"], 80)
+        self.assertIn("ROOT_CAUSE_LINE_1", fm["verify_output"])
+        self.assertIn("FINAL_TAIL_LINE_80", fm["verify_output"])
+        self.assertIn("omitted 35 lines (80 total)", fm["verify_output"])
+        self.assertIn(fm["verify_log"], fm["verify_output"])
+        self.assertEqual(len(pathlib.Path(fm["verify_log"]).read_text(encoding="utf-8").splitlines()), 80)
 
-        # 3. NEEDS_REPAIR (missing result.json) includes capped latest_response and diagnostic message
+        # 3. Single-line huge dump uses single-line middle-out while full raw line is on disk
+        fo = by_id["t_fail_oneline"]
+        self.assertIn("HEAD_MARK_", fo["verify_output"])
+        self.assertIn("_TAIL_MARK", fo["verify_output"])
+        self.assertIn("...[omitted ", fo["verify_output"])
+        self.assertEqual(len(pathlib.Path(fo["verify_log"]).read_text(encoding="utf-8").strip()), 2420)
+
+        # 4. Missing result.json offloads full latest_response to last_response.txt with Middle-Out preview
         nr = by_id["t_no_result"]
         self.assertEqual(nr["status"], "NEEDS_REPAIR")
-        self.assertIn("missing .swarm/result.json", nr["verify_output"])
-        self.assertIn("...[truncated ", nr["latest_response"])
+        self.assertIn("HEAD_DIAG_REASON", nr["latest_response"])
+        self.assertIn("TAIL_DIAG_CONCLUSION", nr["latest_response"])
+        self.assertIn("omitted 15 lines (40 total)", nr["latest_response"])
+        self.assertEqual(len(pathlib.Path(nr["response_log"]).read_text(encoding="utf-8").splitlines()), 40)
         self.assertNotIn("verify_log", nr)
 
-        # 4. CANCELED stays strictly slim
+        # 5. CANCELED stays strictly slim
         _, canceled = self._run_cli("cancel", "--run", "r_diag")
         for t in canceled["tasks"]:
             self.assertNotIn("verify_output", t)
             self.assertNotIn("latest_response", t)
             self.assertNotIn("worktree", t)
+
+        # 6. Integration verify failure also uses line-boundary Middle-Out + verify_log
+        p_int = json.dumps({"tasks": [{"task_id": "t_pass", "title": "Pass", "instructions": "pass"}]})
+        self._run_cli("launch", "--repo", str(self.repo), "--run-id", "r_int_fail", "--plan", "-", "--poll-interval", "0.02", stdin_text=p_int)
+        code, fail_doc = self._run_cli("integrate", "--run", "r_int_fail", "--verify-cmd", multi_cmd, expect_ok=False)
+        self.assertEqual(code, 1)
+        self.assertEqual(fail_doc["status"], "VERIFY_FAILED")
+        self.assertEqual(fail_doc["verify_lines"], 80)
+        self.assertIn("ROOT_CAUSE_LINE_1", fail_doc["verify_output"])
+        self.assertIn("FINAL_TAIL_LINE_80", fail_doc["verify_output"])
+        self.assertIn("omitted 35 lines (80 total)", fail_doc["verify_output"])
+        self.assertEqual(len(pathlib.Path(fail_doc["verify_log"]).read_text(encoding="utf-8").splitlines()), 80)
 
 
 if __name__ == "__main__":
