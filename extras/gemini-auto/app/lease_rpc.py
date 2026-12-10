@@ -203,6 +203,8 @@ class LeaseManager:
             "turn_seq": tab.turn_seq,
             "approvals": tab.approvals_count,
             "active_streams": len(tab.active_streams),
+            "is_generating": tab.is_generating,
+            "has_pending_card": tab.has_pending_card,
             "latest_response": tab.latest_response,
         }
 

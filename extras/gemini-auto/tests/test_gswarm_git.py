@@ -493,5 +493,31 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertEqual(len(pathlib.Path(fail_doc["verify_log"]).read_text(encoding="utf-8").splitlines()), 80)
 
 
+    def test_early_settlement_triggers_immediately_when_result_json_ready_and_idle(self):
+        def worker_fn(wt_dir: pathlib.Path, _diff: str, _seq: int, _intr: bool) -> str:
+            (wt_dir / "fast.txt").write_text("fast\n", encoding="utf-8")
+            (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "fast.txt added"}), encoding="utf-8")
+            return "done"
+
+        stub = FakeSupervisorSocket(self.sock_path, worker_fn)
+        orig_get = stub.handle_get
+
+        def idle_settling_get(path: str):
+            code, doc = orig_get(path)
+            if code == 200 and "lease" in doc:
+                doc["lease"].update({"status": "SETTLING", "is_generating": False, "has_pending_card": False, "active_streams": 0})
+            return code, doc
+
+        stub.handle_get = idle_settling_get
+        stub.start()
+        self.addCleanup(stub.close)
+
+        plan = json.dumps({"tasks": [{"task_id": "t_fast", "title": "Fast", "verify_cmd": "test -f fast.txt", "instructions": "fast"}]})
+        code, doc = self._run_cli("launch", "--repo", str(self.repo), "--run-id", "r_fast", "--plan", "-", "--poll-interval", "0.02", stdin_text=plan)
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["state"], "ALL_VERIFIED")
+        self.assertEqual(len(stub.leases), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

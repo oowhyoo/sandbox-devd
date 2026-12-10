@@ -83,7 +83,7 @@ def render_task_brief(task: dict, repo_name: str, wt_dir: pathlib.Path) -> str:
         "2. Keep any local sandbox scratch files strictly inside your current `/working_dir` (never write shared `~` staging folders).\n"
         "3. Commit your completed changes to the current worktree branch; NEVER run `git push` or modify the main checkout.\n"
         f"4. Write final JSON status to `{wt_dir}/.swarm/result.json`: "
-        '`{"status": "done", "summary": "...", "commit": "<sha>"}` (or `"status": "blocked"` with reason).\n\n'
+        '`{"status": "done", "summary": "<changed files, key decisions, and verify outcome>", "commit": "<sha>"}` (or `"status": "blocked"` with reason).\n\n'
         "## Task Instructions\n\n"
         f"{task.get('instructions', '').strip()}\n"
     )
@@ -261,6 +261,22 @@ class SwarmOrchestrator:
             self.client.release_lease(task["lease_id"])
             task["lease_id"] = ""
 
+    def _can_early_settle(self, task: dict, lease: dict) -> bool:
+        if lease.get("status") not in ("RUNNING", "SETTLING"):
+            return False
+        if lease.get("is_generating") is not False or lease.get("has_pending_card"):
+            return False
+        if int(lease.get("active_streams") or 0) > 0:
+            return False
+        res_file = pathlib.Path(task["worktree"]) / ".swarm" / "result.json"
+        if not res_file.is_file():
+            return False
+        try:
+            doc = json.loads(res_file.read_text(encoding="utf-8"))
+            return isinstance(doc, dict) and doc.get("status") in ("done", "blocked")
+        except Exception:
+            return False
+
     def _poll_running_tasks(self, manifest: dict) -> Optional[str]:
         halt_reason = None
         for tid in manifest["task_order"]:
@@ -282,7 +298,7 @@ class SwarmOrchestrator:
                 task["status"], halt_reason = "HALTED", lstatus
             elif lstatus == "TAB_CLOSED":
                 task["lease_id"], task["status"] = "", "NEEDS_REPAIR"
-            elif lstatus == "TURN_COMPLETED":
+            elif lstatus == "TURN_COMPLETED" or self._can_early_settle(task, lease):
                 self._evaluate_completed_turn(task, lease)
         return halt_reason
 

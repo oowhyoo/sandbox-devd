@@ -57,8 +57,11 @@
   function extractLatestResponse(limit = 8192) {
     const resps = document.querySelectorAll('model-response');
     if (!resps.length) return '';
-    const clone = resps[resps.length - 1].cloneNode(true);
-    clone.querySelectorAll('remy-confirmation-card-v2, message-actions, thinking-dots-animation, .thinking-dots-animation, button, style, script').forEach((n) => n.remove());
+    const last = resps[resps.length - 1];
+    const body = last.querySelector('.markdown, message-content, .model-response-text') || last;
+    const clone = body.cloneNode(true);
+    clone.querySelectorAll('model-thoughts, .thoughts-container, remy-confirmation-card-v2, message-actions, thinking-dots-animation, .thinking-dots-animation, mat-icon, button, style, script').forEach((n) => n.remove());
+    clone.querySelectorAll('p, div, li, pre, h1, h2, h3, h4, tr, br').forEach((n) => n.after('\n'));
     return (clone.textContent || '').replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, limit);
   }
 
@@ -95,14 +98,17 @@
         const u = new URL(a.href, location.origin);
         if (u.origin === APP_ORIGIN && /^\/app\/[a-zA-Z0-9_-]{4,}$/.test(u.pathname) && !seen.has(u.href)) {
           seen.add(u.href);
+          const label = (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+          const low = label.toLowerCase();
+          if (low.startsWith('[sub:') || low.startsWith('[sub ') || low.startsWith('[swarm]')) return;
           const row = a.closest('gem-nav-list-item') || a.parentElement;
           const icons = row ? Array.from(row.querySelectorAll('mat-icon')).map(i => (i.getAttribute('fonticon') || i.getAttribute('data-mat-icon-name') || '').trim()) : [];
           const priority = icons.includes('flag') ? 2 : (icons.includes('progress_activity') ? 1 : 0);
-          links.push({ url: u.href, label: (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60), priority });
+          links.push({ url: u.href, label, priority });
         }
       } catch (_) {}
     });
-    return links.slice(0, 12);
+    return links.sort((x, y) => y.priority - x.priority).slice(0, 20);
   }
 
   function scheduleStateSync(delayMs = 280) {

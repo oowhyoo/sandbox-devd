@@ -70,6 +70,7 @@ class LiveCDPBrowserAdapter:
     def __init__(self, cdp, actuation_lock: Optional[ActuationLock] = None):
         self.cdp = cdp
         self.actuation_lock = actuation_lock or ActuationLock()
+        self._hub_baseline_cache = ("", "", 0.0)
 
     def list_page_targets(self) -> list:
         infos = self.cdp.call("Target.getTargets").get("targetInfos", [])
@@ -203,11 +204,16 @@ class LiveCDPBrowserAdapter:
     def _read_hub_baseline_mode(self, hub_session_id: str) -> str:
         if not hub_session_id:
             return ""
+        c_sid, c_mode, c_ts = self._hub_baseline_cache
+        now = time.time()
+        if c_sid == hub_session_id and c_mode and (now - c_ts) < 120.0:
+            return c_mode
         opened = self.evaluate(hub_session_id, "window.__gautoCtl && window.__gautoCtl.openModeMenu()", timeout=3.0) or {}
         time.sleep(0.12)
         base_id = str(opened.get("baselineModeId") or "")
         if base_id:
             self.evaluate(hub_session_id, f"window.__gautoCtl && window.__gautoCtl.selectModeId({json.dumps(base_id)})", timeout=3.0)
+            self._hub_baseline_cache = (hub_session_id, base_id, now)
         return base_id
 
     def _await_post_submit_url(self, session_id: str, is_new_tab: bool) -> str:
@@ -271,7 +277,7 @@ class LiveCDPBrowserAdapter:
         if idx < 0 or not clean:
             return False
         chat_path = chat_url[idx:].split("?", 1)[0].split("#", 1)[0].rstrip("/")
-        with self.actuation_lock.send_turn():
+        with self.actuation_lock.focus():
             opened = self.evaluate(session_id, f"window.__gautoCtl && window.__gautoCtl.openChatRenameMenu({json.dumps(chat_path)})", timeout=3.0) or {}
             if not opened.get("ok"):
                 return False
