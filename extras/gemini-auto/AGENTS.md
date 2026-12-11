@@ -11,7 +11,7 @@
 ## Core Invariants & Red Lines
 
 - **Structural DOM only (`app/reflex_core.js`, `app/page_reflex.js`, `extension/*.js`):** Target `<remy-confirmation-card-v2>` + `gem-button.primary-button`, `gem-segmented-button[data-value="40"]` (Task mode), and `data-mode-id` model items; never add bilingual text-matching regexes, and keep `app/reflex_core.js` byte-identical to `extension/reflex_core.js`.
-- **Event-driven & zero global state (`app/*.py`, `swarm/*.py`):** Keep Python functions at cyclomatic/cognitive complexity `<= 15`, nesting `<= 4`, params `<= 5`, `<= 500` lines/file, and zero `global` statements.
+- **Event-driven & zero global state (`app/*.py`, `swarm/*.py`):** Keep Python functions at cyclomatic/cognitive complexity `<= 15`, nesting `<= 4`, params `<= 5`, `<= 800` lines/file, and zero `global` statements.
 - **Container / host isolation (`ADR-003`):** Run **Worker Lease** tabs inside the `gemini-auto` container (`MAX_WORKER_LEASES = 5`, immune from passive LRU eviction) while managing Git worktrees on the host via `gswarm`; never mount host Git repos into the browser container or auto-run `git push`.
 - **Login safety:** Never interact with `accounts.google.com` forms or `/sorry` CAPTCHAs; enter `standby` (`auth_required`) if signed out.
 

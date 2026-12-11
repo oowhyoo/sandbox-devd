@@ -16,7 +16,10 @@ from tab_health import (
     _TabState,
     authoritative_sidebar_links,
     classify_pool_auth,
+    compute_priority_overrides,
+    hub_refresh_reason,
     is_captcha_url,
+    pick_auth_probe_tab,
     is_network_drop_error,
     is_soft_sync_bounce,
     is_waiting_approval,
@@ -85,10 +88,62 @@ class SessionPool:
             hub = next((t for t in self._by_tid.values() if t.role == "HUB"), None)
             return hub.session_id if hub else ""
 
-    def _passive_budget(self, tabs: list) -> int:
+    def emit(self, kind: str, **kw) -> None:
+        self._emit(kind, **kw)
+
+    def passive_budget(self, tabs: list) -> int:
         if any(t.role == "LEASED" for t in tabs):
             return max(self.cfg.max_tabs, 1 + MIN_PASSIVE_SLOTS)
         return self.cfg.max_tabs
+
+    def priority_overrides(self, tabs: list, links: list, now: float) -> dict:
+        with self.lock:
+            return compute_priority_overrides(tabs, links, self._cleared_flags, now)
+
+    def claim_auth_probe(self, tabs: list, now: float) -> Optional[_TabState]:
+        probe = pick_auth_probe_tab(tabs, self.auth_state, self.auth_required_since, self._auth_probe_sent, now)
+        if not probe:
+            return None
+        self._auth_probe_sent = True
+        return probe
+
+    def evict_tab(self, tab: _TabState) -> None:
+        with self.lock:
+            self._by_tid.pop(tab.target_id, None)
+            self._by_sid.pop(tab.session_id, None)
+            self._dirty = True
+        self.browser.close_target(tab.target_id)
+
+    def pending_hub_refresh_reason(self, hub: Optional[_TabState], now: float) -> str:
+        if not hub:
+            return ""
+        return hub_refresh_reason(hub, now, self._net_recover_at, self.last_activity_ts, self._hub_keepalive_sec)
+
+    def record_hub_refreshed(self, hub: _TabState, reason: str, now: float) -> None:
+        with self.lock:
+            hub.last_refresh_ts = hub.sidebar_fresh_ts = now
+            self._net_recover_at = 0.0
+            if reason == "net_drop":
+                self._last_net_recover_ts = now
+            self._hub_keepalive_sec = HUB_KEEPALIVE_MIN_SEC + random.uniform(0.0, HUB_KEEPALIVE_JITTER_SEC)
+            self._dirty = True
+
+    def record_stall_refresh(self, tab: _TabState, label: str, event_kind: str, now: float) -> None:
+        with self.lock:
+            tab.last_refresh_ts = tab.last_body_change_ts = now
+            tab.state_label, tab.dead_spinner_since, tab.saw_local_stream = label, 0.0, False
+            tab.active_streams.clear()
+            if event_kind == "remote_stall_refreshed":
+                tab.remote_refresh_count += 1
+            self.total_refreshes += 1
+            self._dirty = True
+
+    def record_desync_refresh(self, tab: _TabState, now: float) -> None:
+        with self.lock:
+            tab.last_refresh_ts = tab.last_sync_ts = tab.last_body_change_ts = now
+            tab.soft_sync_count, tab.state_label = 0, "REFRESHED_SIDEBAR_DESYNC"
+            self.total_refreshes += 1
+            self._dirty = True
 
     def set_counters(self, approved: int, refreshes: int):
         self.total_approved, self.total_refreshes = approved, refreshes
