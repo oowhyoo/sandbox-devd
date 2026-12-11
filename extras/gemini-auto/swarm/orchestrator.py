@@ -277,29 +277,36 @@ class SwarmOrchestrator:
         except Exception:
             return False
 
+    def _poll_single_task(self, task: dict) -> Optional[str]:
+        code, doc = self.client.get_lease(task["lease_id"])
+        if code == 503:
+            err_code = doc.get("error", {}).get("code", "ERR_SUPERVISOR_UNAVAILABLE")
+            task["status"] = "HALTED"
+            return err_code
+        if code == 404:
+            task["lease_id"], task["status"] = "", "NEEDS_REPAIR"
+            task["verify_output"] = "worker lease tab closed unexpectedly"
+            return None
+        lease = doc.get("lease") or {}
+        lstatus = lease.get("status", "")
+        if lstatus in ("AUTH_REQUIRED", "CAPTCHA_HALT"):
+            task["status"] = "HALTED"
+            return lstatus
+        if lstatus == "TAB_CLOSED":
+            task["lease_id"], task["status"] = "", "NEEDS_REPAIR"
+        elif lstatus == "TURN_COMPLETED" or self._can_early_settle(task, lease):
+            self._evaluate_completed_turn(task, lease)
+        return None
+
     def _poll_running_tasks(self, manifest: dict) -> Optional[str]:
         halt_reason = None
         for tid in manifest["task_order"]:
             task = manifest["tasks"][tid]
             if task["status"] != "RUNNING":
                 continue
-            code, doc = self.client.get_lease(task["lease_id"])
-            if code == 503:
-                err_code = doc.get("error", {}).get("code", "ERR_SUPERVISOR_UNAVAILABLE")
-                task["status"], halt_reason = "HALTED", err_code
-                continue
-            if code == 404:
-                task["lease_id"], task["status"] = "", "NEEDS_REPAIR"
-                task["verify_output"] = "worker lease tab closed unexpectedly"
-                continue
-            lease = doc.get("lease") or {}
-            lstatus = lease.get("status", "")
-            if lstatus in ("AUTH_REQUIRED", "CAPTCHA_HALT"):
-                task["status"], halt_reason = "HALTED", lstatus
-            elif lstatus == "TAB_CLOSED":
-                task["lease_id"], task["status"] = "", "NEEDS_REPAIR"
-            elif lstatus == "TURN_COMPLETED" or self._can_early_settle(task, lease):
-                self._evaluate_completed_turn(task, lease)
+            reason = self._poll_single_task(task)
+            if reason:
+                halt_reason = reason
         return halt_reason
 
     def _deps_satisfied(self, manifest: dict, task: dict) -> bool:
@@ -309,6 +316,21 @@ class SwarmOrchestrator:
                 return False
         return True
 
+    def _launch_single_task(self, manifest: dict, task: dict) -> tuple:
+        wt_dir = pathlib.Path(task["worktree"])
+        res_file = wt_dir / ".swarm" / "result.json"
+        if res_file.exists():
+            res_file.unlink()
+        prompt = build_pointer_prompt(manifest["repo_name"], task, wt_dir)
+        code, doc = self.client.create_lease(task["difficulty"], prompt, title=_task_worker_title(manifest, task))
+        if code == 201 and doc.get("ok"):
+            task["status"], task["lease_id"], task["chat_url"] = "RUNNING", doc["lease_id"], doc.get("chat_url", "")
+            return "launched", None
+        if code == 429:
+            return "capacity", None
+        task["status"] = "HALTED"
+        return "halt", doc.get("error", {}).get("code", f"HTTP_{code}")
+
     def _launch_ready_tasks(self, manifest: dict) -> Optional[str]:
         running_cnt = sum(1 for t in manifest["tasks"].values() if t["status"] == "RUNNING")
         for tid in manifest["task_order"]:
@@ -317,25 +339,20 @@ class SwarmOrchestrator:
             task = manifest["tasks"][tid]
             if task["status"] != "QUEUED" or not self._deps_satisfied(manifest, task):
                 continue
-            wt_dir = pathlib.Path(task["worktree"])
-            res_file = wt_dir / ".swarm" / "result.json"
-            if res_file.exists():
-                res_file.unlink()
-            prompt = build_pointer_prompt(manifest["repo_name"], task, wt_dir)
-            wtitle = _task_worker_title(manifest, task)
-            code, doc = self.client.create_lease(task["difficulty"], prompt, title=wtitle)
-            if code == 201 and doc.get("ok"):
-                task["status"] = "RUNNING"
-                task["lease_id"] = doc["lease_id"]
-                task["chat_url"] = doc.get("chat_url", "")
+            outcome, err = self._launch_single_task(manifest, task)
+            if outcome == "launched":
                 running_cnt += 1
-            elif code == 429:
+            elif outcome == "capacity":
                 break
             else:
-                err_code = doc.get("error", {}).get("code", f"HTTP_{code}")
-                task["status"] = "HALTED"
-                return err_code
+                return err
         return None
+
+    def _has_active_work(self, manifest: dict) -> bool:
+        tasks = manifest["tasks"].values()
+        if any(t["status"] == "RUNNING" for t in tasks):
+            return True
+        return any(t["status"] == "QUEUED" and self._deps_satisfied(manifest, t) for t in tasks)
 
     def run_waves(self, run_id: str, tasks_list: Optional[list] = None, poll_interval: float = 1.0) -> dict:
         ensure_supervisor_awake(self.state_root, self.client, require_online=True)
@@ -347,17 +364,13 @@ class SwarmOrchestrator:
         manifest["state"] = "RUNNING"
         self.save_manifest(manifest)
         while True:
-            halt = self._poll_running_tasks(manifest)
-            if not halt:
-                halt = self._launch_ready_tasks(manifest)
+            halt = self._poll_running_tasks(manifest) or self._launch_ready_tasks(manifest)
             self.save_manifest(manifest)
             if halt:
                 manifest["state"] = f"HALTED:{halt}"
                 self.save_manifest(manifest)
                 return self.summarize(manifest)
-            running = any(t["status"] == "RUNNING" for t in manifest["tasks"].values())
-            launchable = any(t["status"] == "QUEUED" and self._deps_satisfied(manifest, t) for t in manifest["tasks"].values())
-            if not running and not launchable:
+            if not self._has_active_work(manifest):
                 break
             time.sleep(max(0.02, poll_interval))
         all_green = all(t["status"] in ("VERIFIED", "CANCELED") for t in manifest["tasks"].values())

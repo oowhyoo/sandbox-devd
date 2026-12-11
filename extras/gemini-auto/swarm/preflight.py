@@ -71,20 +71,27 @@ def middle_out_lines(text: str, head_lines: int, tail_lines: int, log_path: str 
     return "\n".join(head + [marker] + tail)
 
 
+def _diagnostic_summary_fields(task: dict) -> dict:
+    extra = {
+        "worktree": str(task.get("worktree") or ""),
+        "verify_output": str(task.get("verify_output") or ""),
+        "latest_response": str(task.get("latest_response") or ""),
+    }
+    vlog = str(task.get("verify_log") or "")
+    if vlog:
+        extra["verify_log"] = vlog
+        if task.get("verify_lines"):
+            extra["verify_lines"] = int(task["verify_lines"])
+    rlog = str(task.get("response_log") or "")
+    if rlog:
+        extra["response_log"] = rlog
+    return extra
+
+
 def format_task_summary(task: dict) -> dict:
     out = {k: task.get(k, "") for k in BASE_SUMMARY_FIELDS}
     if task.get("status") in DIAGNOSTIC_STATUSES:
-        out["worktree"] = str(task.get("worktree") or "")
-        vlog = str(task.get("verify_log") or "")
-        if vlog:
-            out["verify_log"] = vlog
-            if task.get("verify_lines"):
-                out["verify_lines"] = int(task["verify_lines"])
-        out["verify_output"] = str(task.get("verify_output") or "")
-        rlog = str(task.get("response_log") or "")
-        if rlog:
-            out["response_log"] = rlog
-        out["latest_response"] = str(task.get("latest_response") or "")
+        out.update(_diagnostic_summary_fields(task))
     return out
 
 
@@ -103,22 +110,25 @@ def _validate_single_task(item: object, seen: set) -> str:
     return tid
 
 
+def _validate_task_deps(item: dict, all_ids: set) -> None:
+    tid = str(item["task_id"]).strip()
+    for dep in item.get("depends_on") or []:
+        dep_id = str(dep).strip()
+        if dep_id == tid or dep_id not in all_ids:
+            raise SwarmGitError("ERR_UNKNOWN_DEPENDENCY", f"task {tid} depends on unknown/self task {dep_id!r}", exit_code=2)
+
+
 def validate_tasks_schema(tasks: object, existing_ids: Optional[set] = None) -> list:
     if not isinstance(tasks, list) or not tasks:
         raise SwarmGitError("ERR_EMPTY_PLAN", "plan must contain a non-empty 'tasks' list", exit_code=2)
-    known = set(existing_ids or ())
-    seen_new = set()
+    known, seen_new = set(existing_ids or ()), set()
     for item in tasks:
         tid = _validate_single_task(item, seen_new)
         if tid in known:
             raise SwarmGitError("ERR_DUPLICATE_TASK_ID", f"task_id already registered: {tid}", exit_code=2)
     all_ids = known | seen_new
     for item in tasks:
-        tid = str(item["task_id"]).strip()
-        for dep in item.get("depends_on") or []:
-            dep_id = str(dep).strip()
-            if dep_id == tid or dep_id not in all_ids:
-                raise SwarmGitError("ERR_UNKNOWN_DEPENDENCY", f"task {tid} depends on unknown/self task {dep_id!r}", exit_code=2)
+        _validate_task_deps(item, all_ids)
     return tasks
 
 

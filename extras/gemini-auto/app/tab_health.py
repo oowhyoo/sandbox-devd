@@ -182,22 +182,36 @@ def compute_priority_overrides(tabs: list, links: list, cleared_flags: dict, now
     return overrides
 
 
+def _eligible_sidebar_url(item: dict, hub_norm: str, seen: set, skipped: set) -> str:
+    nu = norm_url(item["url"])
+    if not nu or nu == hub_norm or nu in seen or nu in skipped:
+        return ""
+    return "" if _is_subagent_label(item.get("label", "")) else nu
+
+
 def select_desired_links(links: list, hub_url: str, limit: int, skip_urls: Optional[set] = None, priority_overrides: Optional[dict] = None) -> list:
     hub_norm, eligible, seen = norm_url(hub_url), [], set()
     skipped, overrides = (skip_urls or set()), (priority_overrides or {})
     for item in links:
-        nu = norm_url(item["url"])
-        if nu and nu != hub_norm and nu not in seen and nu not in skipped and not _is_subagent_label(item.get("label", "")):
-            seen.add(nu)
-            prio = overrides[nu] if nu in overrides else int(item.get("priority") or 0)
-            if prio > 0:
-                eligible.append((nu, item, prio))
+        nu = _eligible_sidebar_url(item, hub_norm, seen, skipped)
+        if not nu:
+            continue
+        seen.add(nu)
+        prio = overrides[nu] if nu in overrides else int(item.get("priority") or 0)
+        if prio > 0:
+            eligible.append((nu, item, prio))
     eligible.sort(key=lambda row: -row[2])
     return [(nu, item) for nu, item, _ in eligible[:limit]]
 
 
+def _is_busy_or_protected(tab: _TabState) -> bool:
+    if tab.role != "PASSIVE" or tab.is_generating or tab.has_pending_card or tab.active_streams:
+        return True
+    return tab.auth_required or tab.captcha_challenge or is_captcha_url(tab.url)
+
+
 def is_evictable_worker(t: _TabState, desired_set: set, now: float, hot_pin_sec: float = 0.0) -> bool:
-    if t.role != "PASSIVE" or t.is_generating or t.has_pending_card or t.active_streams or t.auth_required or t.captcha_challenge or is_captcha_url(t.url):
+    if _is_busy_or_protected(t):
         return False
     if hot_pin_sec > 0 and t.last_hot_ts > 0 and (now - t.last_hot_ts) < hot_pin_sec:
         return False
@@ -302,17 +316,18 @@ def is_soft_sync_bounce(tab: _TabState, new_url: str, hub_url: str, now: float) 
     return norm_url(new_url) == norm_url(hub_url)
 
 
+def _has_any_captcha(tabs: list) -> bool:
+    return any(t.captcha_challenge or is_captcha_url(t.url) for t in tabs)
+
+
 def pick_auth_probe_tab(tabs: list, auth_state: str, auth_since: float, probe_sent: bool, now: float) -> Optional[_TabState]:
     if auth_state != "AUTH_REQUIRED" or probe_sent or auth_since <= 0.0:
         return None
-    if not (5.0 <= (now - auth_since) < 20.0):
-        return None
-    if any(t.captcha_challenge or is_captcha_url(t.url) for t in tabs):
+    elapsed = now - auth_since
+    if elapsed < 5.0 or elapsed >= 20.0 or _has_any_captcha(tabs):
         return None
     hub = next((t for t in tabs if t.role == "HUB"), None)
-    if hub:
-        return hub
-    return next((t for t in tabs if t.role != "LEASED" and t.auth_required), None)
+    return hub or next((t for t in tabs if t.role != "LEASED" and t.auth_required), None)
 
 
 def classify_pool_auth(tabs: list) -> Optional[str]:
