@@ -18,6 +18,8 @@ HUB_KEEPALIVE_MIN_SEC = 600.0
 HUB_KEEPALIVE_JITTER_SEC = 300.0
 TOOL_STALL_MIN_SEC = 600.0
 APPROVAL_SYNC_INTERVAL_SEC = 35.0
+MAX_SOFT_SYNCS_BEFORE_RELOAD = 2
+NON_TASK_PRUNE_GRACE_SEC = 15.0
 
 
 def norm_url(u: str) -> str:
@@ -91,6 +93,7 @@ class _TabState:
     off_domain: bool = False
     captcha_challenge: bool = False
     has_app_shell: bool = False
+    is_task_chat: Optional[bool] = None
     sidebar_links: list = field(default_factory=list)
     last_resp_len: int = 0
     last_body_change_ts: float = field(default_factory=time.time)
@@ -118,6 +121,7 @@ def reset_chat_state(tab: _TabState, now: float):
     tab.last_byte_ts = tab.dead_spinner_since = 0.0
     tab.saw_local_stream = tab.has_pending_card = tab.loop_paused = False
     tab.dom_state = "IDLE"
+    tab.is_task_chat = None
     tab.last_body_change_ts = now
 
 
@@ -186,7 +190,8 @@ def select_desired_links(links: list, hub_url: str, limit: int, skip_urls: Optio
         if nu and nu != hub_norm and nu not in seen and nu not in skipped and not _is_subagent_label(item.get("label", "")):
             seen.add(nu)
             prio = overrides[nu] if nu in overrides else int(item.get("priority") or 0)
-            eligible.append((nu, item, prio))
+            if prio > 0:
+                eligible.append((nu, item, prio))
     eligible.sort(key=lambda row: -row[2])
     return [(nu, item) for nu, item, _ in eligible[:limit]]
 
@@ -206,7 +211,7 @@ def pick_coldest_victim(tabs: list, desired_set: set, hot_pin_sec: float, now: f
     if stale_auth:
         return min(stale_auth, key=lambda x: x.last_active_ts)
     candidates = [t for t in tabs if is_evictable_worker(t, desired_set, now, hot_pin_sec)]
-    return min(candidates, key=lambda x: (x.last_hot_ts, x.last_active_ts)) if candidates else None
+    return min(candidates, key=lambda x: (0 if x.is_task_chat is False else 1, x.last_hot_ts, x.last_active_ts)) if candidates else None
 
 
 def eval_remote_stall(tab: _TabState, remote_stall: float, now: float):
@@ -318,3 +323,20 @@ def classify_pool_auth(tabs: list) -> Optional[str]:
     if saw_auth and not saw_ok:
         return "AUTH_REQUIRED"
     return "OK" if saw_ok else None
+
+
+def is_prunable_non_task(tab: _TabState, now: float) -> bool:
+    if tab.role != "PASSIVE" or tab.is_task_chat is not False or not tab.has_app_shell:
+        return False
+    if tab.is_generating or tab.has_pending_card or tab.active_streams or tab.sidebar_prio > 0:
+        return False
+    if tab.auth_required or tab.captcha_challenge or tab.off_domain:
+        return False
+    return (now - tab.attached_ts) >= NON_TASK_PRUNE_GRACE_SEC and (now - tab.last_body_change_ts) >= NON_TASK_PRUNE_GRACE_SEC
+
+
+def update_task_flag(tab: _TabState, payload: dict) -> None:
+    if tab.has_pending_card or tab.sidebar_prio > 0:
+        tab.is_task_chat = True
+    elif payload.get("isTaskChat") is not None and tab.has_app_shell:
+        tab.is_task_chat = bool(payload["isTaskChat"])

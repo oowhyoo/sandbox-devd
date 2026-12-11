@@ -3,15 +3,15 @@ from typing import Callable, Optional
 
 from cdp_port import ActuationLock, BrowserPort, LiveCDPBrowserAdapter
 from tab_health import (
-    HUB_KEEPALIVE_JITTER_SEC, HUB_KEEPALIVE_MIN_SEC, MAX_WORKER_LEASES,
+    HUB_KEEPALIVE_JITTER_SEC, HUB_KEEPALIVE_MIN_SEC, MAX_SOFT_SYNCS_BEFORE_RELOAD, MAX_WORKER_LEASES,
     MIN_PASSIVE_SLOTS, NET_RECOVER_COOLDOWN_SEC, NET_RECOVER_DELAY_SEC,
     PoolConfig, _TabState, authoritative_sidebar_links, classify_pool_auth,
     compute_priority_overrides, evaluate_generating_state,
     hub_refresh_reason, is_captcha_url, is_network_drop_error,
-    is_soft_sync_bounce, is_waiting_approval, is_watchable_url,
+    is_prunable_non_task, is_soft_sync_bounce, is_waiting_approval, is_watchable_url,
     mounted_urls, needs_flagged_approval_sync, norm_url,
     pick_auth_probe_tab, pick_coldest_victim, reset_chat_state,
-    resolve_dom_state, resolve_initial_role, select_desired_links,
+    resolve_dom_state, resolve_initial_role, select_desired_links, update_task_flag,
 )
 
 
@@ -257,6 +257,7 @@ class SessionPool:
         tab.has_pending_card, tab.doc_hidden = bool(payload.get("anyPendingCardVisible")), bool(payload.get("docHidden"))
         if tab.has_pending_card: tab.soft_sync_count = 0
         tab.captcha_challenge = bool(payload.get("captchaChallenge")) or is_captcha_url(tab.url)
+        update_task_flag(tab, payload)
         self._apply_lease_phase_fields(tab, payload)
         if self.guard_active() and tab.doc_hidden and not tab.captcha_challenge:
             self.browser.set_active(tab.session_id, True)
@@ -286,21 +287,18 @@ class SessionPool:
             tab.state_label = "LOGIN_READY" if tab.has_app_shell else "SIGNING_IN"; return
         if is_waiting_approval(tab, now):
             tab.state_label = "WAITING_CARD_COMMIT" if (now - tab.last_click_ts) < 25.0 else "WAITING_APPROVAL"; return
+        if tab.role == "PASSIVE" and tab.is_task_chat is False and not tab.has_pending_card: tab.state_label = "NON_TASK_CHAT"; return
         if not tab.is_generating:
             self._mark_tab_idle(tab, now); return
         self._check_stall(tab, now)
     def _consume_reload_budget(self, tab: _TabState, now: float) -> bool:
-        per_tab_limit = max(1, self.cfg.max_reloads_per_hour)
         while tab.reload_ts and (now - tab.reload_ts[0]) >= 3600.0: tab.reload_ts.popleft()
-        if len(tab.reload_ts) >= per_tab_limit: return False
-        tab.reload_ts.append(now)
-        return True
+        if len(tab.reload_ts) >= max(1, self.cfg.max_reloads_per_hour): return False
+        tab.reload_ts.append(now); return True
     def _consume_desync_reload_budget(self, tab: _TabState, now: float) -> bool:
-        per_tab_limit = max(6, self.cfg.max_reloads_per_hour)
         while tab.desync_reload_ts and (now - tab.desync_reload_ts[0]) >= 3600.0: tab.desync_reload_ts.popleft()
-        if len(tab.desync_reload_ts) >= per_tab_limit: return False
-        tab.desync_reload_ts.append(now)
-        return True
+        if len(tab.desync_reload_ts) >= max(6, self.cfg.max_reloads_per_hour): return False
+        tab.desync_reload_ts.append(now); return True
     def _check_stall(self, tab: _TabState, now: float):
         with self.lock: action = evaluate_generating_state(tab, self.cfg.dead_stream_grace, self.cfg.remote_stall_sec, now)
         if not action: return
@@ -387,7 +385,7 @@ class SessionPool:
         try: return bool(fn(tab.session_id, tab.url))
         except Exception: return False
     def _sync_single_flagged_tab(self, tab: _TabState, raw: int, now: float):
-        if self._try_soft_sync(tab):
+        if tab.soft_sync_count < MAX_SOFT_SYNCS_BEFORE_RELOAD and self._try_soft_sync(tab):
             tab.soft_sync_count, tab.last_sync_ts = tab.soft_sync_count + 1, now
             tab.state_label, self._dirty = "SYNCING_APPROVAL_CARD", True
             self._emit("sidebar_flag_soft_synced", url=tab.url, title=tab.title)
@@ -416,10 +414,17 @@ class SessionPool:
         for nu, tab in mounted.items():
             if nu not in seen:
                 tab.sidebar_prio = tab.soft_sync_count = 0
+    def _prune_non_task_tabs(self, tabs: list, now: float):
+        tab = next((t for t in tabs if is_prunable_non_task(t, now)), None)
+        if not tab: return
+        with self.lock: self._by_tid.pop(tab.target_id, None); self._by_sid.pop(tab.session_id, None); self._dirty = True
+        self.browser.close_target(tab.target_id)
+        self._emit("non_task_tab_closed", url=tab.url, title=tab.title)
     def _sync_workers(self, tabs: list, links: list, now: float):
         if any(t.captcha_challenge or is_captcha_url(t.url) for t in tabs): return
         passive_budget = self._passive_budget(tabs)
         self._maybe_open_hub(tabs, passive_budget, now)
+        self._prune_non_task_tabs(tabs, now)
         if not links or (now - self.last_tab_open_ts) < self.cfg.tab_open_stagger_sec: return
         leased_urls = {norm_url(t.url) for t in tabs if t.role == "LEASED" and norm_url(t.url)}
         self._sync_flagged_approvals(tabs, links, now)
@@ -483,7 +488,7 @@ class SessionPool:
     def summary(self, now: Optional[float] = None) -> dict:
         ts, tabs = (now if now is not None else time.time()), self._tabs()
         return {
-            "tabs": [{"url": t.url, "intended_url": t.intended_url, "title": t.title, "is_hub": t.is_hub, "role": t.role, "lease_id": t.lease_id or None, "state": t.state_label, "dom_state": t.dom_state, "active_streams": len(t.active_streams), "bytes_rx": t.bytes_rx, "quiet_sec": round(ts - t.last_byte_ts, 1) if t.last_byte_ts > 0 else None} for t in tabs],
+            "tabs": [{"url": t.url, "intended_url": t.intended_url, "title": t.title, "is_hub": t.is_hub, "role": t.role, "lease_id": t.lease_id or None, "state": t.state_label, "dom_state": t.dom_state, "is_task_chat": t.is_task_chat, "active_streams": len(t.active_streams), "bytes_rx": t.bytes_rx, "quiet_sec": round(ts - t.last_byte_ts, 1) if t.last_byte_ts > 0 else None} for t in tabs],
             "auth_state": self.auth_state, "total_approved": self.total_approved, "total_refreshes": self.total_refreshes,
             "active_leases": self.active_lease_count(), "last_activity_ts": self.last_activity_ts,
             "has_busy_tabs": any(t.is_generating or t.has_pending_card or t.state_label.startswith("APPROVED") or t.guard_sync_pending for t in tabs),

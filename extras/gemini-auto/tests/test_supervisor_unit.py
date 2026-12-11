@@ -130,7 +130,7 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         self.assertEqual(pool.check_breakers(t0 + 30, 3600, 0, t0), "auth_required")
 
         pool.set_guard_mode("login", now=t0 + 31)
-        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "authRequired": False, "hasAppShell": True, "sidebarLinks": [{"url": f"{self.ORIGIN}/app/chat_a"}]}, now=t0 + 35)
+        pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "authRequired": False, "hasAppShell": True, "sidebarLinks": [{"url": f"{self.ORIGIN}/app/chat_a", "priority": 1}]}, now=t0 + 35)
         self.assertEqual(pool.summary(t0 + 35)["auth_state"], "OK")
 
         pool.set_guard_mode("guard", now=t0 + 40)
@@ -149,14 +149,14 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         pool.reconcile_targets(now=t0)
         pool.on_page_push("s-1", {
             "type": "state", "url": self.HUB, "hasAppShell": True,
-            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/keep"}],
+            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/keep", "priority": 1}],
         }, now=t0 + 1)
         pool.on_page_push("s-2", {"type": "state", "url": f"{self.ORIGIN}/app/hot", "hasAppShell": True, "respLen": 500, "sidebarLinks": [{"url": f"{self.ORIGIN}/app/stale"}]}, now=t0 + 5)
         pool.on_page_push("s-3", {"type": "state", "url": f"{self.ORIGIN}/app/cold", "hasAppShell": True, "respLen": 0}, now=t0 + 6)
         pool.on_page_push("s-4", {"type": "state", "url": f"{self.ORIGIN}/app/keep", "hasAppShell": True}, now=t0 + 7)
         pool.on_page_push("s-1", {
             "type": "state", "url": self.HUB, "hasAppShell": True,
-            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/fresh"}, {"url": f"{self.ORIGIN}/app/keep"}],
+            "sidebarLinks": [{"url": f"{self.ORIGIN}/app/fresh", "priority": 1}, {"url": f"{self.ORIGIN}/app/keep", "priority": 1}],
         }, now=t0 + 10)
         navs = [c for c in browser.calls if c[0] == "navigate"]
         self.assertEqual(navs, [("navigate", "s-3", f"{self.ORIGIN}/app/fresh")])
@@ -299,15 +299,52 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         self.assertEqual(pool.summary(t0 + 630)["tabs"][1]["state"], "SYNCING_APPROVAL_CARD")
         self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [])
 
-        # When SPA soft_sync_chat succeeds, it repeats soft sync after 35s interval without Page.reload
+        # 2nd attempt after 35s tries SPA soft_sync_chat once more before escalating
         pool.tick(now=t0 + 670)
         self.assertEqual(len(soft_calls), 2)
         self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [])
-        # Only if soft_sync_chat returns False (e.g. sidebar unavailable) does fallback reload fire
-        browser.soft_sync_ok = False
+        # 3rd attempt (soft_sync_count >= 2) MUST escalate to Page.reload even while soft_sync_chat still returns True
         pool.tick(now=t0 + 710)
+        self.assertEqual(len(soft_calls), 2)
         self.assertEqual([c for c in browser.calls if c == ("reload", "s-2")], [("reload", "s-2")])
         self.assertIn("sidebar_flag_soft_synced", [k for k, _ in events])
+        self.assertIn("sidebar_desync_refreshed", [k for k, _ in events])
+
+    def test_idle_and_non_task_chats_are_ignored_and_pruned(self):
+        t0 = 7000.0
+        pool, browser, events = self._make_pool([
+            {"targetId": "t-hub", "type": "page", "url": self.HUB},
+            {"targetId": "t-chat", "type": "page", "url": f"{self.ORIGIN}/app/plain_chat"},
+            {"targetId": "t-task", "type": "page", "url": f"{self.ORIGIN}/app/real_task"},
+        ], max_tabs=6)
+        pool.reconcile_targets(now=t0)
+        pool.on_page_push("s-1", {
+            "type": "state", "url": self.HUB, "hasAppShell": True,
+            "sidebarLinks": [
+                {"url": f"{self.ORIGIN}/app/idle_chat_1", "label": "黎曼猜想与素数奥秘", "priority": 0},
+                {"url": f"{self.ORIGIN}/app/active_task_1", "label": "网络延迟分析", "priority": 1},
+            ],
+        }, now=t0 + 1)
+        opened_urls = [c[1] for c in browser.calls if c[0] == "create_target"]
+        self.assertEqual(opened_urls, [f"{self.ORIGIN}/app/active_task_1"])
+
+        pool.on_page_push("s-2", {
+            "type": "state", "url": f"{self.ORIGIN}/app/plain_chat",
+            "hasAppShell": True, "isTaskChat": False, "isGenerating": False, "respLen": 100,
+        }, now=t0 + 2)
+        pool.on_page_push("s-3", {
+            "type": "state", "url": f"{self.ORIGIN}/app/real_task",
+            "hasAppShell": True, "isTaskChat": True, "isGenerating": False, "respLen": 100,
+        }, now=t0 + 2)
+        self.assertEqual(next(t["state"] for t in pool.summary(t0 + 5)["tabs"] if t["url"].endswith("/plain_chat")), "NON_TASK_CHAT")
+        pool.tick(now=t0 + 10)
+        self.assertEqual([c for c in browser.calls if c[0] == "close_target"], [])
+        pool.tick(now=t0 + 20)
+        self.assertEqual([c for c in browser.calls if c[0] == "close_target"], [("close_target", "t-chat")])
+        self.assertIn("non_task_tab_closed", [k for k, _ in events])
+        remaining = [t["url"] for t in pool.summary(t0 + 20)["tabs"]]
+        self.assertIn(f"{self.ORIGIN}/app/real_task", remaining)
+        self.assertNotIn(f"{self.ORIGIN}/app/plain_chat", remaining)
 
     def test_seeded_recent_approvals_suppress_post_reload_resync_and_silent_auth_probe_recovers_cookie(self):
         td = pathlib.Path(tempfile.mkdtemp())
@@ -380,7 +417,7 @@ class SessionPoolIntegrationTests(unittest.TestCase):
         with self.assertRaises(BufferError):
             pool.reserve_lease_tab("ls-6", now=t0 + 6)
 
-        sidebar = [{"url": f"{self.ORIGIN}/app/manual_{i}"} for i in range(1, 5)]
+        sidebar = [{"url": f"{self.ORIGIN}/app/manual_{i}", "priority": 1} for i in range(1, 5)]
         for step in range(4):
             pool.on_page_push("s-1", {"type": "state", "url": self.HUB, "hasAppShell": True, "sidebarLinks": sidebar}, now=t0 + 10 + step)
             pool.reconcile_targets(now=t0 + 10 + step)

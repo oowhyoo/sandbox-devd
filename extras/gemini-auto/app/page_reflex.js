@@ -36,6 +36,7 @@
   if (!core) return;
 
   const STATE_SEL = 'bard-sidenav, side-navigation-content, mat-sidenav, conversations-list, gem-icon-button.send-button, input-container, .response-container-header-processing-state, a[href*="/app/"]';
+  const TASK_DOM_SEL = 'remy-plan-pill, remy-confirmation-card-v2, remy-goal-status-footer, spark-thinking-steps, spark-waiting-for-user-banner';
   const LAYOUT_CSS = 'chat-window, conversation-container, model-response, user-query, remy-confirmation-card-v2 { content-visibility: visible !important; }';
 
   let stateTimer = null;
@@ -171,6 +172,7 @@
       authRequired: false,
       offDomain: false,
       hasAppShell,
+      isTaskChat: !!document.querySelector(TASK_DOM_SEL),
       enabled: st.enabled,
       loopPaused: st.loopPaused,
       url: curHref,
@@ -275,8 +277,8 @@
       addTimer(() => {
         const link = document.querySelector(`a[href="${want}"], a[href$="${want}"]`) || target;
         core.dispatchSyntheticClick(link);
-        addTimer(() => { if (reflex) reflex.scanNow(); pushStateNow(); }, 400);
-      }, 120);
+        addTimer(() => { if (reflex) reflex.scanNow(); pushStateNow(); }, 600);
+      }, 400);
       return { ok: true };
     },
     ensureTaskMode() {
