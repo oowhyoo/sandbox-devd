@@ -18,7 +18,7 @@ Coordinate up to 5 concurrent Gemini Web Task-mode worker tabs inside the `gemin
 
 1. **Ensure `devctl` context:** Load `devctl` if not yet active so host execution rules apply.
 
-2. **Atomic launch via stdin (`gswarm launch --plan -`):** Dispatch in a single `devctl -w` call (wrapped in a local POSIX `.sh` script if sandbox command filters are strict) instead of splitting `init`, temporary `/tmp/plan.json` writes, and `run`. `gswarm launch` automatically validates the plan schema, wakes `gemini-auto` from `standby` (renewing TTL), snapshots any dirty tracked edits, creates worktrees, renames worker tabs to `[sub:<Model>] <ParentTask> · <SubTask>`, and polls until all waves settle.
+2. **Atomic launch via stdin (`gswarm launch --plan -`):** Dispatch in a single `devctl -w` call (or `devctl -w -f` local script if command filters trigger) instead of splitting `init` and `run`:
 
    - `simple` -> `4 Hydrogen` (mechanical renames, docs sync, boilerplate)
    - `standard` -> `4 Neon` (feature modules, refactors, unit/integration tests)
@@ -51,7 +51,7 @@ devctl -w -- gswarm launch --repo ~/projects/my-repo --run-id run_feat1 --parent
 PLAN_EOF
 ```
 
-3. **Inspect logs or steer failing units:** CLI JSON summaries automatically cap `verify_output` tails to prevent stdout truncation and include `verify_log` (`<worktree>/.swarm/verify.log`) for full build/test output. If a task reports `NEEDS_REPAIR`, steer it in-place and escalate to `hard` (`4 Carbon`, updating its tab prefix to `[sub:Carbon]`):
+3. **Inspect logs or steer failing units:** Check the `verify_log` path in the JSON summary when full build/test output is needed. If a task reports `NEEDS_REPAIR`, steer it in-place (escalating to `hard` when needed):
 
 ```bash
 devctl -w 'gswarm steer --run run_feat1 --task t1-core --difficulty hard --message "Fix race in Close() and re-run tests"'
