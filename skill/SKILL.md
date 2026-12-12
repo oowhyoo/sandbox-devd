@@ -2,13 +2,14 @@
 name: devctl
 description: Connect to and manage a remote Linux or Windows host and LAN nodes via devctl.
 ---
+<!-- skill-rev: v0.3.0 -->
 # devctl
 
-Run commands on the remote host (Linux or Windows) and LAN nodes via `devctl` on `PATH`:
+Manage the remote host (Linux or Windows) and LAN nodes via `devctl` on `PATH`:
 
-- **Context:** Read `devctl cat AGENTS.md` first when touching host projects, services, or LAN nodes, loading linked docs on demand.
-- **Execute (SSH-style):** Pass any shell command (`devctl [-C dir] 'rg -n pattern && git status'`), multi-line heredoc (`devctl [-C dir] << 'EOF' ... EOF`), or direct argv (`devctl [-C dir] -- <prog> [args...]`).
-- **Long tasks & daemons:** Add `-w` (`devctl -w [-C dir] 'go test -race ./...'`) to run builds or test suites as disconnect-surviving remote jobs streamed to completion; use `devctl job <start|list|logs|cancel>` for persistent background daemons.
-- **Parallel Git Swarm:** When acting as the main Hub session (not inside a `.swarm/` worker worktree) on multi-module Git work (`>= 2` independent slices; keep 1-2 file edits direct), load the `gswarm` skill to coordinate isolated worktree workers rather than built-in subagents.
-- **Artifacts & safety:** Use `devctl pull` / `devctl push` only when transferring real files; edit remote code directly on the host rather than staging local copies to upload, and never echo `.env` files or raw `Bearer` tokens in CLI args/stdout.
-- **Bootstrap:** Run `devctl status` to verify host OS/endpoint; if unconfigured after a container reset, ask for `devctl-bundle.tar.gz` and run `python3 devctl-bundle/install.py`.
+- **2-Step Progressive Context:** Read `devctl cat AGENTS.md` on first host touch. When a task targets a secondary LAN node, device, or browser, co-read the host's node card (`docs/nodes.md`, `docs/nodes/<target>.md`, or bundled `references/<target>.md`) in the **same** initial command.
+- **Batch Recon & Consolidated Writes:** Combine multi-step read-only probes into a single `devctl [-C dir] << 'EOF' ... EOF` heredoc (or `devctl [-C dir] -- <prog> [args...]`); never use legacy `devctl exec` or wrap `devctl` inside local Python `subprocess` loops. Probe target OS/shell quirks read-only first, then apply mutations in one consolidated script.
+- **Bounded Long Tasks:** Use `devctl -w [-C dir] 'cmd'` for foreground builds/tests, or `devctl job start` followed by `devctl job wait <id> --timeout 60 --tail 50` (exits `124` cleanly while the job continues); never run `sleep && devctl job logs` polling loops.
+- **Policy & Privilege Circuit-Breaker:** Never read or echo `.env` files, private keys, or raw auth tokens, and avoid bare `rm -rf` strings. On `POLICY_DECISION_DENY` or non-whitelisted `sudo` failure, stop retrying immediately and pivot to local sandbox processing or emit one copy-pasteable user command.
+- **Parallel Git Swarm:** When acting as the main Hub session (outside `.swarm/` worktrees) on `>= 2` independent Git slices, load `gswarm` to coordinate isolated worktree workers instead of built-in subagents.
+- **Artifacts & Bootstrap:** Use `devctl pull` / `devctl push` (`--include-all` when needed) only for real file transfers; edit remote code directly on the host. Check connectivity with `devctl status`; if unconfigured after a container reset, ask for `devctl-bundle.tar.gz` and run `python3 devctl-bundle/install.py`.

@@ -115,6 +115,36 @@ if errs:
     sys.exit(2)
 PYEOF
 
+
+# 9. Portable skill kit line-cap, skill-rev & zero-private-IP gate
+if [ -f skill/SKILL.md ]; then
+  SKILL_LINES=$(wc -l < skill/SKILL.md | tr -d ' ')
+  if [ "$SKILL_LINES" -gt 45 ]; then
+    echo "FAIL: skill/SKILL.md is $SKILL_LINES lines (hard cap 45)." >&2
+    exit 2
+  fi
+  if ! grep -qE '<!-- skill-rev: v[0-9]+\.[0-9]+\.[0-9]+ -->' skill/SKILL.md; then
+    echo "FAIL: skill/SKILL.md missing <!-- skill-rev: vX.Y.Z --> marker." >&2
+    exit 2
+  fi
+  if ! python3 - << 'SKILLPY'
+import pathlib, re, sys
+priv = re.compile(r"(?:\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|\b192\.168\.\d{1,3}\.\d{1,3}\b|\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b|ffmx_debian|devctl\.dpdns\.org)")
+errs = []
+for f in sorted(pathlib.Path("skill").rglob("*.md")) + sorted(pathlib.Path("skill").rglob("*.tmpl")):
+    m = priv.search(f.read_text(encoding="utf-8"))
+    if m:
+        errs.append(f"{f}: contains private/personal reference {m.group(0)!r}")
+if errs:
+    for e in errs:
+        print(f"FAIL: {e}", file=sys.stderr)
+    sys.exit(2)
+SKILLPY
+  then
+    exit 2
+  fi
+fi
+
 if [ "${1:-}" = "--all" ] && [ -x extras/gemini-auto/ops/verify-harness.sh ]; then
   ./extras/gemini-auto/ops/verify-harness.sh
 fi

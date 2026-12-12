@@ -1,0 +1,24 @@
+# AGENTS.md — Host Workspace Router
+
+## Quick Verification Commands
+
+- Host & service health: `<HEALTH_CHECK_CMD>`
+- Active containers / daemons: `<DAEMON_STATUS_CMD>`
+- LAN hub diagnostics (optional): `<LAN_DOCTOR_CMD>`
+
+## Workspace Layout
+
+- `~/projects/` — Active Git repositories (read `<repo>/AGENTS.md` on entry).
+- `~/services/` — Long-running stacks and compose files.
+- `~/backups/` — Cold archives; `~/tmp/` — Short-lived scratch files.
+
+## Non-Obvious Host Truths & Boundaries
+
+- **Always:** Batch read-only checks into one `devctl << 'EOF'` call; use `devctl job wait <id> --timeout 60 --tail 50` for long tasks.
+- **Ask First:** Destructive deletes, host networking/firewall edits, or new always-on daemons.
+- **Never:** Read, print, or commit `.env*`, private keys, `~/.config/devd/config.json`, or raw auth tokens.
+
+## Progressive Context Index (Load On Demand)
+
+- LAN nodes & device quirks: `docs/nodes.md` (split into `docs/nodes/<target>.md` once >150 lines)
+- Host baseline & hardware notes: `docs/baseline.md`
