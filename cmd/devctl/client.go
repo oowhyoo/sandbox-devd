@@ -24,6 +24,56 @@ func clientTargetQuery() string {
 	return "os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
 }
 
+func currentExecutableInfo() (string, string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", "", err
+	}
+	if realExe, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = realExe
+	}
+	sum, _, err := sha256File(exe)
+	if err != nil {
+		return exe, "", err
+	}
+	return exe, sum, nil
+}
+
+func selfUpdateFromPool(wantSHA string) (bool, error) {
+	if os.Getenv("DEVCTL_NO_SELF_UPDATE") == "1" || wantSHA == "" {
+		return false, nil
+	}
+	exe, curSHA, err := currentExecutableInfo()
+	if err != nil || exe == "" {
+		return false, err
+	}
+	if strings.EqualFold(wantSHA, curSHA) {
+		return false, nil
+	}
+	if err := ensurePoolDaemon(); err != nil {
+		return false, err
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://unix/v1/client?"+clientTargetQuery(), nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set(hdrTelemetryMeta, buildTelemetryMeta("self-update", false))
+	resp, err := newUnixPoolClient(60 * time.Second).Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("HTTP %d from /v1/client", resp.StatusCode)
+	}
+	if err := applyBinaryUpdate(resp, exe, wantSHA); err != nil {
+		return false, err
+	}
+	_ = stopPoolDaemon()
+	return true, nil
+}
+
 func (d *poolDaemon) maybeSelfUpdate(baseURL, wantSHA string) {
 	if os.Getenv("DEVCTL_NO_SELF_UPDATE") == "1" || wantSHA == "" || d.selfPath == "" {
 		return

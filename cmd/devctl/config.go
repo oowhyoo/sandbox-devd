@@ -19,6 +19,7 @@ const (
 		"+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 	idleTimeout         = 300 * time.Second
 	keepaliveInterval   = 12 * time.Second
+	updateCheckInterval = 5 * time.Minute
 	defaultCooldownSec  = 180.0
 	maxBufferedRetryLen = 4 << 20
 )

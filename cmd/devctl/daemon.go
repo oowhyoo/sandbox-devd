@@ -80,6 +80,7 @@ type poolDaemon struct {
 	cfg            *ClientConfig
 	lastClientNano atomic.Int64
 	lastWireNano   atomic.Int64
+	lastUpdChkNano atomic.Int64
 	activeReqs     atomic.Int32
 	updating       atomic.Bool
 	needRestart    atomic.Bool
@@ -329,7 +330,7 @@ func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot
 		recordActiveEndpoint(d.currentConfig(), slot.baseURL)
 	}
 	d.streamResponseBack(w, resp, slot.baseURL)
-	d.inspectHealthIfApplicable(r.URL.Path, resp.StatusCode, slot.baseURL)
+	d.maybeScheduleUpdateCheck(r.URL.Path, resp.StatusCode, slot.baseURL)
 	return true, nil
 }
 
@@ -376,8 +377,16 @@ func (d *poolDaemon) streamResponseBack(w http.ResponseWriter, resp *http.Respon
 	}
 }
 
-func (d *poolDaemon) inspectHealthIfApplicable(reqPath string, status int, baseURL string) {
-	if reqPath == "/v1/health" && status == http.StatusOK {
+func (d *poolDaemon) maybeScheduleUpdateCheck(reqPath string, status int, baseURL string) {
+	if status != http.StatusOK || reqPath == "/v1/health" || reqPath == "/v1/client" {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := d.lastUpdChkNano.Load()
+	if prev != 0 && time.Duration(now-prev) < updateCheckInterval {
+		return
+	}
+	if d.lastUpdChkNano.CompareAndSwap(prev, now) {
 		go d.probeKeepaliveAndUpdate(baseURL, true)
 	}
 }
@@ -436,6 +445,7 @@ func (d *poolDaemon) probeKeepaliveAndUpdate(baseURL string, checkUpdateOnly boo
 		return
 	}
 	saveRemoteHome(doc.DefaultCWD)
+	d.lastUpdChkNano.Store(time.Now().UnixNano())
 	d.maybeSelfUpdate(baseURL, doc.ClientSHA256)
 }
 
@@ -454,6 +464,9 @@ func runPoolDaemon() int {
 	ln, err := net.Listen("unix", spath)
 	if err != nil {
 		return 1
+	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
 	}
 	_ = os.Chmod(spath, 0o600)
 	mySockInfo, _ := os.Stat(spath)

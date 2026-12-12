@@ -46,12 +46,17 @@ func cmdStatus() int {
 		Hostname       string `json:"hostname"`
 		DefaultCWD     string `json:"default_cwd"`
 		TokenExpiresAt *int64 `json:"token_expires_at"`
+		ClientSHA256   string `json:"client_sha256"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		fmt.Fprintf(os.Stderr, "devctl: invalid health json: %v\n", err)
 		return 1
 	}
 	saveRemoteHome(doc.DefaultCWD)
+	updated, updErr := selfUpdateFromPool(doc.ClientSHA256)
+	if updErr != nil {
+		fmt.Fprintf(os.Stderr, "devctl: self-update skipped: %v\n", updErr)
+	}
 	ttlStr := "static"
 	if doc.TokenExpiresAt != nil {
 		rem := max(0, *doc.TokenExpiresAt-time.Now().Unix())
@@ -65,8 +70,12 @@ func cmdStatus() int {
 	if ep != "" {
 		epSuffix = " endpoint=" + ep
 	}
-	fmt.Printf("ok=true server_version=%s%s user=%s@%s cwd=%s ttl_remaining=%s%s\n",
-		doc.ServerVersion, osField, doc.User, doc.Hostname, doc.DefaultCWD, ttlStr, epSuffix)
+	updSuffix := ""
+	if updated {
+		updSuffix = " client_updated=true"
+	}
+	fmt.Printf("ok=true server_version=%s client_version=%s%s user=%s@%s cwd=%s ttl_remaining=%s%s%s\n",
+		doc.ServerVersion, clientVersion, osField, doc.User, doc.Hostname, doc.DefaultCWD, ttlStr, epSuffix, updSuffix)
 	return 0
 }
 
