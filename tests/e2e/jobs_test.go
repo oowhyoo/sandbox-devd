@@ -331,3 +331,61 @@ func TestJobStartPositionalCommandAndLegacyForms(t *testing.T) {
 		}
 	}
 }
+
+func TestJobWaitTailAndFollowTimeout(t *testing.T) {
+	env := setupRunEnv(t)
+
+	// 1. Invalid flags rejected locally with exit 2 before any network call
+	for _, badArgs := range [][]string{
+		{"job", "wait", "job_dummy", "--timeout", "0"},
+		{"job", "wait", "job_dummy", "--timeout", "-3"},
+		{"job", "wait", "job_dummy", "--tail", "-1"},
+		{"job", "logs", "job_dummy", "-f", "--timeout", "0"},
+		{"job", "logs", "job_dummy", "--timeout=-5"},
+	} {
+		_, _, code := env.runDevctl(nil, badArgs...)
+		if code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", badArgs, code)
+		}
+	}
+
+	// 2. job wait --timeout 30 --tail 20 on 50-line job prints <= 20 lines and returns job exit code
+	idOut, errOut, code := env.runDevctl(nil, "job", "start", "--label", "tail-50",
+		`for i in $(seq 1 50); do echo "line-$i"; done; exit 7`)
+	if code != 0 {
+		t.Fatalf("job start tail-50 failed: code=%d err=%q", code, string(errOut))
+	}
+	jobID := strings.TrimSpace(string(idOut))
+	wOut, wErr, wCode := env.runDevctl(nil, "job", "wait", jobID, "--timeout", "30", "--tail", "20")
+	if wCode != 7 {
+		t.Fatalf("expected job wait exit 7, got %d (out=%q err=%q)", wCode, string(wOut), string(wErr))
+	}
+	lines := strings.Split(strings.TrimSpace(string(wOut)), "\n")
+	if len(lines) != 20 || lines[0] != "line-31" || lines[19] != "line-50" {
+		t.Fatalf("expected last 20 lines (line-31..line-50), got %d lines: %v", len(lines), lines)
+	}
+
+	// 3. Long-running job: job wait --timeout 2 --tail 10 and job logs -f --timeout 2 exit 124 while job stays running
+	longIDOut, longErr, code := env.runDevctl(nil, "job", "start", "--label", "long-sleep",
+		`echo "started-ok"; sleep 20`)
+	if code != 0 {
+		t.Fatalf("job start long-sleep failed: code=%d err=%q", code, string(longErr))
+	}
+	longID := strings.TrimSpace(string(longIDOut))
+	t.Cleanup(func() { _, _, _ = env.runDevctl(nil, "job", "cancel", longID) })
+
+	wtOut, wtErr, wtCode := env.runDevctl(nil, "job", "wait", longID, "--timeout", "2", "--tail", "10")
+	if wtCode != 124 || !strings.Contains(string(wtOut), "started-ok") || !strings.Contains(string(wtErr), "timeout after 2s") {
+		t.Fatalf("unexpected job wait timeout: code=%d out=%q err=%q", wtCode, string(wtOut), string(wtErr))
+	}
+
+	ltOut, ltErr, ltCode := env.runDevctl(nil, "job", "logs", longID, "-f", "--timeout", "2")
+	if ltCode != 124 || !strings.Contains(string(ltOut), "started-ok") || !strings.Contains(string(ltErr), "timeout after 2s") {
+		t.Fatalf("unexpected job logs timeout: code=%d out=%q err=%q", ltCode, string(ltOut), string(ltErr))
+	}
+
+	listOut, _, listCode := env.runDevctl(nil, "job", "list")
+	if listCode != 0 || !strings.Contains(string(listOut), longID+"\tstate=running") {
+		t.Fatalf("expected %s to remain running, got list=%q", longID, string(listOut))
+	}
+}

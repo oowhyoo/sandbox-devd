@@ -1,17 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 )
 
 func cmdJob(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "devctl job: usage: devctl job <start|list|logs|cancel>")
+		fmt.Fprintln(os.Stderr, "devctl job: usage: devctl job <start|list|logs|wait|cancel>")
 		return 2
 	}
 	switch args[0] {
@@ -21,6 +24,8 @@ func cmdJob(args []string) int {
 		return jobList()
 	case "logs":
 		return jobLogs(args[1:])
+	case "wait":
+		return jobWait(args[1:])
 	case "cancel":
 		return jobCancel(args[1:])
 	default:
@@ -70,7 +75,7 @@ func startJobFromSpec(spec taskSpec, wait bool) int {
 		return 1
 	}
 	if wait {
-		return streamJobLogs(doc.JobID, true, "devctl job start")
+		return streamJobLogs(doc.JobID, true, 0, "devctl job start")
 	}
 	fmt.Println(doc.JobID)
 	return 0
@@ -106,20 +111,92 @@ func jobList() int {
 	return 0
 }
 
-func parseJobLogsArgs(args []string) (string, bool, error) {
+func parseIntFlagValue(args []string, i int, name string) (int, int, error) {
+	a := args[i]
+	raw := ""
+	next := i
+	if strings.HasPrefix(a, name+"=") {
+		raw = strings.TrimPrefix(a, name+"=")
+	} else {
+		if i+1 >= len(args) {
+			return 0, i, fmt.Errorf("missing value for %s", name)
+		}
+		next = i + 1
+		raw = args[next]
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, next, fmt.Errorf("invalid integer for %s: %q", name, raw)
+	}
+	return v, next, nil
+}
+
+func parseJobLogsArgs(args []string) (string, bool, int, error) {
 	follow := false
+	timeoutSec := 0
 	var pos []string
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--follow" || a == "-f" {
 			follow = true
-		} else {
-			pos = append(pos, a)
+			continue
+		}
+		if a == "--timeout" || strings.HasPrefix(a, "--timeout=") {
+			v, next, err := parseIntFlagValue(args, i, "--timeout")
+			if err != nil || v <= 0 {
+				return "", false, 0, fmt.Errorf("--timeout must be a positive integer")
+			}
+			timeoutSec = v
+			follow = true
+			i = next
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) != 1 {
+		return "", false, 0, fmt.Errorf("usage: devctl job logs <job_id> [--follow|-f] [--timeout <sec>]")
+	}
+	return pos[0], follow, timeoutSec, nil
+}
+
+func isFlagArg(arg, name string) bool {
+	return arg == name || strings.HasPrefix(arg, name+"=")
+}
+
+func parsePositiveFlag(args []string, i int, name string, minVal int) (int, int, error) {
+	v, next, err := parseIntFlagValue(args, i, name)
+	if err != nil || v < minVal {
+		return 0, next, fmt.Errorf("%s must be >= %d", name, minVal)
+	}
+	return v, next, nil
+}
+
+func parseJobWaitArgs(args []string) (string, int, int, error) {
+	timeoutSec := 0
+	tailLines := 50
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case isFlagArg(args[i], "--timeout"):
+			v, next, err := parsePositiveFlag(args, i, "--timeout", 1)
+			if err != nil {
+				return "", 0, 0, err
+			}
+			timeoutSec, i = v, next
+		case isFlagArg(args[i], "--tail"):
+			v, next, err := parsePositiveFlag(args, i, "--tail", 0)
+			if err != nil {
+				return "", 0, 0, err
+			}
+			tailLines, i = v, next
+		default:
+			pos = append(pos, args[i])
 		}
 	}
 	if len(pos) != 1 {
-		return "", false, fmt.Errorf("usage: devctl job logs <job_id> [--follow]")
+		return "", 0, 0, fmt.Errorf("usage: devctl job wait <job_id> [--timeout <sec>] [--tail <lines>]")
 	}
-	return pos[0], follow, nil
+	return pos[0], timeoutSec, tailLines, nil
 }
 
 type jobLogSnapshot struct {
@@ -131,10 +208,10 @@ type jobLogSnapshot struct {
 	NextStderrOffset int64  `json:"next_stderr_offset"`
 }
 
-func fetchJobLogSnapshot(jobID string, outOff, errOff int64) (jobLogSnapshot, error) {
+func fetchJobLogSnapshot(jobID string, outOff, errOff int64, op string) (jobLogSnapshot, error) {
 	var snap jobLogSnapshot
 	path := fmt.Sprintf("/v1/jobs/%s?stdout_offset=%d&stderr_offset=%d", jobID, outOff, errOff)
-	status, raw, _, err := poolJSONRequestWithOp(http.MethodGet, path, nil, "job-logs")
+	status, raw, _, err := poolJSONRequestWithOp(http.MethodGet, path, nil, op)
 	if err != nil {
 		return snap, err
 	}
@@ -145,18 +222,35 @@ func fetchJobLogSnapshot(jobID string, outOff, errOff int64) (jobLogSnapshot, er
 }
 
 func jobLogs(args []string) int {
-	jobID, follow, err := parseJobLogsArgs(args)
+	jobID, follow, timeoutSec, err := parseJobLogsArgs(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl job logs: %v\n", err)
-		return 1
+		return 2
 	}
-	return streamJobLogs(jobID, follow, "devctl job logs")
+	return streamJobLogs(jobID, follow, timeoutSec, "devctl job logs")
 }
 
-func streamJobLogs(jobID string, follow bool, errPrefix string) int {
+func jobWait(args []string) int {
+	jobID, timeoutSec, tailLines, err := parseJobWaitArgs(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "devctl job wait: %v\n", err)
+		return 2
+	}
+	return waitJobWithTail(jobID, timeoutSec, tailLines)
+}
+
+func makeDeadline(timeoutSec int) time.Time {
+	if timeoutSec <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(time.Duration(timeoutSec) * time.Second)
+}
+
+func streamJobLogs(jobID string, follow bool, timeoutSec int, errPrefix string) int {
 	var outOff, errOff int64
+	deadline := makeDeadline(timeoutSec)
 	for {
-		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff)
+		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff, "job-logs")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s (%s): %v\n", errPrefix, jobID, err)
 			return 1
@@ -167,9 +261,105 @@ func streamJobLogs(jobID string, follow bool, errPrefix string) int {
 		if done, code := checkLogsTerminal(snap, follow, hasMore); done {
 			return code
 		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			fmt.Fprintf(os.Stderr, "%s: timeout after %ds (job_id=%s state=%s); job continues in background\n",
+				errPrefix, timeoutSec, jobID, snap.State)
+			return 124
+		}
 		if !hasMore {
 			time.Sleep(150 * time.Millisecond)
 		}
+	}
+}
+
+func waitJobWithTail(jobID string, timeoutSec, tailLines int) int {
+	var outOff, errOff int64
+	var outBuf, errBuf []byte
+	deadline := makeDeadline(timeoutSec)
+	for {
+		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff, "job-wait")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "devctl job wait (%s): %v\n", jobID, err)
+			return 1
+		}
+		hasMore := false
+		if b := decodeB64(snap.StdoutB64); len(b) > 0 {
+			outBuf = appendTailChunk(outBuf, b, tailLines)
+			hasMore = true
+		}
+		if b := decodeB64(snap.StderrB64); len(b) > 0 {
+			errBuf = appendTailChunk(errBuf, b, tailLines)
+			hasMore = true
+		}
+		outOff = snap.NextStdoutOffset
+		errOff = snap.NextStderrOffset
+		if done, code := checkLogsTerminal(snap, true, hasMore); done {
+			flushTailBuffers(outBuf, errBuf, tailLines)
+			return code
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			flushTailBuffers(outBuf, errBuf, tailLines)
+			fmt.Fprintf(os.Stderr, "devctl job wait: timeout after %ds (job_id=%s state=%s); job continues in background\n",
+				timeoutSec, jobID, snap.State)
+			return 124
+		}
+		if !hasMore {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+}
+
+func decodeB64(s string) []byte {
+	if s == "" {
+		return nil
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func appendTailChunk(buf, chunk []byte, maxLines int) []byte {
+	if maxLines <= 0 {
+		return nil
+	}
+	buf = append(buf, chunk...)
+	if bytes.Count(buf, []byte{'\n'}) > maxLines*4 {
+		return trimTailLines(buf, maxLines)
+	}
+	return buf
+}
+
+func trimTailLines(b []byte, n int) []byte {
+	if n <= 0 || len(b) == 0 {
+		return nil
+	}
+	end := len(b)
+	if b[end-1] == '\n' {
+		end--
+	}
+	lines := 0
+	for i := end - 1; i >= 0; i-- {
+		if b[i] == '\n' {
+			lines++
+			if lines == n {
+				return b[i+1:]
+			}
+		}
+	}
+	return b
+}
+
+func flushTailBuffers(outBuf, errBuf []byte, tailLines int) {
+	if tailLines <= 0 {
+		return
+	}
+	if out := trimTailLines(outBuf, tailLines); len(out) > 0 {
+		_, _ = os.Stdout.Write(out)
+	}
+	if errOut := trimTailLines(errBuf, tailLines); len(errOut) > 0 {
+		_, _ = os.Stderr.Write(errOut)
 	}
 }
 
@@ -191,17 +381,13 @@ func checkLogsTerminal(snap jobLogSnapshot, follow, hasMore bool) (bool, int) {
 
 func writeJobChunks(outB64, errB64 string) bool {
 	wrote := false
-	if outB64 != "" {
-		if b, err := base64.StdEncoding.DecodeString(outB64); err == nil && len(b) > 0 {
-			_, _ = os.Stdout.Write(b)
-			wrote = true
-		}
+	if b := decodeB64(outB64); len(b) > 0 {
+		_, _ = os.Stdout.Write(b)
+		wrote = true
 	}
-	if errB64 != "" {
-		if b, err := base64.StdEncoding.DecodeString(errB64); err == nil && len(b) > 0 {
-			_, _ = os.Stderr.Write(b)
-			wrote = true
-		}
+	if b := decodeB64(errB64); len(b) > 0 {
+		_, _ = os.Stderr.Write(b)
+		wrote = true
 	}
 	return wrote
 }
