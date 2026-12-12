@@ -16,6 +16,8 @@ Subcommands:
   push     Upload file/dir:   devctl push [--include-all] <local> <remote> [--mode OCTAL]
   pull     Download file/dir: devctl pull [--include-all] <remote>... <local>
   job      Background jobs:   devctl job <start|list|logs|wait|cancel> [options]
+  patch    Apply Codex patch: devctl [-C DIR] patch [-f FILE] [--dry-run]
+  read     Read file slice:   devctl [-C DIR] read <remote_path> [--lines START:END] [-N]
 
 Run 'devctl <subcommand> --help' for subcommand flags.`
 
@@ -23,6 +25,8 @@ var subHelpText = map[string]string{
 	"status": "Usage: devctl status",
 	"push":   "Usage: devctl push [--include-all] <local_path> <remote_path> [--mode OCTAL]\n(Directory pushes exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
 	"pull":   "Usage: devctl pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
+	"patch":  "Usage: devctl [-C DIR] patch [-f LOCAL_PATCH_FILE] [--dry-run]\n(Reads Codex *** Begin Patch envelope from -f or stdin; all-or-nothing atomic apply)",
+	"read":   "Usage: devctl [-C DIR] read <remote_path> [--lines START:END] [-N|--no-numbers]",
 	"job":    "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | cmd | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f] [--timeout <sec>]\n  devctl job wait <job_id> [--timeout <sec>] [--tail <lines>]\n  devctl job cancel <job_id>",
 }
 
@@ -101,6 +105,12 @@ func dispatchMain(argv []string) int {
 	if code, handled := dispatchNamedSubcommand(argv[0], argv[1:]); handled {
 		return code
 	}
+	if len(argv) >= 3 && (argv[0] == "-C" || argv[0] == "--cwd") && (argv[2] == "patch" || argv[2] == "read") {
+		rest := append([]string{"-C", argv[1]}, argv[3:]...)
+		if code, handled := dispatchNamedSubcommand(argv[2], rest); handled {
+			return code
+		}
+	}
 	return dispatchTopLevelTask(argv)
 }
 
@@ -109,6 +119,8 @@ var namedDispatchers = map[string]func([]string) int{
 	"push":   cmdPush,
 	"pull":   cmdPull,
 	"job":    cmdJob,
+	"patch":  cmdPatch,
+	"read":   cmdRead,
 }
 
 func dispatchNamedSubcommand(sub string, rest []string) (int, bool) {

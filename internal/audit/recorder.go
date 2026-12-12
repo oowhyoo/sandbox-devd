@@ -185,6 +185,10 @@ func inferOp(method, p string) string {
 		return "job-logs"
 	case method == http.MethodDelete && strings.HasPrefix(p, "/v1/jobs/"):
 		return "job-cancel"
+	case method == http.MethodPost && p == "/v1/patch":
+		return "patch"
+	case method == http.MethodGet && p == "/v1/read":
+		return "read"
 	default:
 		return ""
 	}
@@ -266,8 +270,12 @@ func inspectRequest(r *http.Request, ev *Event) {
 	if r.ContentLength > 0 {
 		ev.ReqBytes = r.ContentLength
 	}
-	if r.URL.Path == "/v1/artifacts" {
+	if r.URL.Path == "/v1/artifacts" || r.URL.Path == "/v1/read" {
 		ev.CmdHead = truncateRunes(RedactText(r.URL.Query().Get("path")), maxCmdHeadRunes)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/patch" {
+		inspectPatchRequest(r, ev)
 		return
 	}
 	if r.Method != http.MethodPost || (r.URL.Path != "/v1/runs" && r.URL.Path != "/v1/jobs") {
@@ -474,5 +482,41 @@ func (c *captureWriter) finalize(ev *Event) {
 	}
 	if c.status >= 400 {
 		ev.ExitCode = 1
+	}
+}
+
+func inspectPatchRequest(r *http.Request, ev *Event) {
+	if r.Body == nil || r.ContentLength > maxPeekBody {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPeekBody+1))
+	if err != nil {
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	ev.ReqBytes = int64(len(raw))
+	if len(raw) > maxPeekBody {
+		return
+	}
+	var spec struct {
+		CWD   string `json:"cwd"`
+		Patch string `json:"patch"`
+	}
+	if json.Unmarshal(raw, &spec) != nil {
+		return
+	}
+	ev.CWD = spec.CWD
+	var files []string
+	for _, line := range strings.Split(spec.Patch, "\n") {
+		t := strings.TrimSpace(line)
+		for _, prefix := range []string{"*** Add File: ", "*** Update File: ", "*** Delete File: "} {
+			if rest, ok := strings.CutPrefix(t, prefix); ok {
+				files = append(files, strings.TrimSpace(rest))
+			}
+		}
+	}
+	if len(files) > 0 {
+		summary := fmt.Sprintf("%d file(s): %s", len(files), strings.Join(files, ", "))
+		ev.CmdHead = truncateRunes(RedactText(summary), maxCmdHeadRunes)
 	}
 }

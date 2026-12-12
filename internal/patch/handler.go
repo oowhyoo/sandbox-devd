@@ -1,0 +1,91 @@
+package patch
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+
+	"devd/internal/pathguard"
+)
+
+const maxPatchRequestBytes = 4 << 20
+
+// Handler serves POST /v1/patch and GET /v1/read endpoints.
+type Handler struct {
+	guard *pathguard.Guard
+}
+
+// NewHandler creates a Handler protected by guard.
+func NewHandler(guard *pathguard.Guard) *Handler {
+	return &Handler{guard: guard}
+}
+
+type patchRequest struct {
+	CWD    string `json:"cwd"`
+	Patch  string `json:"patch"`
+	DryRun bool   `json:"dry_run"`
+}
+
+func (h *Handler) HandlePatch(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxPatchRequestBytes)
+	var req patchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	res, err := Apply(h.guard, req.CWD, req.Patch, req.DryRun)
+	if err != nil {
+		writeApplyError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+func (h *Handler) HandleRead(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	rawPath := q.Get("path")
+	cwd := q.Get("cwd")
+	start, _ := strconv.Atoi(q.Get("start"))
+	end, _ := strconv.Atoi(q.Get("end"))
+	numbered := q.Get("numbered") != "0"
+
+	res, err := ReadSlice(h.guard, ReadOptions{CWD: cwd, Path: rawPath, Start: start, End: end, Numbered: numbered})
+	if err != nil {
+		writeApplyError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+func writeApplyError(w http.ResponseWriter, err error) {
+	var ae *ApplyError
+	if !errors.As(err, &ae) {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	switch ae.Kind {
+	case ErrKindForbidden:
+		writeJSONError(w, http.StatusForbidden, ae.Error())
+	case ErrKindNotFound:
+		writeJSONError(w, http.StatusNotFound, ae.Error())
+	case ErrKindParse:
+		writeJSONError(w, http.StatusBadRequest, ae.Error())
+	case ErrKindMatch:
+		if errors.Is(ae.Err, ErrBinaryFile) {
+			writeJSONError(w, http.StatusUnsupportedMediaType, ae.Error())
+			return
+		}
+		writeJSONError(w, http.StatusUnprocessableEntity, ae.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, ae.Error())
+	}
+}
+
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}

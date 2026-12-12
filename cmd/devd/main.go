@@ -17,6 +17,7 @@ import (
 	"devd/internal/clientembed"
 	"devd/internal/config"
 	"devd/internal/jobs"
+	"devd/internal/patch"
 	"devd/internal/pathguard"
 	"devd/internal/runner"
 )
@@ -216,6 +217,7 @@ func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) http.Handler {
 	art := artifacts.NewHandler(guard)
 	runs := runner.NewHandler(guard)
 	jb := jobs.NewHandler(jobMgr)
+	pt := patch.NewHandler(guard)
 	mux.HandleFunc("GET /v1/health", clientembed.HandleHealth)
 	mux.HandleFunc("GET /v1/client", clientembed.HandleClient)
 	mux.HandleFunc("PUT /v1/artifacts", art.HandlePut)
@@ -225,6 +227,8 @@ func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) http.Handler {
 	mux.HandleFunc("GET /v1/jobs", jb.HandleList)
 	mux.HandleFunc("GET /v1/jobs/{job_id}", jb.HandleGet)
 	mux.HandleFunc("DELETE /v1/jobs/{job_id}", jb.HandleCancel)
+	mux.HandleFunc("POST /v1/patch", pt.HandlePatch)
+	mux.HandleFunc("GET /v1/read", pt.HandleRead)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		auth.WriteError(w, http.StatusNotFound, "ERR_NOT_FOUND", "route not found")
 	})
