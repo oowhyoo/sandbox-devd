@@ -258,8 +258,8 @@ func (d *poolDaemon) proxyUpstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var lastErr error
-	for _, slot := range d.buildAttemptPlan(body.replayable) {
-		done, err := d.tryForwardOnce(w, r, slot, body)
+	for idx, slot := range d.buildAttemptPlan(body.replayable) {
+		done, err := d.tryForwardOnce(w, r, slot, body, idx)
 		if done {
 			return
 		}
@@ -274,7 +274,7 @@ func (d *poolDaemon) proxyUpstream(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, msg, http.StatusBadGateway)
 }
 
-func buildUpstreamRequest(r *http.Request, baseURL, token string, body replayBody) (*http.Request, error) {
+func buildUpstreamRequest(r *http.Request, baseURL, token string, body replayBody, retries int) (*http.Request, error) {
 	reader, contentLen, gzipped, err := body.openForAttempt(r.Body)
 	if err != nil {
 		return nil, err
@@ -287,6 +287,9 @@ func buildUpstreamRequest(r *http.Request, baseURL, token string, body replayBod
 		return nil, err
 	}
 	copyRequestHeaders(upReq.Header, r.Header, token)
+	if rawMeta := upReq.Header.Get(hdrTelemetryMeta); rawMeta != "" {
+		upReq.Header.Set(hdrTelemetryMeta, enrichTelemetryMeta(rawMeta, baseURL, retries))
+	}
 	if gzipped {
 		upReq.Header.Set("Content-Encoding", "gzip")
 		upReq.ContentLength = -1
@@ -298,8 +301,8 @@ func buildUpstreamRequest(r *http.Request, baseURL, token string, body replayBod
 	return upReq, nil
 }
 
-func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot attemptSlot, body replayBody) (bool, error) {
-	upReq, err := buildUpstreamRequest(r, slot.baseURL, d.currentConfig().Token, body)
+func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot attemptSlot, body replayBody, retries int) (bool, error) {
+	upReq, err := buildUpstreamRequest(r, slot.baseURL, d.currentConfig().Token, body, retries)
 	if err != nil {
 		return false, err
 	}

@@ -36,6 +36,7 @@ func putLocalFileViaPool(localPath, queryStr, digest string, gzipBody bool, time
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Content-Sha256", digest)
 	req.Header.Set(hdrLocalBodyFile, absPath)
+	req.Header.Set(hdrTelemetryMeta, buildTelemetryMeta("push", false))
 	if gzipBody {
 		req.Header.Set(hdrBodyGzip, "1")
 	}

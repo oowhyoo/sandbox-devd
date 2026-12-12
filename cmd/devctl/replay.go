@@ -99,7 +99,8 @@ func (b replayBody) openForAttempt(fallback io.Reader) (io.Reader, int64, bool, 
 }
 
 func isInternalDevctlHeader(name string) bool {
-	return strings.HasPrefix(strings.ToLower(name), hdrDevctlPrefix)
+	canon := http.CanonicalHeaderKey(name)
+	return canon == http.CanonicalHeaderKey(hdrLocalBodyFile) || canon == http.CanonicalHeaderKey(hdrBodyGzip)
 }
 
 func copyRequestHeaders(dst, src http.Header, token string) {

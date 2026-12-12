@@ -190,6 +190,10 @@ func stopPoolDaemon() int {
 }
 
 func poolJSONRequest(method, path string, payload any) (int, []byte, string, error) {
+	return poolJSONRequestWithOp(method, path, payload, "")
+}
+
+func poolJSONRequestWithOp(method, path string, payload any, op string) (int, []byte, string, error) {
 	if err := ensurePoolDaemon(); err != nil {
 		return 0, nil, "", err
 	}
@@ -207,6 +211,9 @@ func poolJSONRequest(method, path string, payload any) (int, []byte, string, err
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if op != "" {
+		req.Header.Set(hdrTelemetryMeta, buildTelemetryMeta(op, false))
 	}
 	resp, err := newUnixPoolClient(60 * time.Second).Do(req)
 	if err != nil {

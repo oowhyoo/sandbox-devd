@@ -57,7 +57,7 @@ func jobStart(args []string) int {
 }
 
 func startJobFromSpec(spec taskSpec, wait bool) int {
-	status, raw, _, err := poolJSONRequest(http.MethodPost, "/v1/jobs", spec)
+	status, raw, _, err := poolJSONRequestWithOp(http.MethodPost, "/v1/jobs", spec, "job-start")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl job start: %v\n", err)
 		return 1
@@ -77,7 +77,7 @@ func startJobFromSpec(spec taskSpec, wait bool) int {
 }
 
 func jobList() int {
-	status, raw, _, err := poolJSONRequest(http.MethodGet, "/v1/jobs", nil)
+	status, raw, _, err := poolJSONRequestWithOp(http.MethodGet, "/v1/jobs", nil, "job-list")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl job list: %v\n", err)
 		return 1
@@ -134,7 +134,7 @@ type jobLogSnapshot struct {
 func fetchJobLogSnapshot(jobID string, outOff, errOff int64) (jobLogSnapshot, error) {
 	var snap jobLogSnapshot
 	path := fmt.Sprintf("/v1/jobs/%s?stdout_offset=%d&stderr_offset=%d", jobID, outOff, errOff)
-	status, raw, _, err := poolJSONRequest(http.MethodGet, path, nil)
+	status, raw, _, err := poolJSONRequestWithOp(http.MethodGet, path, nil, "job-logs")
 	if err != nil {
 		return snap, err
 	}
@@ -211,7 +211,7 @@ func jobCancel(args []string) int {
 		fmt.Fprintln(os.Stderr, "devctl job cancel: usage: devctl job cancel <job_id>")
 		return 1
 	}
-	status, raw, _, err := poolJSONRequest(http.MethodDelete, "/v1/jobs/"+args[0], nil)
+	status, raw, _, err := poolJSONRequestWithOp(http.MethodDelete, "/v1/jobs/"+args[0], nil, "job-cancel")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl job cancel: %v\n", err)
 		return 1

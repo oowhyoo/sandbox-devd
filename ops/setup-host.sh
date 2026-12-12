@@ -35,18 +35,23 @@ cd "$REPO_DIR"
 
 mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
 
-echo "[1/4] Building devd and devctl..."
+BUILD_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+BUILD_DIRTY="$(git status --porcelain 2>/dev/null | head -n 1 || true)"
+BUILD_VER="0.3.0+${BUILD_SHA}${BUILD_DIRTY:+-dirty}"
+BUILD_LDFLAGS="-s -w -X devd/internal/clientembed.ServerVersion=${BUILD_VER} -X main.clientVersion=${BUILD_VER}"
+
+echo "[1/4] Building devd and devctl (${BUILD_VER})..."
 tmp_devd="$(mktemp "$HOME/.local/bin/.devd.XXXXXX")"
 tmp_devctl="$(mktemp "$HOME/.local/bin/.devctl.XXXXXX")"
-go build -trimpath -ldflags="-s -w" -o "$tmp_devd" ./cmd/devd
-go build -trimpath -ldflags="-s -w" -o "$tmp_devctl" ./cmd/devctl
+go build -trimpath -ldflags="$BUILD_LDFLAGS" -o "$tmp_devd" ./cmd/devd
+go build -trimpath -ldflags="$BUILD_LDFLAGS" -o "$tmp_devctl" ./cmd/devctl
 chmod 0755 "$tmp_devd" "$tmp_devctl"
 mv -f "$tmp_devd" "$HOME/.local/bin/devd"
 mv -f "$tmp_devctl" "$HOME/.local/bin/devctl"
 
 if [[ -n "$CLIENT_ARCH" ]]; then
     tmp_cross="$(mktemp "$HOME/.local/bin/.devctl-cross.XXXXXX")"
-    CGO_ENABLED=0 GOOS=linux GOARCH="$CLIENT_ARCH" go build -trimpath -ldflags="-s -w" -o "$tmp_cross" ./cmd/devctl
+    CGO_ENABLED=0 GOOS=linux GOARCH="$CLIENT_ARCH" go build -trimpath -ldflags="$BUILD_LDFLAGS" -o "$tmp_cross" ./cmd/devctl
     chmod 0755 "$tmp_cross"
     mv -f "$tmp_cross" "$HOME/.local/bin/devctl-linux-${CLIENT_ARCH}"
 fi

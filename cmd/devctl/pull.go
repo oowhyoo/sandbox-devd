@@ -76,6 +76,7 @@ func pullOneArtifact(remotePath, localPath string, includeAll bool) int {
 		return 1
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set(hdrTelemetryMeta, buildTelemetryMeta("pull", false))
 	resp, err := newUnixPoolClient(240 * time.Second).Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl pull: %v\n", err)

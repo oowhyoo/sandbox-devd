@@ -76,7 +76,7 @@ func runStdinOrHelp() int {
 	}
 	raw, err := io.ReadAll(os.Stdin)
 	if err == nil && strings.TrimSpace(string(raw)) != "" {
-		return streamRunSpec(taskSpec{Shell: string(raw)})
+		return streamRunSpec(taskSpec{Shell: string(raw)}, false)
 	}
 	return 0
 }
@@ -123,7 +123,15 @@ func dispatchNamedSubcommand(sub string, rest []string) (int, bool) {
 	return fn(rest), true
 }
 
+func unwrapLegacyExec(argv []string) ([]string, bool) {
+	if len(argv) > 1 && argv[0] == "exec" {
+		return argv[1:], true
+	}
+	return argv, false
+}
+
 func dispatchTopLevelTask(argv []string) int {
+	argv, legacyExec := unwrapLegacyExec(argv)
 	cleanArgs, wait := extractJobStartWait(argv)
 	if len(cleanArgs) == 1 && !strings.HasPrefix(cleanArgs[0], "-") {
 		if hint, isTypo := likelySubcommandTypos[cleanArgs[0]]; isTypo {
@@ -139,5 +147,5 @@ func dispatchTopLevelTask(argv []string) int {
 	if wait {
 		return startJobFromSpec(spec, true)
 	}
-	return streamRunSpec(spec)
+	return streamRunSpec(spec, legacyExec)
 }

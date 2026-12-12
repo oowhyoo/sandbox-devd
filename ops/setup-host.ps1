@@ -22,9 +22,15 @@ try {
     $ClientExt = if ($ClientOS -eq "windows") { ".exe" } else { "" }
     $ClientTarget = Join-Path $BinDir ("devctl-{0}-{1}{2}" -f $ClientOS, $ClientArch, $ClientExt)
 
-    & go build -trimpath -ldflags="-s -w" -o $TmpDevd .\cmd\devd
+    $BuildSha = (& git rev-parse --short HEAD 2>$null)
+    if (-not $BuildSha) { $BuildSha = "unknown" }
+    $BuildDirty = (& git status --porcelain 2>$null | Select-Object -First 1)
+    $BuildVer = if ($BuildDirty) { "0.3.0+$BuildSha-dirty" } else { "0.3.0+$BuildSha" }
+    $BuildLdflags = "-s -w -X devd/internal/clientembed.ServerVersion=$BuildVer -X main.clientVersion=$BuildVer"
+
+    & go build -trimpath -ldflags="$BuildLdflags" -o $TmpDevd .\cmd\devd
     if ($LASTEXITCODE -ne 0) { throw "go build devd failed" }
-    & go build -trimpath -ldflags="-s -w" -o $TmpDevctl .\cmd\devctl
+    & go build -trimpath -ldflags="$BuildLdflags" -o $TmpDevctl .\cmd\devctl
     if ($LASTEXITCODE -ne 0) { throw "go build devctl failed" }
 
     $prevOS, $prevArch, $prevCgo = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
@@ -32,7 +38,7 @@ try {
         $env:GOOS = $ClientOS
         $env:GOARCH = $ClientArch
         $env:CGO_ENABLED = "0"
-        & go build -trimpath -ldflags="-s -w" -o ($ClientTarget + ".new") .\cmd\devctl
+        & go build -trimpath -ldflags="$BuildLdflags" -o ($ClientTarget + ".new") .\cmd\devctl
         if ($LASTEXITCODE -ne 0) { throw "cross-build devctl-$ClientOS-$ClientArch failed" }
     } finally {
         $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $prevOS, $prevArch, $prevCgo

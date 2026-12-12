@@ -29,7 +29,7 @@ type taskSpec struct {
 }
 
 func cmdStatus() int {
-	status, raw, ep, err := poolJSONRequest(http.MethodGet, "/v1/health?"+clientTargetQuery(), nil)
+	status, raw, ep, err := poolJSONRequestWithOp(http.MethodGet, "/v1/health?"+clientTargetQuery(), nil, "status")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl: %v\n", err)
 		return 1
@@ -261,7 +261,7 @@ func parseTaskWithStdinFallback(args []string, allowShell, positionalIsShell boo
 	return spec, err
 }
 
-func streamRunSpec(spec taskSpec) int {
+func streamRunSpec(spec taskSpec, legacyExec bool) int {
 	if err := ensurePoolDaemon(); err != nil {
 		fmt.Fprintf(os.Stderr, "devctl: %v\n", err)
 		return 255
@@ -277,6 +277,11 @@ func streamRunSpec(spec taskSpec) int {
 		return 255
 	}
 	req.Header.Set("Content-Type", "application/json")
+	op := "run-shell"
+	if len(spec.Argv) > 0 {
+		op = "run-argv"
+	}
+	req.Header.Set(hdrTelemetryMeta, buildTelemetryMeta(op, legacyExec))
 	client := newUnixPoolClient(0)
 	resp, err := client.Do(req)
 	if err != nil {

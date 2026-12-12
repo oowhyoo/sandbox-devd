@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"devd/internal/artifacts"
+	"devd/internal/audit"
 	"devd/internal/auth"
 	"devd/internal/clientembed"
 	"devd/internal/config"
@@ -198,7 +199,8 @@ func runServe(args []string) error {
 		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
 	}
 	fmt.Printf("LISTENING %s\n", ln.Addr().String())
-	handler := stripDevdPrefix(auth.Middleware(verifier, buildMux(guard, jobMgr)))
+	rec := audit.NewRecorder(audit.DefaultLogPath(), clientembed.ServerVersion)
+	handler := stripDevdPrefix(auth.Middleware(verifier, rec.Middleware(buildMux(guard, jobMgr))))
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,

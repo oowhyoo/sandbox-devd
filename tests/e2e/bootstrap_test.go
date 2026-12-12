@@ -417,8 +417,8 @@ func TestBootstrapClientDownloadAndDevctlStatus(t *testing.T) {
 	}
 
 	for _, out := range []string{out1, out2} {
-		if !strings.Contains(out, "0.2.0") || !strings.Contains(out, "ttl_remaining") {
-			t.Fatalf("expected devctl status output to contain version 0.2.0 and ttl_remaining, got:\n%s", out)
+		if !strings.Contains(out, "0.3.0") || !strings.Contains(out, "ttl_remaining") {
+			t.Fatalf("expected devctl status output to contain version 0.3.0 and ttl_remaining, got:\n%s", out)
 		}
 	}
 }

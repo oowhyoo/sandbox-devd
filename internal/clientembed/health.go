@@ -11,7 +11,7 @@ import (
 	"devd/internal/auth"
 )
 
-const ServerVersion = "0.2.0"
+var ServerVersion = "0.3.0-dev"
 
 type HealthResponse struct {
 	OK             bool   `json:"ok"`
