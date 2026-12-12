@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -17,6 +18,20 @@ EVENTS_FILE = STATE_DIR / "events.jsonl"
 
 IMAGE_NAME = "gemini-auto:latest"
 CONTAINER_NAME = "gemini-auto"
+
+
+def resolve_proxy_url() -> str:
+    val = os.environ.get("GAUTO_PROXY_URL", "").strip()
+    if val:
+        return val
+    cfg = pathlib.Path.home() / ".config" / "gemini-auto" / "env"
+    if not cfg.is_file():
+        return ""
+    for raw in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if line.startswith("GAUTO_PROXY_URL="):
+            return line.split("=", 1)[1].strip().strip("\"'")
+    return ""
 
 
 def parse_duration(val: str) -> int:
@@ -145,6 +160,7 @@ def ensure_container_running(port: int = 6080):
         "--shm-size=2g",
         "-p", f"{port}:6080",
         "-e", "HOME=/data/home",
+        "-e", f"GAUTO_PROXY_URL={resolve_proxy_url()}",
         "-v", f"{DATA_DIR}:/data",
         "-v", f"{REPO_DIR / 'app'}:/opt/gauto:ro",
         IMAGE_NAME,
