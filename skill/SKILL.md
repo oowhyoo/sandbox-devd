@@ -2,13 +2,13 @@
 name: devctl
 description: Connect to and manage a remote Linux or Windows host and LAN nodes via devctl.
 ---
-<!-- skill-rev: v0.4.1 -->
+<!-- skill-rev: v0.4.2 -->
 # devctl
 
 Manage the remote host (Linux or Windows) and LAN nodes via `devctl` on `PATH`:
 
 - **2-Step Progressive Context:** Read `devctl cat AGENTS.md` on first host touch. When a task targets a secondary LAN node, device, or browser, co-read the host's node card (`docs/nodes.md`, `docs/nodes/<target>.md`, or bundled `references/<target>.md`) in the **same** initial command.
-- **Search, Bounded Read & Native Patch:** Locate targets with `devctl [-C dir] -- rg -n -m 10 -M 240 <pat> [path]` and inspect slices with `devctl [-C dir] read <path> --lines A:B`. For targeted/multi-file edits, write a Codex `*** Begin Patch` file in the sandbox with `write_to_file` and apply atomically via `devctl [-C dir] patch -f /tmp/x.patch` (never inline Base64-Python patches); use `write_to_file` + `devctl push` for brand-new whole files.
+- **Search, Bounded Read & Native Patch:** Locate targets with `devctl [-C dir] -- rg -n <pat> [path]` (long lines auto-preview with `[... omitted end of long line]`; pass `-M 0` for full lines, avoid silent `-m`) and inspect slices with `devctl [-C dir] read <path> --lines A:B`. For targeted/multi-file edits, write a Codex `*** Begin Patch` file in the sandbox with `write_to_file` and apply atomically via `devctl [-C dir] patch -f /tmp/x.patch` (never inline Base64-Python patches); use `write_to_file` + `devctl push` for brand-new whole files.
 - **Batch Recon & Consolidated Writes:** Combine multi-step read-only probes into a single `devctl [-C dir] << 'EOF' ... EOF` heredoc (or `devctl [-C dir] -- <prog> [args...]`); never use legacy `devctl exec` or wrap `devctl` inside local Python `subprocess` loops.
 - **Bounded Long Tasks:** Use `devctl -w [-C dir] 'cmd'` for foreground builds/tests, or `devctl job start` followed by `devctl job wait <id> --timeout 60 --tail 50` (exits `124` cleanly while the job continues); never run `sleep && devctl job logs` polling loops.
 - **Policy-Deny Recovery (`POLICY_DECISION_DENY`):**

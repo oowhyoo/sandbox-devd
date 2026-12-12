@@ -37,7 +37,7 @@ mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
 
 BUILD_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 BUILD_DIRTY="$(git status --porcelain 2>/dev/null | head -n 1 || true)"
-BUILD_VER="0.3.0+${BUILD_SHA}${BUILD_DIRTY:+-dirty}"
+BUILD_VER="0.4.2+${BUILD_SHA}${BUILD_DIRTY:+-dirty}"
 BUILD_LDFLAGS="-s -w -X devd/internal/clientembed.ServerVersion=${BUILD_VER} -X main.clientVersion=${BUILD_VER}"
 
 echo "[1/4] Building devd and devctl (${BUILD_VER})..."
@@ -59,6 +59,15 @@ fi
 echo "[2/4] Initializing ~/.config/devd/config.json (if absent)..."
 if [[ ! -f "$HOME/.config/devd/config.json" ]]; then
     "$HOME/.local/bin/devd" init
+fi
+if [[ ! -f "$HOME/.config/ripgreprc" ]]; then
+    cat > "$HOME/.config/ripgreprc" <<'RGCFG'
+# Global ripgrep defaults (non-silent long-line preview; no silent -m match cap)
+--max-columns=240
+--max-columns-preview
+--smart-case
+--glob=!.git/
+RGCFG
 fi
 
 echo "[3/4] Installing and restarting systemd --user devd.service..."

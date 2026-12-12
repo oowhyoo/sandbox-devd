@@ -12,7 +12,7 @@ import (
 const hdrTelemetryMeta = "X-Devctl-Meta"
 
 var (
-	clientVersion = "0.3.0-dev"
+	clientVersion = "0.4.2-dev"
 	reSandboxSID  = regexp.MustCompile(`/working_dir/c_([0-9a-fA-F]{8,32})(?:/|$)`)
 )
 

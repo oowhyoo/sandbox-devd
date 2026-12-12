@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -54,6 +55,12 @@ func BuildEnv(homeDir string, overrides map[string]string) []string {
 	}
 	uname := currentUsername()
 	envMap := platformBaseEnv(homeDir, uname)
+	if homeDir != "" {
+		rgCfg := filepath.Join(homeDir, ".config", "ripgreprc")
+		if info, err := os.Stat(rgCfg); err == nil && !info.IsDir() {
+			envMap["RIPGREP_CONFIG_PATH"] = rgCfg
+		}
+	}
 	for k, v := range overrides {
 		if k != "" && !strings.Contains(k, "=") && !isScrubbedKey(k) {
 			envMap[k] = v
