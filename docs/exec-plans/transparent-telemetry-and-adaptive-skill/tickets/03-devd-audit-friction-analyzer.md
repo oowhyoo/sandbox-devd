@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (Agent-Transparent Telemetry Pipeline)
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance Criteria
 

@@ -30,7 +30,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: devd <init|serve|token|bundle> [flags]")
+		return fmt.Errorf("usage: devd <init|serve|token|bundle|audit> [flags]")
 	}
 	switch args[0] {
 	case "init":
@@ -41,6 +41,8 @@ func run(args []string) error {
 		return runToken(args[1:])
 	case "bundle":
 		return runBundle(args[1:])
+	case "audit":
+		return runAudit(args[1:])
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
