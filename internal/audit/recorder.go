@@ -243,7 +243,7 @@ var (
 	reSecretBearer = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
 	reSecretDevd   = regexp.MustCompile(`\b(dvk1_[0-9a-fA-F]+|dvt1\.[A-Za-z0-9._-]+)`)
 	reSecretKV     = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|api_?key|secret|password|passwd|pwd))\s*([:=])\s*['"]?[^\s'"]+['"]?`)
-	reContextDoc   = regexp.MustCompile(`\b(AGENTS\.md|ARCHITECTURE\.md|GLOSSARY\.md|nodes\.md|docs/nodes/[A-Za-z0-9._-]+\.md)\b`)
+	reContextDoc   = regexp.MustCompile(`\b(AGENTS\.md|ARCHITECTURE\.md|GLOSSARY\.md|nodes\.md|docs/nodes/[A-Za-z0-9._/-]+\.md)\b`)
 	reRawSSHPS     = regexp.MustCompile(`\bssh\b[^\n]*(powershell|pwsh)`)
 	reRawRmRF      = regexp.MustCompile(`\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r`)
 	reDotenv       = regexp.MustCompile(`(^|[\s/"'(])\.env(\.[A-Za-z0-9_-]+)?($|[\s/"')])`)

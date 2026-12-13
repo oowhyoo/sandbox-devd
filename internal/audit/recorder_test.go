@@ -77,3 +77,25 @@ func TestRedactTextAndLegacyMeta(t *testing.T) {
 		t.Fatalf("explicit status should not be skipped")
 	}
 }
+
+func TestExtractContextDocsNestedNodes(t *testing.T) {
+	cmd := "cat ~/AGENTS.md ~/projects/server-config/docs/nodes/win/README.md ~/projects/server-config/docs/nodes/openwrt/openclash-tuning.md docs/nodes/android.md"
+	got := extractContextDocs(cmd)
+	want := []string{
+		"AGENTS.md",
+		"docs/nodes/win/README.md",
+		"docs/nodes/openwrt/openclash-tuning.md",
+		"docs/nodes/android.md",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("extractContextDocs got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("extractContextDocs[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if !hasNodesDocUpTo([]parsedEvent{{Event: Event{ContextDocs: got}}}, 0) {
+		t.Fatalf("expected nested docs/nodes/<node>/README.md to satisfy progressive compliance")
+	}
+}

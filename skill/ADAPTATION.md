@@ -6,7 +6,7 @@
 
 1. Copy `skill/templates/AGENTS.md.tmpl` to `~/AGENTS.md` on your host and fill in your real directories, services, and quick health commands (`<= 150` lines).
 2. Copy only the matching cards from `skill/facets/*.md` into your host's `docs/nodes.md` (single file while `<= 150` lines).
-3. Once `docs/nodes.md` exceeds `150` lines, split each device into `docs/nodes/<target>.md` and list them in `~/AGENTS.md`'s Progressive Context Index so agents load only the target node card alongside `~/AGENTS.md`.
+3. Once `docs/nodes.md` exceeds `150` lines or nodes accumulate task runbooks, split each device into `docs/nodes/<target>/README.md` (with sibling `<task>.md` runbooks) and list them in `~/AGENTS.md`'s Progressive Context Index so agents load only the target node directory alongside `~/AGENTS.md`.
 
 ## Pattern B: Multi-File Cloud Skill (`SKILL.md` + `references/*.md`)
 
