@@ -250,12 +250,7 @@ def cmd_reload(_args):
         if st.get("running") and st.get("pid") and st.get("pid") != old_pid:
             reloaded = True
             break
-    ext_ok = _post_unix_reload_ext(5.0) if reloaded else False
-    if ext_ok:
-        time.sleep(1.2)
-    msg = "[gauto] Hot-reloaded bridge.py + MV3 extension (Chromium session untouched)." if (reloaded and ext_ok) else (
-        "[gauto] Hot-reloaded bridge.py (extension reload skipped/offline)." if reloaded else "[gauto] Warning: reload wait timed out."
-    )
+    msg = "[gauto] Hot-reloaded bridge.py (Chromium session untouched)." if reloaded else "[gauto] Warning: reload wait timed out."
     print(msg)
     cmd_status(argparse.Namespace(json=False))
 
