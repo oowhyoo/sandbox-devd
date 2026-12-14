@@ -22,7 +22,7 @@ PROXY_ARGS=()
 if [[ -n "${GAUTO_PROXY_URL:-}" ]]; then
     PROXY_ARGS+=(
         "--proxy-server=${GAUTO_PROXY_URL}"
-        "--proxy-bypass-list=${GAUTO_PROXY_BYPASS:-<-loopback>;192.168.0.0/16;100.64.0.0/10;*.lan}"
+        "--proxy-bypass-list=${GAUTO_PROXY_BYPASS:-127.0.0.1;localhost;[::1];192.168.0.0/16;100.64.0.0/10;*.lan}"
     )
 fi
 
