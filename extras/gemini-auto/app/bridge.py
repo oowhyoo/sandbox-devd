@@ -90,7 +90,12 @@ def _load_default_ws_token() -> str:
         return env_tok
     try:
         doc = json.loads(MANAGED_POLICY_PATH.read_text(encoding="utf-8"))
-        return str((((doc.get("3rdparty") or {}).get("extensions") or {}).get(EXT_ID) or {}).get("wsToken") or "").strip()
+        ext = (((doc.get("3rdparty") or {}).get("extensions") or {}).get(EXT_ID) or {})
+        tok = str(ext.get("wsToken") or "").strip()
+        if tok:
+            return tok
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(str(ext.get("bridgeUrl") or "")).query)
+        return str((q.get("token") or [""])[0]).strip()
     except Exception:
         return ""
 
