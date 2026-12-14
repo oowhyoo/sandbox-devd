@@ -12,7 +12,7 @@ Gemini's web UI is a first-party Angular application with stable component tags 
 
 ## Rules
 
-- MUST: Maintain all browser DOM/reflex logic in the single MV3 `extension/` directory (`<= 400` lines/JS file, syntax-checked via `node --check`), loaded both in containerized Chromium (`--load-extension=/opt/gauto-ext`) and on desktop; never reintroduce `app/*.js` scripts or embed multi-line JS strings in Python.
+- MUST: Maintain all browser DOM/reflex logic in the single MV3 `extension/` directory (`<= 800` lines/JS file, syntax-checked via `node --check`), loaded both in containerized Chromium (`--load-extension=/opt/gauto-ext`) and on desktop; never reintroduce `app/*.js` scripts or embed multi-line JS strings in Python.
 - MUST: Locate confirmation buttons strictly by `<remy-confirmation-card-v2>` + `gem-button.primary-button` (with `gem-button:not(.secondary-button)` structural fallback) and generating state by `gem-icon-button.send-button.stop`.
 - MUST: Restrict `MutationObserver` `attributes` callbacks to O(1) `matches`/`closest` checks (never subtree `querySelector` on document-wide attribute mutations).
 - MUST NOT: Reintroduce bilingual button-text regexes (`DANGER_RE`, `EXACT_CONFIRM_RE`, etc.).

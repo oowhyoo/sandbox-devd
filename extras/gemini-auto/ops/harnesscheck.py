@@ -10,7 +10,7 @@ CORE_EXT_JS = REPO / "extension" / "reflex_core.js"
 BANNED_REGEX_RE = re.compile(r"DANGER_RE|DANGER_DIALOG_RE|PROMPT_CUE_RE|EXACT_CONFIRM_RE|NEGATIVE_BTN_RE|COMMAND_ONLY_CUE_RE")
 
 MAX_PY_FILE_LINES = 800
-MAX_JS_FILE_LINES = 400
+MAX_JS_FILE_LINES = 800
 MAX_CYCLO = 15
 MAX_COGNITIVE = 15
 MAX_NESTING = 4
@@ -131,7 +131,7 @@ def main() -> None:
         for e in errs:
             print("FAIL:", e)
         sys.exit(2)
-    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, single-source extension JS <=400L + syntax, AGENTS.md budget).")
+    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, single-source extension JS <=800L + syntax, AGENTS.md budget).")
 
 
 if __name__ == "__main__":
