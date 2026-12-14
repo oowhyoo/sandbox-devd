@@ -1,0 +1,296 @@
+(() => {
+  'use strict';
+  if (window.top !== window) return;
+
+  const core = window.__GeminiReflexCore;
+  if (!core) return;
+
+  if (window.__GAA_INSTANCE__ && typeof window.__GAA_INSTANCE__.destroy === 'function') {
+    try { window.__GAA_INSTANCE__.destroy(); } catch (_) {}
+  }
+
+  const LAYOUT_CSS = 'chat-window, conversation-container, model-response, user-query, remy-confirmation-card-v2 { content-visibility: visible !important; }';
+  const STATE_SEL = 'bard-sidenav, side-navigation-content, mat-sidenav, conversations-list, gem-icon-button.send-button, input-container, .response-container-header-processing-state, a[href*="/app/"]';
+  const TASK_DOM_SEL = 'remy-plan-pill, remy-confirmation-card-v2, remy-goal-status-footer, spark-thinking-steps, spark-waiting-for-user-banner';
+  const SOFT_SYNC_COOLDOWN_MS = 35000;
+  const DEFAULT_SETTINGS = {
+    enabled: true, delayMs: 200, onlyCommandCards: false, useTrustedFallback: true,
+    preventDiscard: true, notifyOnComplete: true, notifyMinSec: 5
+  };
+
+  let settings = { ...DEFAULT_SETTINGS };
+  let serverState = { active: false, mode: 'guard' };
+  let lastApprovedTs = 0, lastSoftSyncTs = 0, lastSidenavFixTs = 0;
+  let lastChatMutTs = Date.now(), lastStatePushTs = 0;
+  let stateTimer = null, phaseTickTimer = null;
+  const timers = new Set();
+
+  function addTimer(fn, ms) {
+    const id = setTimeout(() => { timers.delete(id); fn(); }, ms);
+    timers.add(id);
+    return id;
+  }
+
+  function isGuardEnabled() {
+    return serverState.active ? serverState.mode === 'guard' : Boolean(settings.enabled);
+  }
+
+  function emitAttention(reason, snippet) {
+    if (serverState.active) return;
+    window.dispatchEvent(new CustomEvent('gaa:attention', { detail: { reason, snippet: (snippet || '').slice(0, 120) } }));
+  }
+
+  function emitApproved() {
+    lastApprovedTs = Date.now();
+    phaseTracker.noteApproved();
+    if (!serverState.active) {
+      window.dispatchEvent(new CustomEvent('gaa:approved', { detail: { ts: lastApprovedTs } }));
+    }
+    scheduleStateSync(50);
+  }
+
+  function healSidenavIfNeeded() {
+    const now = Date.now();
+    if (!isGuardEnabled() || (now - lastSidenavFixTs <= 30000)) return;
+    const sidenav = document.querySelector('bard-sidenav, side-navigation-content, mat-sidenav');
+    if (sidenav) {
+      const cs = getComputedStyle(sidenav);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || sidenav.getBoundingClientRect().width < 60) {
+        const btn = document.querySelector('button[data-test-id="side-nav-menu-button"]');
+        if (btn) {
+          lastSidenavFixTs = now;
+          try { btn.click(); } catch (_) {}
+          addTimer(pushStateNow, 220);
+        }
+      }
+    }
+    const errLink = document.querySelector('[data-test-id="sidenav-error-action-link"]');
+    if (errLink) {
+      lastSidenavFixTs = now;
+      try { errLink.click(); } catch (_) {}
+      addTimer(pushStateNow, 300);
+    }
+  }
+
+  function collectSidebarLinks() {
+    const links = [], seen = new Set();
+    document.querySelectorAll('a[href*="/app/"]').forEach((a) => {
+      if (a.closest('conversation-action-menu, top-bar-actions, message-actions, model-response, user-query')) return;
+      try {
+        const u = new URL(a.href, location.origin);
+        if (u.origin !== location.origin || !/^\/app\/[a-zA-Z0-9_-]{4,}$/.test(u.pathname) || seen.has(u.href)) return;
+        seen.add(u.href);
+        const label = (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+        const low = label.toLowerCase();
+        if (low.startsWith('[sub:') || low.startsWith('[sub ') || low.startsWith('[swarm]')) return;
+        const row = a.closest('gem-nav-list-item') || a.parentElement;
+        const icons = row ? Array.from(row.querySelectorAll('mat-icon')).map((i) => (
+          i.getAttribute('fonticon') || i.getAttribute('data-mat-icon-name') || i.textContent || ''
+        ).trim()) : [];
+        const priority = icons.includes('flag') ? 2 : (icons.includes('progress_activity') ? 1 : 0);
+        links.push({ url: u.href, path: u.pathname, label, priority });
+      } catch (_) {}
+    });
+    return links.sort((x, y) => y.priority - x.priority).slice(0, 20);
+  }
+
+  function softSyncChat(expectedPath, force = false) {
+    const now = Date.now(), curPath = location.pathname || '';
+    if (!isGuardEnabled() || (!force && !document.hidden)) return { ok: false, reason: 'foreground_or_disabled' };
+    if (!/^\/app\/[a-zA-Z0-9_-]{4,}$/.test(curPath)) return { ok: false, reason: 'not_chat_route' };
+    if (expectedPath && expectedPath !== curPath) return { ok: false, reason: 'path_mismatch' };
+    if (!force && (core.hasPendingElement() || core.hasThinkingIndicator())) return { ok: false, reason: 'already_active' };
+    if (!force && (now - lastApprovedTs < SOFT_SYNC_COOLDOWN_MS || now - lastSoftSyncTs < SOFT_SYNC_COOLDOWN_MS)) {
+      return { ok: false, reason: 'cooldown' };
+    }
+    healSidenavIfNeeded();
+    const home = document.querySelector('a[href="/app"], [data-test-id="new-chat-button"] a, [data-test-id="new-chat-button"]');
+    const target = document.querySelector(`a[href="${curPath}"], a[href$="${curPath}"]`);
+    if (!home || !target) return { ok: false, reason: 'nav_anchors_missing' };
+    lastSoftSyncTs = now;
+    core.dispatchSyntheticClick(home);
+    addTimer(() => {
+      const link = document.querySelector(`a[href="${curPath}"], a[href$="${curPath}"]`) || target;
+      core.dispatchSyntheticClick(link);
+      addTimer(() => { reflex.scanNow(); pushStateNow(); }, 500);
+    }, 280);
+    return { ok: true, path: curPath };
+  }
+
+  const phaseTracker = core.createPhaseTracker({
+    settleMs: 4000, approveCooldownMs: 10000, responseQuietMs: 3500,
+    onPhaseChange: () => scheduleStateSync(40),
+    onComplete: () => scheduleStateSync(20)
+  });
+
+  function armPhaseTick(phase) {
+    if (phase === 'RUNNING' || phase === 'SETTLING') {
+      if (!phaseTickTimer) phaseTickTimer = setTimeout(() => { phaseTickTimer = null; pushStateNow(); }, 900);
+    } else if (phaseTickTimer) {
+      clearTimeout(phaseTickTimer); phaseTickTimer = null;
+    }
+  }
+
+  function buildSnapshot() {
+    const curHref = location.href || '', title = document.title || '';
+    const signInLink = document.querySelector('a[href*="accounts.google.com/ServiceLogin"]');
+    const hasAuthedUi = Boolean(document.querySelector('a[href*="SignOutOptions"], conversations-list a[href*="/app/"]'));
+    const hasAppShell = Boolean(document.querySelector('chat-app, bard-sidenav-container, conversations-list, rich-textarea')) && (!signInLink || hasAuthedUi);
+    const authRequired = Boolean(signInLink && !hasAuthedUi);
+    const captchaChallenge = /\/sorry\b|recaptcha/i.test(curHref);
+    const responses = document.querySelectorAll('model-response');
+    const lastResp = responses.length ? responses[responses.length - 1] : null;
+    const { anyPending } = core.findConfirmCandidates({ attrPrefix: 'gaa', cooldownMs: serverState.active ? 5000 : 15000 });
+    const act = core.classifyDomActivity(anyPending);
+    const pt = phaseTracker.tick();
+    armPhaseTick(pt.phase);
+    const leaseCtl = window.__gautoLeaseCtl;
+    const ts = leaseCtl ? leaseCtl.getTurnState() : { turnSeq: 0, baselineRespCount: 0 };
+    return {
+      url: curHref, title, authRequired, hasAppShell, captchaChallenge,
+      isTaskChat: Boolean(document.querySelector(TASK_DOM_SEL)),
+      enabled: reflex.getState().enabled, loopPaused: reflex.getState().loopPaused,
+      domState: act.domState, isGenerating: act.hasStopButton || act.hasThinking,
+      anyPendingCard: act.hasPendingCard, phase: pt.phase,
+      turnSeq: ts.turnSeq, baselineRespCount: ts.baselineRespCount,
+      respCount: responses.length, respLen: lastResp ? (lastResp.textContent || '').length : 0,
+      latestResponse: leaseCtl ? leaseCtl.extractLatestResponse(8192) : '',
+      lastMutTs: lastChatMutTs, sidebarLinks: collectSidebarLinks()
+    };
+  }
+
+  function pushStateNow() {
+    stateTimer = null;
+    if (!chrome.runtime?.id || document.readyState === 'loading') return;
+    lastStatePushTs = Date.now();
+    healSidenavIfNeeded();
+    const snap = buildSnapshot();
+    if (serverState.active) {
+      chrome.runtime.sendMessage({ type: 'GAUTO_STATE_REPORT', report: snap }).catch(() => {});
+    }
+  }
+
+  function scheduleStateSync(delayMs = 220) {
+    if (!serverState.active || stateTimer || document.readyState === 'loading') return;
+    stateTimer = setTimeout(pushStateNow, delayMs);
+  }
+
+  const reflex = core.mount({
+    namespace: 'gaa', styleId: 'gaa-pending-reveal-css', extraCss: LAYOUT_CSS,
+    enabled: true, onlyCommandCards: false, delayMs: 0, verifyDelayMs: 180,
+    cooldownMs: 5000, scanDebounceMs: 12, clickAll: true, stateSelector: STATE_SEL,
+    isHostStale: () => !chrome.runtime?.id,
+    onApproved(ev) {
+      emitApproved();
+      chrome.runtime.sendMessage({
+        type: 'GAA_RECORD_CLICK', mode: serverState.active ? 'DOM-Instant' : 'DOM',
+        buttonText: ev.label, snippet: ev.snippet, latencyMs: ev.latencyMs,
+        pageTitle: document.title, url: location.href
+      }).catch(() => {});
+    },
+    onNeedTrustedClick(ev) {
+      if (reflex.isButtonCleared(ev.pid)) { emitApproved(); return; }
+      if (!serverState.active && !settings.useTrustedFallback) {
+        ev.el.setAttribute('data-gaa-exhausted', '1');
+        emitAttention('自动点击未生效，需要人工确认', ev.snippet);
+        return;
+      }
+      const pt = reflex.prepareTrustedClick(ev.pid, 2);
+      if (!pt) { if (reflex.isButtonCleared(ev.pid)) emitApproved(); return; }
+      chrome.runtime.sendMessage(
+        { type: 'GAA_TRUSTED_CLICK', pid: ev.pid, buttonText: ev.label, snippet: ev.snippet, detectedEpochMs: ev.detectedEpochMs },
+        (res) => {
+          void chrome.runtime.lastError;
+          if (res?.ok || reflex.isButtonCleared(ev.pid)) emitApproved();
+          else if (pt.tries >= 2) {
+            ev.el.setAttribute('data-gaa-exhausted', '1');
+            emitAttention('CDP 兜底点击失败，需要人工确认', ev.snippet);
+          }
+        }
+      );
+    },
+    onFuseTripped(ev) {
+      if (serverState.active) chrome.runtime.sendMessage({ type: 'GAUTO_FUSE_TRIPPED', url: location.href, title: document.title }).catch(() => {});
+      else emitAttention('自动审批触发 1 分钟熔断保护', ev.snippet);
+    },
+    onRouteChange() { lastChatMutTs = Date.now(); scheduleStateSync(60); },
+    onDomActivity({ stateHit, respMutated }) {
+      if (respMutated) { lastChatMutTs = Date.now(); scheduleStateSync(140); }
+      else if (stateHit || (Date.now() - lastStatePushTs > 5000)) scheduleStateSync(220);
+    }
+  });
+
+  function syncReflexConfig() {
+    const en = isGuardEnabled();
+    reflex.setConfig({
+      enabled: en,
+      onlyCommandCards: serverState.active ? false : Boolean(settings.onlyCommandCards),
+      delayMs: serverState.active ? 0 : settings.delayMs
+    });
+    if (serverState.active) pushStateNow();
+  }
+
+  chrome.storage.local.get({ settings: DEFAULT_SETTINGS, gaaServerState: { active: false, mode: 'guard' } }, (res) => {
+    settings = { ...DEFAULT_SETTINGS, ...(res?.settings || {}) };
+    serverState = { active: false, mode: 'guard', ...(res?.gaaServerState || {}) };
+    syncReflexConfig();
+  });
+
+  const onStorage = (changes, area) => {
+    if (area !== 'local') return;
+    if (changes.settings) settings = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue || {}) };
+    if (changes.gaaServerState) serverState = { active: false, mode: 'guard', ...(changes.gaaServerState.newValue || {}) };
+    if (changes.settings || changes.gaaServerState) syncReflexConfig();
+  };
+  chrome.storage.onChanged.addListener(onStorage);
+
+  function scanNow() {
+    const res = reflex.scanNow();
+    const flaggedPaths = collectSidebarLinks().filter((l) => l.priority >= 2).map((l) => l.path);
+    if (!res.anyPending && document.hidden && flaggedPaths.includes(location.pathname)) softSyncChat(location.pathname);
+    if (serverState.active) pushStateNow();
+    return { scannedCards: res.anyPending ? Math.max(1, res.triggered) : 0, triggered: res.triggered, flaggedPaths };
+  }
+
+  const onMessage = (msg, _sender, sendResponse) => {
+    const ctl = window.__gautoLeaseCtl;
+    if (msg?.type === 'GAA_SCAN' || msg?.type === 'GAUTO_PUSH_NOW') {
+      sendResponse({ ok: true, ...scanNow(), report: buildSnapshot() });
+      return false;
+    }
+    if (msg?.type === 'GAA_SOFT_SYNC_IF_NEEDED') {
+      sendResponse(softSyncChat(msg.path || '', Boolean(msg.force)));
+      return false;
+    }
+    if (msg?.type === 'GAA_INSPECT_DOM' || msg?.type === 'LEASE_GET_SNAPSHOT') {
+      sendResponse({ ok: true, report: buildSnapshot() });
+      return false;
+    }
+    if (!ctl) return false;
+    const asyncMap = {
+      LEASE_WAIT_COMPOSER: () => ctl.waitComposer(Boolean(msg.requireTaskToggle), msg.timeoutMs || 12000),
+      LEASE_READ_BASELINE_MODE: () => ctl.readBaselineMode(),
+      LEASE_RESTORE_MODE: () => ctl.selectModeId(msg.modeId, true),
+      LEASE_ACTUATE_TURN: () => ctl.actuateTurn(msg.spec || {}, { resetPhase: () => phaseTracker.reset(), scheduleSync: scheduleStateSync }),
+      LEASE_STOP: async () => ctl.stopGeneration(),
+      LEASE_RENAME_CHAT: () => ctl.renameChat(msg.chatPath, msg.newTitle)
+    };
+    const fn = asyncMap[msg?.type];
+    if (!fn) return false;
+    fn().then(sendResponse).catch((err) => sendResponse({ ok: false, code: String(err?.message || err) }));
+    return true;
+  };
+  chrome.runtime.onMessage.addListener(onMessage);
+
+  window.__GAA_INSTANCE__ = {
+    scan: scanNow, inspect: buildSnapshot, softSyncIfNeeded: softSyncChat,
+    destroy() {
+      reflex.destroy();
+      if (stateTimer) clearTimeout(stateTimer);
+      if (phaseTickTimer) clearTimeout(phaseTickTimer);
+      timers.forEach((id) => clearTimeout(id)); timers.clear();
+      try { chrome.storage.onChanged.removeListener(onStorage); } catch (_) {}
+      try { chrome.runtime.onMessage.removeListener(onMessage); } catch (_) {}
+    }
+  };
+})();

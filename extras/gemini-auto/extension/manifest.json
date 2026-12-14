@@ -1,19 +1,25 @@
 {
   "manifest_version": 3,
-  "name": "Gemini Auto-Approve (Multi-Tab)",
-  "version": "1.4.0",
-  "description": "自动同意 Google Gemini 前后台标签页中的命令/工具执行确认框（支持四态 DOM 识别、折叠卡片自动展开与后台断流 SPA 软同步），并在任务真正完成或需人工确认时提供静音系统通知、任务栏闪烁与双箭头标签页动画提醒。",
+  "name": "Gemini Auto-Approve (Unified Runtime v4)",
+  "version": "2.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqpbEE2Npe9YumdacCjyTlvhT9TaEV2toqH4lmoz476o60Nncn4OZK2XFjNMwqa+YlI2Fj7RE+uUVJKIly0XJ34XTjhb8xK2djqR4gkNirSqx1CPym+BFY2Q8CsoYPuQJ5PevExLxqZGyzvLzDpVmHz7iZue5UCa3PMU2dJ9MNdJzIwDlZvmDBD/vE0YKsBANr9K9FsBjekJcRyKde7PW5y+0kzzEm54fPnJpPQnhVqVkbzIgLFPvwomeX7N9KpFQJGCjZnCEIi40HO2yhJrbyIMG96bvGtqq0nv67XS14kKd7hhEKOjY3eaZ9sp4GET6FkyR2dVG7gKoFH5QcwYRQQIDAQAB",
+  "description": "统一浏览器端自动审批、7x24 多标签热池巡检与 Worker Lease 任务调度运行时（支持桌面轻量兜底与服务端容器托管模式）。",
   "permissions": [
     "storage",
     "tabs",
     "scripting",
     "alarms",
     "debugger",
+    "webRequest",
     "notifications"
   ],
   "host_permissions": [
-    "https://gemini.google.com/*"
+    "https://gemini.google.com/*",
+    "http://127.0.0.1:18080/*"
   ],
+  "storage": {
+    "managed_schema": "schema.json"
+  },
   "background": {
     "service_worker": "background.js"
   },
@@ -38,10 +44,12 @@
       ],
       "js": [
         "reflex_core.js",
-        "content.js",
+        "content_lease.js",
+        "content_main.js",
         "notifier.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": false
     }
   ]
 }

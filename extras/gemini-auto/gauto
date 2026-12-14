@@ -136,11 +136,12 @@ def ensure_container_running(port: int = 6080):
         cmd_build(None)
     info = container_info()
     if info:
-        cur_mount = run_cmd(
-            ["docker", "inspect", "-f", '{{range .Mounts}}{{if eq .Destination "/opt/gauto"}}{{.Source}}{{end}}{{end}}', CONTAINER_NAME],
+        cur_mounts = run_cmd(
+            ["docker", "inspect", "-f", '{{range .Mounts}}{{if eq .Destination "/opt/gauto"}}{{.Source}}{{end}}{{end}}|{{range .Mounts}}{{if eq .Destination "/opt/gauto-ext"}}{{.Source}}{{end}}{{end}}', CONTAINER_NAME],
             check=False, capture=True,
         ).stdout.strip()
-        if cur_mount != str((REPO_DIR / "app").resolve()):
+        want_mounts = f"{(REPO_DIR / 'app').resolve()}|{(REPO_DIR / 'extension').resolve()}"
+        if cur_mounts != want_mounts:
             _graceful_remove_container(info)
             info = None
     if info and info["status"] == "paused":
@@ -163,6 +164,7 @@ def ensure_container_running(port: int = 6080):
         "-e", f"GAUTO_PROXY_URL={resolve_proxy_url()}",
         "-v", f"{DATA_DIR}:/data",
         "-v", f"{REPO_DIR / 'app'}:/opt/gauto:ro",
+        "-v", f"{REPO_DIR / 'extension'}:/opt/gauto-ext:ro",
         IMAGE_NAME,
     ]
     run_cmd(docker_cmd, capture=True)
@@ -214,7 +216,7 @@ def cmd_reload(_args):
         print("[gauto] Container is not running.")
         return
     old_pid = _read_status_file().get("pid")
-    run_cmd(["docker", "exec", CONTAINER_NAME, "pkill", "-f", "/opt/gauto/supervisor.py"], check=False, capture=True)
+    run_cmd(["docker", "exec", CONTAINER_NAME, "pkill", "-f", "/opt/gauto/bridge.py"], check=False, capture=True)
     deadline = time.time() + 8.0
     reloaded = False
     while time.time() < deadline:
@@ -223,7 +225,7 @@ def cmd_reload(_args):
         if st.get("running") and st.get("pid") and st.get("pid") != old_pid:
             reloaded = True
             break
-    print("[gauto] Hot-reloaded supervisor.py (Chromium session untouched)." if reloaded else "[gauto] Warning: reload wait timed out.")
+    print("[gauto] Hot-reloaded bridge.py (Chromium session untouched)." if reloaded else "[gauto] Warning: reload wait timed out.")
     cmd_status(argparse.Namespace(json=False))
 
 

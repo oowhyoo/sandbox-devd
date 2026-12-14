@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 import ast
-import hashlib
 import pathlib
 import re
+import subprocess
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-CORE_APP_JS = REPO / "app" / "reflex_core.js"
 CORE_EXT_JS = REPO / "extension" / "reflex_core.js"
 BANNED_REGEX_RE = re.compile(r"DANGER_RE|DANGER_DIALOG_RE|PROMPT_CUE_RE|EXACT_CONFIRM_RE|NEGATIVE_BTN_RE|COMMAND_ONLY_CUE_RE")
 
@@ -30,10 +29,8 @@ def discover_py_targets() -> list:
     return targets
 
 
-def calc_complexity(fn: ast.AST):
-    cyclo = 1
-    cog = 0
-    max_nest = 0
+def calc_complexity(fn: ast.AST) -> tuple:
+    cyclo, cog, max_nest = 1, 0, 0
 
     def walk(node, depth):
         nonlocal cyclo, cog, max_nest
@@ -43,7 +40,7 @@ def calc_complexity(fn: ast.AST):
             max_nest = max(max_nest, depth + 1)
             for child in ast.iter_child_nodes(node):
                 if isinstance(node, ast.If) and child in node.orelse and len(node.orelse) == 1 and isinstance(child, ast.If):
-                    walk(child, depth)  # elif does not deepen nesting
+                    walk(child, depth)
                 else:
                     walk(child, depth + 1)
             return
@@ -57,16 +54,15 @@ def calc_complexity(fn: ast.AST):
             cyclo += 1 + len(node.ifs)
             cog += 1 + len(node.ifs)
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            walk(child, depth)
+            if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                walk(child, depth)
 
     for stmt in getattr(fn, "body", []):
         walk(stmt, 0)
     return cyclo, cog, max_nest
 
 
-def check_python_file(path: pathlib.Path, errs: list):
+def check_python_file(path: pathlib.Path, errs: list) -> None:
     src = path.read_text(encoding="utf-8")
     lines = src.splitlines()
     rel = path.relative_to(REPO)
@@ -89,7 +85,7 @@ def check_python_file(path: pathlib.Path, errs: list):
                 errs.append(f"{rel}:{node.lineno} {node.name}: nesting {nest} > {MAX_NESTING}")
 
 
-def check_js_file(path: pathlib.Path, require_structural: bool, errs: list):
+def check_js_file(path: pathlib.Path, require_structural: bool, errs: list) -> None:
     src = path.read_text(encoding="utf-8")
     lines = src.splitlines()
     rel = path.relative_to(REPO)
@@ -99,22 +95,23 @@ def check_js_file(path: pathlib.Path, require_structural: bool, errs: list):
         errs.append(f"{rel}: forbidden text-regex button heuristic detected (see ADR-001)")
     if require_structural and ("remy-confirmation-card-v2" not in src or "primary-button" not in src):
         errs.append(f"{rel}: missing structural remy-confirmation-card-v2 primary-button locator")
+    chk = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+    if chk.returncode != 0:
+        errs.append(f"{rel}: node --check syntax error: {chk.stderr.strip()}")
 
 
-def check_all_js(errs: list):
-    js_files = sorted(list((REPO / "app").glob("*.js")) + list((REPO / "extension").glob("*.js")))
-    for p in js_files:
-        check_js_file(p, p in (CORE_APP_JS, CORE_EXT_JS), errs)
-    if not CORE_APP_JS.exists() or not CORE_EXT_JS.exists():
-        errs.append("missing app/reflex_core.js or extension/reflex_core.js")
+def check_all_js(errs: list) -> None:
+    stray_app_js = sorted((REPO / "app").glob("*.js"))
+    if stray_app_js:
+        errs.append(f"forbidden duplicate app/*.js scripts present (use extension/ only): {[p.name for p in stray_app_js]}")
+    if not CORE_EXT_JS.exists():
+        errs.append("missing single-source extension/reflex_core.js")
         return
-    h_app = hashlib.sha256(CORE_APP_JS.read_bytes()).hexdigest()
-    h_ext = hashlib.sha256(CORE_EXT_JS.read_bytes()).hexdigest()
-    if h_app != h_ext:
-        errs.append(f"reflex_core.js SHA-256 mismatch: app={h_app[:12]} extension={h_ext[:12]}")
+    for p in sorted((REPO / "extension").glob("*.js")):
+        check_js_file(p, p == CORE_EXT_JS, errs)
 
 
-def check_agents_md(errs: list):
+def check_agents_md(errs: list) -> None:
     agents = REPO / "AGENTS.md"
     txt = agents.read_text(encoding="utf-8")
     lines = txt.splitlines()
@@ -124,7 +121,7 @@ def check_agents_md(errs: list):
         errs.append("AGENTS.md: contains invisible Unicode control characters")
 
 
-def main():
+def main() -> None:
     errs = []
     check_agents_md(errs)
     for p in discover_py_targets():
@@ -134,7 +131,7 @@ def main():
         for e in errs:
             print("FAIL:", e)
         sys.exit(2)
-    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, full-JS + reflex_core SHA-256 parity, AGENTS.md budget).")
+    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, single-source extension JS <=400L + syntax, AGENTS.md budget).")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,285 @@
+from typing import Optional
+import asyncio
+import base64
+import http.client
+import json
+import os
+import pathlib
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "app"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from bridge import BridgeConfig, ExtensionBridge
+
+
+def _client_ws_frame(opcode: int, payload: bytes) -> bytes:
+    mask = b"\x11\x22\x33\x44"
+    n, b1 = len(payload), 0x80 | (opcode & 0x0F)
+    if n < 126:
+        hdr = struct.pack("!BB", b1, 0x80 | n)
+    elif n < 65536:
+        hdr = struct.pack("!BBH", b1, 0x80 | 126, n)
+    else:
+        hdr = struct.pack("!BBQ", b1, 0x80 | 127, n)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return hdr + mask + masked
+
+
+def _read_server_ws_frame(sock: socket.socket) -> tuple:
+    def rx(k: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < k:
+            chunk = sock.recv(k - len(buf))
+            if not chunk:
+                raise EOFError("ws closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    b1, b2 = rx(2)
+    op, length = b1 & 0x0F, b2 & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", rx(2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", rx(8))
+    return op, rx(length)
+
+
+class FakeExtensionPeer:
+    def __init__(self, port: int):
+        self.port = port
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        self.sock.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += self.sock.recv(1024)
+        assert b"101 " in buf
+        self.received = []
+        self.rpc_delay = 0.0
+        self.leases = {}
+        self.closed = False
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def send_json(self, doc: dict) -> None:
+        self.sock.sendall(_client_ws_frame(0x1, json.dumps(doc).encode("utf-8")))
+
+    def _handle_rpc(self, msg: dict) -> None:
+        if self.rpc_delay > 0:
+            time.sleep(self.rpc_delay)
+        rid, action, p = msg["id"], msg["action"], msg.get("payload") or {}
+        if action == "create_lease":
+            lid = f"ls_{len(self.leases) + 1}"
+            rec = {
+                "lease_id": lid, "target_id": f"tab_{lid}", "chat_url": f"https://gemini.google.com/app/{lid}",
+                "title": p.get("title", ""), "difficulty": p.get("difficulty", "standard"),
+                "status": "RUNNING", "page_phase": "RUNNING", "turn_seq": 1, "approvals": 0,
+                "active_streams": 0, "is_generating": True, "has_pending_card": False, "latest_response": "",
+            }
+            self.leases[lid] = rec
+            self.send_json({"reply_to": rid, "ok": True, "http_status": 201, "data": {"ok": True, **rec}})
+        elif action == "list_leases":
+            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "leases": list(self.leases.values())}})
+        elif action == "get_lease":
+            rec = self.leases.get(p["lease_id"])
+            if not rec:
+                self.send_json({"reply_to": rid, "ok": False, "http_status": 404, "error": {"code": "ERR_LEASE_NOT_FOUND", "message": "not found"}})
+            else:
+                self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "lease": rec}})
+        elif action == "send_turn":
+            rec = self.leases[p["lease_id"]]
+            rec["turn_seq"] += 1
+            if p.get("difficulty"):
+                rec["difficulty"] = p["difficulty"]
+            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "lease_id": rec["lease_id"], "turn_seq": rec["turn_seq"], "difficulty": rec["difficulty"]}})
+        elif action == "stop_turn":
+            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "lease_id": p["lease_id"], "stopped": True}})
+        elif action == "release_lease":
+            self.leases.pop(p["lease_id"], None)
+            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "lease_id": p["lease_id"]}})
+
+    def _loop(self) -> None:
+        try:
+            while not self.closed:
+                op, data = _read_server_ws_frame(self.sock)
+                if op == 0x8:
+                    break
+                if op == 0x9:
+                    self.sock.sendall(_client_ws_frame(0xA, data))
+                elif op == 0x1:
+                    msg = json.loads(data.decode("utf-8"))
+                    self.received.append(msg)
+                    if msg.get("type") == "RPC":
+                        self._handle_rpc(msg)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class BridgeRPCTests(unittest.TestCase):
+    def _start_bridge(self, ws_wait_sec: float = 0.25):
+        td = pathlib.Path(tempfile.mkdtemp(prefix="gauto-bridge-"))
+        cfg = BridgeConfig(state_dir=td, ws_port=0, ws_wait_sec=ws_wait_sec, ping_sec=0.4)
+        bridge = ExtensionBridge(cfg)
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+        holder = {}
+
+        def run():
+            asyncio.set_event_loop(loop)
+            holder["task"] = loop.create_task(bridge.serve())
+
+            async def wait_up():
+                while not cfg.sock_path.exists():
+                    await asyncio.sleep(0.02)
+                ready.set()
+
+            loop.create_task(wait_up())
+            try:
+                loop.run_until_complete(holder["task"])
+            finally:
+                loop.close()
+
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        assert ready.wait(timeout=5.0)
+        self.addCleanup(lambda: (loop.call_soon_threadsafe(holder["task"].cancel), th.join(timeout=3.0)))
+        return td, cfg, bridge
+
+    def _unix_req(self, sock_path: pathlib.Path, method: str, path: str, raw_body: Optional[bytes] = None, json_body=None) -> tuple:
+        conn = http.client.HTTPConnection("localhost", timeout=5.0)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        s.connect(str(sock_path))
+        conn.sock = s
+        body = raw_body if raw_body is not None else (json.dumps(json_body).encode("utf-8") if json_body is not None else None)
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        try:
+            conn.request(method, path, body=body, headers=headers)
+        except BrokenPipeError:
+            pass
+        resp = conn.getresponse()
+        doc = json.loads(resp.read().decode("utf-8"))
+        code = resp.status
+        conn.close()
+        return code, doc
+
+    def test_disconnect_503_routes_concurrent_idem_and_body_guards(self):
+        td, cfg, bridge = self._start_bridge(ws_wait_sec=0.15)
+        self.assertEqual(os.stat(cfg.sock_path).st_mode & 0o777, 0o600)
+
+        # Disconnected extension returns 503 ERR_EXTENSION_DISCONNECTED
+        code, doc = self._unix_req(cfg.sock_path, "GET", "/v1/health")
+        self.assertEqual(code, 503)
+        self.assertEqual(doc["error"]["code"], "ERR_EXTENSION_DISCONNECTED")
+
+        # Malformed JSON & oversize body guards
+        self.assertEqual(self._unix_req(cfg.sock_path, "POST", "/v1/leases", raw_body=b"{bad")[0], 400)
+        self.assertEqual(self._unix_req(cfg.sock_path, "POST", "/v1/leases", raw_body=b"x" * (2 * 1024 * 1024 + 10))[0], 413)
+
+        peer = FakeExtensionPeer(bridge.ws_port_bound)
+        self.addCleanup(peer.close)
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "active_leases": 0, "total_approved": 3}})
+        time.sleep(0.1)
+
+        code, h = self._unix_req(cfg.sock_path, "GET", "/v1/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(h["auth_state"], "OK")
+
+        # Concurrent create_lease with identical request_id coalesces to strictly 1 WS RPC
+        peer.rpc_delay = 0.08
+        barrier = threading.Barrier(2)
+        results = []
+
+        def create_worker():
+            barrier.wait()
+            results.append(self._unix_req(cfg.sock_path, "POST", "/v1/leases", json_body={"difficulty": "simple", "prompt": "hi", "request_id": "idem-1"}))
+
+        t1, t2 = threading.Thread(target=create_worker), threading.Thread(target=create_worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(results[0][0], 201)
+        self.assertEqual(results[0][1]["lease_id"], results[1][1]["lease_id"])
+        rpc_creates = [m for m in peer.received if m.get("type") == "RPC" and m.get("action") == "create_lease"]
+        self.assertEqual(len(rpc_creates), 1)
+
+        lid = results[0][1]["lease_id"]
+        peer.rpc_delay = 0.0
+        self.assertEqual(self._unix_req(cfg.sock_path, "GET", "/v1/leases")[1]["leases"][0]["lease_id"], lid)
+        self.assertEqual(self._unix_req(cfg.sock_path, "GET", f"/v1/leases/{lid}")[1]["lease"]["turn_seq"], 1)
+        c_send, d_send = self._unix_req(cfg.sock_path, "POST", f"/v1/leases/{lid}/send", json_body={"prompt": "p2", "difficulty": "hard", "request_id": "s-1"})
+        self.assertEqual((c_send, d_send["turn_seq"], d_send["difficulty"]), (200, 2, "hard"))
+        self.assertEqual(self._unix_req(cfg.sock_path, "POST", f"/v1/leases/{lid}/stop", json_body={})[0], 200)
+        self.assertEqual(self._unix_req(cfg.sock_path, "DELETE", f"/v1/leases/{lid}")[0], 200)
+        self.assertEqual(self._unix_req(cfg.sock_path, "GET", f"/v1/leases/{lid}")[0], 404)
+
+    def test_breakers_lease_deferral_auto_wake_and_log_rotation(self):
+        td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
+        peer = FakeExtensionPeer(bridge.ws_port_bound)
+        self.addCleanup(peer.close)
+
+        # Seed >1.2 MiB events.jsonl and trigger rotation via EVENT frame
+        ev_file = td / "events.jsonl"
+        ev_file.write_text('{"ts":"t","epoch":1,"kind":"seed","pad":"' + ("a" * 1_200_050) + '"}\n', encoding="utf-8")
+        peer.send_json({"type": "EVENT", "kind": "auto_approved", "fields": {"url": "https://gemini.google.com/app/c1"}})
+        time.sleep(0.15)
+        self.assertLess(ev_file.stat().st_size, 500_000)
+
+        # TTL standby is deferred while active_leases > 0, then fires once active_leases == 0
+        (td / "control.json").write_text(json.dumps({"mode": "guard", "ttl_sec": 1, "idle_sec": 0, "max_tabs": 6, "started_at": time.time() - 5}), encoding="utf-8")
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "active_leases": 1}})
+        time.sleep(0.5)
+        st1 = json.loads((td / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st1["mode"], "guard")
+
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "active_leases": 0}})
+        time.sleep(0.5)
+        st2 = json.loads((td / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual((st2["mode"], st2["running"], st2["stop_reason"], st2["engine"]), ("standby", True, "ttl_expired", "ext-v4"))
+
+        # POST /v1/wake wakes standby -> guard and resets timer so it doesn't immediately re-expire
+        (td / "control.json").write_text(json.dumps({"mode": "standby", "ttl_sec": 60, "idle_sec": 0, "max_tabs": 6, "started_at": time.time() - 120}), encoding="utf-8")
+        time.sleep(0.5)
+        code, woke = self._unix_req(cfg.sock_path, "POST", "/v1/wake", json_body={})
+        self.assertEqual((code, woke["mode"], woke["woke"]), (200, "guard", True))
+        time.sleep(0.5)
+        self.assertEqual(json.loads((td / "status.json").read_text(encoding="utf-8"))["mode"], "guard")
+
+        # CAPTCHA halt immediately enters standby and blocks /v1/wake with 503 ERR_CAPTCHA_HALT
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "captcha_halt": True, "active_leases": 0}})
+        time.sleep(0.2)
+        c_cap, d_cap = self._unix_req(cfg.sock_path, "POST", "/v1/wake", json_body={})
+        self.assertEqual((c_cap, d_cap["error"]["code"]), (503, "ERR_CAPTCHA_HALT"))
+
+
+    def test_harnesscheck_gate(self):
+        import importlib.util
+        hc_path = pathlib.Path(__file__).resolve().parent.parent / "ops" / "harnesscheck.py"
+        spec = importlib.util.spec_from_file_location("harnesscheck", hc_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        errs = []
+        mod.check_agents_md(errs)
+        for py_path in mod.discover_py_targets():
+            mod.check_python_file(py_path, errs)
+        mod.check_all_js(errs)
+        self.assertEqual(errs, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

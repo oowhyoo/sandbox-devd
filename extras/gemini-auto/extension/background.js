@@ -1,345 +1,354 @@
-const DEFAULT_SETTINGS = {
-  enabled: true,
-  delayMs: 200,
-  onlyCommandCards: false,
-  useTrustedFallback: true,
-  preventDiscard: true,
-  notifyOnComplete: true,
-  notifyMinSec: 5
-};
+importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
 
-const MAX_LOGS = 30;
-const CONTENT_FILES = ["reflex_core.js", "content.js", "notifier.js"];
-const debuggerBusy = new Set();
-let logWriteQueue = Promise.resolve();
+(() => {
+  'use strict';
 
-async function getState() {
-  const data = await chrome.storage.local.get({ settings: DEFAULT_SETTINGS, totalApproved: 0, logs: [] });
-  return {
-    settings: { ...DEFAULT_SETTINGS, ...(data.settings || {}) },
-    totalApproved: data.totalApproved || 0,
-    logs: Array.isArray(data.logs) ? data.logs : []
+  const DEFAULT_SETTINGS = {
+    enabled: true, delayMs: 200, onlyCommandCards: false, useTrustedFallback: true,
+    preventDiscard: true, notifyOnComplete: true, notifyMinSec: 5
   };
-}
+  const CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_main.js', 'notifier.js'];
+  const SERVER_CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_main.js'];
+  const MAX_LOGS = 30;
 
-async function updateBadge() {
-  const { settings, totalApproved } = await getState();
-  if (!settings.enabled) {
-    await chrome.action.setBadgeText({ text: "OFF" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#64748b" });
-  } else {
-    await chrome.action.setBadgeText({ text: totalApproved > 0 ? String(totalApproved) : "ON" });
-    await chrome.action.setBadgeBackgroundColor({ color: "#10b981" });
-  }
-}
+  let serverRole = false;
+  let bridgeUrl = '';
+  let serverMode = 'guard';
+  let maxTabs = 8;
+  let appOrigin = 'https://gemini.google.com';
+  let tabStaggerSec = 10.0;
+  let totalApproved = 0;
+  let lastActivitySec = Date.now() / 1000;
+  let ws = null;
+  let wsReconnectTimer = null;
+  let statusDirty = true;
+  let statusPushBusy = false;
+  let logWriteQueue = Promise.resolve();
+  let dynOriginRegistered = '';
 
-async function protectAndInjectAllTabs(injectScript = false) {
-  const { settings } = await getState();
-  const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
-  for (const tab of tabs) {
-    if (!tab.id) continue;
-    if (settings.preventDiscard) chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
-    if (injectScript) chrome.scripting.executeScript({ target: { tabId: tab.id }, files: CONTENT_FILES }).catch(() => {});
-  }
-}
+  const ui = self.GautoUI.createForegroundUI();
+  let pool = null;
+  let leaseCtl = null;
 
-function extractChatPath(url) {
-  try {
-    const u = new URL(url || "");
-    return /^\/app\/[a-zA-Z0-9_-]{4,}$/.test(u.pathname) ? u.pathname : "";
-  } catch (_) {
-    return "";
-  }
-}
-
-async function broadcastScan(reason = "manual") {
-  const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
-  let notified = 0;
-  const flaggedSet = new Set();
-  const idleBgByPath = new Map();
-
-  for (const tab of tabs) {
-    if (!tab.id) continue;
-    try {
-      const res = await chrome.tabs.sendMessage(tab.id, { type: "GAA_SCAN", reason });
-      notified++;
-      for (const p of (res?.flaggedPaths || [])) flaggedSet.add(p);
-      const chatPath = extractChatPath(tab.url);
-      if (chatPath && !tab.active && !(res?.scannedCards > 0)) idleBgByPath.set(chatPath, tab.id);
-    } catch (_) {
+  const ctx = {
+    getMode: () => serverMode,
+    getMaxTabs: () => maxTabs,
+    getAppOrigin: () => appOrigin,
+    getTabStaggerSec: () => tabStaggerSec,
+    getTotalApproved: () => totalApproved,
+    getLastActivitySec: () => lastActivitySec,
+    noteActivity: () => { lastActivitySec = Date.now() / 1000; },
+    markDirty: () => { statusDirty = true; scheduleStatusPush(); },
+    emitEvent: (kind, fields = {}) => sendBridgeFrame({ type: 'EVENT', kind, fields }),
+    isLeased: (tabId) => Boolean(leaseCtl && leaseCtl.isLeased(tabId)),
+    getLeaseIdForTab: (tabId) => (leaseCtl ? leaseCtl.getLeaseIdForTab(tabId) : ''),
+    getActiveLeaseCount: () => (leaseCtl ? leaseCtl.getActiveCount() : 0),
+    getLeasedNormUrls: () => (leaseCtl ? leaseCtl.getLeasedNormUrls(self.GautoPool.normUrl) : []),
+    getAuthState: () => (pool ? pool.getAuthState() : 'CHECKING'),
+    isCaptchaHalt: () => Boolean(pool && pool.isCaptchaHalt()),
+    getPoolRec: (tabId) => (pool ? pool.getRec(tabId) : null),
+    onLeaseReport: (tabId, rec) => { if (leaseCtl) leaseCtl.onLeaseReport(tabId, rec); },
+    onContentReport: (tab, docId, report) => { if (pool) pool.onContentReport(tab, docId, report); },
+    ensureTabInjected: async (tabId) => {
       try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: CONTENT_FILES });
-        notified++;
+        const ok = await chrome.tabs.sendMessage(tabId, { type: 'LEASE_GET_SNAPSHOT' });
+        if (ok?.report) return;
       } catch (_) {}
+      await chrome.scripting.executeScript({ target: { tabId }, files: serverRole ? SERVER_CONTENT_FILES : CONTENT_FILES }).catch(() => {});
+    }
+  };
+
+  pool = self.GautoPool.createPoolController(ctx);
+  leaseCtl = self.GautoLease.createLeaseController(ctx, ui);
+
+  function sendBridgeFrame(doc) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify(doc)); } catch (_) {}
     }
   }
 
-  for (const flaggedPath of flaggedSet) {
-    const bgTabId = idleBgByPath.get(flaggedPath);
-    if (bgTabId) chrome.tabs.sendMessage(bgTabId, { type: "GAA_SOFT_SYNC_IF_NEEDED", path: flaggedPath }).catch(() => {});
-  }
-  return { totalTabs: tabs.length, notified };
-}
-
-function appendLog(entry) {
-  logWriteQueue = logWriteQueue
-    .then(async () => {
-      const { totalApproved, logs } = await getState();
-      await chrome.storage.local.set({ totalApproved: totalApproved + 1, logs: [entry, ...logs].slice(0, MAX_LOGS) });
-      await updateBadge();
-    })
-    .catch(() => {});
-  return logWriteQueue;
-}
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function clearNotificationsForTab(tabId) {
-  if (!tabId || !chrome.notifications?.getAll) return;
-  const all = await chrome.notifications.getAll();
-  const prefix = `gaa-alert-${tabId}-`;
-  for (const id of Object.keys(all || {})) {
-    if (id.startsWith(prefix)) await chrome.notifications.clear(id).catch(() => {});
-  }
-}
-
-async function raiseTaskAlert(tab, msg) {
-  if (!tab?.id) return { ok: false, reason: "no_tab" };
-  await clearNotificationsForTab(tab.id);
-  const isWarn = msg.kind === "attention";
-  const pageTitle = (msg.pageTitle || tab.title || "Gemini").slice(0, 60);
-  const title = isWarn ? "Gemini 需要手动确认" : "Gemini 任务已完成";
-  const body = isWarn
-    ? `${msg.reason || "自动审批未生效"}${msg.snippet ? `\n${msg.snippet}` : ""}`
-    : `${pageTitle}${msg.durationSec ? `（耗时约 ${msg.durationSec} 秒）` : ""}`;
-
-  const notifId = `gaa-alert-${tab.id}-${tab.windowId || 0}-${Date.now()}`;
-  await chrome.notifications.create(notifId, {
-    type: "basic",
-    iconUrl: "icons/icon128.png",
-    title,
-    message: body,
-    silent: true,
-    requireInteraction: true,
-    priority: 2
-  });
-  if (tab.windowId) chrome.windows.update(tab.windowId, { drawAttention: true }).catch(() => {});
-  return { ok: true, notifId };
-}
-
-async function performTrustedClick(tabId, pid) {
-  if (!tabId || !pid || debuggerBusy.has(tabId)) return { ok: false, reason: "busy_or_no_tab" };
-  debuggerBusy.add(tabId);
-  const target = { tabId };
-  let attached = false;
-  try {
-    await chrome.debugger.attach(target, "1.3");
-    attached = true;
-
-    const sel = JSON.stringify(`[data-gaa-pid="${pid}"]`);
-    const prepExpr = `(() => {
-      const el = document.querySelector(${sel});
-      if (!el || !el.isConnected || el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-        return { state: 'cleared' };
+  async function scheduleStatusPush() {
+    if (!serverRole || statusPushBusy || !statusDirty || !ws || ws.readyState !== WebSocket.OPEN) return;
+    statusPushBusy = true;
+    try {
+      while (statusDirty && ws && ws.readyState === WebSocket.OPEN) {
+        statusDirty = false;
+        const summary = await pool.buildSummary();
+        sendBridgeFrame({ type: 'STATUS_PUSH', summary });
       }
-      const host = el.closest('gem-button');
-      if (host && (host.classList.contains('gem-button-disabled') || host.getAttribute('aria-disabled') === 'true')) {
-        return { state: 'cleared' };
+    } finally {
+      statusPushBusy = false;
+    }
+  }
+
+  async function ensureOriginScripts(origin) {
+    if (!origin || origin === 'https://gemini.google.com' || dynOriginRegistered === origin) return;
+    dynOriginRegistered = origin;
+    await chrome.scripting.unregisterContentScripts({ ids: ['gauto-dyn-origin'] }).catch(() => {});
+    await chrome.scripting.registerContentScripts([{
+      id: 'gauto-dyn-origin', matches: [`${origin}/*`],
+      js: SERVER_CONTENT_FILES, runAt: 'document_idle', allFrames: false
+    }]).catch(() => {});
+    const tabs = await chrome.tabs.query({ url: `${origin}/*` }).catch(() => []);
+    for (const t of tabs) {
+      if (t.id) await ctx.ensureTabInjected(t.id);
+    }
+  }
+
+  async function applyServerModeFrame(msg) {
+    serverMode = String(msg.mode || serverMode);
+    maxTabs = Math.max(2, Number(msg.max_tabs) || maxTabs);
+    if (msg.app_origin) {
+      appOrigin = String(msg.app_origin).replace(/\/+$/, '');
+      await ensureOriginScripts(appOrigin);
+    }
+    if (msg.tab_stagger_sec !== undefined) tabStaggerSec = Number(msg.tab_stagger_sec) || tabStaggerSec;
+    if (Number(msg.total_approved) > totalApproved) totalApproved = Number(msg.total_approved);
+    if (Number(msg.total_refreshes) > 0) pool.setSeedRefreshes(Number(msg.total_refreshes));
+    await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, appOrigin } });
+    const tabs = await chrome.tabs.query({}).catch(() => []);
+    for (const t of tabs) {
+      if (t.id && (t.url || '').startsWith(appOrigin)) {
+        chrome.tabs.sendMessage(t.id, { type: 'GAUTO_PUSH_NOW' }).catch(async () => { await ctx.ensureTabInjected(t.id); });
       }
-      const card = el.closest('remy-confirmation-card-v2');
-      if (card) {
-        const scope = card.closest('model-response') || card.parentElement || card;
-        for (const tog of scope.querySelectorAll('button[aria-expanded="false"], [role="button"][aria-expanded="false"]')) {
-          if (!tog.closest('gem-button')) { try { tog.click(); } catch (_) {} }
+    }
+    await pool.reconcile();
+    ctx.markDirty();
+  }
+
+  function connectBridge() {
+    if (!serverRole || !bridgeUrl) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    try { ws = new WebSocket(bridgeUrl); } catch (_) {
+      wsReconnectTimer = setTimeout(connectBridge, 1000);
+      return;
+    }
+    ws.onopen = () => { statusDirty = true; scheduleStatusPush(); };
+    ws.onmessage = async (ev) => {
+      let msg = null;
+      try { msg = JSON.parse(String(ev.data || '{}')); } catch (_) { return; }
+      if (msg.type === 'SET_MODE') {
+        await applyServerModeFrame(msg);
+      } else if (msg.type === 'RPC' && msg.id) {
+        try {
+          const out = await leaseCtl.handleRpc(msg.action, msg.payload || {});
+          sendBridgeFrame({ reply_to: msg.id, ok: true, http_status: out.httpStatus || 200, data: out.data });
+        } catch (err) {
+          sendBridgeFrame({
+            reply_to: msg.id, ok: false, http_status: err.httpStatus || 502,
+            error: { code: err.code || 'ERR_RPC_FAILED', message: String(err.message || err) }
+          });
         }
       }
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) return { state: 'hidden' };
-      return { state: 'ready', x: Math.max(1, Math.round(r.left + r.width / 2)), y: Math.max(1, Math.round(r.top + r.height / 2)) };
-    })()`;
-
-    const evalRes = await chrome.debugger.sendCommand(target, "Runtime.evaluate", { expression: prepExpr, returnByValue: true });
-    const prep = evalRes?.result?.value;
-    if (!prep || prep.state === "cleared") return { ok: true, reason: "already_cleared" };
-    if (prep.state !== "ready") return { ok: false, reason: "button_hidden" };
-
-    for (const pkt of [
-      { type: "mouseMoved", x: prep.x, y: prep.y, button: "none" },
-      { type: "mousePressed", x: prep.x, y: prep.y, button: "left", buttons: 1, clickCount: 1 },
-      { type: "mouseReleased", x: prep.x, y: prep.y, button: "left", buttons: 0, clickCount: 1 }
-    ]) {
-      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", pkt);
-    }
-
-    await sleep(250);
-    const verifyExpr = `(() => {
-      const el = document.querySelector(${sel});
-      if (!el || !el.isConnected || el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return true;
-      const host = el.closest('gem-button');
-      return !!(host && (host.classList.contains('gem-button-disabled') || host.getAttribute('aria-disabled') === 'true'));
-    })()`;
-    const verRes = await chrome.debugger.sendCommand(target, "Runtime.evaluate", { expression: verifyExpr, returnByValue: true });
-    return Boolean(verRes?.result?.value) ? { ok: true, point: prep } : { ok: false, reason: "click_unverified" };
-  } catch (err) {
-    return { ok: false, reason: String(err?.message || err) };
-  } finally {
-    if (attached) { try { await chrome.debugger.detach(target); } catch (_) {} }
-    debuggerBusy.delete(tabId);
+    };
+    ws.onclose = () => {
+      ws = null;
+      if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = setTimeout(connectBridge, 800);
+    };
+    ws.onerror = () => { try { ws.close(); } catch (_) {} };
   }
-}
 
-function parseSuspendedGeminiUrl(rawUrl) {
-  if (!rawUrl || !rawUrl.startsWith("chrome-extension://") || !rawUrl.includes("suspended")) return null;
-  try {
-    const u = new URL(rawUrl);
-    const targetUrl = u.searchParams.get("url") || u.searchParams.get("uri") || "";
-    return targetUrl.startsWith("https://gemini.google.com/") ? targetUrl : null;
-  } catch (_) {
-    return null;
+  async function getDesktopState() {
+    const d = await chrome.storage.local.get({ settings: DEFAULT_SETTINGS, totalApproved: 0, logs: [] });
+    return {
+      settings: { ...DEFAULT_SETTINGS, ...(d.settings || {}) },
+      totalApproved: d.totalApproved || 0,
+      logs: Array.isArray(d.logs) ? d.logs : []
+    };
   }
-}
 
-async function getTabsOverview() {
-  const allTabs = await chrome.tabs.query({});
-  const liveTabs = [], suspendedTabs = [];
-  for (const t of allTabs) {
-    const url = t.url || "";
-    if (url.startsWith("https://gemini.google.com/")) {
-      liveTabs.push({ id: t.id, windowId: t.windowId, title: t.title || url, url, active: t.active });
-    } else {
-      const orig = parseSuspendedGeminiUrl(url);
-      if (orig) suspendedTabs.push({ id: t.id, windowId: t.windowId, title: t.title || orig, originalUrl: orig });
-    }
-  }
-  return { liveTabs, suspendedTabs };
-}
-
-chrome.runtime.onInstalled.addListener(async () => {
-  const current = await chrome.storage.local.get("settings");
-  if (!current.settings) await chrome.storage.local.set({ settings: DEFAULT_SETTINGS, totalApproved: 0, logs: [] });
-  chrome.alarms.create("gaa-heartbeat", { periodInMinutes: 0.5 });
-  await updateBadge();
-  await protectAndInjectAllTabs(true);
-});
-
-chrome.runtime.onStartup.addListener(async () => {
-  chrome.alarms.create("gaa-heartbeat", { periodInMinutes: 0.5 });
-  await updateBadge();
-  await protectAndInjectAllTabs(true);
-});
-
-chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === "gaa-heartbeat") {
-    const { settings } = await getState();
-    if (settings.enabled) {
-      await protectAndInjectAllTabs(false);
-      await broadcastScan("alarm");
-    }
-  }
-});
-
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && (changes.settings || changes.totalApproved)) updateBadge();
-});
-
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  const url = tab?.url || "";
-  if (!url.startsWith("https://gemini.google.com/")) return;
-  const { settings } = await getState();
-  if (settings.preventDiscard && tab.autoDiscardable !== false) {
-    chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
-  }
-  if (settings.enabled && (changeInfo.status === "complete" || changeInfo.title)) {
-    chrome.tabs.sendMessage(tabId, { type: "GAA_SCAN", reason: "tabUpdated" }).catch(() => {});
-  }
-});
-
-chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
-  await clearNotificationsForTab(tabId).catch(() => {});
-  if (windowId) chrome.windows.update(windowId, { drawAttention: false }).catch(() => {});
-  chrome.tabs.sendMessage(tabId, { type: "GAA_DISMISS_ALERT" }).catch(() => {});
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => { clearNotificationsForTab(tabId).catch(() => {}); });
-
-chrome.notifications.onClicked.addListener(async (notifId) => {
-  const parts = String(notifId || "").split("-");
-  if (parts.length >= 4 && parts[0] === "gaa" && parts[1] === "alert") {
-    const tabId = Number(parts[2]), windowId = Number(parts[3]);
-    if (windowId > 0) await chrome.windows.update(windowId, { focused: true, drawAttention: false }).catch(() => {});
-    if (tabId > 0) {
-      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
-      await chrome.tabs.sendMessage(tabId, { type: "GAA_DISMISS_ALERT" }).catch(() => {});
-    }
-  }
-  await chrome.notifications.clear(notifId).catch(() => {});
-});
-
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  (async () => {
-    if (msg?.type === "GAA_RECORD_CLICK") {
-      await appendLog({
-        ts: Date.now(), tabId: sender?.tab?.id || null,
-        tabTitle: sender?.tab?.title || msg.pageTitle || "Gemini",
-        url: sender?.tab?.url || msg.url || "",
-        buttonText: msg.buttonText || "", mode: msg.mode || "DOM",
-        snippet: (msg.snippet || "").slice(0, 140)
-      });
-      sendResponse({ ok: true });
+  async function updateBadge() {
+    if (serverRole) {
+      await chrome.action.setBadgeText({ text: serverMode === 'guard' ? 'SRV' : 'STB' }).catch(() => {});
       return;
     }
-    if (msg?.type === "GAA_TRUSTED_CLICK") {
-      const tabId = sender?.tab?.id;
-      const res = await performTrustedClick(tabId, msg.pid || msg.uid);
-      if (res.ok) {
-        await appendLog({
-          ts: Date.now(), tabId,
-          tabTitle: sender?.tab?.title || "Gemini",
-          url: sender?.tab?.url || "",
-          buttonText: msg.buttonText || "", mode: "CDP-Trusted",
-          snippet: (msg.snippet || "").slice(0, 140)
-        });
+    const { settings, totalApproved: cnt } = await getDesktopState();
+    await chrome.action.setBadgeText({ text: settings.enabled ? (cnt > 0 ? String(cnt) : 'ON') : 'OFF' }).catch(() => {});
+    await chrome.action.setBadgeBackgroundColor({ color: settings.enabled ? '#10b981' : '#64748b' }).catch(() => {});
+  }
+
+  function appendDesktopLog(entry) {
+    logWriteQueue = logWriteQueue.then(async () => {
+      const { totalApproved: cnt, logs } = await getDesktopState();
+      await chrome.storage.local.set({ totalApproved: cnt + 1, logs: [entry, ...logs].slice(0, MAX_LOGS) });
+      await updateBadge();
+    }).catch(() => {});
+    return logWriteQueue;
+  }
+
+  async function clearNotificationsForTab(tabId) {
+    if (!tabId || !chrome.notifications?.getAll) return;
+    const all = await chrome.notifications.getAll();
+    for (const id of Object.keys(all || {})) {
+      if (id.startsWith(`gaa-alert-${tabId}-`)) await chrome.notifications.clear(id).catch(() => {});
+    }
+  }
+
+  async function raiseTaskAlert(tab, msg) {
+    if (serverRole || !tab?.id) return { ok: false };
+    await clearNotificationsForTab(tab.id);
+    const isWarn = msg.kind === 'attention';
+    const notifId = `gaa-alert-${tab.id}-${tab.windowId || 0}-${Date.now()}`;
+    await chrome.notifications.create(notifId, {
+      type: 'basic', iconUrl: 'icons/icon128.png',
+      title: isWarn ? 'Gemini 需要手动确认' : 'Gemini 任务已完成',
+      message: isWarn ? `${msg.reason || '自动审批未生效'}\n${msg.snippet || ''}`.trim() : (msg.pageTitle || tab.title || 'Gemini').slice(0, 60),
+      silent: true, requireInteraction: true, priority: 2
+    });
+    return { ok: true, notifId };
+  }
+
+  async function broadcastDesktopScan(reason) {
+    const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+    let notified = 0;
+    for (const t of tabs) {
+      if (!t.id) continue;
+      try { await chrome.tabs.sendMessage(t.id, { type: 'GAA_SCAN', reason }); notified++; }
+      catch (_) { await ctx.ensureTabInjected(t.id); }
+    }
+    return { totalTabs: tabs.length, notified };
+  }
+
+  chrome.webRequest.onBeforeRequest.addListener(
+    (d) => { if (serverRole && d.url.includes('StreamGenerate')) pool.onStreamStart(d.tabId, d.requestId); },
+    { urls: ['https://gemini.google.com/*', 'http://127.0.0.1:18080/*'] }
+  );
+  chrome.webRequest.onCompleted.addListener(
+    (d) => { if (serverRole && d.url.includes('StreamGenerate')) pool.onStreamEnd(d.tabId, d.requestId); },
+    { urls: ['https://gemini.google.com/*', 'http://127.0.0.1:18080/*'] }
+  );
+  chrome.webRequest.onErrorOccurred.addListener(
+    (d) => { if (serverRole && d.url.includes('StreamGenerate')) pool.onStreamEnd(d.tabId, d.requestId); },
+    { urls: ['https://gemini.google.com/*', 'http://127.0.0.1:18080/*'] }
+  );
+
+  chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+    const url = tab?.url || '';
+    if (!url) return;
+    if (serverRole) {
+      if (changeInfo.status === 'complete' && url.startsWith(appOrigin) && appOrigin !== 'https://gemini.google.com') {
+        await ctx.ensureTabInjected(tabId);
       }
-      sendResponse(res);
+      if (changeInfo.status === 'complete' || changeInfo.url) {
+        await pool.reconcile();
+        ctx.markDirty();
+      }
       return;
     }
-    if (msg?.type === "GAA_TASK_ALERT") {
-      sendResponse(await raiseTaskAlert(sender?.tab, msg));
-      return;
-    }
-    if (msg?.type === "GAA_CLEAR_ALERT") {
+    if (!url.startsWith('https://gemini.google.com/')) return;
+    const { settings } = await getDesktopState();
+    if (settings.preventDiscard && tab.autoDiscardable !== false) chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+    if (settings.enabled && changeInfo.status === 'complete') chrome.tabs.sendMessage(tabId, { type: 'GAA_SCAN', reason: 'tabUpdated' }).catch(() => {});
+  });
+
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    if (serverRole) { leaseCtl.onTabRemoved(tabId); pool.reconcile(); ctx.markDirty(); }
+    else clearNotificationsForTab(tabId).catch(() => {});
+  });
+
+  chrome.alarms.onAlarm.addListener(async (a) => {
+    if (a.name !== 'gaa-heartbeat') return;
+    if (serverRole) { connectBridge(); await pool.reconcile(); scheduleStatusPush(); }
+    else { const { settings } = await getDesktopState(); if (settings.enabled) await broadcastDesktopScan('alarm'); }
+  });
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    (async () => {
       const tab = sender?.tab;
-      if (tab?.id) await clearNotificationsForTab(tab.id);
-      if (tab?.windowId) chrome.windows.update(tab.windowId, { drawAttention: false }).catch(() => {});
-      sendResponse({ ok: true });
-      return;
-    }
-    if (msg?.type === "GAA_SCAN_ALL_NOW") {
-      sendResponse({ ok: true, ...(await broadcastScan("popup")) });
-      return;
-    }
-    if (msg?.type === "GAA_GET_OVERVIEW") {
-      sendResponse({ ok: true, ...(await getState()), ...(await getTabsOverview()) });
-      return;
-    }
-    if (msg?.type === "GAA_WAKE_SUSPENDED") {
-      const { suspendedTabs } = await getTabsOverview();
-      for (const st of suspendedTabs) {
-        if (st.id && st.originalUrl) await chrome.tabs.update(st.id, { url: st.originalUrl }).catch(() => {});
+      if (msg?.type === 'GAUTO_STATE_REPORT' && serverRole) {
+        pool.onContentReport(tab, sender?.documentId || '', msg.report || {});
+        sendResponse({ ok: true });
+        return;
       }
-      sendResponse({ ok: true, woken: suspendedTabs.length });
-      return;
+      if (msg?.type === 'GAA_RECORD_CLICK') {
+        if (serverRole) {
+          totalApproved += 1;
+          ctx.noteActivity();
+          if (tab?.id) { pool.noteClick(tab.id); leaseCtl.noteApprovalOnTab(tab.id); }
+          ctx.emitEvent('auto_approved', {
+            url: tab?.url || msg.url || '', title: tab?.title || msg.pageTitle || '',
+            button: msg.buttonText || '', mode: msg.mode || 'DOM-Instant',
+            latency_ms: msg.latencyMs || 1, snippet: (msg.snippet || '').slice(0, 160)
+          });
+          ctx.markDirty();
+        } else {
+          await appendDesktopLog({
+            ts: Date.now(), tabId: tab?.id || null, tabTitle: tab?.title || msg.pageTitle || 'Gemini',
+            url: tab?.url || msg.url || '', buttonText: msg.buttonText || '', mode: msg.mode || 'DOM',
+            snippet: (msg.snippet || '').slice(0, 140)
+          });
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg?.type === 'GAA_TRUSTED_CLICK') {
+        const t0 = Number(msg.detectedEpochMs) || Date.now();
+        const res = await ui.performTrustedClick(tab?.id, msg.pid || msg.uid, serverRole);
+        if (res.ok) {
+          if (serverRole) {
+            totalApproved += 1;
+            ctx.noteActivity();
+            if (tab?.id) { pool.noteClick(tab.id); leaseCtl.noteApprovalOnTab(tab.id); }
+            ctx.emitEvent('auto_approved', {
+              url: tab?.url || '', title: tab?.title || '', button: msg.buttonText || '',
+              mode: 'CDP+Front', latency_ms: Math.max(1, Date.now() - t0), snippet: (msg.snippet || '').slice(0, 160)
+            });
+            ctx.markDirty();
+          } else {
+            await appendDesktopLog({
+              ts: Date.now(), tabId: tab?.id, tabTitle: tab?.title || 'Gemini', url: tab?.url || '',
+              buttonText: msg.buttonText || '', mode: 'CDP-Trusted', snippet: (msg.snippet || '').slice(0, 140)
+            });
+          }
+        }
+        sendResponse(res);
+        return;
+      }
+      if (msg?.type === 'GAUTO_FUSE_TRIPPED' && serverRole) {
+        ctx.emitEvent('loop_fuse_tripped', { url: msg.url || '', title: msg.title || '' });
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg?.type === 'GAA_TASK_ALERT') { sendResponse(await raiseTaskAlert(tab, msg)); return; }
+      if (msg?.type === 'GAA_CLEAR_ALERT') { if (tab?.id) await clearNotificationsForTab(tab.id); sendResponse({ ok: true }); return; }
+      if (msg?.type === 'GAA_SCAN_ALL_NOW') { sendResponse({ ok: true, ...(await broadcastDesktopScan('popup')) }); return; }
+      if (msg?.type === 'GAA_GET_OVERVIEW') {
+        const all = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+        const liveTabs = all.map((t) => ({ id: t.id, windowId: t.windowId, title: t.title || t.url, url: t.url, active: t.active }));
+        sendResponse({ ok: true, ...(await getDesktopState()), liveTabs, suspendedTabs: [] });
+        return;
+      }
+      if (msg?.type === 'GAA_CLEAR_LOGS') {
+        await chrome.storage.local.set({ totalApproved: 0, logs: [] });
+        await updateBadge();
+        sendResponse({ ok: true });
+        return;
+      }
+      sendResponse({ ok: false, reason: 'unknown_message' });
+    })();
+    return true;
+  });
+
+  async function boot() {
+    chrome.alarms.create('gaa-heartbeat', { periodInMinutes: 0.5 });
+    let managed = {};
+    try { managed = await chrome.storage.managed.get(['role', 'bridgeUrl']); } catch (_) {}
+    if (managed?.role === 'server') {
+      serverRole = true;
+      bridgeUrl = String(managed.bridgeUrl || 'ws://127.0.0.1:9223/ws');
+      await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, appOrigin } });
+      await leaseCtl.rehydrate();
+      connectBridge();
+      setInterval(() => {
+        sendBridgeFrame({ type: 'ping', ts: Date.now() });
+        pool.reconcile().then(() => scheduleStatusPush()).catch(() => {});
+      }, 1500);
+    } else {
+      await chrome.storage.local.set({ gaaServerState: { active: false, mode: 'guard' } });
     }
-    if (msg?.type === "GAA_CLEAR_LOGS") {
-      logWriteQueue = logWriteQueue
-        .then(async () => { await chrome.storage.local.set({ totalApproved: 0, logs: [] }); await updateBadge(); })
-        .catch(() => {});
-      await logWriteQueue;
-      sendResponse({ ok: true });
-      return;
-    }
-    sendResponse({ ok: false, reason: "unknown_message" });
-  })();
-  return true;
-});
+    await updateBadge();
+  }
+
+  boot();
+})();

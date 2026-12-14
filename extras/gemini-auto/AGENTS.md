@@ -2,18 +2,18 @@
 
 ## Fast Commands
 
-- Deterministic harness & unit check (<2s): `./ops/verify-harness.sh`
+- Deterministic harness & unit check (<3s): `./ops/verify-harness.sh`
 - Unit & real-Git swarm tests: `python3 -m unittest discover -s tests -p "test_*.py" -v`
-- Full containerized Chromium E2E test: `python3 tests/selftest.py`
+- Full containerized Chromium + unpacked extension E2E test: `python3 tests/selftest.py`
 - Guard daemon ops: `./gauto status` | `./gauto reload` | `./gauto stats` | `./gauto logs -n 25` | `./gauto start` | `./gauto stop`
 - Swarm orchestrator ops: `./gswarm init` | `./gswarm run` | `./gswarm steer` | `./gswarm integrate` | `./gswarm finalize` | `./gswarm status` | `./gswarm cancel`
 
 ## Core Invariants & Red Lines
 
-- **Structural DOM only (`app/reflex_core.js`, `app/page_reflex.js`, `extension/*.js`):** Target `<remy-confirmation-card-v2>` + `gem-button.primary-button`, `gem-segmented-button[data-value="40"]` (Task mode), and `data-mode-id` model items; never add bilingual text-matching regexes, and keep `app/reflex_core.js` byte-identical to `extension/reflex_core.js`.
-- **Event-driven & zero global state (`app/*.py`, `swarm/*.py`):** Keep Python functions at cyclomatic/cognitive complexity `<= 15`, nesting `<= 4`, params `<= 5`, `<= 800` lines/file, and zero `global` statements.
-- **Container / host isolation (`ADR-003`):** Run **Worker Lease** tabs inside the `gemini-auto` container (`MAX_WORKER_LEASES = 5`, immune from passive LRU eviction) while managing Git worktrees on the host via `gswarm`; never mount host Git repos into the browser container or auto-run `git push`.
-- **Login safety:** Never interact with `accounts.google.com` forms or `/sorry` CAPTCHAs; enter `standby` (`auth_required`) if signed out.
+- **Single browser runtime (`extension/*.js`, zero `app/*.js`):** Maintain one MV3 extension loaded both in container (`--load-extension=/opt/gauto-ext --silent-debugger-extension-api` + `/etc/chromium/policies/managed/gauto.json` `role: "server"`) and on desktop as a fallback (`<= 400` lines/JS file). Target `<remy-confirmation-card-v2>` + `gem-button.primary-button`, `gem-segmented-button[data-value="40"]` (Task mode), and `data-mode-id` model items structurally; never add bilingual text-matching regexes (`ADR-001`).
+- **Stateless single-threaded IPC bridge (`app/bridge.py`, `swarm/*.py`):** Keep browser tab/lease state exclusively inside the extension Service Worker (`chrome.tabs` + `chrome.storage.session`); `app/bridge.py` (`asyncio`, zero thread locks) only proxies `/data/state/supervisor.sock` <-> `127.0.0.1:9223/ws` and writes `status.json`/`events.jsonl`. Keep Python functions at cyclomatic/cognitive complexity `<= 15`, nesting `<= 4`, params `<= 5`, `<= 800` lines/file, and zero `global` statements.
+- **Container / host isolation (`ADR-003`):** Run **Worker Lease** tabs inside the `gemini-auto` container (`MAX_WORKER_LEASES = 5`, immune from passive LRU eviction alongside `>= 3` **Passive Guard Tab** slots and 1 Pinned `/app` Hub tab) while managing Git worktrees on the host via `gswarm`; never mount host Git repos into the browser container or auto-run `git push`.
+- **Login safety:** Never inject into or interact with `accounts.google.com` forms or `/sorry` CAPTCHAs; enter `standby` (`auth_required` / `captcha_challenge`) when signed out or challenged.
 
 ## Progressive Context Index
 

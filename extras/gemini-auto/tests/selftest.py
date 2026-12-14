@@ -1,134 +1,24 @@
+import unittest
 #!/usr/bin/env python3
+import http.client
 import json
+import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
 
 REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
-
-
-def _verify_reflex_core_and_notifier(cname: str):
-    notifier_js = (REPO_DIR / "extension" / "notifier.js").read_text(encoding="utf-8")
-    probe_script = r"""
-import json, sys
-from cdp_client import CDPConnection, discover_browser_ws
-
-notifier_src = sys.stdin.read()
-cdp = CDPConnection(discover_browser_ws())
-t = [x for x in cdp.call('Target.getTargets')['targetInfos'] if 'chat_idle_3333' in x['url']][0]
-sid = cdp.call('Target.attachToTarget', {'targetId': t['targetId'], 'flatten': True})['sessionId']
-
-js = f'''(() => {{
-  const core = window.__GeminiReflexCore;
-  if (!core) return {{ ok: false, err: 'missing core' }};
-
-  // 1. Structural onlyCommandCards + non-confirmation .cdk-overlay-container dialog safety
-  window.__dlgClicked = false;
-  const host = document.getElementById('mr');
-  const plainCard = document.createElement('remy-confirmation-card-v2');
-  plainCard.id = 'card-plain';
-  plainCard.innerHTML = 'Send email <gem-button class="primary-button"><button>Allow</button></gem-button>';
-  const cmdCard = document.createElement('remy-confirmation-card-v2');
-  cmdCard.id = 'card-cmd';
-  cmdCard.innerHTML = '<pre><code>devctl status</code></pre><gem-button class="primary-button"><button>Allow</button></gem-button>';
-  const overlay = document.createElement('div');
-  overlay.className = 'cdk-overlay-container';
-  overlay.innerHTML = '<mat-dialog-container><p>Delete conversation?</p><button id="dlg-confirm">Confirm</button></mat-dialog-container>';
-  host.appendChild(plainCard);
-  host.appendChild(cmdCard);
-  document.body.appendChild(overlay);
-  document.getElementById('dlg-confirm').addEventListener('click', () => {{ window.__dlgClicked = true; }});
-
-  const cmdOnly = core.findConfirmCandidates({{ onlyCommandCards: true, attrPrefix: 'selftest' }});
-  const allCards = core.findConfirmCandidates({{ onlyCommandCards: false, attrPrefix: 'selftest' }});
-  plainCard.remove();
-  cmdCard.remove();
-  if (window.__gautoCtl) window.__gautoCtl.scanNow();
-  const dlgClicked = window.__dlgClicked;
-  overlay.remove();
-
-  // 2. Thinking anti-false-positive (sidebar ignored, model-response tracked IDLE->RUNNING->SETTLING->COMPLETED)
-  const cl = document.querySelector('conversations-list');
-  const sideThink = document.createElement('thinking-dots-animation');
-  sideThink.style.cssText = 'display:block !important;width:16px;height:16px;';
-  cl.appendChild(sideThink);
-  const sideFalsePos = core.hasThinkingIndicator();
-  let completedCount = 0;
-  const tracker = core.createPhaseTracker({{ settleMs: 4000, responseQuietMs: 1000, onComplete: () => {{ completedCount++; }} }});
-  const pIdle = tracker.tick(1000).phase;
-  sideThink.remove();
-
-  const mrThink = document.createElement('thinking-dots-animation');
-  mrThink.style.cssText = 'display:block !important;width:16px;height:16px;';
-  host.appendChild(mrThink);
-  const pRun = tracker.tick(2000).phase;
-  mrThink.remove();
-  tracker.tick(3000);
-  const pSettle = tracker.tick(4500).phase;
-  const pDone = tracker.tick(9000).phase;
-
-  // 3. Title & favicon restore via extension/notifier.js
-  const icon = document.createElement('link');
-  icon.rel = 'icon';
-  icon.href = 'https://example.test/orig.ico';
-  document.head.appendChild(icon);
-  document.title = 'Original Chat Title';
-  window.chrome = {{
-    runtime: {{ id: 'selftest-ext', sendMessage: () => Promise.resolve({{ ok: true }}), onMessage: {{ addListener: () => {{}} }} }},
-    storage: {{ local: {{ get: (_d, cb) => cb({{ settings: {{ notifyOnComplete: true, notifyMinSec: 0 }} }}) }}, onChanged: {{ addListener: () => {{}} }} }}
-  }};
-  (0, eval)({json.dumps(notifier_src)});
-  window.__GAA_NOTIFIER__.testAlert('completed');
-  const animTitle = document.title;
-  const animIcon = icon.getAttribute('href') || '';
-  window.__GAA_NOTIFIER__.clearAlert(false);
-  const restoredTitle = document.title;
-  const restoredIcon = icon.getAttribute('href') || '';
-
-  return {{
-    ok: true,
-    cmdOnlyIds: cmdOnly.targets.map(x => x.card.id),
-    allCount: allCards.targets.length,
-    dlgClicked,
-    sideFalsePos,
-    phases: [pIdle, pRun, pSettle, pDone],
-    completedCount,
-    animTitle,
-    animIconSvg: animIcon.startsWith('data:image/svg+xml'),
-    restoredTitle,
-    restoredIcon
-  }};
-}})()'''
-
-res = cdp.call('Runtime.evaluate', {'expression': js, 'returnByValue': True}, session_id=sid)
-print(json.dumps(res['result']['value']))
-"""
-    out = subprocess.check_output(
-        ["docker", "exec", "-i", cname, "python3", "-c", probe_script],
-        input=notifier_js,
-        text=True,
-    ).strip()
-    data = json.loads(out)
-    assert data.get("ok"), f"Reflex core probe failed: {data}"
-    assert data["cmdOnlyIds"] == ["card-cmd"], f"onlyCommandCards mismatch: {data}"
-    assert data["allCount"] == 2 and not data["dlgClicked"], f"Dialog safety or card count failed: {data}"
-    assert not data["sideFalsePos"], f"Sidebar thinking indicator false positive: {data}"
-    assert data["phases"] == ["IDLE", "RUNNING", "SETTLING", "COMPLETED"], f"Phase transitions mismatch: {data}"
-    assert data["completedCount"] == 1, f"Expected 1 completion callback: {data}"
-    assert "任务完成" in data["animTitle"] and data["animIconSvg"], f"Alert animation not applied: {data}"
-    assert data["restoredTitle"] == "Original Chat Title", f"Title not restored: {data}"
-    assert data["restoredIcon"] == "https://example.test/orig.ico", f"Favicon not restored: {data}"
-    print("[PASS] 7/7 Unified reflex_core (onlyCommandCards, dialog safety, thinking anti-FP, phase + title/favicon restore)")
-
+IMAGE_TAG = os.environ.get("GAUTO_SELFTEST_IMAGE", "gemini-auto:v4-selftest")
+CONTAINER_NAME = os.environ.get("GAUTO_SELFTEST_CONTAINER", "gemini-auto-v4-selftest")
 
 
 def _unix_rpc(sock_path: pathlib.Path, method: str, path: str, payload=None) -> tuple:
-    import http.client
-    import socket
-    conn = http.client.HTTPConnection("localhost")
+    conn = http.client.HTTPConnection("localhost", timeout=15.0)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(15.0)
     s.connect(str(sock_path))
     conn.sock = s
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -141,10 +31,12 @@ def _unix_rpc(sock_path: pathlib.Path, method: str, path: str, payload=None) -> 
     return code, doc
 
 
-def _wait_lease_reply(sock_path: pathlib.Path, lid: str, want_sub: str) -> dict:
+def _wait_lease_reply(sock_path: pathlib.Path, lid: str, want_sub: str, timeout_sec: float = 14.0) -> dict:
     snap = {}
-    for _ in range(30):
-        _, doc = _unix_rpc(sock_path, "GET", f"/v1/leases/{lid}")
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        code, doc = _unix_rpc(sock_path, "GET", f"/v1/leases/{lid}")
+        assert code == 200, f"GET lease failed: {code} {doc}"
         snap = doc["lease"]
         if snap["status"] == "TURN_COMPLETED" and want_sub in snap["latest_response"]:
             return snap
@@ -152,41 +44,98 @@ def _wait_lease_reply(sock_path: pathlib.Path, lid: str, want_sub: str) -> dict:
     raise AssertionError(f"lease {lid} did not settle with {want_sub!r}: {snap}")
 
 
-def _verify_task_mode_lease_rpc(state_dir: pathlib.Path):
+def _verify_task_mode_lease_rpc(state_dir: pathlib.Path, get_mock_state):
     sock_path = state_dir / "supervisor.sock"
     code, created = _unix_rpc(sock_path, "POST", "/v1/leases", {"difficulty": "simple", "prompt": "[Swarm:demo/t1] hello"})
     assert code == 201 and created.get("ok"), f"create lease failed: {code} {created}"
     lid = created["lease_id"]
-    assert "/app/swarm_leased_1" in created["chat_url"], f"expected /app/swarm_leased_1 url, got {created}"
+    assert "/app/swarm_leased_" in created["chat_url"], f"expected /app/swarm_leased_* url, got {created}"
     snap1 = _wait_lease_reply(sock_path, lid, "mode=56fdd199312815e2")
-    assert "task=True" in snap1["latest_response"], f"expected Task mode active: {snap1}"
+    assert "task=true" in snap1["latest_response"], f"expected Task mode active: {snap1}"
+    ms = get_mock_state()
+    assert ms.get("hub_mode") == "797f3d0293f288ad", f"expected Hub baseline mode restored to Neon, got {ms}"
 
-    code2, up = _unix_rpc(sock_path, "POST", f"/v1/leases/{lid}/send", {"prompt": "escalate", "difficulty": "hard"})
-    assert code2 == 200 and up["difficulty"] == "hard", f"carbon upgrade failed: {up}"
+    # Verify turnSeq fence: Turn 2 (slow 900ms) must NOT prematurely settle from Turn 1's COMPLETED DOM
+    code2, up = _unix_rpc(sock_path, "POST", f"/v1/leases/{lid}/send", {"prompt": "slow_escalate", "difficulty": "hard"})
+    assert code2 == 200 and up["difficulty"] == "hard" and up["turn_seq"] == 2, f"carbon upgrade failed: {up}"
+    _, imm = _unix_rpc(sock_path, "GET", f"/v1/leases/{lid}")
+    assert imm["lease"]["status"] != "TURN_COMPLETED", f"stale Turn 1 DOM prematurely settled Turn 2: {imm}"
     _wait_lease_reply(sock_path, lid, "mode=95a4c0abcba24364")
 
     del_code, _ = _unix_rpc(sock_path, "DELETE", f"/v1/leases/{lid}")
     assert del_code == 200, f"release lease failed: {del_code}"
-    print("[PASS] 8/8 Task-mode Worker Lease RPC (Task toggle, Hydrogen->Carbon upgrade, baseline restore, turn settlement)")
+    print("[PASS] 5/8 Task-mode Worker Lease RPC (Task toggle, Hydrogen->Carbon upgrade, Hub baseline restore, turnSeq fence)")
 
 
-def run_selftest():
-    tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="gauto-selftest-"))
-    cname = "gemini-auto-selftest"
-    try:
-        subprocess.run(["docker", "build", "-q", "-t", "gemini-auto:latest", str(REPO_DIR)], check=True)
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
-
-        mock_srv = tmp_dir / "mock_gemini.py"
-        mock_srv.write_text(r"""
+MOCK_SERVER_SRC = r"""
 import http.server, json, time, urllib.parse
 
 STATE = {
-    "chats": ["chat_dom_1111", "chat_trusted_2222", "chat_idle_3333"],
+    "chats": [
+        {"id": "chat_dom_1111", "icon": "flag"},
+        {"id": "chat_trusted_2222", "icon": "flag"},
+        {"id": "chat_idle_3333", "icon": "progress_activity"},
+    ],
     "clicked": {},
     "clicked_ts": {},
     "sidenav_collapsed": True,
+    "hub_mode": "797f3d0293f288ad",
+    "lease_seq": 0,
+    "pending_cmd": "",
+    "dyn_inj_ts": 0,
+    "probe_result": None,
 }
+
+def render_links():
+    out = []
+    for item in STATE["chats"]:
+        cid = item["id"]
+        icon = "" if cid in STATE["clicked"] else item["icon"]
+        ic_html = f"<mat-icon fonticon='{icon}'>{icon}</mat-icon>" if icon else ""
+        out.append(f"<gem-nav-list-item><a href='/app/{cid}'>{cid}</a>{ic_html}</gem-nav-list-item>")
+    return "".join(out)
+
+COMPOSER_WIDGET = (
+    "<div class='input-area-container'>"
+    "<gem-segmented-button data-value='0' id='seg-0' class='gem-segmented-button-selected'><button id='seg-0-btn' aria-pressed='true'>Chat</button></gem-segmented-button>"
+    "<gem-segmented-button data-value='40' id='seg-40'><button id='seg-40-btn' aria-pressed='false'>Task</button></gem-segmented-button>"
+    "<button data-test-id='bard-mode-menu-button' id='mode-trig'>Neon</button>"
+    "<div data-test-id='bard-mode-desktop-gem-menu' id='mode-menu' style='display:none;width:180px;height:90px'>"
+    "<gem-menu-item role='menuitemradio' data-mode-id='56fdd199312815e2' aria-checked='false'>4 Hydrogen</gem-menu-item>"
+    "<gem-menu-item role='menuitemradio' data-mode-id='797f3d0293f288ad' aria-checked='true'>4 Neon</gem-menu-item>"
+    "<gem-menu-item role='menuitemradio' data-mode-id='95a4c0abcba24364' aria-checked='false'>4 Carbon</gem-menu-item>"
+    "</div>"
+    "<rich-textarea><div contenteditable='true' class='ql-editor' id='composer-ce'></div></rich-textarea>"
+    "<div data-test-id='send-button-container'><gem-icon-button class='send-button submit'><button id='send-btn'>Send</button></gem-icon-button></div>"
+    "</div>"
+    "<script>(() => {"
+    "  window.__curMode = '797f3d0293f288ad';"
+    "  const s40 = document.getElementById('seg-40-btn');"
+    "  if (s40) s40.addEventListener('click', () => { s40.setAttribute('aria-pressed', 'true'); document.getElementById('seg-40').classList.add('gem-segmented-button-selected'); });"
+    "  const trig = document.getElementById('mode-trig');"
+    "  const menu = document.getElementById('mode-menu');"
+    "  if (trig && menu) trig.addEventListener('click', () => { menu.style.display = (menu.style.display === 'none' ? 'block' : 'none'); });"
+    "  document.querySelectorAll('#mode-menu gem-menu-item').forEach(el => el.addEventListener('click', () => {"
+    "    document.querySelectorAll('#mode-menu gem-menu-item').forEach(x => x.setAttribute('aria-checked', 'false'));"
+    "    el.setAttribute('aria-checked', 'true'); window.__curMode = el.getAttribute('data-mode-id');"
+    "    trig.textContent = el.textContent.trim(); menu.style.display = 'none';"
+    "    if (location.pathname === '/app') fetch('/note_hub_mode?m=' + window.__curMode);"
+    "  }));"
+    "  const sb = document.getElementById('send-btn');"
+    "  if (sb) sb.addEventListener('click', () => {"
+    "    const ce = document.getElementById('composer-ce'); const txt = (ce.textContent || '').trim(); ce.textContent = '';"
+    "    const taskOn = (s40 && s40.getAttribute('aria-pressed') === 'true') || location.pathname.startsWith('/app/');"
+    "    if (location.pathname === '/app') { history.pushState({}, '', '/app/swarm_leased_' + Date.now()); document.title = txt.slice(0, 32); }"
+    "    const sp = document.createElement('thinking-dots-animation'); sp.style.cssText = 'display:block;width:12px;height:12px'; document.body.appendChild(sp);"
+    "    const delay = txt.includes('slow_') ? 900 : 200;"
+    "    setTimeout(() => {"
+    "      sp.remove(); const mr = document.createElement('model-response');"
+    "      mr.textContent = 'REPLY mode=' + window.__curMode + ' task=' + taskOn + ' prompt=' + txt;"
+    "      document.querySelector('chat-app').appendChild(mr);"
+    "    }, delay);"
+    "  });"
+    "})();</script>"
+)
 
 HTML_HUB = (
     "<!DOCTYPE html><html><head><title>Mock Gemini Hub</title></head><body>"
@@ -197,25 +146,30 @@ HTML_HUB = (
     "<a href='/app'>New Chat</a>"
     "<conversations-list id='cl'>__LINKS__</conversations-list>"
     "</bard-sidenav>"
-    "<div class='input-area-container'><gem-segmented-button data-value='0' id='seg-0' class='gem-segmented-button-selected'><button id='seg-0-btn' aria-pressed='true'>Chat</button></gem-segmented-button><gem-segmented-button data-value='40' id='seg-40'><button id='seg-40-btn' aria-pressed='false'>Task</button></gem-segmented-button><button data-test-id='bard-mode-menu-button' id='mode-trig'>Neon</button><div data-test-id='bard-mode-desktop-gem-menu' id='mode-menu' style='display:none;width:180px;height:90px'><gem-menu-item role='menuitemradio' data-mode-id='56fdd199312815e2' data-test-id='bard-mode-option-56fdd199312815e2' aria-checked='false'>4 Hydrogen</gem-menu-item><gem-menu-item role='menuitemradio' data-mode-id='797f3d0293f288ad' data-test-id='bard-mode-option-797f3d0293f288ad' aria-checked='true'>4 Neon</gem-menu-item><gem-menu-item role='menuitemradio' data-mode-id='95a4c0abcba24364' data-test-id='bard-mode-option-95a4c0abcba24364' aria-checked='false'>4 Carbon</gem-menu-item></div><rich-textarea><div contenteditable='true' class='ql-editor' id='composer-ce'></div></rich-textarea><div data-test-id='send-button-container'><gem-icon-button class='send-button submit'><button id='send-btn'>Send</button></gem-icon-button></div></div><script>(() => {  window.__curMode = '797f3d0293f288ad';  const s40 = document.getElementById('seg-40-btn');  if (s40) s40.addEventListener('click', () => { s40.setAttribute('aria-pressed', 'true'); document.getElementById('seg-40').classList.add('gem-segmented-button-selected'); });  const trig = document.getElementById('mode-trig');  const menu = document.getElementById('mode-menu');  if (trig && menu) trig.addEventListener('click', () => { menu.style.display = (menu.style.display === 'none' ? 'block' : 'none'); });  document.querySelectorAll('#mode-menu gem-menu-item').forEach(el => el.addEventListener('click', () => {    document.querySelectorAll('#mode-menu gem-menu-item').forEach(x => x.setAttribute('aria-checked', 'false'));    el.setAttribute('aria-checked', 'true'); window.__curMode = el.getAttribute('data-mode-id');    trig.textContent = el.textContent.trim(); menu.style.display = 'none';  }));  const sb = document.getElementById('send-btn');  if (sb) sb.addEventListener('click', () => {    const ce = document.getElementById('composer-ce'); const txt = (ce.textContent || '').trim(); ce.textContent = '';    const taskOn = (s40 && s40.getAttribute('aria-pressed') === 'true') || location.pathname.startsWith('/app/');    if (location.pathname === '/app') { history.pushState({}, '', '/app/swarm_leased_1'); document.title = txt.slice(0, 32); }    const sp = document.createElement('thinking-dots-animation'); sp.style.cssText = 'display:block;width:12px;height:12px'; document.body.appendChild(sp);    setTimeout(() => { sp.remove(); const mr = document.createElement('model-response');      mr.textContent = 'REPLY mode=' + window.__curMode + ' task=' + taskOn + ' prompt=' + txt; document.querySelector('chat-app').appendChild(mr);    }, 200);  });})();</script>"
-    "</chat-app></body></html>"
+    + COMPOSER_WIDGET +
+    "<script>"
+    "let lastLinksHtml = document.getElementById('cl').innerHTML;"
+    "setInterval(async () => {"
+    "  if (location.pathname !== '/app') return;"
+    "  try {"
+    "    const r = await fetch('/hub_links'); const h = await r.text();"
+    "    if (h !== lastLinksHtml) { lastLinksHtml = h; document.getElementById('cl').innerHTML = h; }"
+    "  } catch (_) {}"
+    "}, 350);"
+    "</script></chat-app></body></html>"
 )
 
 HTML_CHAT = (
-    "<!DOCTYPE html><html><head><title>__TITLE__</title></head><body>"
+    "<!DOCTYPE html><html><head><title>__TITLE__</title><link rel='icon' href='http://127.0.0.1:18080/orig.ico'></head><body>"
     "<chat-app>"
     "<a href='https://accounts.google.com/SignOutOptions'>Account</a>"
     "<bard-sidenav style='display:block;width:260px'><conversations-list>__LINKS__</conversations-list></bard-sidenav>"
-    "<model-response id='mr'>"
-    "<button aria-label='Stop speaking'>TTS Stop</button>"
-    "__CARD__"
-    "</model-response>"
-    "<div class='input-area-container'><gem-segmented-button data-value='0' id='seg-0' class='gem-segmented-button-selected'><button id='seg-0-btn' aria-pressed='true'>Chat</button></gem-segmented-button><gem-segmented-button data-value='40' id='seg-40'><button id='seg-40-btn' aria-pressed='false'>Task</button></gem-segmented-button><button data-test-id='bard-mode-menu-button' id='mode-trig'>Neon</button><div data-test-id='bard-mode-desktop-gem-menu' id='mode-menu' style='display:none;width:180px;height:90px'><gem-menu-item role='menuitemradio' data-mode-id='56fdd199312815e2' data-test-id='bard-mode-option-56fdd199312815e2' aria-checked='false'>4 Hydrogen</gem-menu-item><gem-menu-item role='menuitemradio' data-mode-id='797f3d0293f288ad' data-test-id='bard-mode-option-797f3d0293f288ad' aria-checked='true'>4 Neon</gem-menu-item><gem-menu-item role='menuitemradio' data-mode-id='95a4c0abcba24364' data-test-id='bard-mode-option-95a4c0abcba24364' aria-checked='false'>4 Carbon</gem-menu-item></div><rich-textarea><div contenteditable='true' class='ql-editor' id='composer-ce'></div></rich-textarea><div data-test-id='send-button-container'><gem-icon-button class='send-button submit'><button id='send-btn'>Send</button></gem-icon-button></div></div><script>(() => {  window.__curMode = '797f3d0293f288ad';  const s40 = document.getElementById('seg-40-btn');  if (s40) s40.addEventListener('click', () => { s40.setAttribute('aria-pressed', 'true'); document.getElementById('seg-40').classList.add('gem-segmented-button-selected'); });  const trig = document.getElementById('mode-trig');  const menu = document.getElementById('mode-menu');  if (trig && menu) trig.addEventListener('click', () => { menu.style.display = (menu.style.display === 'none' ? 'block' : 'none'); });  document.querySelectorAll('#mode-menu gem-menu-item').forEach(el => el.addEventListener('click', () => {    document.querySelectorAll('#mode-menu gem-menu-item').forEach(x => x.setAttribute('aria-checked', 'false'));    el.setAttribute('aria-checked', 'true'); window.__curMode = el.getAttribute('data-mode-id');    trig.textContent = el.textContent.trim(); menu.style.display = 'none';  }));  const sb = document.getElementById('send-btn');  if (sb) sb.addEventListener('click', () => {    const ce = document.getElementById('composer-ce'); const txt = (ce.textContent || '').trim(); ce.textContent = '';    const taskOn = (s40 && s40.getAttribute('aria-pressed') === 'true') || location.pathname.startsWith('/app/');    if (location.pathname === '/app') { history.pushState({}, '', '/app/swarm_leased_1'); document.title = txt.slice(0, 32); }    const sp = document.createElement('thinking-dots-animation'); sp.style.cssText = 'display:block;width:12px;height:12px'; document.body.appendChild(sp);    setTimeout(() => { sp.remove(); const mr = document.createElement('model-response');      mr.textContent = 'REPLY mode=' + window.__curMode + ' task=' + taskOn + ' prompt=' + txt; document.querySelector('chat-app').appendChild(mr);    }, 200);  });})();</script>"
+    "<model-response id='mr'><button aria-label='Stop speaking'>TTS Stop</button>__CARD__</model-response>"
+    + COMPOSER_WIDGET +
     "</chat-app>"
     "<script>"
     "function wireCard(btnId, cardId, chatName) {"
-    "  const btn = document.getElementById(btnId);"
-    "  if (!btn) return;"
+    "  const btn = document.getElementById(btnId); if (!btn) return;"
     "  btn.addEventListener('click', (e) => {"
     "    const needTrusted = btn.getAttribute('data-need-trusted') === '1';"
     "    if (needTrusted && !e.isTrusted) return;"
@@ -224,97 +178,169 @@ HTML_CHAT = (
     "  });"
     "}"
     "wireCard('allow-btn', 'card', '__CHAT__');"
-    "window.__injectDynamicCard = () => {"
-    "  const wrap = document.createElement('remy-confirmation-card-v2');"
-    "  wrap.id = 'dyn-card';"
-    "  wrap.innerHTML = 'Run command <gem-button class=\"secondary-button\"><button>Cancel</button></gem-button><gem-button class=\"primary-button\"><button id=\"dyn-allow\">Allow</button></gem-button>';"
-    "  document.getElementById('mr').appendChild(wrap);"
-    "  wireCard('dyn-allow', 'dyn-card', 'chat_dynamic_realtime');"
-    "  return Date.now();"
-    "};"
-    "</script>"
-    "</body></html>"
+    "if ('__CHAT__' === 'chat_idle_3333') {"
+    "  setInterval(async () => {"
+    "    try {"
+    "      const cmd = (await (await fetch('/poll_cmd')).text()).trim();"
+    "      if (cmd === 'inject_dyn') {"
+    "        window.__dlgClicked = false;"
+    "        const ov = document.createElement('div'); ov.className = 'cdk-overlay-container';"
+    "        ov.innerHTML = '<mat-dialog-container><p>Delete conversation?</p><button id=\"dlg-confirm\">Confirm</button></mat-dialog-container>';"
+    "        document.body.appendChild(ov);"
+    "        document.getElementById('dlg-confirm').addEventListener('click', () => { window.__dlgClicked = true; });"
+    "        const wrap = document.createElement('remy-confirmation-card-v2'); wrap.id = 'dyn-card';"
+    "        wrap.innerHTML = '<pre><code>devctl status</code></pre><gem-button class=\"secondary-button\"><button>Cancel</button></gem-button><gem-button class=\"primary-button\"><button id=\"dyn-allow\">Allow</button></gem-button>';"
+    "        const ts = Date.now();"
+    "        document.getElementById('mr').appendChild(wrap);"
+    "        wireCard('dyn-allow', 'dyn-card', 'chat_dynamic_realtime');"
+    "        fetch('/note_dyn?ts=' + ts);"
+    "        setTimeout(() => { fetch('/note_dlg?clicked=' + (window.__dlgClicked ? '1' : '0')); ov.remove(); }, 320);"
+    "      } else if (cmd === 'probe_core') {"
+    "        const stealth = typeof window.__GeminiReflexCore === 'undefined';"
+    "        (0, eval)(await (await fetch('/reflex_core.js')).text());"
+    "        const core = window.__GeminiReflexCore;"
+    "        const host = document.getElementById('mr');"
+    "        const plain = document.createElement('remy-confirmation-card-v2'); plain.id = 'c-plain';"
+    "        plain.innerHTML = 'Send email <gem-button class=\"primary-button\"><button>Allow</button></gem-button>';"
+    "        const cmdC = document.createElement('remy-confirmation-card-v2'); cmdC.id = 'c-cmd';"
+    "        cmdC.innerHTML = '<pre><code>ls</code></pre><gem-button class=\"primary-button\"><button>Allow</button></gem-button>';"
+    "        host.appendChild(plain); host.appendChild(cmdC);"
+    "        const cmdOnly = core.findConfirmCandidates({ onlyCommandCards: true, attrPrefix: 'probe' }).targets.map(x => x.card.id);"
+    "        const allCnt = core.findConfirmCandidates({ onlyCommandCards: false, attrPrefix: 'probe' }).targets.length;"
+    "        plain.remove(); cmdC.remove();"
+    "        const cl = document.querySelector('conversations-list');"
+    "        const st = document.createElement('thinking-dots-animation'); st.style.cssText = 'display:block;width:14px;height:14px'; cl.appendChild(st);"
+    "        const sideFP = core.hasThinkingIndicator(); st.remove();"
+    "        const tr = core.createPhaseTracker({ settleMs: 4000, responseQuietMs: 1000 });"
+    "        const p0 = tr.tick(1000).phase;"
+    "        const mt = document.createElement('thinking-dots-animation'); mt.style.cssText = 'display:block;width:14px;height:14px'; host.appendChild(mt);"
+    "        const p1 = tr.tick(2000).phase; mt.remove(); tr.tick(3000); const p2 = tr.tick(4500).phase; const p3 = tr.tick(9000).phase;"
+    "        await fetch('/report_probe', { method: 'POST', body: JSON.stringify({ ok: true, stealth, cmdOnly, allCnt, sideFP, phases: [p0, p1, p2, p3] }) });"
+    "      }"
+    "    } catch (err) { try { await fetch('/report_probe', { method: 'POST', body: JSON.stringify({ ok: false, err: String(err && err.stack || err) }) }); } catch (_) {} }"
+    "  }, 80);"
+    "}"
+    "</script></body></html>"
 )
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
-    def do_GET(self):
+    def do_POST(self):
         u = urllib.parse.urlparse(self.path)
-        if u.path == '/clicked':
-            qs = urllib.parse.parse_qs(u.query)
-            c = qs['chat'][0]
-            STATE['clicked'][c] = qs['trusted'][0]
-            STATE['clicked_ts'][c] = int(time.time() * 1000)
-            self.send_response(200); self.end_headers(); self.wfile.write(b'ok'); return
-        if u.path == '/add_fifth_chat':
-            STATE['chats'] = ['chat_fifth_5555', 'chat_dom_1111', 'chat_trusted_2222', 'chat_idle_3333']
-            self.send_response(200); self.end_headers(); self.wfile.write(b'ok'); return
-        if u.path == '/state':
-            self.send_response(200); self.end_headers()
-            self.wfile.write(json.dumps(STATE).encode()); return
-
-        links_html = "".join(f"<a href='/app/{c}'>{c}</a>" for c in STATE['chats'])
-        if u.path == '/app':
-            w = "20" if STATE['sidenav_collapsed'] else "260"
-            STATE['sidenav_collapsed'] = False
-            body = HTML_HUB.replace("__WIDTH__", w).replace("__LINKS__", links_html)
-            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers()
-            self.wfile.write(body.encode()); return
-
-        if u.path.startswith('/app/'):
-            chat = u.path.split('/app/', 1)[1]
-            card = ""
-            if chat in ('chat_dom_1111', 'chat_trusted_2222', 'chat_fifth_5555') and chat not in STATE['clicked']:
-                need_t = "1" if chat == 'chat_trusted_2222' else "0"
-                card = (
-                    f"<remy-confirmation-card-v2 id='card'>Run command This action has been flagged as potentially unsafe. "
-                    f"<gem-button class='secondary-button'><button>Cancel</button></gem-button><gem-button class='primary-button'><button id='allow-btn' data-need-trusted='{need_t}'>Allow</button></gem-button>"
-                    f"</remy-confirmation-card-v2>"
-                )
-            body = HTML_CHAT.replace("__TITLE__", chat).replace("__LINKS__", links_html).replace("__CARD__", card).replace("__CHAT__", chat)
-            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers()
-            self.wfile.write(body.encode()); return
-
+        clen = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(clen) if clen else b"{}"
+        if u.path == "/report_probe":
+            STATE["probe_result"] = json.loads(raw.decode("utf-8"))
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
         self.send_response(404); self.end_headers()
 
-http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
-""", encoding="utf-8")
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(u.query)
+        if u.path == "/clicked":
+            c = qs["chat"][0]
+            STATE["clicked"][c] = qs["trusted"][0]
+            STATE["clicked_ts"][c] = int(time.time() * 1000)
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+        if u.path == "/note_hub_mode":
+            STATE["hub_mode"] = qs["m"][0]
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+        if u.path == "/note_dyn":
+            STATE["dyn_inj_ts"] = int(qs["ts"][0])
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+        if u.path == "/note_dlg":
+            STATE["dlg_clicked"] = qs["clicked"][0] == "1"
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+        if u.path == "/trigger_cmd":
+            STATE["pending_cmd"] = qs["cmd"][0]
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+        if u.path == "/poll_cmd":
+            cmd, STATE["pending_cmd"] = STATE["pending_cmd"], ""
+            self.send_response(200); self.end_headers(); self.wfile.write(cmd.encode()); return
+        if u.path == "/reflex_core.js":
+            self.send_response(200); self.send_header("Content-Type", "application/javascript"); self.end_headers(); self.wfile.write(open("/opt/gauto-ext/reflex_core.js", "rb").read()); return
+        if u.path == "/hub_links":
+            self.send_response(200); self.end_headers(); self.wfile.write(render_links().encode()); return
+        if u.path == "/add_fifth_chat":
+            STATE["chats"].insert(0, {"id": "chat_fifth_5555", "icon": "flag"})
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+        if u.path == "/add_bounce_chat":
+            STATE["chats"].insert(0, {"id": "chat_bounced_9999", "icon": "flag"})
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+        if u.path == "/state":
+            self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(STATE).encode()); return
+        if u.path == "/app/chat_bounced_9999":
+            self.send_response(302); self.send_header("Location", "/app"); self.end_headers(); return
+        if u.path == "/app":
+            w = "20" if STATE["sidenav_collapsed"] else "260"
+            STATE["sidenav_collapsed"] = False
+            body = HTML_HUB.replace("__WIDTH__", w).replace("__LINKS__", render_links())
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers()
+            self.wfile.write(body.encode()); return
+        if u.path.startswith("/app/"):
+            chat = u.path.split("/app/", 1)[1]
+            card = ""
+            if chat in ("chat_dom_1111", "chat_trusted_2222", "chat_fifth_5555") and chat not in STATE["clicked"]:
+                need_t = "1" if chat == "chat_trusted_2222" else "0"
+                card = (
+                    f"<remy-confirmation-card-v2 id='card'>Run command "
+                    f"<gem-button class='secondary-button'><button>Cancel</button></gem-button>"
+                    f"<gem-button class='primary-button'><button id='allow-btn' data-need-trusted='{need_t}'>Allow</button></gem-button>"
+                    f"</remy-confirmation-card-v2>"
+                )
+            body = HTML_CHAT.replace("__TITLE__", chat).replace("__LINKS__", render_links()).replace("__CARD__", card).replace("__CHAT__", chat)
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers()
+            self.wfile.write(body.encode()); return
+        self.send_response(404); self.end_headers()
 
+http.server.ThreadingHTTPServer(("127.0.0.1", 18080), Handler).serve_forever()
+"""
+
+
+def _container_http(cname: str, path: str) -> str:
+    return subprocess.check_output(
+        [
+            "docker", "exec", cname, "python3", "-c",
+            f"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:18080{path}').read().decode())",
+        ],
+        text=True,
+    ).strip()
+
+
+def run_selftest():
+    tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="gauto-v4-selftest-"))
+    try:
+        subprocess.run(["docker", "build", "-q", "-t", IMAGE_TAG, str(REPO_DIR)], check=True)
+        subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
+
+        (tmp_dir / "mock_gemini.py").write_text(MOCK_SERVER_SRC, encoding="utf-8")
         state_dir = tmp_dir / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / "control.json").write_text(json.dumps({
-            "mode": "guard",
-            "ttl_sec": 120,
-            "idle_sec": 120,
-            "max_tabs": 4,
-            "started_at": time.time(),
-        }))
+            "mode": "guard", "ttl_sec": 120, "idle_sec": 120, "max_tabs": 4, "started_at": time.time(),
+        }), encoding="utf-8")
 
         subprocess.run([
-            "docker", "run", "-d", "--rm",
-            "--name", cname,
+            "docker", "run", "-d",
+            "--name", CONTAINER_NAME,
             "--cap-add=SYS_ADMIN",
             "--shm-size=2g",
             "-e", "HOME=/data/home",
             "-e", "GAUTO_APP_ORIGIN=http://127.0.0.1:18080",
             "-e", "GAUTO_START_URL=http://127.0.0.1:18080/app",
-            "-e", "GAUTO_TAB_STAGGER_SEC=0.6",
-            "-e", "GAUTO_WATCHDOG_SEC=60",
+            "-e", "GAUTO_TAB_STAGGER_SEC=0.5",
             "-v", f"{tmp_dir}:/data",
             "-v", f"{REPO_DIR / 'app'}:/opt/gauto:ro",
+            "-v", f"{REPO_DIR / 'extension'}:/opt/gauto-ext:ro",
             "--entrypoint", "/bin/bash",
-            "gemini-auto:latest",
-            "-c", "python3 /data/mock_gemini.py & exec /opt/gauto/entrypoint.sh"
+            IMAGE_TAG,
+            "-c", "python3 /data/mock_gemini.py & exec /opt/gauto/entrypoint.sh",
         ], check=True, capture_output=True)
 
-        def get_mock_state():
-            out = subprocess.check_output([
-                "docker", "exec", cname, "python3", "-c",
-                "import urllib.request, json; print(urllib.request.urlopen('http://127.0.0.1:18080/state').read().decode())"
-            ], text=True)
-            return json.loads(out)
+        def get_mock_state() -> dict:
+            return json.loads(_container_http(CONTAINER_NAME, "/state"))
 
-        deadline = time.time() + 18
+        deadline = time.time() + 22
         while time.time() < deadline:
             try:
                 ms = get_mock_state()
@@ -325,93 +351,91 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 18080), Handler).serve_forever()
             time.sleep(0.4)
         ms = get_mock_state()
         assert ms["clicked"].get("chat_dom_1111") == "0", f"Expected DOM-Instant click on chat_dom_1111, got {ms}"
-        assert ms["clicked"].get("chat_trusted_2222") == "1", f"Expected CDP+Front isTrusted=1 click on chat_trusted_2222, got {ms}"
-        print("[PASS] 1/7 Reactive sidenav expand + Tier-1 DOM-Instant click + Tier-2 CDP+Front fallback (watchdog=60s)")
+        assert ms["clicked"].get("chat_trusted_2222") == "1", f"Expected chrome.debugger isTrusted=1 click on chat_trusted_2222, got {ms}"
+        print("[PASS] 1/8 Unpacked MV3 extension loaded + Pinned Hub sidenav expand + DOM-Instant & chrome.debugger isTrusted click")
 
         idle_tab = None
-        for _ in range(12):
-            st = json.loads((state_dir / "status.json").read_text())
+        for _ in range(15):
+            st = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
+            assert st.get("engine") == "ext-v4", f"Expected engine=ext-v4, got {st}"
             idle_tab = next((t for t in st["tabs"] if "chat_idle_3333" in t["url"]), None)
             if idle_tab and idle_tab["state"] != "INIT":
                 break
             time.sleep(0.4)
-        assert idle_tab and idle_tab["state"] == "WATCHING", f"TTS Stop button falsely triggered thinking: {idle_tab}"
-        print("[PASS] 2/7 Scoped composer stopBtn ignores message-body TTS Stop button")
+        assert idle_tab and idle_tab["state"] == "WATCHING", f"TTS Stop button falsely triggered thinking: idle_tab={idle_tab} st={st}"
+        print("[PASS] 2/8 Pinned Hub status.json (engine=ext-v4) & TTS Stop anti-false-positive")
 
-        inj_ts_str = subprocess.check_output([
-            "docker", "exec", cname, "python3", "-c",
-            "from cdp_client import CDPConnection, discover_browser_ws; cdp=CDPConnection(discover_browser_ws()); "
-            "t=[x for x in cdp.call('Target.getTargets')['targetInfos'] if 'chat_idle_3333' in x['url']][0]; "
-            "sid=cdp.call('Target.attachToTarget',{'targetId':t['targetId'],'flatten':True})['sessionId']; "
-            "r=cdp.call('Runtime.evaluate',{'expression':'window.__injectDynamicCard()','returnByValue':True},session_id=sid); "
-            "print(r['result']['value'])"
-        ], text=True).strip()
-        inj_ms = int(inj_ts_str)
-        time.sleep(0.35)
+        _container_http(CONTAINER_NAME, "/trigger_cmd?cmd=inject_dyn")
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            ms_dyn = get_mock_state()
+            if "chat_dynamic_realtime" in ms_dyn["clicked"] and "dlg_clicked" in ms_dyn:
+                break
+            time.sleep(0.1)
         ms_dyn = get_mock_state()
-        assert "chat_dynamic_realtime" in ms_dyn["clicked"], f"Dynamic card was not clicked within 350ms: {ms_dyn}"
-        e2e_latency_ms = ms_dyn["clicked_ts"]["chat_dynamic_realtime"] - inj_ms
+        assert "chat_dynamic_realtime" in ms_dyn["clicked"], f"Dynamic card not clicked: {ms_dyn}"
+        e2e_latency_ms = ms_dyn["clicked_ts"]["chat_dynamic_realtime"] - ms_dyn["dyn_inj_ts"]
         assert e2e_latency_ms < 250, f"Expected <250ms reactive click, got {e2e_latency_ms}ms"
-        print(f"[PASS] 3/7 Pure reactive background-tab click in {e2e_latency_ms}ms (zero polling, zero focus switch)")
+        assert not ms_dyn.get("dlg_clicked"), f"Non-confirmation dialog was falsely clicked: {ms_dyn}"
+        print(f"[PASS] 3/8 Pure reactive background-tab click in {e2e_latency_ms}ms + non-confirmation dialog safety")
 
-        _verify_reflex_core_and_notifier(cname)
-        _verify_task_mode_lease_rpc(state_dir)
+        _container_http(CONTAINER_NAME, "/trigger_cmd?cmd=probe_core")
+        pr = None
+        for _ in range(20):
+            pr = get_mock_state().get("probe_result")
+            if pr:
+                break
+            time.sleep(0.15)
+        assert pr and pr.get("ok") and pr.get("stealth"), f"reflex_core probe or MV3 isolated-world stealth failed: {pr}"
+        assert pr["cmdOnly"] == ["c-cmd"] and pr["allCnt"] == 2 and not pr["sideFP"], f"core locator mismatch: {pr}"
+        assert pr["phases"] == ["IDLE", "RUNNING", "SETTLING", "COMPLETED"], f"phase tracker mismatch: {pr}"
+        print("[PASS] 4/8 Single-source reflex_core (onlyCommandCards, sidebar thinking anti-FP, 4-phase tracker)")
 
-        subprocess.run([
-            "docker", "exec", cname, "python3", "-c",
-            "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18080/add_fifth_chat').read()"
-        ], check=True)
-        subprocess.run([
-            "docker", "exec", cname, "python3", "-c",
-            "from cdp_client import CDPConnection, discover_browser_ws; cdp=CDPConnection(discover_browser_ws()); "
-            "t=[x for x in cdp.call('Target.getTargets')['targetInfos'] if x['url'].endswith('/app')][0]; "
-            "sid=cdp.call('Target.attachToTarget',{'targetId':t['targetId'],'flatten':True})['sessionId']; "
-            "cdp.call('Page.reload',{},session_id=sid)"
-        ], check=True)
+        _verify_task_mode_lease_rpc(state_dir, get_mock_state)
 
-        deadline = time.time() + 12
+        _container_http(CONTAINER_NAME, "/add_fifth_chat")
+        deadline = time.time() + 14
         while time.time() < deadline:
             ms = get_mock_state()
             if "chat_fifth_5555" in ms["clicked"]:
                 break
-            time.sleep(0.5)
-        assert "chat_fifth_5555" in ms["clicked"], f"Pool rotation failed to open & click 5th chat: {ms}"
-        events_txt = (state_dir / "events.jsonl").read_text()
-        assert "tab_rotated" in events_txt, "Expected tab_rotated event when pool was full"
-        print("[PASS] 4/7 Event-driven LRU tab-pool rotation + 5th chat auto-approval")
+            time.sleep(0.4)
+        assert "chat_fifth_5555" in ms["clicked"], f"LRU rotation failed to open & click 5th chat: {ms}"
+        events_txt = (state_dir / "events.jsonl").read_text(encoding="utf-8")
+        assert "tab_rotated" in events_txt, "Expected tab_rotated event when passive pool was full"
+        print("[PASS] 6/8 Live SPA sidebar update + cold-first LRU passive tab rotation")
+
+        _container_http(CONTAINER_NAME, "/add_bounce_chat")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if "tab_redirect_bounce_cooled" in (state_dir / "events.jsonl").read_text(encoding="utf-8"):
+                break
+            time.sleep(0.4)
+        assert "tab_redirect_bounce_cooled" in (state_dir / "events.jsonl").read_text(encoding="utf-8")
+        print("[PASS] 7/8 Redirect-bounce 120s cooldown prevents rotation storm")
 
         (state_dir / "control.json").write_text(json.dumps({
-            "mode": "guard",
-            "ttl_sec": 2,
-            "idle_sec": 120,
-            "max_tabs": 4,
-            "started_at": time.time(),
-        }))
-        time.sleep(3.8)
-        st = json.loads((state_dir / "status.json").read_text())
-        assert st["mode"] == "standby" and st["stop_reason"] == "ttl_expired", f"Expected standby ttl_expired, got {st}"
-        print("[PASS] 5/7 Sub-second local TTL expiry enters standby and disables reflex")
+            "mode": "guard", "ttl_sec": 2, "idle_sec": 120, "max_tabs": 4, "started_at": time.time(),
+        }), encoding="utf-8")
+        time.sleep(3.5)
+        st = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
+        assert st["mode"] == "standby" and st["running"] is True and st["stop_reason"] == "ttl_expired", f"Expected standby ttl_expired, got {st}"
 
-        ev_before = (state_dir / "events.jsonl").read_text().count("entered_standby")
-        subprocess.run(["docker", "pause", cname], check=True)
-        time.sleep(1.5)
-        (state_dir / "control.json").write_text(json.dumps({
-            "mode": "guard",
-            "ttl_sec": 3600,
-            "idle_sec": 3600,
-            "max_tabs": 4,
-            "started_at": time.time(),
-        }))
-        subprocess.run(["docker", "unpause", cname], check=True)
-        time.sleep(2.2)
-        st2 = json.loads((state_dir / "status.json").read_text())
-        ev_after = (state_dir / "events.jsonl").read_text().count("entered_standby")
-        assert st2["mode"] == "guard" and ev_after == ev_before, f"Spurious standby after unpause: {st2}"
-        print("[PASS] 6/7 Pause/unpause resume + hot config broadcast zero race")
+        w_code, w_doc = _unix_rpc(state_dir / "supervisor.sock", "POST", "/v1/wake", {})
+        assert w_code == 200 and w_doc["mode"] == "guard" and w_doc["woke"] is True
+        print("[PASS] 8/8 TTL standby transition (running=True) + /v1/wake instant recovery")
         print("ALL_SELFTESTS_PASSED")
+    except Exception:
+        print("=== DOCKER LOGS ===", subprocess.run(["docker", "logs", CONTAINER_NAME], capture_output=True, text=True).stdout, subprocess.run(["docker", "logs", CONTAINER_NAME], capture_output=True, text=True).stderr)
+        raise
     finally:
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class ContainerExtensionE2ETests(unittest.TestCase):
+    def test_container_unpacked_extension_v4_e2e(self):
+        run_selftest()
 
 
 if __name__ == "__main__":

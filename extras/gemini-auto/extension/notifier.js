@@ -35,6 +35,7 @@
   };
 
   let settings = { ...DEFAULT_NOTIFY };
+  let serverMode = false;
   let lastHref = location.href;
   let activeAlert = null;
   let animTimer = null;
@@ -217,6 +218,7 @@
   }
 
   function tickStateMachine() {
+    if (serverMode) return;
     if (isStaleInstance()) { teardownStale(); return; }
     rememberCleanTitle();
     checkRouteReset();
@@ -239,6 +241,7 @@
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.gaaServerState) { serverMode = Boolean(changes.gaaServerState.newValue?.active); if (serverMode) clearAlert(false); }
     if (area === 'local' && changes.settings) {
       settings = { ...DEFAULT_NOTIFY, ...(changes.settings.newValue || {}) };
       if (!settings.notifyOnComplete) clearAlert(true);
@@ -256,7 +259,7 @@
 
   window.addEventListener('gaa:approved', () => tracker.noteApproved(Date.now()));
   window.addEventListener('gaa:attention', (ev) => {
-    if (settings.notifyOnComplete) triggerAlert('attention', ev?.detail || {});
+    if (!serverMode && settings.notifyOnComplete) triggerAlert('attention', ev?.detail || {});
   });
 
   const onReturnToTab = () => {

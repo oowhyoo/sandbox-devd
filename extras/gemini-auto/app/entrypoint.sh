@@ -16,6 +16,7 @@ openbox >/tmp/openbox.log 2>&1 &
 OPENBOX_PID=$!
 
 START_URL="${GAUTO_START_URL:-https://gemini.google.com/app}"
+EXT_DIR="${GAUTO_EXT_DIR:-/opt/gauto-ext}"
 
 PROXY_ARGS=()
 if [[ -n "${GAUTO_PROXY_URL:-}" ]]; then
@@ -29,8 +30,9 @@ chromium \
     "${PROXY_ARGS[@]}" \
     --user-data-dir=/data/profile \
     --password-store=basic \
-    --remote-debugging-port=9222 \
-    --remote-debugging-address=127.0.0.1 \
+    --load-extension="${EXT_DIR}" \
+    --disable-extensions-except="${EXT_DIR}" \
+    --silent-debugger-extension-api \
     --window-size=1280,800 \
     --window-position=0,0 \
     --no-first-run \
@@ -42,21 +44,21 @@ chromium \
     --disable-background-timer-throttling \
     --disable-backgrounding-occluded-windows \
     --disable-renderer-backgrounding \
-    --disable-features=CalculateNativeWinOcclusion,HttpsUpgrades,DeviceBoundSessions,BoundSessionCredentials \
+    --disable-features=DisableLoadExtensionCommandLineSwitch,CalculateNativeWinOcclusion,HttpsUpgrades,DeviceBoundSessions,BoundSessionCredentials \
     --disable-dev-shm-usage \
     "$START_URL" >/tmp/chromium.log 2>&1 &
 CHROME_PID=$!
 
-SUP_PID=""
+BRIDGE_PID=""
 CLEANED=0
 cleanup() {
     [[ "$CLEANED" -eq 1 ]] && return
     CLEANED=1
     touch /tmp/gauto-exit
     /opt/gauto/vnc-ctl.sh stop >/dev/null 2>&1 || true
-    if [[ -n "${SUP_PID:-}" ]]; then
-        kill -TERM "$SUP_PID" 2>/dev/null || true
-        wait "$SUP_PID" 2>/dev/null || true
+    if [[ -n "${BRIDGE_PID:-}" ]]; then
+        kill -TERM "$BRIDGE_PID" 2>/dev/null || true
+        wait "$BRIDGE_PID" 2>/dev/null || true
     fi
     kill -TERM "$CHROME_PID" 2>/dev/null || true
     wait "$CHROME_PID" 2>/dev/null || true
@@ -70,10 +72,10 @@ while [[ ! -f /tmp/gauto-exit ]]; do
     if ! kill -0 "$CHROME_PID" 2>/dev/null; then
         break
     fi
-    python3 /opt/gauto/supervisor.py &
-    SUP_PID=$!
-    wait "$SUP_PID" || true
+    python3 /opt/gauto/bridge.py &
+    BRIDGE_PID=$!
+    wait "$BRIDGE_PID" || true
     if [[ ! -f /tmp/gauto-exit ]]; then
-        sleep 1
+        sleep 0.5
     fi
 done

@@ -1,0 +1,103 @@
+# Extension-Native Unified Runtime for `gemini-auto` v4
+
+## 1. Problem & Release Scope
+
+- **Problem Statement:** `extras/gemini-auto` evolved across four incremental phases into a split-brain runtime: a desktop MV3 Chrome extension (`extension/`) alongside an eight-module, 2,550-line multi-threaded Python CDP daemon (`app/*.py` + `app/*.js`) that manually injects scripts via `Page.addScriptToEvaluateOnNewDocument` and mirrors browser state in a 38-field `_TabState` object across four concurrent thread contexts. Maintaining two browser shells around a byte-duplicated `reflex_core.js` and reconstructing Chromium's own tab/document lifecycle over raw CDP WebSocket frames produced chronic dual-source-of-truth drift, `boot_script_id` sync races, reader-thread self-waits, and cross-turn settlement races.
+- **Solution & Release Boundary:** Replace the dual runtime and multi-threaded Python CDP state machine with an **Extension-Native Unified Runtime (`v4`)**:
+  1. **Single MV3 Extension Codebase (`extras/gemini-auto/extension/`):** One unpacked extension directory loaded directly by containerized Chromium (`--load-extension=/opt/gauto/extension --silent-debugger-extension-api`) for 24×7 unattended server operation and usable unchanged on desktop Chrome as a lightweight manual fallback.
+  2. **Managed-Policy Role Split (`server` vs. `desktop`):** Container Chromium reads `/etc/chromium/policies/managed/gauto.json` (`chrome.storage.managed`) to activate 24×7 **Passive Guard Tab** pooling and **Worker Lease** execution while muting desktop notifications; desktop browsers lack the managed policy and run strictly L1 local-tab auto-approval + completion alerts without opening tabs or probing localhost ports.
+  3. **Stateless Single-Threaded IPC Bridge (`extras/gemini-auto/app/bridge.py`, `<= 300` lines):** Replace all eight `app/*.py` modules and `app/*.js` files with one stdlib `asyncio` process (zero thread locks, zero browser state mirror, zero port-9222 CDP client) bridging `/data/state/supervisor.sock` HTTP RPC, `/data/state/control.json`, `/data/state/status.json`, and `/data/state/events.jsonl` to the extension Service Worker over a loopback WebSocket (`127.0.0.1:9223/ws`).
+  4. **100% Host CLI & Swarm Compatibility:** Preserve `./gauto` operational subcommands and the `/data/state/supervisor.sock` HTTP/JSON contract so `./gswarm` and `swarm/*.py` operate unmodified.
+
+## 2. Explicit Non-Goals (Out of Scope)
+
+- DO NOT: Modify `gswarm` CLI flags, `swarm/*.py` **Task Worktree** / **Integration Worktree** logic, or break existing `/v1/*` JSON request/response schemas on `/data/state/supervisor.sock`.
+- DO NOT: Maintain two copies of `reflex_core.js` or any `app/*.js` CDP-injected scripts; `extension/` is the sole browser JavaScript source tree.
+- DO NOT: Mirror per-tab DOM/navigation state in Python or open raw CDP connections to `--remote-debugging-port=9222` from `bridge.py`.
+- DO NOT: Enable automatic tab opening, Hub sidebar rotation, or localhost WebSocket connections when `extension/` is loaded in a desktop browser without managed `role: "server"` policy.
+- DO NOT: Interact with `accounts.google.com` login forms or `/sorry` CAPTCHA pages, reintroduce bilingual button-text regexes (`ADR-001`), mount host Git repositories into the container (`ADR-003`), or add third-party Python/JS runtime dependencies.
+
+## 3. User Stories
+
+1. As a developer running long Gemini Web tasks across devices, I want the Debian `gemini-auto` container to run 24×7 using Chromium's native extension lifecycle and `chrome.tabs` ownership, so newly active chats from the `/app` sidebar are auto-mounted, auto-approved (including `isTrusted` physical clicks when required), and self-healed on stalled streams without shadow-state drift.
+2. As a developer orchestrating parallel coding tasks via a **Hub Session** and `gswarm`, I want up to 5 eviction-immune **Worker Lease** tabs driven inside the same single-threaded extension runtime with `turnSeq`-fenced turn settlement and `supervisor.sock` compatibility, so concurrent tasks never suffer false early `TURN_COMPLETED` settlement or multi-threaded lock races.
+3. As a developer who occasionally works directly in a desktop browser when away from the home server, I want to load the exact same `extension/` folder as a fallback that auto-approves my open tabs and shows completion notifications without maintaining a second codebase.
+4. As an operator managing the server via `./gauto`, I want `start`, `standby`, `login` (noVNC), `reload`, `stop`, `status`, and `logs` to work identically while cutting backend Python complexity by ~90%.
+
+## 4. Architecture & Contract Decisions
+
+### 4.1 Module Ownership & File Budgets
+
+All files remain strictly within `ops/harnesscheck.py` hard caps (`<= 400` lines/JS, `<= 800` lines/Python, cyclomatic & cognitive complexity `<= 15`, nesting `<= 4`, params `<= 5`, zero `global`):
+
+- **Unified Browser Runtime (`extras/gemini-auto/extension/`):**
+  - `manifest.json`: MV3 manifest declaring `permissions: ["storage", "tabs", "scripting", "alarms", "debugger", "webRequest", "notifications"]`, `host_permissions: ["https://gemini.google.com/*"]`, `content_scripts` matching `https://gemini.google.com/*` with `"all_frames": false` (eliminating child-iframe `offDomain` false positives by construction), and `"storage": {"managed_schema": "schema.json"}`.
+  - `reflex_core.js` (`~360L`): Reused structural DOM locator (`<remy-confirmation-card-v2>` + `gem-button.primary-button`), four-state activity classifier, and turn phase tracker (`ADR-001`).
+  - `content_main.js` (`~230L`): Mounts `reflex_core`, reacts to `chrome.storage` `enabled` changes immediately across all tabs, extracts `/app` sidebar links/priorities, tracks DOM mutation timestamps and `activeTurnSeq`, executes SPA `softSyncChat`, and pushes state updates to `background.js`.
+  - `content_lease.js` (`~190L`): Structural Task-mode (`gem-segmented-button[data-value="40"]`), **Difficulty Profile** menu picker (`56fdd199312815e2` `Hydrogen`, `797f3d0293f288ad` `Neon`, `95a4c0abcba24364` `Carbon`), composer fill/submit/stop, `<model-response>` snapshot reader, and sidebar chat rename helpers.
+  - `notifier.js` (`~180L`): Desktop completion notification and tab title/favicon alert; exits immediately when `serverMode === true`.
+  - `bg_pool.js` (`~250L`): Server-mode **Passive Guard Tab** reconciler—maintains one pinned Hub tab (`tab.pinned === true` at `https://gemini.google.com/app`), filters content reports by `sender.tab.id` + `sender.documentId`, derives pool `auth_state` (`OK` | `AUTH_REQUIRED` | `CHECKING`) and `CAPTCHA_HALT`, enforces 120s redirect-bounce cooldown, prunes idle non-task / stale sign-in passive tabs after 15s grace, and reloads stalled generating tabs (`> 15s` post-`webRequest` stream failure/end with stuck spinner, or `> 120s` zero DOM mutation while generating; max 6 reloads/hour/tab).
+  - `bg_lease.js` (`~260L`): Server-mode **Worker Lease** state machine (`MAX_WORKER_LEASES = 5`, persisted in `chrome.storage.session`), single-threaded `uiQueue` foreground serializer, `chrome.debugger` `Input.dispatchMouseEvent` trusted click executor, and `turnSeq`-fenced `TURN_COMPLETED` evaluator.
+  - `background.js` (`~180L`): MV3 Service Worker entry; inspects `chrome.storage.managed`, boots `desktop` or `server` controllers, and maintains the persistent loopback WebSocket to `bridge.py`.
+- **Container Host Layer (`extras/gemini-auto/app/`):**
+  - `bridge.py` (`~250L`): Single-threaded `asyncio` daemon owning `/data/state/supervisor.sock` (mode `0600`), loopback WebSocket server `127.0.0.1:9223/ws`, `control.json` watcher, container-level `ttl_sec`/`idle_sec`/`auth_required` standby circuit-breakers, `request_id` in-flight coalescing + 256-entry result cache, and on-demand `status.json` / `events.jsonl` (1.2 MiB atomic rotation) persistence.
+  - `entrypoint.sh` & `Dockerfile`: Bake `/etc/chromium/policies/managed/gauto.json`, launch Xvfb + Openbox + Chromium (`--load-extension=/opt/gauto/extension --disable-features=DisableLoadExtensionCommandLineSwitch --silent-debugger-extension-api`), and supervise `bridge.py`.
+  - Delete retired modules: `app/{cdp_client,cdp_port,lease_rpc,pool_sync,state_store,supervisor,tab_health,tab_pool}.py` and `app/{reflex_core,page_reflex}.js`.
+
+### 4.2 Internal Bridge ↔ Extension WebSocket Protocol (`ws://127.0.0.1:9223/ws`)
+
+- **MV3 Keepalive Guarantee:** `background.js` and `bridge.py` exchange `{"type": "ping", "ts": <ms>}` / `{"type": "pong"}` every 15s (< 30s MV3 idle threshold), keeping the Chromium 156 Service Worker continuously resident. All lease records (`leaseId`, `tabId`, `difficulty`, `turnSeq`, `baselineRespCount`, `desiredTitle`) are mirrored in `chrome.storage.session` so an unexpected Service Worker restart rehydrates state before reconnecting.
+- **Bridge → Extension Commands:**
+  - `{"id": "<req_id>", "type": "SET_MODE", "mode": "guard"|"standby"|"login", "max_tabs": 8}`
+  - `{"id": "<req_id>", "type": "RPC", "action": "create_lease"|"send_turn"|"stop_turn"|"get_lease"|"list_leases"|"release_lease", "payload": {...}}`
+- **Extension → Bridge Frames:**
+  - `{"reply_to": "<req_id>", "ok": true|false, "http_status": 200, "data": {...}, "error": {"code": "...", "message": "..."}}`
+  - `{"type": "STATUS_PUSH", "summary": {"mode": "...", "auth_state": "...", "active_leases": 0, "last_activity_ts": ..., "total_approved": ..., "total_refreshes": ..., "tabs": [...]}}` (pushed only on state transitions / dirty flag, preserving `ADR-002`)
+  - `{"type": "EVENT", "kind": "auto_approved"|"tab_opened"|..., "fields": {...}}`
+
+### 4.3 Core Invariants Eliminating Legacy Bug Classes (B1–B8)
+
+1. **Pinned Hub & Single-Owner Tab Registry (Closes B1, B7):** The Hub `/app` tab is pinned via `chrome.tabs.update(tabId, { pinned: true, autoDiscardable: false })`. Hub identity is stored in Chromium's tab strip (`tab.pinned === true`), never elected across passive workers. Leased `tabId`s live in a single-threaded JS `Map` backed by `chrome.storage.session`; passive LRU rotation and pruning unconditionally skip `tab.pinned || leasesByTabId.has(tab.id)` while guaranteeing `>= 3` **Passive Guard Tab** slots.
+2. **Document-Scoped Observation via `sender.documentId` (Closes B5):** When `bg_pool.js` navigates or reloads `tabId`, it clears the tab's active `documentId` until a new message arrives with a fresh `sender.documentId`. Late messages from an unloading document carry the superseded `documentId` and are discarded deterministically without timestamp heuristics.
+3. **Content-Stamped `turnSeq` Settlement Fence (Closes B2, B3):** `LEASE_ACTUATE_TURN` passes `turnSeq: N` into `content_lease.js`. Only after `clickSubmit()` succeeds does `content_lease.js` commit `activeTurnSeq = N`, reset the phase tracker, and record `baselineRespCount`. `bg_lease.js` settles turn `N` to `TURN_COMPLETED` iff:
+   - `report.turnSeq === N` and `report.documentId === currentDocumentId`;
+   - `report.respCount > baselineRespCount` or post-submit generation (`isGenerating` / `StreamGenerate`) was observed for turn `N`;
+   - `activeStreams === 0`, `!report.isGenerating`, `!report.hasPendingCard`, `now - lastApprovalTs >= 10_000`, and `report.phase === "COMPLETED"`.
+4. **Two-Priority Foreground `uiQueue` (Closes B6):** Only actions requiring `chrome.tabs.update(tabId, { active: true })` enter `uiQueue`:
+   - **P0 (`trustedClick`, ~250ms):** Preempts queued sends; attaches `chrome.debugger` to `tabId`, dispatches mouse move/press/release, verifies button clearance, and detaches in `finally`.
+   - **P1 (`actuateTurn`, ~400ms, 2.5s inter-send stagger):** Runs *after* `LEASE_WAIT_COMPOSER` (up to 12s) has already succeeded in the background; performs Task toggle verification, `data-mode-id` selection, prompt fill, and submit click, then releases `uiQueue` before awaiting `/app/<chat_id>` URL transition, restoring Hub baseline `data-mode-id`, or running async sidebar rename.
+5. **External Unix Socket & Status Compatibility (Closes B4, B8):** `/data/state/supervisor.sock` preserves all existing endpoints (`GET /v1/health`, `POST /v1/wake`, `POST /v1/leases`, `GET /v1/leases`, `GET /v1/leases/<id>`, `POST /v1/leases/<id>/send`, `POST /v1/leases/<id>/stop`, `DELETE /v1/leases/<id>`). `status.json` reports `"engine": "ext-v4"` and `"running": true` across `guard`, `login`, and `standby` (`false` only when `bridge.py` exits).
+
+## 5. Exhaustive State & Error Catalog
+
+| State / Error Case | Trigger Condition | Exact System & Caller-Visible Behavior |
+| :--- | :--- | :--- |
+| `Desktop Fallback Mode` | `chrome.storage.managed` has no `role: "server"` entry | Extension runs L1 auto-approve, `chrome.debugger` trusted-click fallback, and `notifier.js` alerts on manually opened tabs; zero Hub pinning, zero automatic tab creation, zero WebSocket connection attempts. |
+| `Extension WS Disconnected` | Chromium is starting up or restarting when a client calls `supervisor.sock` | `bridge.py` waits up to `3.0s` for extension WS readiness on startup/reconnect; if still disconnected, returns `503 {"ok": false, "error": {"code": "ERR_EXTENSION_DISCONNECTED", "message": "..."}}`. |
+| `In-Flight Duplicate RPC` | Two concurrent or retried `POST /v1/leases` or `POST /v1/leases/<id>/send` requests share the same `request_id` | `bridge.py` coalesces the second caller onto the first caller's in-flight `asyncio.Future` (and caches completed `2xx` responses up to 256 keys), executing browser actuation strictly once. |
+| `Standby Auto-Wake & Lease Deferral` | `POST /v1/leases` or `POST /v1/wake` arrives while mode is `standby` (and no auth/CAPTCHA halt is active) | `bridge.py` resets `mode_started_ts = now`, clears `standby_reason`, pushes `SET_MODE("guard")` to the extension before dispatching the lease, and suppresses `ttl_sec` / `idle_sec` standby transitions while `active_leases > 0`. |
+| `Capacity Backpressure` | 6th concurrent `POST /v1/leases` while 5 **Worker Lease** slots are reserved or active | `bg_lease.js` rejects atomically at slot-claim entry with `429 ERR_LEASE_CAPACITY` before creating or mutating any tab. |
+| `Auth Sign-Out (`AUTH_REQUIRED`)` | Live tab lands on `accounts.google.com` or reports `authRequired: true` newer than any `hasAppShell` sample | `bg_pool.js` transitions `auth_state` to `AUTH_REQUIRED` (reverting to `CHECKING` if the sole signed-out tab closes before other tabs finish loading); `supervisor.sock` returns `503 ERR_AUTH_REQUIRED`; after 25s in `guard`, `bridge.py` enters `standby` (`stop_reason: "auth_required"`). |
+| `CAPTCHA Challenge (`CAPTCHA_HALT`)` | Any tab URL matches `/sorry` or `recaptcha` or reports `captchaChallenge: true` | Extension immediately halts auto-clicking and tab rotation across all tabs, logs `captcha_breaker_halt`, transitions to `standby` (`stop_reason: "captcha_challenge"`), and rejects RPCs with `503 ERR_CAPTCHA_HALT`. |
+| `Actuation Failure Mid-Turn` | Composer not ready (`12s`), Task toggle fails (`ERR_TASK_TOGGLE_FAILED`), model `data-mode-id` missing (`ERR_MODE_SELECT_FAILED`), or submit disabled | On `create_lease`: closes the newly reserved tab, frees the lease slot, and returns `502 ERR_ACTUATION_FAILED`. On `send_turn`: leaves existing tab open with prior `turnSeq` and `difficulty` untouched and returns `502 ERR_ACTUATION_FAILED`. |
+| `Redirect Bounce on Stale Sidebar Link` | Passive tab navigated to `/app/<chat_id>` redirects back to `/app` while signed in (`hasAppShell: true`) | `bg_pool.js` places `/app/<chat_id>` in a 120s bounce cooldown map, updates `intendedUrl` to `/app`, and emits `tab_redirect_bounce_cooled` without re-rotating every cycle. |
+| `Request Body Oversize / Malformed` | Client sends `> 2 MiB` payload or invalid JSON to `supervisor.sock` | `bridge.py` rejects at HTTP boundary with `413 ERR_BODY_TOO_LARGE` or `400 ERR_BAD_JSON` and zero side effects. |
+
+## 6. Machine-Testable Acceptance Criteria (EARS)
+
+- **AC-1 (Single Extension Source & Role Isolation):** WHEN `extension/` is loaded without managed `role: "server"` policy THE SYSTEM SHALL run local-tab confirmation auto-approval and `notifier.js` alerts without opening tabs or connecting to `127.0.0.1:9223`, AND WHEN loaded inside the `gemini-auto` container with managed `role: "server"` policy THE SYSTEM SHALL disable `notifier.js`, connect to `bridge.py`, and run 24×7 **Passive Guard Tab** pooling and **Worker Lease** management from the single `extension/` codebase.
+- **AC-2 (Pinned Hub & Passive Pool Self-Healing):** WHILE in `guard` mode with `auth_state == "OK"` THE SYSTEM SHALL maintain exactly one pinned `/app` Hub tab as the sole sidebar authority, mount or cold-first LRU-rotate **Passive Guard Tab** slots (`>= 3` reserved alongside leases), ignore superseded `sender.documentId` messages and 120s-cooled bounced URLs, and reload stalled generating tabs within a 6/hour per-tab budget.
+- **AC-3 (Priority Foreground Queue & Silent Trusted Click):** WHEN a confirmation card fails Tier-1 synthetic click verification WHILE **Worker Lease** turns are queued THE SYSTEM SHALL execute `chrome.debugger` physical mouse click at P0 priority ahead of queued P1 prompt submissions without displaying a debugger infobar shift in the container.
+- **AC-4 (5-Slot Eviction-Immune Leases & `turnSeq` Settlement):** WHEN `POST /v1/leases` or `POST /v1/leases/<id>/send` succeeds THE SYSTEM SHALL stamp `turnSeq` inside the target tab's content script at submit time, protect all `<= 5` leased tabs from passive LRU rotation or non-task pruning, and report `TURN_COMPLETED` only when `report.turnSeq === lease.turnSeq`, post-submit response activity occurred, `activeStreams === 0`, no pending card or `< 10s` post-approval cooldown remains, and DOM phase reaches `COMPLETED`.
+- **AC-5 (Idempotent & Backward-Compatible `supervisor.sock` Bridge):** WHEN concurrent or retried RPCs with identical `request_id` hit `/data/state/supervisor.sock` THE SYSTEM SHALL coalesce execution to a single browser actuation, AND WHEN `gswarm` executes a multi-task **Swarm Run** against `supervisor.sock` THE SYSTEM SHALL pass the full `test_gswarm_git.py` suite without changes to `swarm/*.py` or `gswarm`.
+- **AC-6 (Zero Legacy Dead Code & Harness Compliance):** WHEN `./ops/verify-harness.sh` runs THE SYSTEM SHALL confirm all old `app/*.py` (except `bridge.py`) and `app/*.js` files are removed, and every remaining `.py` and `.js` file passes file-line (`<= 800` Py, `<= 400` JS), AST complexity (`<= 15`), nesting (`<= 4`), parameter (`<= 5`), banned-regex, and `node --check` gates.
+
+## 7. Testing Decisions & Seams
+
+- **Confirmed Public Seams (3 High-Level Boundaries, Zero Internal Collaborator Mocks):**
+  1. **Seam 1 — `bridge.py` Public IPC & Lifecycle Seam (`extras/gemini-auto/tests/test_bridge_rpc.py`):** Tests `bridge.py` as a black box through its real `0600` Unix HTTP socket (`supervisor.sock`), `control.json` / `status.json` / `events.jsonl` files, and a synthetic loopback WebSocket peer on `127.0.0.1:9223/ws`. Covers all `/v1/*` endpoints, concurrent `request_id` coalescing, WS disconnect (`503`) and reconnect recovery, `standby` auto-wake / TTL deferral, `auth_required` 25s circuit-breaker, `running: true` standby semantics, and 1.2 MiB `events.jsonl` rotation.
+  2. **Seam 2 — Real Containerized Chromium + Unpacked `extension/` E2E Seam (`extras/gemini-auto/tests/selftest.py`):** Boots the real `gemini-auto` container (`Xvfb` + Chromium 156 with `--load-extension=/opt/gauto/extension` + `bridge.py`) against a deterministic local mock Gemini HTTP/SSE server. Verifies L1 (`DOM-Instant` + `chrome.debugger` `isTrusted` click + non-confirmation dialog safety + desktop `notifier.js`), L2 (Pinned Hub sidebar authority, cold-first LRU rotation, redirect-bounce cooldown, dead-stream reload, `auth_required` & `/sorry` `CAPTCHA` halts), and L3 (5-lease cap, Task-mode `data-value="40"` & `Hydrogen`/`Neon`/`Carbon` model switching + Hub baseline restore, `turnSeq` protection against stale previous-turn `COMPLETED` DOM, in-place `Carbon` upgrade, and tab closure) exclusively through `supervisor.sock` and `status.json`.
+  3. **Seam 3 — Host `gswarm` CLI + Real Git Worktree Seam (`extras/gemini-auto/tests/test_gswarm_git.py`):** Retained unchanged to verify end-to-end **Swarm Run** scheduling, dirty baseline snapshots, `Carbon` repair escalation, and **Integration Worktree** merges against the `supervisor.sock` contract.
+- **Prior Art:**
+  - `extras/gemini-auto/tests/selftest.py` (containerized Xvfb + Chromium + mock Gemini server harness).
+  - `extras/gemini-auto/tests/test_gswarm_git.py` (real-Git multi-worktree wave orchestrator suite).

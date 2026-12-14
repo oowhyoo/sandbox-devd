@@ -20,11 +20,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     && rm -rf /var/lib/apt/lists/*
 
+RUN mkdir -p /etc/chromium/policies/managed \
+    && printf '%s\n' '{"3rdparty":{"extensions":{"epafeeafgjmplilgakdbjbgiihcanbnd":{"role":"server","bridgeUrl":"ws://127.0.0.1:9223/ws"}}}}' \
+       > /etc/chromium/policies/managed/gauto.json \
+    && chmod 0644 /etc/chromium/policies/managed/gauto.json
+
 RUN groupadd -g 1000 gauto 2>/dev/null || true \
     && useradd -m -u 1000 -g 1000 -s /bin/bash gauto 2>/dev/null || true
 
 WORKDIR /opt/gauto
 COPY app/ /opt/gauto/
+COPY extension/ /opt/gauto-ext/
 RUN chmod +x /opt/gauto/entrypoint.sh /opt/gauto/vnc-ctl.sh
 
 USER 1000:1000

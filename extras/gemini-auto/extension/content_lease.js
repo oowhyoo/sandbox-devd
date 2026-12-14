@@ -1,0 +1,221 @@
+(() => {
+  'use strict';
+  if (window.top !== window) return;
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const prevTurn = window.__gautoLeaseCtl ? window.__gautoLeaseCtl.getTurnState() : null;
+  let activeTurnSeq = prevTurn ? prevTurn.turnSeq : 0;
+  let baselineRespCount = prevTurn ? prevTurn.baselineRespCount : 0;
+
+  function extractLatestResponse(limit = 8192) {
+    const resps = document.querySelectorAll('model-response');
+    if (!resps.length) return '';
+    const last = resps[resps.length - 1];
+    const body = last.querySelector('.markdown, message-content, .model-response-text') || last;
+    const clone = body.cloneNode(true);
+    clone.querySelectorAll(
+      'model-thoughts, .thoughts-container, remy-confirmation-card-v2, message-actions, thinking-dots-animation, .thinking-dots-animation, mat-icon, button, style, script'
+    ).forEach((n) => n.remove());
+    clone.querySelectorAll('p, div, li, pre, h1, h2, h3, h4, tr, br').forEach((n) => n.after('\n'));
+    return (clone.textContent || '')
+      .replace(/\r/g, '')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+      .slice(0, limit);
+  }
+
+  function clickSynthetic(el) {
+    const core = window.__GeminiReflexCore;
+    if (core && typeof core.dispatchSyntheticClick === 'function') {
+      core.dispatchSyntheticClick(el);
+    } else if (el) {
+      el.click();
+    }
+  }
+
+  function ensureTaskModeOnce() {
+    const seg = document.querySelector('gem-segmented-button[data-value="40"]');
+    const btn = seg ? seg.querySelector('button') : null;
+    if (!btn) return { ok: true, present: false };
+    const isOn = () => btn.getAttribute('aria-pressed') === 'true' || seg.classList.contains('gem-segmented-button-selected');
+    if (!isOn()) clickSynthetic(btn);
+    return { ok: isOn(), present: true };
+  }
+
+  async function ensureTaskModeReady(timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs;
+    let sawPresent = false;
+    while (Date.now() < deadline) {
+      const res = ensureTaskModeOnce();
+      if (res.present) {
+        sawPresent = true;
+        if (res.ok) return true;
+      }
+      await sleep(160);
+    }
+    return !sawPresent;
+  }
+
+  async function readBaselineMode() {
+    const trig = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
+    if (!trig) return { ok: false, baselineModeId: '' };
+    let menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
+    const wasClosed = !menu || menu.getBoundingClientRect().width === 0;
+    if (wasClosed) {
+      clickSynthetic(trig);
+      await sleep(140);
+      menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
+    }
+    const cur = menu ? menu.querySelector('gem-menu-item[aria-checked="true"][data-mode-id]') : null;
+    const baselineModeId = cur ? (cur.getAttribute('data-mode-id') || '') : '';
+    if (wasClosed && menu && menu.getBoundingClientRect().width > 0) trig.click();
+    return { ok: true, baselineModeId };
+  }
+
+  async function selectModeId(modeId, forceClick = false) {
+    const trig = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
+    if (!trig) return { ok: false, baselineModeId: '' };
+    let menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
+    if (!menu || menu.getBoundingClientRect().width === 0) {
+      clickSynthetic(trig);
+      await sleep(180);
+      menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
+    }
+    const cur = menu ? menu.querySelector('gem-menu-item[aria-checked="true"][data-mode-id]') : null;
+    const baselineModeId = cur ? (cur.getAttribute('data-mode-id') || '') : '';
+    const item = document.querySelector(
+      `[data-test-id="bard-mode-desktop-gem-menu"] gem-menu-item[data-mode-id="${modeId}"], gem-menu-item[data-mode-id="${modeId}"]`
+    );
+    if (!item) return { ok: false, baselineModeId };
+    if (forceClick || item.getAttribute('aria-checked') !== 'true') {
+      clickSynthetic(item);
+      await sleep(120);
+    }
+    if (menu && menu.getBoundingClientRect().width > 0) trig.click();
+    return { ok: true, baselineModeId, selectedModeId: modeId };
+  }
+
+  async function waitComposer(requireTaskToggle = false, timeoutMs = 12000) {
+    const deadline = Date.now() + timeoutMs;
+    let seenComposerAt = 0;
+    while (Date.now() < deadline) {
+      const ce = document.querySelector('rich-textarea [contenteditable="true"]');
+      if (ce && window.__GeminiReflexCore) {
+        if (!requireTaskToggle) return { ok: true };
+        if (document.querySelector('gem-segmented-button[data-value="40"] button')) return { ok: true };
+        seenComposerAt = seenComposerAt || Date.now();
+        if (Date.now() - seenComposerAt >= 4000) return { ok: true };
+      }
+      await sleep(180);
+    }
+    return { ok: false, code: 'ERR_COMPOSER_NOT_READY' };
+  }
+
+  function fillComposerText(text) {
+    const ce = document.querySelector('rich-textarea [contenteditable="true"]');
+    if (!ce) return { ok: false, respCount: 0 };
+    const respCount = document.querySelectorAll('model-response').length;
+    ce.focus();
+    try {
+      document.execCommand('selectAll', false, null);
+      document.execCommand('delete', false, null);
+    } catch (_) {}
+    if ((ce.textContent || '').trim()) ce.textContent = '';
+    let inserted = false;
+    try { inserted = document.execCommand('insertText', false, text); } catch (_) {}
+    if (!inserted || !(ce.textContent || '').trim()) {
+      ce.textContent = text;
+      ce.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+    }
+    return { ok: Boolean((ce.textContent || '').trim()), respCount };
+  }
+
+  function stopGeneration() {
+    const btn = document.querySelector('gem-icon-button.send-button.stop button:not([disabled]), button.stop-button:not([disabled])');
+    if (!btn || btn.closest('model-response, message-actions, user-query, conversations-list')) {
+      return { ok: true, stopped: false };
+    }
+    clickSynthetic(btn);
+    return { ok: true, stopped: true };
+  }
+
+  async function actuateTurn(spec, hooks) {
+    if (spec.interrupt) {
+      stopGeneration();
+      await sleep(240);
+    }
+    if (spec.ensureTask) {
+      const taskOk = await ensureTaskModeReady(3000);
+      if (!taskOk) return { ok: false, code: 'ERR_TASK_TOGGLE_FAILED' };
+      await sleep(140);
+    }
+    let baselineModeId = '';
+    if (spec.modeId) {
+      const picked = await selectModeId(spec.modeId);
+      if (!picked.ok) return { ok: false, code: `ERR_MODE_SELECT_FAILED: ${spec.modeId}` };
+      baselineModeId = picked.baselineModeId || '';
+      await sleep(100);
+    }
+    const filled = fillComposerText(spec.prompt || '');
+    if (!filled.ok) return { ok: false, code: 'ERR_COMPOSER_FILL_FAILED' };
+    await sleep(110);
+    const btn = document.querySelector(
+      'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"]), [data-test-id="send-button-container"] button:not([disabled]):not([aria-disabled="true"])'
+    );
+    if (!btn) return { ok: false, code: 'ERR_SUBMIT_BUTTON_NOT_READY' };
+    activeTurnSeq = Number(spec.turnSeq) || (activeTurnSeq + 1);
+    baselineRespCount = filled.respCount;
+    if (hooks && typeof hooks.resetPhase === 'function') hooks.resetPhase();
+    clickSynthetic(btn);
+    if (hooks && typeof hooks.scheduleSync === 'function') hooks.scheduleSync(40);
+    return {
+      ok: true,
+      turnSeq: activeTurnSeq,
+      respCountBefore: baselineRespCount,
+      baselineModeId,
+      url: location.href || ''
+    };
+  }
+
+  async function renameChat(chatPath, newTitle) {
+    const a = document.querySelector(`a[href="${chatPath}"], a[href$="${chatPath}"]`);
+    if (!a) return { ok: false, reason: 'not_in_sidebar' };
+    const cur = (a.innerText || '').trim();
+    if (cur === newTitle) return { ok: true, alreadyNamed: true };
+    const row = a.closest('gem-nav-list-item') || a.parentElement;
+    const menuBtn = row ? row.querySelector('button') : null;
+    if (!menuBtn) return { ok: false, reason: 'no_menu_btn' };
+    menuBtn.click();
+    await sleep(220);
+    const renBtn = document.querySelector('button[data-test-id="rename-button"]');
+    if (!renBtn) return { ok: false, reason: 'no_rename_item' };
+    renBtn.click();
+    await sleep(240);
+    const dlg = Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"]')).find((d) => d.querySelector('input[type="text"]'));
+    if (!dlg) return { ok: false, reason: 'no_dialog' };
+    const inp = dlg.querySelector('input[type="text"]');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, newTitle);
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(100);
+    const btns = Array.from(dlg.querySelectorAll('button'));
+    const confirm = btns[btns.length - 1];
+    if (!confirm || confirm.disabled) return { ok: false, reason: 'confirm_disabled' };
+    confirm.click();
+    return { ok: true };
+  }
+
+  window.__gautoLeaseCtl = {
+    getTurnState: () => ({ turnSeq: activeTurnSeq, baselineRespCount }),
+    extractLatestResponse,
+    waitComposer,
+    readBaselineMode,
+    selectModeId,
+    actuateTurn,
+    stopGeneration,
+    renameChat
+  };
+})();
