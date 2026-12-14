@@ -347,25 +347,39 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
     return true;
   });
 
-  async function boot() {
-    chrome.alarms.create('gaa-heartbeat', { periodInMinutes: 0.5 });
+  let serverLoopStarted = false;
+  async function syncManagedConfig() {
     let managed = {};
     try { managed = await chrome.storage.managed.get(['role', 'bridgeUrl', 'wsToken']); } catch (_) {}
-    if (managed?.role === 'server') {
-      serverRole = true;
-      const rawUrl = String(managed.bridgeUrl || 'ws://127.0.0.1:9223/ws');
-      const tok = String(managed.wsToken || '').trim();
-      bridgeUrl = (tok && !rawUrl.includes('token=')) ? `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(tok)}` : rawUrl;
+    if (managed?.role !== 'server') return false;
+    serverRole = true;
+    const rawUrl = String(managed.bridgeUrl || 'ws://127.0.0.1:9223/ws');
+    const tok = String(managed.wsToken || '').trim();
+    const nextUrl = (tok && !rawUrl.includes('token=')) ? `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(tok)}` : rawUrl;
+    const changed = nextUrl !== bridgeUrl;
+    bridgeUrl = nextUrl;
+    if (changed && ws) { try { ws.close(); } catch (_) {} ws = null; }
+    if (!serverLoopStarted) {
+      serverLoopStarted = true;
       await chrome.storage.local.set({ gaaServerState: { active: true, mode: 'standby', appOrigin } });
       await leaseCtl.rehydrate();
-      connectBridge();
       setInterval(() => {
         sendBridgeFrame({ type: 'ping', ts: Date.now() });
         pool.reconcile().then(() => scheduleStatusPush()).catch(() => {});
       }, 1500);
-    } else {
-      await chrome.storage.local.set({ gaaServerState: { active: false, mode: 'guard' } });
     }
+    connectBridge();
+    return true;
+  }
+
+  chrome.storage.onChanged.addListener((_changes, area) => {
+    if (area === 'managed') syncManagedConfig().catch(() => {});
+  });
+
+  async function boot() {
+    chrome.alarms.create('gaa-heartbeat', { periodInMinutes: 0.5 });
+    const isSrv = await syncManagedConfig();
+    if (!isSrv) await chrome.storage.local.set({ gaaServerState: { active: false, mode: 'guard' } });
     await updateBadge();
   }
 
