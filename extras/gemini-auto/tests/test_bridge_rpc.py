@@ -198,6 +198,9 @@ class BridgeRPCTests(unittest.TestCase):
         code, h = self._unix_req(cfg.sock_path, "GET", "/v1/health")
         self.assertEqual(code, 200)
         self.assertEqual(h["auth_state"], "OK")
+        rc, rdoc = self._unix_req(cfg.sock_path, "POST", "/v1/reload-ext", json_body={})
+        self.assertEqual(rc, 200)
+        self.assertTrue(rdoc.get("reloading"))
 
         # Concurrent create_lease with identical request_id coalesces to strictly 1 WS RPC
         peer.rpc_delay = 0.08

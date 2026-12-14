@@ -135,7 +135,10 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
       if (ws !== sock) return;
       let msg = null;
       try { msg = JSON.parse(String(ev.data || '{}')); } catch (_) { return; }
-      if (msg.type === 'SET_MODE') {
+      if (msg.type === 'RELOAD_EXT') {
+        chrome.runtime.reload();
+        return;
+      } else if (msg.type === 'SET_MODE') {
         await applyServerModeFrame(msg);
       } else if (msg.type === 'RPC' && msg.id) {
         try {

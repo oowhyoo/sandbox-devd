@@ -210,6 +210,30 @@ def cmd_start(args):
     cmd_status(argparse.Namespace(json=False))
 
 
+def _post_unix_reload_ext(timeout_sec: float = 4.0) -> bool:
+    sock_path = STATE_DIR / "supervisor.sock"
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if sock_path.exists():
+            try:
+                import http.client
+                conn = http.client.HTTPConnection("localhost", timeout=2.0)
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(2.0)
+                s.connect(str(sock_path))
+                conn.sock = s
+                conn.request("POST", "/v1/reload-ext", body=b"{}", headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                if resp.status == 200:
+                    return True
+            except Exception:
+                pass
+        time.sleep(0.3)
+    return False
+
+
 def cmd_reload(_args):
     info = container_info()
     if not info or info["status"] != "running":
@@ -225,7 +249,13 @@ def cmd_reload(_args):
         if st.get("running") and st.get("pid") and st.get("pid") != old_pid:
             reloaded = True
             break
-    print("[gauto] Hot-reloaded bridge.py (Chromium session untouched)." if reloaded else "[gauto] Warning: reload wait timed out.")
+    ext_ok = _post_unix_reload_ext(5.0) if reloaded else False
+    if ext_ok:
+        time.sleep(1.2)
+    msg = "[gauto] Hot-reloaded bridge.py + MV3 extension (Chromium session untouched)." if (reloaded and ext_ok) else (
+        "[gauto] Hot-reloaded bridge.py (extension reload skipped/offline)." if reloaded else "[gauto] Warning: reload wait timed out."
+    )
+    print(msg)
     cmd_status(argparse.Namespace(json=False))
 
 
