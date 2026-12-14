@@ -1,0 +1,160 @@
+(() => {
+  'use strict';
+
+  const CHAT_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function makeRpcError(httpStatus, code, message) {
+    const err = new Error(message || code);
+    err.httpStatus = httpStatus;
+    err.code = code;
+    return err;
+  }
+
+  function createHistoryController(ctx, ui) {
+    let busy = false;
+    let historyTabId = 0;
+
+    function ensureEnvReady() {
+      if (ctx.isCaptchaHalt()) throw makeRpcError(429, 'ERR_CAPTCHA_CHALLENGE', 'captcha challenge active');
+      if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(401, 'ERR_AUTH_REQUIRED', 'Google session signed out');
+    }
+
+    async function waitTabComplete(tabId, timeoutMs = 15000) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const t = await chrome.tabs.get(tabId).catch(() => null);
+        if (!t) throw makeRpcError(502, 'ERR_HISTORY_TAB_CLOSED', 'history worker tab closed');
+        if (t.status === 'complete') return t;
+        await sleep(150);
+      }
+      throw makeRpcError(504, 'ERR_TAB_LOAD_TIMEOUT', 'history worker tab load timeout');
+    }
+
+    async function ensureHistoryTab(targetUrl) {
+      let tab = historyTabId ? await chrome.tabs.get(historyTabId).catch(() => null) : null;
+      if (!tab) {
+        tab = await chrome.tabs.create({ url: targetUrl, active: false });
+        historyTabId = tab.id;
+        await waitTabComplete(historyTabId, 18000);
+      } else if ((tab.url || '').split('?')[0].replace(/\/+$/, '') !== targetUrl.replace(/\/+$/, '')) {
+        await chrome.tabs.update(historyTabId, { url: targetUrl });
+        await waitTabComplete(historyTabId, 18000);
+      }
+      await ctx.ensureTabInjected(historyTabId);
+      return historyTabId;
+    }
+
+    async function sendHistoryMsg(tabId, payload, timeoutMs = 15000) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          const res = await chrome.tabs.sendMessage(tabId, payload);
+          if (res !== undefined) return res;
+        } catch (_) {
+          await ctx.ensureTabInjected(tabId);
+        }
+        await sleep(180);
+      }
+      throw makeRpcError(504, 'ERR_HISTORY_MSG_TIMEOUT', `content timeout for ${payload.type}`);
+    }
+
+    function unwrapContentResult(res, fallbackCode) {
+      if (!res) throw makeRpcError(502, fallbackCode, 'empty response from history content script');
+      if (!res.ok) {
+        throw makeRpcError(res.httpStatus || 502, res.code || fallbackCode, res.message || fallbackCode);
+      }
+      return res;
+    }
+
+    async function checkActiveSessionGuard(chatId) {
+      const origin = ctx.getAppOrigin();
+      const targetPath = `/app/${chatId}`;
+      const tabs = await chrome.tabs.query({}).catch(() => []);
+      const hubId = ctx.getHubTabId();
+      for (const t of tabs) {
+        if (!t.id || t.id === historyTabId) continue;
+        let p = '';
+        try {
+          const u = new URL(t.url || '');
+          if (u.origin !== origin) continue;
+          p = u.pathname.replace(/\/+$/, '');
+        } catch (_) { continue; }
+        if (p !== targetPath) continue;
+        if (t.id === hubId || t.pinned) {
+          throw makeRpcError(409, 'ERR_PROTECTED_CHAT', `chat is active in HUB tab: ${chatId}`);
+        }
+        if (ctx.isLeased(t.id)) {
+          throw makeRpcError(409, 'ERR_PROTECTED_CHAT', `chat is active in WORKER lease: ${chatId}`);
+        }
+        throw makeRpcError(409, 'ERR_PROTECTED_CHAT', `chat is active in PASSIVE tab: ${chatId}`);
+      }
+    }
+
+    async function runExclusive(fn) {
+      if (busy) throw makeRpcError(409, 'ERR_HISTORY_BUSY', 'another history operation is already in flight');
+      busy = true;
+      try {
+        ensureEnvReady();
+        return await fn();
+      } finally {
+        busy = false;
+      }
+    }
+
+    async function handleList(payload) {
+      const origin = ctx.getAppOrigin();
+      const tabId = await ensureHistoryTab(`${origin}/app`);
+      const res = unwrapContentResult(
+        await sendHistoryMsg(tabId, { type: 'HISTORY_LIST', opts: payload || {} }, 80000),
+        'ERR_HISTORY_LIST_FAILED'
+      );
+      return { httpStatus: 200, data: res };
+    }
+
+    async function handleExport(payload) {
+      const chatId = String(payload?.chat_id || '').trim();
+      if (!CHAT_ID_RE.test(chatId)) throw makeRpcError(400, 'ERR_INVALID_INPUT', `invalid chat_id: ${chatId}`);
+      const origin = ctx.getAppOrigin();
+      const tabId = await ensureHistoryTab(`${origin}/app/${chatId}`);
+      const res = unwrapContentResult(
+        await sendHistoryMsg(tabId, { type: 'HISTORY_EXPORT', opts: { ...payload, chat_id: chatId } }, 25000),
+        'ERR_HISTORY_EXPORT_FAILED'
+      );
+      return { httpStatus: 200, data: res };
+    }
+
+    async function handleDelete(payload) {
+      const chatId = String(payload?.chat_id || '').trim();
+      if (!CHAT_ID_RE.test(chatId)) throw makeRpcError(400, 'ERR_INVALID_INPUT', `invalid chat_id: ${chatId}`);
+      await checkActiveSessionGuard(chatId);
+      const origin = ctx.getAppOrigin();
+      const tabId = await ensureHistoryTab(`${origin}/app`);
+      const res = await ui.enqueue(1, async () => {
+        ensureEnvReady();
+        await checkActiveSessionGuard(chatId);
+        return sendHistoryMsg(
+          tabId,
+          { type: 'HISTORY_DELETE', opts: { chat_id: chatId, allow_pinned: Boolean(payload?.allow_pinned) } },
+          25000
+        );
+      });
+      return { httpStatus: 200, data: unwrapContentResult(res, 'ERR_HISTORY_DELETE_FAILED') };
+    }
+
+    async function handleRpc(action, payload) {
+      if (action === 'history_list') return runExclusive(() => handleList(payload));
+      if (action === 'history_export') return runExclusive(() => handleExport(payload));
+      if (action === 'history_delete') return runExclusive(() => handleDelete(payload));
+      throw makeRpcError(400, 'ERR_UNKNOWN_ACTION', `unknown history action: ${action}`);
+    }
+
+    return {
+      handleRpc,
+      isHistoryTab: (tabId) => Boolean(historyTabId && tabId === historyTabId),
+      onTabRemoved: (tabId) => { if (tabId && tabId === historyTabId) historyTabId = 0; }
+    };
+  }
+
+  self.GautoHistory = { createHistoryController };
+})();

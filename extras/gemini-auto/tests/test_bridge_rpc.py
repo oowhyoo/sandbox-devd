@@ -321,6 +321,46 @@ class BridgeRPCTests(unittest.TestCase):
         self.assertNotIn("ext_ok = _post_unix_reload_ext", gauto_src)
         self.assertIn("[STALE]", gauto_src)
 
+    def test_diag_ws_frame_and_lifecycle_isolation(self):
+        td, _cfg, bridge = self._start_bridge()
+        peer = FakeExtensionPeer(bridge.ws_port_bound)
+        self.addCleanup(peer.close)
+        events_before = (td / "events.jsonl").read_text(encoding="utf-8")
+        peer.send_json({
+            "type": "DIAG",
+            "kind": "card_skipped",
+            "severity": "warn",
+            "fields": {
+                "url": "https://gemini.google.com/app/diag1234",
+                "title": "Diag Test",
+                "reason": "button_not_visible",
+                "snippet": "Confirm action",
+            },
+        })
+        diag_file = td / "diagnostics.jsonl"
+        deadline = time.time() + 3.0
+        rows = []
+        while time.time() < deadline:
+            if diag_file.exists():
+                rows = [json.loads(ln) for ln in diag_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if any(r.get("kind") == "card_skipped" for r in rows):
+                    break
+            time.sleep(0.05)
+        kinds = [r.get("kind") for r in rows]
+        self.assertIn("bridge_ws_connected", kinds)
+        self.assertIn("card_skipped", kinds)
+        card_row = next(r for r in rows if r.get("kind") == "card_skipped")
+        self.assertEqual(card_row.get("chat_id"), "diag1234")
+        self.assertEqual(events_before, (td / "events.jsonl").read_text(encoding="utf-8"))
+        peer.close()
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            rows = [json.loads(ln) for ln in diag_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if any(r.get("kind") == "bridge_ws_disconnected" for r in rows):
+                break
+            time.sleep(0.05)
+        self.assertTrue(any(r.get("kind") == "bridge_ws_disconnected" for r in rows))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import pathlib
+import sys
+
+REPO_DIR = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO_DIR))
+
+from history.client import HistoryClient, HistoryError
+from history.planner import build_deletion_plan
+from history.runner import run_delete, run_export, run_list
+from history.store import HistoryStore
+
+DEFAULT_STATE_DIR = pathlib.Path.home() / ".local" / "share" / "gemini-auto" / "state"
+DEFAULT_DATA_DIR = pathlib.Path.home() / ".local" / "share" / "gemini-auto" / "history"
+
+
+def _emit(doc: dict, as_json: bool, summary: str) -> None:
+    if as_json:
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+    else:
+        print(summary)
+
+
+def _cmd_list(args, client: HistoryClient, store: HistoryStore) -> int:
+    res = run_list(client, store, {"max_items": args.max_items, "delay_range": args.delay_range})
+    lines = [f"[ghistory] Listed {res['total']} chat(s) (complete={res['complete']})."]
+    for item in res["items"][:30]:
+        pin = " [PIN]" if item.get("pinned") else ""
+        lines.append(f"  - {item['chat_id']}{pin} | {item.get('title', '')}")
+    if res["total"] > 30:
+        lines.append(f"  ... ({res['total'] - 30} more in {store.index_path})")
+    _emit(res, args.json, "\n".join(lines))
+    return 0
+
+
+def _cmd_export(args, client: HistoryClient, store: HistoryStore) -> int:
+    opts = {
+        "ids": args.ids, "ids_file": args.ids_file, "all_records": args.all_records,
+        "force": args.force, "include_thoughts_md": args.include_thoughts_md, "delay_range": args.delay_range,
+    }
+    res = run_export(client, store, opts)
+    msg = (
+        f"[ghistory] Exported={len(res['exported'])} skipped={len(res['skipped'])} "
+        f"failed={len(res['failed'])} aborted={res['aborted_reason'] or 'none'}"
+    )
+    _emit(res, args.json, msg)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_plan(args, _client: HistoryClient, store: HistoryStore) -> int:
+    opts = {
+        "title_re": args.title_re, "body_re": args.body_re,
+        "only_exported": args.only_exported, "include_pinned": args.include_pinned, "limit": args.limit,
+    }
+    out_path = pathlib.Path(args.out) if args.out else None
+    plan = build_deletion_plan(store, opts, out_path=out_path)
+    lines = [f"[ghistory] Plan matched {plan['total']} chat(s)" + (f" -> {out_path}" if out_path else "")]
+    for item in plan["targets"][:30]:
+        lines.append(f"  - {item['chat_id']} | {item.get('title', '')}")
+    _emit(plan, args.json, "\n".join(lines))
+    return 0
+
+
+def _cmd_delete(args, client: HistoryClient, store: HistoryStore) -> int:
+    opts = {
+        "plan_file": args.plan, "ids": args.ids, "execute": args.execute,
+        "include_pinned": args.include_pinned, "delay_range": args.delay_range,
+    }
+    res = run_delete(client, store, opts)
+    if res["mode"] == "dry_run":
+        msg = f"[ghistory] DRY-RUN planned={len(res['planned'])} skipped_guard={len(res['skipped_guard'])} (pass --execute to delete)"
+    else:
+        msg = (
+            f"[ghistory] EXECUTE deleted={len(res['deleted'])} skipped_guard={len(res['skipped_guard'])} "
+            f"backup_failed={len(res['skipped_backup_failed'])} failed={len(res['failed'])} "
+            f"aborted={res['aborted_reason'] or 'none'}"
+        )
+    _emit(res, args.json, msg)
+    return 0 if res.get("ok") else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ghistory", description="Manage Gemini Web conversation history via gemini-auto")
+    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR), help="Host history archive directory")
+    parser.add_argument("--sock", default=str(DEFAULT_STATE_DIR / "supervisor.sock"), help="Path to supervisor.sock")
+    parser.add_argument("--status-file", default="", help="Optional path to status.json for Active Session Guard")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="Paginate Gemini sidebar and update local History Index")
+    p_list.add_argument("--max", dest="max_items", type=int, default=0, help="Stop after N items (0 = all)")
+    p_list.add_argument("--delay-range", default="0.5,1.0", help="Scroll step delay range in seconds (min,max)")
+    p_list.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_exp = sub.add_parser("export", help="Incrementally export chats to local JSON and Markdown archive")
+    p_exp.add_argument("--ids", default="", help="Comma-separated chat IDs")
+    p_exp.add_argument("--ids-file", default="", help="File with one chat ID per line")
+    p_exp.add_argument("--all", dest="all_records", action="store_true", help="Export all active records in index.json")
+    p_exp.add_argument("--force", action="store_true", help="Re-export even if already present locally")
+    p_exp.add_argument("--include-thoughts-md", action="store_true", help="Include <details> Thinking block in Markdown")
+    p_exp.add_argument("--delay-range", default="0.8,1.5", help="Per-chat delay range in seconds (min,max)")
+    p_exp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_plan = sub.add_parser("plan", help="Filter local index/archive offline and emit a Deletion Plan")
+    p_plan.add_argument("--title-re", default="", help="Regex matching chat title")
+    p_plan.add_argument("--body-re", default="", help="Regex matching exported Markdown body")
+    p_plan.add_argument("--only-exported", action="store_true", help="Restrict to already exported chats")
+    p_plan.add_argument("--include-pinned", action="store_true", help="Include pinned chats")
+    p_plan.add_argument("--limit", type=int, default=0, help="Max targets to include (0 = unlimited)")
+    p_plan.add_argument("--out", default="", help="Write Deletion Plan JSON to file")
+    p_plan.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_del = sub.add_parser("delete", help="Dry-run or execute guarded cloud deletion with mandatory Trash Backup")
+    p_del.add_argument("--plan", default="", help="Path to Deletion Plan JSON")
+    p_del.add_argument("--ids", default="", help="Comma-separated chat IDs")
+    p_del.add_argument("--execute", action="store_true", help="Execute cloud deletion (defaults to dry-run)")
+    p_del.add_argument("--include-pinned", action="store_true", help="Allow deleting pinned chats")
+    p_del.add_argument("--delay-range", default="1.5,2.5", help="Per-chat delay range in seconds (min,max)")
+    p_del.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    store = HistoryStore(pathlib.Path(args.data_dir))
+    status_file = pathlib.Path(args.status_file) if args.status_file else None
+    client = HistoryClient(pathlib.Path(args.sock), status_file=status_file)
+    handlers = {"list": _cmd_list, "export": _cmd_export, "plan": _cmd_plan, "delete": _cmd_delete}
+    try:
+        return handlers[args.cmd](args, client, store)
+    except HistoryError as exc:
+        err_doc = {"ok": False, "error": {"code": exc.code, "message": exc.message}}
+        _emit(err_doc, getattr(args, "json", False), f"[ghistory] ERROR ({exc.code}): {exc.message}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

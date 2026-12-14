@@ -5,7 +5,7 @@
   const CARD_ATTR_SEL = 'remy-confirmation-card-v2, gem-button, gem-button button, response-element, .attachment-container';
   const STOP_BTN_SEL = 'gem-icon-button.send-button.stop button, button.stop-button';
   const STOP_EXCLUDE_SEL = 'model-response, message-actions, user-query, conversations-list';
-  const THINKING_SEL = 'thinking-dots-animation, .thinking-dots-animation, mat-progress-spinner, mat-spinner, mat-progress-bar, bard-avatar[data-is-loading="true"], .avatar_spinner_animation, model-response [aria-busy="true"], model-response lottie-player';
+  const THINKING_SEL = 'thinking-dots-animation, .thinking-dots-animation, model-response mat-progress-spinner, model-response mat-spinner, model-response mat-progress-bar, bard-avatar[data-is-loading="true"], .avatar_spinner_animation, model-response [aria-busy="true"], model-response lottie-player';
   const THINKING_EXCLUDE_SEL = 'conversations-list, side-navigation-content, remy-confirmation-card-v2';
   const PROC_HEADER_SEL = '.response-container-header-processing-state';
   const CMD_NODE_SEL = 'pre, code, code-block, .code-block, .command, [data-test-id*="command"], [data-test-id*="code"]';
@@ -69,19 +69,32 @@
     const attrPrefix = opts.attrPrefix || 'gauto', cooldownMs = Number(opts.cooldownMs ?? 5000);
     const onlyCommandCards = !!opts.onlyCommandCards, cards = document.querySelectorAll(CARD_SEL), now = Date.now();
     let anyPending = false;
-    const targets = [];
+    const targets = [], skips = [];
     for (let i = cards.length - 1; i >= 0; i--) {
       const card = cards[i];
       if (onlyCommandCards && !isCommandCard(card)) continue;
+      const anyBtn = card.querySelector('gem-button.primary-button button') || card.querySelector('gem-button:not(.secondary-button) button');
       const rawBtn = findRawPrimaryButton(card, attrPrefix);
-      if (!rawBtn) continue;
+      if (!rawBtn) {
+        const reason = !anyBtn ? 'no_primary_button'
+          : (anyBtn.getAttribute(`data-${attrPrefix}-exhausted`) === '1' ? 'already_exhausted' : 'button_disabled');
+        skips.push({ card, el: anyBtn || null, reason, label: extractText(anyBtn, 40), snippet: extractText(card, 160) });
+        continue;
+      }
       anyPending = true;
       const btn = isButtonReady(rawBtn) ? rawBtn : findPrimaryButton(card, attrPrefix);
-      if (!btn || now - Number(btn.getAttribute(`data-${attrPrefix}-clicked-ts`) || '0') <= cooldownMs) continue;
+      if (!btn) {
+        skips.push({ card, el: rawBtn, reason: 'button_not_visible', label: extractText(rawBtn, 40), snippet: extractText(card, 160) });
+        continue;
+      }
+      if (now - Number(btn.getAttribute(`data-${attrPrefix}-clicked-ts`) || '0') <= cooldownMs) {
+        skips.push({ card, el: btn, reason: 'cooldown_active', label: extractText(btn, 40), snippet: extractText(card, 160) });
+        continue;
+      }
       const label = extractText(btn, 40) || (btn.getAttribute('aria-label') || 'Confirm').trim();
       targets.push({ card, el: btn, label, snippet: extractText(card, 160) });
     }
-    return { anyPending, targets };
+    return { anyPending, targets, skips };
   }
 
   function dispatchSyntheticClick(btn) {
@@ -164,9 +177,12 @@
 
     function getActiveReasons(now = Date.now()) {
       const reasons = [];
-      if (hasComposerStopButton()) reasons.push('stop-btn');
-      if (hasThinkingIndicator()) reasons.push('thinking-indicator');
+      const hasStop = hasComposerStopButton();
+      const hasThink = hasThinkingIndicator();
+      if (hasStop) reasons.push('stop-btn');
+      if (hasThink) reasons.push('thinking-indicator');
       if (hasPendingElement()) reasons.push('pending-element');
+      if (lastApproveAt && (hasStop || hasThink) && now - lastApproveAt > 250) lastApproveAt = 0;
       if (lastApproveAt && now - lastApproveAt < approveCooldownMs) reasons.push('post-approve-cooldown');
       if ((phase === 'RUNNING' || phase === 'SETTLING') && sampleLatestResponse(now)) reasons.push('response-mutating');
       return reasons;
@@ -184,7 +200,7 @@
     function tick(now = Date.now()) {
       const reasons = getActiveReasons(now), active = reasons.length > 0;
       if (phase === 'IDLE' || phase === 'COMPLETED') {
-        if (reasons.includes('stop-btn') || reasons.includes('thinking-indicator') || reasons.includes('resp-growth')) {
+        if (reasons.includes('stop-btn') || reasons.includes('thinking-indicator')) {
           runStartedAt = now; settlingAt = 0; sampleLatestResponse(now); setPhase('RUNNING');
           if (typeof opts.onRunStart === 'function') opts.onRunStart();
         }
@@ -271,7 +287,7 @@
       if (document.readyState === 'loading') return { anyPending: false, triggered: 0 };
       checkRouteChange(); syncStyles();
       const now = Date.now();
-      const { anyPending, targets } = findConfirmCandidates({ attrPrefix: ns, cooldownMs: state.cooldownMs, onlyCommandCards: state.onlyCommandCards });
+      const { anyPending, targets, skips } = findConfirmCandidates({ attrPrefix: ns, cooldownMs: state.cooldownMs, onlyCommandCards: state.onlyCommandCards });
       if (state.loopPaused && (!anyPending || now >= state.fuseUntilTs)) {
         state.loopPaused = false; state.fuseUntilTs = 0;
         state.localClicks = state.localClicks.filter((ts) => now - ts < 60000);
@@ -280,6 +296,11 @@
       if (targets.length && state.enabled && !state.loopPaused) {
         const limit = config.clickAll ? targets.length : 1;
         for (let i = 0; i < limit; i++) { triggerClick(targets[i]); triggered++; }
+      } else if (targets.length && !state.enabled && typeof config.onCardSkipped === 'function') {
+        config.onCardSkipped({ ...targets[0], reason: 'guard_disabled' });
+      }
+      if (skips.length && typeof config.onCardSkipped === 'function') {
+        for (let i = 0; i < skips.length; i++) config.onCardSkipped(skips[i]);
       }
       return { anyPending, triggered };
     }
@@ -309,8 +330,16 @@
               if (stateSel && !stateHit && matchesAddedSubtree(n, stateSel)) stateHit = true;
             }
           }
-        } else if (r.removedNodes && r.removedNodes.length && stateSel && !stateHit && matchesSelfOrAncestor(r.target, stateSel)) {
-          stateHit = true;
+        } else if (r.removedNodes && r.removedNodes.length && stateSel && !stateHit) {
+          if (matchesSelfOrAncestor(r.target, stateSel)) {
+            stateHit = true;
+          } else {
+            for (let j = 0; j < r.removedNodes.length; j++) {
+              if (r.removedNodes[j].nodeType === 1 && matchesAddedSubtree(r.removedNodes[j], stateSel)) {
+                stateHit = true; break;
+              }
+            }
+          }
         }
         if (cardHit && (!stateSel || stateHit) && respMutated) break;
       }

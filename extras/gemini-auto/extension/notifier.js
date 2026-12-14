@@ -9,7 +9,7 @@
     document.documentElement.dataset.gaaNotifierGen = MY_GEN;
   }
 
-  const DEFAULT_NOTIFY = { notifyOnComplete: true, notifyMinSec: 5 };
+  const DEFAULT_NOTIFY = { notifyOnComplete: true, notifyMinSec: 3 };
   const FALLBACK_FAVICON = 'https://www.gstatic.com/lamda/images/gemini_sparkle_4g_512_lt_f94943af3be039176192d.png';
   const FRAME_MS = 480;
   const TOAST_ID = 'gaa-task-alert-toast';
@@ -36,15 +36,12 @@
 
   let settings = { ...DEFAULT_NOTIFY };
   let serverMode = false;
-  let lastHref = location.href;
   let activeAlert = null;
   let animTimer = null;
-  let pollTimer = null;
   let animFrame = 0;
   let savedTitle = null;
   let lastCleanTitle = document.documentElement?.dataset.gaaOrigTitle || 'Google Gemini';
   let injectedFavicon = null;
-  let obs = null;
 
   function isAnimatedTitle(t) {
     return TITLE_FRAMES.completed.includes(t) || TITLE_FRAMES.attention.includes(t);
@@ -76,8 +73,6 @@
 
   function teardownStale() {
     clearAlert(false);
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    if (obs) { obs.disconnect(); obs = null; }
   }
 
   function applyFaviconFrame(href) {
@@ -172,7 +167,8 @@
     }
   }
 
-  function triggerAlert(kind, meta = {}) {
+  function showVisualAlert(kind, meta = {}, sendDesktopNotification = true) {
+    if (serverMode || isStaleInstance()) return;
     rememberCleanTitle();
     const startedUnfocused = document.hidden || !document.hasFocus();
     activeAlert = { kind, startedAt: Date.now(), startedUnfocused };
@@ -181,7 +177,7 @@
       ? (meta.reason || '自动审批需要人工处理')
       : (meta.durationSec ? `耗时约 ${meta.durationSec} 秒 · 点击关闭` : '点击关闭提醒');
     showToast(kind, subtitle);
-    if (chrome.runtime?.id) {
+    if (sendDesktopNotification && chrome.runtime?.id) {
       chrome.runtime.sendMessage({
         type: 'GAA_TASK_ALERT',
         kind,
@@ -193,73 +189,31 @@
     }
   }
 
-  const tracker = core.createPhaseTracker({
-    settleMs: 4000,
-    approveCooldownMs: 10000,
-    responseQuietMs: 3500,
-    onRunStart: () => clearAlert(true),
-    onComplete: ({ durationSec }) => {
-      const minSec = Math.max(0, Number(settings.notifyMinSec ?? 5));
-      if (settings.notifyOnComplete && durationSec >= minSec) {
-        triggerAlert('completed', { durationSec });
-      }
-    }
-  });
-
-  function checkRouteReset() {
-    if (location.href === lastHref) return;
-    if ((window.__gaaSoftSyncUntil || 0) > Date.now()) {
-      lastHref = location.href;
-      return;
-    }
-    lastHref = location.href;
-    tracker.reset();
-    clearAlert(true);
-  }
-
-  function tickStateMachine() {
-    if (serverMode) return;
-    if (isStaleInstance()) { teardownStale(); return; }
-    rememberCleanTitle();
-    checkRouteReset();
-    tracker.tick(Date.now());
-  }
-
-  let checkScheduled = false;
-  function scheduleCheck() {
-    if (checkScheduled) return;
-    checkScheduled = true;
-    setTimeout(() => { checkScheduled = false; tickStateMachine(); }, 150);
-  }
-
   rememberCleanTitle();
   rememberOrigFavicon();
   restoreFavicon();
-  chrome.storage.local.get({ settings: DEFAULT_NOTIFY }, (res) => {
+  chrome.storage.local.get({ settings: DEFAULT_NOTIFY, gaaServerState: { active: false } }, (res) => {
     settings = { ...DEFAULT_NOTIFY, ...(res?.settings || {}) };
-    tickStateMachine();
+    serverMode = Boolean(res?.gaaServerState?.active);
+    if (serverMode || !settings.notifyOnComplete) clearAlert(false);
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes.gaaServerState) { serverMode = Boolean(changes.gaaServerState.newValue?.active); if (serverMode) clearAlert(false); }
-    if (area === 'local' && changes.settings) {
+    if (area !== 'local') return;
+    if (changes.gaaServerState) {
+      serverMode = Boolean(changes.gaaServerState.newValue?.active);
+      if (serverMode) clearAlert(false);
+    }
+    if (changes.settings) {
       settings = { ...DEFAULT_NOTIFY, ...(changes.settings.newValue || {}) };
       if (!settings.notifyOnComplete) clearAlert(true);
     }
   });
 
-  obs = new MutationObserver(scheduleCheck);
-  obs.observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['class', 'hidden', 'aria-busy', 'data-is-loading', 'disabled', 'aria-disabled']
-  });
-  pollTimer = setInterval(tickStateMachine, 1000);
-
-  window.addEventListener('gaa:approved', () => tracker.noteApproved(Date.now()));
   window.addEventListener('gaa:attention', (ev) => {
-    if (!serverMode && settings.notifyOnComplete) triggerAlert('attention', ev?.detail || {});
+    if (!serverMode && settings.notifyOnComplete) {
+      showVisualAlert('attention', ev?.detail || {}, true);
+    }
   });
 
   const onReturnToTab = () => {
@@ -282,13 +236,20 @@
   window.addEventListener('wheel', onUserInteract, { capture: true, passive: true });
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'GAA_SHOW_ALERT') {
+      if (!serverMode && settings.notifyOnComplete) {
+        showVisualAlert(msg.kind || 'completed', msg, false);
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
     if (msg?.type === 'GAA_DISMISS_ALERT') {
       clearAlert(false);
       sendResponse({ ok: true });
       return false;
     }
     if (msg?.type === 'GAA_TEST_ALERT') {
-      triggerAlert(msg.kind || 'completed', { durationSec: 12, reason: '手动测试提醒效果' });
+      showVisualAlert(msg.kind || 'completed', { durationSec: 12, reason: '手动测试提醒效果' }, true);
       sendResponse({ ok: true });
       return false;
     }
@@ -297,13 +258,12 @@
 
   window.__GAA_NOTIFIER__ = {
     getStatus: () => ({
-      phase: tracker.getPhase(),
       domState: core.classifyDomActivity().domState,
-      activeReasons: tracker.getActiveReasons(Date.now()),
       alertActive: !!activeAlert,
-      notifyOnComplete: !!settings.notifyOnComplete
+      notifyOnComplete: !!settings.notifyOnComplete,
+      serverMode
     }),
-    testAlert: (kind = 'completed') => triggerAlert(kind, { durationSec: 12, reason: '测试提醒' }),
+    testAlert: (kind = 'completed') => showVisualAlert(kind, { durationSec: 12, reason: '测试提醒' }, true),
     clearAlert
   };
 })();

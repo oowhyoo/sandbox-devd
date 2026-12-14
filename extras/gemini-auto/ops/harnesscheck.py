@@ -22,7 +22,10 @@ def discover_py_targets() -> list:
     swarm_dir = REPO / "swarm"
     if swarm_dir.is_dir():
         targets.extend(sorted(swarm_dir.glob("*.py")))
-    for cli_name in ("gauto", "gswarm"):
+    history_dir = REPO / "history"
+    if history_dir.is_dir():
+        targets.extend(sorted(history_dir.glob("*.py")))
+    for cli_name in ("gauto", "gswarm", "ghistory"):
         cli_path = REPO / cli_name
         if cli_path.is_file():
             targets.append(cli_path)

@@ -67,6 +67,35 @@ def _verify_task_mode_lease_rpc(state_dir: pathlib.Path, get_mock_state):
     print("[PASS] 5/8 Task-mode Worker Lease RPC (Task toggle, Hydrogen->Carbon upgrade, Hub baseline restore, turnSeq fence)")
 
 
+def _verify_history_e2e(state_dir: pathlib.Path, get_mock_state):
+    sock_path = state_dir / "supervisor.sock"
+    code, listed = _unix_rpc(sock_path, "POST", "/v1/history/list", {"scroll_delay_ms": 180, "idle_rounds": 2})
+    assert code == 200 and listed.get("ok"), f"history list failed: {code} {listed}"
+    items = listed.get("items") or []
+    ids = {x["chat_id"] for x in items}
+    assert len(items) >= 24 and "hist_0000" in ids and "hist_0021" in ids, f"expected >20 paginated chats, got {len(items)}"
+    pin_item = next(x for x in items if x["chat_id"] == "hist_0000")
+    assert pin_item.get("pinned") is True, f"expected hist_0000 pinned=True, got {pin_item}"
+
+    ec, exp = _unix_rpc(sock_path, "POST", "/v1/history/export", {"chat_id": "hist_0001"})
+    assert ec == 200 and exp.get("ok"), f"history export failed: {ec} {exp}"
+    turns = exp["chat"]["turns"]
+    assert len(turns) == 2 and turns[0]["role"] == "user" and turns[1]["role"] == "model", f"unexpected turns: {turns}"
+    assert "```python" in turns[1]["markdown"] and "print('ok')" in turns[1]["markdown"], f"missing code block: {turns[1]}"
+    assert "step-by-step" in turns[1]["thoughts"], f"missing thoughts: {turns[1]}"
+
+    pc, pdoc = _unix_rpc(sock_path, "POST", "/v1/history/delete", {"chat_id": "hist_0000", "allow_pinned": False})
+    assert pc == 409 and pdoc["error"]["code"] == "ERR_PROTECTED_CHAT", f"pinned guard failed: {pc} {pdoc}"
+
+    ac, adoc = _unix_rpc(sock_path, "POST", "/v1/history/delete", {"chat_id": "chat_idle_3333", "allow_pinned": False})
+    assert ac == 409 and adoc["error"]["code"] == "ERR_PROTECTED_CHAT", f"active passive guard failed: {ac} {adoc}"
+
+    dc, ddoc = _unix_rpc(sock_path, "POST", "/v1/history/delete", {"chat_id": "hist_0001", "allow_pinned": False})
+    assert dc == 200 and ddoc.get("deleted") is True, f"history delete failed: {dc} {ddoc}"
+    assert "hist_0001" in get_mock_state().get("deleted_history", []), f"mock server did not record delete: {get_mock_state()}"
+    print("[PASS] 9/9 Isolated-world History E2E (>20 scroll list, pinned, export markdown+thoughts, active/pinned guards, delete)")
+
+
 MOCK_SERVER_SRC = r"""
 import http.server, json, time, urllib.parse
 
@@ -76,6 +105,8 @@ STATE = {
         {"id": "chat_trusted_2222", "icon": "flag"},
         {"id": "chat_idle_3333", "icon": "progress_activity"},
     ],
+    "history_extra": [{"id": f"hist_{i:04d}", "pinned": i == 0} for i in range(22)],
+    "deleted_history": [],
     "clicked": {},
     "clicked_ts": {},
     "sidenav_collapsed": True,
@@ -93,6 +124,22 @@ def render_links():
         icon = "" if cid in STATE["clicked"] else item["icon"]
         ic_html = f"<mat-icon fonticon='{icon}'>{icon}</mat-icon>" if icon else ""
         out.append(f"<gem-nav-list-item><a href='/app/{cid}'>{cid}</a>{ic_html}</gem-nav-list-item>")
+    for item in STATE["history_extra"][:10]:
+        cid = item["id"]
+        if cid in STATE["deleted_history"]:
+            continue
+        pin_attr = " data-pinned='true'" if item["pinned"] else ""
+        pin_ic = "<mat-icon fonticon='keep'>keep</mat-icon>" if item["pinned"] else ""
+        out.append(f"<gem-nav-list-item{pin_attr} data-chat-id='{cid}'><a href='/app/{cid}'>{cid}</a>{pin_ic}<button data-test-id='row-actions' onclick=\"openDelMenu('{cid}')\">...</button></gem-nav-list-item>")
+    return "".join(out)
+
+def render_more_history():
+    out = []
+    for item in STATE["history_extra"][10:]:
+        cid = item["id"]
+        if cid in STATE["deleted_history"]:
+            continue
+        out.append(f"<gem-nav-list-item data-chat-id='{cid}'><a href='/app/{cid}'>{cid}</a><button data-test-id='row-actions' onclick=\"openDelMenu('{cid}')\">...</button></gem-nav-list-item>")
     return "".join(out)
 
 COMPOSER_WIDGET = (
@@ -144,16 +191,37 @@ HTML_HUB = (
     "<button data-test-id='side-nav-menu-button' onclick=\"document.getElementById('sn').style.width='260px'\">Menu</button>"
     "<bard-sidenav id='sn' style='display:block;width:__WIDTH__px;overflow:hidden'>"
     "<a href='/app'>New Chat</a>"
-    "<conversations-list id='cl'>__LINKS__</conversations-list>"
+    "<conversations-list id='cl' style='display:block;max-height:140px;overflow-y:auto'>__LINKS__</conversations-list>"
     "</bard-sidenav>"
     + COMPOSER_WIDGET +
     "<script>"
     "let lastLinksHtml = document.getElementById('cl').innerHTML;"
+    "let moreLoaded = false;"
+    "window.openDelMenu = (cid) => {"
+    "  document.querySelectorAll('.mock-del-menu, mat-dialog-container').forEach(e => e.remove());"
+    "  const m = document.createElement('div'); m.className = 'mock-del-menu';"
+    "  m.innerHTML = `<button data-test-id='delete-button'>Delete</button>`;"
+    "  m.querySelector('button').onclick = () => {"
+    "    m.remove(); const d = document.createElement('mat-dialog-container');"
+    "    d.innerHTML = `<button data-test-id='confirm-button'>Confirm</button>`;"
+    "    d.querySelector('button').onclick = async () => {"
+    "      await fetch('/delete_chat?id=' + cid); d.remove();"
+    "      document.querySelectorAll(`gem-nav-list-item[data-chat-id=\"${cid}\"]`).forEach(e => e.remove());"
+    "    };"
+    "    document.body.appendChild(d);"
+    "  };"
+    "  document.body.appendChild(m);"
+    "};"
+    "document.getElementById('cl').addEventListener('scroll', async () => {"
+    "  if (moreLoaded) return; moreLoaded = true;"
+    "  const r = await fetch('/more_history'); const h = await r.text();"
+    "  document.getElementById('cl').insertAdjacentHTML('beforeend', h);"
+    "});"
     "setInterval(async () => {"
     "  if (location.pathname !== '/app') return;"
     "  try {"
     "    const r = await fetch('/hub_links'); const h = await r.text();"
-    "    if (h !== lastLinksHtml) { lastLinksHtml = h; document.getElementById('cl').innerHTML = h; }"
+    "    if (h !== lastLinksHtml && !moreLoaded) { lastLinksHtml = h; document.getElementById('cl').innerHTML = h; }"
     "  } catch (_) {}"
     "}, 350);"
     "</script></chat-app></body></html>"
@@ -216,6 +284,10 @@ HTML_CHAT = (
     "        const mt = document.createElement('thinking-dots-animation'); mt.style.cssText = 'display:block;width:14px;height:14px'; host.appendChild(mt);"
     "        const p1 = tr.tick(2000).phase; mt.remove(); tr.tick(3000); const p2 = tr.tick(4500).phase; const p3 = tr.tick(9000).phase;"
     "        await fetch('/report_probe', { method: 'POST', body: JSON.stringify({ ok: true, stealth, cmdOnly, allCnt, sideFP, phases: [p0, p1, p2, p3] }) });"
+    "      } else if (cmd === 'inject_skipped') {"
+    "        const wrap = document.createElement('remy-confirmation-card-v2'); wrap.id = 'skip-card';"
+    "        wrap.innerHTML = 'Disabled confirm <gem-button class=\"primary-button\"><button disabled>Allow</button></gem-button>';"
+    "        document.getElementById('mr').appendChild(wrap);"
     "      }"
     "    } catch (err) { try { await fetch('/report_probe', { method: 'POST', body: JSON.stringify({ ok: false, err: String(err && err.stack || err) }) }); } catch (_) {} }"
     "  }, 80);"
@@ -261,11 +333,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "application/javascript"); self.end_headers(); self.wfile.write(open("/opt/gauto-ext/reflex_core.js", "rb").read()); return
         if u.path == "/hub_links":
             self.send_response(200); self.end_headers(); self.wfile.write(render_links().encode()); return
+        if u.path == "/more_history":
+            self.send_response(200); self.end_headers(); self.wfile.write(render_more_history().encode()); return
+        if u.path == "/delete_chat":
+            cid = qs["id"][0]
+            if cid not in STATE["deleted_history"]:
+                STATE["deleted_history"].append(cid)
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
         if u.path == "/add_fifth_chat":
             STATE["chats"].insert(0, {"id": "chat_fifth_5555", "icon": "flag"})
             self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
         if u.path == "/add_bounce_chat":
             STATE["chats"].insert(0, {"id": "chat_bounced_9999", "icon": "flag"})
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+        if u.path == "/add_unknown_icon_chat":
+            STATE["chats"].insert(0, {"id": "chat_weird_7777", "icon": "mystery_bell"})
             self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
         if u.path == "/state":
             self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(STATE).encode()); return
@@ -279,6 +361,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body.encode()); return
         if u.path.startswith("/app/"):
             chat = u.path.split("/app/", 1)[1]
+            if chat.startswith("hist_"):
+                body = (
+                    f"<!DOCTYPE html><html><head><title>{chat} - Google Gemini</title></head><body><chat-app>"
+                    "<a href='https://accounts.google.com/SignOutOptions'>Account</a>"
+                    f"<user-query><div class='query-text'>Prompt for {chat}</div></user-query>"
+                    "<model-response><model-thoughts>Thinking step-by-step</model-thoughts>"
+                    "<div class='markdown'><p>Answer body</p><pre><code class='language-python'>print('ok')</code></pre></div>"
+                    "</model-response></chat-app></body></html>"
+                )
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers()
+                self.wfile.write(body.encode()); return
             card = ""
             if chat in ("chat_dom_1111", "chat_trusted_2222", "chat_fifth_5555") and chat not in STATE["clicked"]:
                 need_t = "1" if chat == "chat_trusted_2222" else "0"
@@ -392,6 +485,7 @@ def run_selftest():
         print("[PASS] 4/8 Single-source reflex_core (onlyCommandCards, sidebar thinking anti-FP, 4-phase tracker)")
 
         _verify_task_mode_lease_rpc(state_dir, get_mock_state)
+        _verify_history_e2e(state_dir, get_mock_state)
 
         _container_http(CONTAINER_NAME, "/add_fifth_chat")
         deadline = time.time() + 14
@@ -424,6 +518,8 @@ def run_selftest():
         w_code, w_doc = _unix_rpc(state_dir / "supervisor.sock", "POST", "/v1/wake", {})
         assert w_code == 200 and w_doc["mode"] == "guard" and w_doc["woke"] is True
         print("[PASS] 8/8 TTL standby transition (running=True) + /v1/wake instant recovery")
+
+        _verify_diagnostics_e2e(state_dir)
         print("ALL_SELFTESTS_PASSED")
     except Exception:
         print("=== DOCKER LOGS ===", subprocess.run(["docker", "logs", CONTAINER_NAME], capture_output=True, text=True).stdout, subprocess.run(["docker", "logs", CONTAINER_NAME], capture_output=True, text=True).stderr)
@@ -431,6 +527,34 @@ def run_selftest():
     finally:
         subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True)
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _verify_diagnostics_e2e(state_dir: pathlib.Path):
+    import sys
+    sys.path.insert(0, str(REPO_DIR / "app"))
+    import diag_store
+    _container_http(CONTAINER_NAME, "/add_unknown_icon_chat")
+    _container_http(CONTAINER_NAME, "/trigger_cmd?cmd=inject_skipped")
+    diag_file = state_dir / "diagnostics.jsonl"
+    deadline = time.time() + 10.0
+    rows = []
+    while time.time() < deadline:
+        if diag_file.exists():
+            rows = [json.loads(ln) for ln in diag_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            kinds = {r.get("kind") for r in rows}
+            if {"bridge_ws_connected", "sidebar_signal_changed", "sidebar_unknown_icon", "card_skipped"}.issubset(kinds):
+                break
+        time.sleep(0.3)
+    kinds = {r.get("kind") for r in rows}
+    assert "bridge_ws_connected" in kinds, f"Missing bridge_ws_connected in {kinds}"
+    assert "sidebar_signal_changed" in kinds, f"Missing sidebar_signal_changed in {kinds}"
+    assert "sidebar_unknown_icon" in kinds, f"Missing sidebar_unknown_icon in {kinds}"
+    assert "card_skipped" in kinds, f"Missing card_skipped in {kinds}"
+    ev_txt = (state_dir / "events.jsonl").read_text(encoding="utf-8")
+    assert "card_skipped" not in ev_txt and "sidebar_unknown_icon" not in ev_txt, "Diagnostic leaked into events.jsonl"
+    filtered = diag_store.query_logs(state_dir, diag_store.LogQuery(chat="chat_idle_3333", errors_only=True, limit=20))
+    assert any(r.get("kind") == "card_skipped" and r.get("reason") == "button_disabled" for r in filtered), f"Missing card_skipped in query_logs: {filtered}"
+    print("[PASS] 9/9 Miss diagnostics E2E (sidebar signal/unknown icon, card_skipped, isolated diagnostics.jsonl & query_logs)")
 
 
 class ContainerExtensionE2ETests(unittest.TestCase):

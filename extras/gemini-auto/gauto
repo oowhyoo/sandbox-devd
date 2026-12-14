@@ -6,9 +6,14 @@ import pathlib
 import re
 import socket
 import subprocess
+import sys
 import time
 
 REPO_DIR = pathlib.Path(__file__).resolve().parent
+if str(REPO_DIR / "app") not in sys.path:
+    sys.path.insert(0, str(REPO_DIR / "app"))
+
+from diag_store import LogQuery, format_anomaly_line, format_log_line, query_logs, recent_anomalies
 DATA_DIR = pathlib.Path.home() / ".local" / "share" / "gemini-auto"
 PROFILE_DIR = DATA_DIR / "profile"
 STATE_DIR = DATA_DIR / "state"
@@ -370,19 +375,25 @@ def cmd_status(args):
     cinfo = container_info()
     running = bool(cinfo and cinfo["status"] == "running")
     st = _read_status_file()
+    anomalies = recent_anomalies(STATE_DIR, limit=3)
     if args.json:
-        print(json.dumps({"container": cinfo, "supervisor": st}, ensure_ascii=False, indent=2))
+        print(json.dumps({"container": cinfo, "supervisor": st, "recent_anomalies": anomalies}, ensure_ascii=False, indent=2))
         return
     print(f"Container : {cinfo['status'].upper() if cinfo else 'STOPPED'}")
-    if not st:
-        return
-    print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')}")
-    _print_timers_line(st, running)
-    agg = aggregate_tab_events()
-    tot_clicks = sum(r["clicks"] for r in agg.values())
-    tot_refs = sum(r["refreshes"] for r in agg.values())
-    print(f"Counters  : auto_approved={tot_clicks} | dead_stream_refreshes={tot_refs}")
-    _print_status_tabs(st.get("tabs") or [], agg, str(st.get("mode") or ""))
+    if st:
+        print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')}")
+        _print_timers_line(st, running)
+        agg = aggregate_tab_events()
+        tot_clicks = sum(r["clicks"] for r in agg.values())
+        tot_refs = sum(r["refreshes"] for r in agg.values())
+        print(f"Counters  : auto_approved={tot_clicks} | dead_stream_refreshes={tot_refs}")
+        _print_status_tabs(st.get("tabs") or [], agg, str(st.get("mode") or ""))
+    if anomalies:
+        print("Recent Anomalies (last 24h):")
+        for rec in anomalies:
+            print(format_anomaly_line(rec))
+    else:
+        print("Recent Anomalies: none (24h)")
 
 
 def cmd_stats(args):
@@ -409,19 +420,16 @@ def cmd_stats(args):
 
 
 def cmd_logs(args):
-    if not EVENTS_FILE.exists():
-        print("[gauto] No event logs yet.")
+    q = LogQuery(chat=args.chat or "", errors_only=bool(args.errors), since_sec=int(args.since or 0), limit=int(args.lines))
+    rows = query_logs(STATE_DIR, q)
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
         return
-    lines = EVENTS_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-    for line in lines[-args.lines :]:
-        try:
-            ev = json.loads(line)
-            ts = ev.get("ts", "")
-            kind = ev.get("kind", "")
-            rest = {k: v for k, v in ev.items() if k not in ("ts", "epoch", "kind")}
-            print(f"{ts}  {kind:22s}  {json.dumps(rest, ensure_ascii=False)}")
-        except Exception:
-            print(line)
+    if not rows:
+        print("[gauto] No matching log entries.")
+        return
+    for rec in rows:
+        print(format_log_line(rec))
 
 
 def build_parser():
@@ -451,8 +459,12 @@ def build_parser():
     p_stats = sub.add_parser("stats", help="Show per-tab cumulative auto-click and refresh counts")
     p_stats.add_argument("--json", action="store_true", help="Output raw JSON")
 
-    p_logs = sub.add_parser("logs", help="Show recent approval and refresh events")
+    p_logs = sub.add_parser("logs", help="Show merged guard events and diagnostic traces")
     p_logs.add_argument("-n", "--lines", type=int, default=25, help="Number of recent events")
+    p_logs.add_argument("--chat", default="", help="Filter by chat title keyword, URL, or chat_id")
+    p_logs.add_argument("--errors", action="store_true", help="Show only anomalies, misses, failures, and standby events")
+    p_logs.add_argument("--since", type=parse_duration, default=0, help="Show entries within duration (e.g. 30m, 2h, 7d)")
+    p_logs.add_argument("--json", action="store_true", help="Output raw JSON array")
     return p
 
 

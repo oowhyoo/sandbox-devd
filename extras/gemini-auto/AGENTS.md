@@ -7,6 +7,7 @@
 - Full containerized Chromium + unpacked extension E2E test: `python3 tests/selftest.py`
 - Guard daemon ops: `./gauto status` | `./gauto reload` | `./gauto stats` | `./gauto logs -n 25` | `./gauto start` | `./gauto stop`
 - Swarm orchestrator ops: `./gswarm init` | `./gswarm run` | `./gswarm steer` | `./gswarm integrate` | `./gswarm finalize` | `./gswarm status` | `./gswarm cancel`
+- History manager ops: `./ghistory list [--json]` | `./ghistory export [--all]` | `./ghistory plan --out plan.json` | `./ghistory delete --plan plan.json [--execute]`
 
 ## Core Invariants & Red Lines
 
@@ -20,3 +21,4 @@
 - Architecture & subsystem boundaries: `ARCHITECTURE.md`
 - Hub Session swarm reference: `docs/swarm-usage.md`
 - Executable ADRs: `docs/adr/ADR-001-structural-dom-and-reactive-reflex.md`, `docs/adr/ADR-002-event-driven-state-and-zero-polling.md`, `docs/adr/ADR-003-container-worker-leases-and-host-worktrees.md`
+- History ADR & Spec: `docs/adr/ADR-004-history-dom-worker-and-deletion-guardrails.md`, `docs/specs/gemini-history-manager.md`, `GLOSSARY.md`

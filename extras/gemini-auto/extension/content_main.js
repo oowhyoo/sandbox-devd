@@ -15,15 +15,28 @@
   const SOFT_SYNC_COOLDOWN_MS = 35000;
   const DEFAULT_SETTINGS = {
     enabled: true, delayMs: 200, onlyCommandCards: false, useTrustedFallback: true,
-    preventDiscard: true, notifyOnComplete: true, notifyMinSec: 5
+    preventDiscard: true, notifyOnComplete: true, notifyMinSec: 3
   };
 
   let settings = { ...DEFAULT_SETTINGS };
   let serverState = { active: false, mode: 'guard' };
   let lastApprovedTs = 0, lastSoftSyncTs = 0, lastSidenavFixTs = 0;
   let lastChatMutTs = Date.now(), lastStatePushTs = 0;
-  let stateTimer = null, phaseTickTimer = null;
+  let stateTimer = null, phaseTickTimer = null, desktopReportTimer = null;
+  let lastDesktopSig = '';
   const timers = new Set();
+  const diagCooldowns = new Map();
+
+  function sendServerDiag(kind, severity, fields, cooldownKey = '', cooldownMs = 0) {
+    if (!serverState.active || !chrome.runtime?.id) return;
+    if (cooldownKey && cooldownMs > 0) {
+      const now = Date.now();
+      const prev = diagCooldowns.get(cooldownKey) || 0;
+      if (now - prev < cooldownMs) return;
+      diagCooldowns.set(cooldownKey, now);
+    }
+    chrome.runtime.sendMessage({ type: 'GAUTO_DIAG', kind, severity, fields }).catch(() => {});
+  }
 
   function addTimer(fn, ms) {
     const id = setTimeout(() => { timers.delete(id); fn(); }, ms);
@@ -84,11 +97,12 @@
         const low = label.toLowerCase();
         if (low.startsWith('[sub:') || low.startsWith('[sub ') || low.startsWith('[swarm]')) return;
         const row = a.closest('gem-nav-list-item') || a.parentElement;
-        const icons = row ? Array.from(row.querySelectorAll('mat-icon')).map((i) => (
+        const rawIcons = row ? Array.from(row.querySelectorAll('mat-icon')).map((i) => (
           i.getAttribute('fonticon') || i.getAttribute('data-mat-icon-name') || i.textContent || ''
-        ).trim()) : [];
+        ).trim()).filter(Boolean) : [];
+        const icons = Array.from(new Set(rawIcons));
         const priority = icons.includes('flag') ? 2 : (icons.includes('progress_activity') ? 1 : 0);
-        links.push({ url: u.href, path: u.pathname, label, priority });
+        links.push({ url: u.href, path: u.pathname, label, rank: links.length + 1, icons, priority });
       } catch (_) {}
     });
     return links.sort((x, y) => y.priority - x.priority).slice(0, 20);
@@ -170,6 +184,23 @@
     }
   }
 
+  function pushDesktopActivityNow() {
+    desktopReportTimer = null;
+    if (serverState.active || !chrome.runtime?.id || document.readyState === 'loading') return;
+    const generating = core.hasComposerStopButton();
+    const pending = core.hasPendingElement();
+    const url = location.href || '';
+    const sig = `${generating ? 1 : 0}:${pending ? 1 : 0}:${url}`;
+    if (sig === lastDesktopSig) return;
+    lastDesktopSig = sig;
+    chrome.runtime.sendMessage({ type: 'GAA_DESKTOP_ACTIVITY', generating, pending, url }).catch(() => {});
+  }
+
+  function scheduleDesktopActivity(delayMs = 80) {
+    if (serverState.active || desktopReportTimer || document.readyState === 'loading') return;
+    desktopReportTimer = setTimeout(pushDesktopActivityNow, delayMs);
+  }
+
   function scheduleStateSync(delayMs = 220) {
     if (!serverState.active || stateTimer || document.readyState === 'loading') return;
     stateTimer = setTimeout(pushStateNow, delayMs);
@@ -204,17 +235,33 @@
           if (res?.ok || reflex.isButtonCleared(ev.pid)) emitApproved();
           else if (pt.tries >= 2) {
             ev.el.setAttribute('data-gaa-exhausted', '1');
-            emitAttention('CDP 兜底点击失败，需要人工确认', ev.snippet);
+            if (serverState.active) {
+              sendServerDiag('card_click_exhausted', 'error', {
+                url: location.href, title: document.title, button: ev.label || '',
+                reason: String(res?.reason || 'cdp_failed'), snippet: (ev.snippet || '').slice(0, 160),
+                attachSnapshot: true
+              });
+            } else {
+              emitAttention('CDP 兜底点击失败，需要人工确认', ev.snippet);
+            }
           }
         }
       );
+    },
+    onCardSkipped(ev) {
+      const cardSig = (ev.snippet || '').slice(0, 48);
+      sendServerDiag('card_skipped', 'warn', {
+        url: location.href, title: document.title, reason: ev.reason || 'unknown',
+        button: ev.label || '', snippet: (ev.snippet || '').slice(0, 160)
+      }, `skip:${location.pathname}:${ev.reason}:${cardSig}`, 30000);
     },
     onFuseTripped(ev) {
       if (serverState.active) chrome.runtime.sendMessage({ type: 'GAUTO_FUSE_TRIPPED', url: location.href, title: document.title }).catch(() => {});
       else emitAttention('自动审批触发 1 分钟熔断保护', ev.snippet);
     },
-    onRouteChange() { lastChatMutTs = Date.now(); scheduleStateSync(60); },
-    onDomActivity({ stateHit, respMutated }) {
+    onRouteChange() { lastChatMutTs = Date.now(); scheduleStateSync(60); pushDesktopActivityNow(); },
+    onDomActivity({ cardHit, stateHit, respMutated }) {
+      if (!serverState.active && (cardHit || stateHit || respMutated)) scheduleDesktopActivity(60);
       if (respMutated) { lastChatMutTs = Date.now(); scheduleStateSync(140); }
       else if (stateHit || (Date.now() - lastStatePushTs > 5000)) scheduleStateSync(220);
     }
@@ -228,6 +275,7 @@
       delayMs: serverState.active ? 0 : settings.delayMs
     });
     if (serverState.active) pushStateNow();
+    else pushDesktopActivityNow();
   }
 
   chrome.storage.local.get({ settings: DEFAULT_SETTINGS, gaaServerState: { active: false, mode: 'guard' } }, (res) => {
@@ -262,6 +310,11 @@
       sendResponse(softSyncChat(msg.path || '', Boolean(msg.force)));
       return false;
     }
+    if (msg?.type === 'GAA_CHECK_ACTIVE') {
+      const act = core.classifyDomActivity();
+      sendResponse({ ok: true, generating: act.hasStopButton, pending: act.hasPendingCard, thinking: act.hasThinking, url: location.href });
+      return false;
+    }
     if (msg?.type === 'GAA_INSPECT_DOM' || msg?.type === 'LEASE_GET_SNAPSHOT') {
       sendResponse({ ok: true, report: buildSnapshot() });
       return false;
@@ -283,13 +336,23 @@
   };
   chrome.runtime.onMessage.addListener(onMessage);
 
+  const onWindowError = (ev) => {
+    const msg = String(ev?.message || ev?.reason?.message || ev?.reason || 'unknown_error').slice(0, 160);
+    sendServerDiag('ext_runtime_error', 'error', { source: 'content', url: location.href, message: msg }, `err:${msg}`, 10000);
+  };
+  window.addEventListener('error', onWindowError);
+  window.addEventListener('unhandledrejection', onWindowError);
+
   window.__GAA_INSTANCE__ = {
     scan: scanNow, inspect: buildSnapshot, softSyncIfNeeded: softSyncChat,
     destroy() {
       reflex.destroy();
       if (stateTimer) clearTimeout(stateTimer);
       if (phaseTickTimer) clearTimeout(phaseTickTimer);
+      if (desktopReportTimer) clearTimeout(desktopReportTimer);
       timers.forEach((id) => clearTimeout(id)); timers.clear();
+      try { window.removeEventListener('error', onWindowError); } catch (_) {}
+      try { window.removeEventListener('unhandledrejection', onWindowError); } catch (_) {}
       try { chrome.storage.onChanged.removeListener(onStorage); } catch (_) {}
       try { chrome.runtime.onMessage.removeListener(onMessage); } catch (_) {}
     }

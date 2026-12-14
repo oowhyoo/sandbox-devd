@@ -13,6 +13,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Optional
 
+from diag_store import append_diag, prune_diag_if_needed
+
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 EXT_ID = "epafeeafgjmplilgakdbjbgiihcanbnd"
 ALLOWED_WS_ORIGIN = f"chrome-extension://{EXT_ID}"
@@ -175,6 +177,9 @@ class ExtensionBridge:
         except OSError:
             pass
 
+    def log_diag(self, kind: str, severity: str = "warn", **fields) -> None:
+        append_diag(self.cfg.state_dir, kind, severity=severity, fields=fields)
+
     def write_status(self, running: bool = True) -> None:
         self.dirty, now = False, time.time()
         dto = {
@@ -264,20 +269,26 @@ class ExtensionBridge:
         })
         self.dirty = True
 
+    def _resolve_ws_reply(self, msg: dict, conn_gen: int) -> None:
+        if msg.get("gen") is not None and int(msg.get("gen")) != conn_gen:
+            return
+        fut = self.pending_rpcs.pop(str(msg["reply_to"]), None)
+        if fut and not fut.done():
+            fut.set_result(msg)
+
     async def _handle_ws_message(self, msg: dict, conn_gen: int) -> None:
         if "reply_to" in msg:
-            if msg.get("gen") is not None and int(msg.get("gen")) != conn_gen:
-                return
-            fut = self.pending_rpcs.pop(str(msg["reply_to"]), None)
-            if fut and not fut.done():
-                fut.set_result(msg)
+            self._resolve_ws_reply(msg, conn_gen)
             return
-        if msg.get("type") == "STATUS_PUSH" and isinstance(msg.get("summary"), dict):
+        mtype = msg.get("type")
+        if mtype == "STATUS_PUSH" and isinstance(msg.get("summary"), dict):
             self._apply_status_push(msg["summary"])
             reason = self._evaluate_breaker_reason(time.time())
             await self._enter_standby(reason) if reason else self.write_status(running=True)
-        elif msg.get("type") == "EVENT" and msg.get("kind"):
+        elif mtype == "EVENT" and msg.get("kind"):
             self.log_event(str(msg["kind"]), **(msg.get("fields") or {}))
+        elif mtype == "DIAG" and msg.get("kind"):
+            self.log_diag(str(msg["kind"]), severity=str(msg.get("severity") or "warn"), **(msg.get("fields") or {}))
 
     def _fail_pending_rpcs(self) -> None:
         for fut in list(self.pending_rpcs.values()):
@@ -300,20 +311,23 @@ class ExtensionBridge:
         conn_gen = self.ws_gen
         self.ws_writer = writer
         self.ws_ready.set()
+        self.log_diag("bridge_ws_connected", severity="info", ws_gen=conn_gen)
         await self._send_ws_json(self._mode_frame())
+        disc_reason = "eof"
         try:
             while not self.stopping:
                 doc = await _read_ws_json(reader, writer, self.cfg.ping_sec * 3)
                 if doc is None:
                     break
                 await self._handle_ws_message(doc, conn_gen)
-        except Exception:
-            pass
+        except Exception as exc:
+            disc_reason = type(exc).__name__
         finally:
             if self.ws_writer is writer:
                 self.ws_writer = None
                 self.ws_ready.clear()
                 self._fail_pending_rpcs()
+            self.log_diag("bridge_ws_disconnected", severity="warn", ws_gen=conn_gen, reason="stopping" if self.stopping else disc_reason)
             if not self.stopping:
                 writer.close()
 
@@ -404,6 +418,15 @@ class ExtensionBridge:
             await self._require_ws_and_env(wake=True)
             rid = str(body.get("request_id") or "")
             return await self._call_idempotent(f"create:{rid}" if rid else "", "create_lease", body)
+        if (method, path) == ("POST", "/v1/history/list"):
+            await self._require_ws_and_env(wake=False)
+            return await self._call_ext_rpc("history_list", body, timeout=90.0)
+        if (method, path) == ("POST", "/v1/history/export"):
+            await self._require_ws_and_env(wake=False)
+            return await self._call_ext_rpc("history_export", body, timeout=45.0)
+        if (method, path) == ("POST", "/v1/history/delete"):
+            await self._require_ws_and_env(wake=False)
+            return await self._call_ext_rpc("history_delete", body, timeout=45.0)
         return None
 
     async def _dispatch_http(self, method: str, path: str, body: dict) -> tuple:
@@ -467,6 +490,7 @@ class ExtensionBridge:
 
     async def _housekeeping_loop(self) -> None:
         last_ping = time.monotonic()
+        last_diag_prune = last_ping
         while not self.stopping:
             now = time.time()
             if self._check_control_file(now, push=True):
@@ -483,6 +507,9 @@ class ExtensionBridge:
                     await self.ws_writer.drain()
                 except OSError:
                     pass
+            if (time.monotonic() - last_diag_prune) >= 3600.0:
+                last_diag_prune = time.monotonic()
+                prune_diag_if_needed(self.cfg.state_dir, now=now)
             await asyncio.sleep(0.35)
 
     async def serve(self) -> None:

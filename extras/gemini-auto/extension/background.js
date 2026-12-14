@@ -1,15 +1,19 @@
-importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
+importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
 
 (() => {
   'use strict';
 
   const DEFAULT_SETTINGS = {
     enabled: true, delayMs: 200, onlyCommandCards: false, useTrustedFallback: true,
-    preventDiscard: true, notifyOnComplete: true, notifyMinSec: 5
+    preventDiscard: true, notifyOnComplete: true, notifyMinSec: 3
   };
-  const CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_main.js', 'notifier.js'];
-  const SERVER_CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_main.js'];
+  const CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_history.js', 'content_main.js', 'notifier.js'];
+  const SERVER_CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_history.js', 'content_main.js'];
   const MAX_LOGS = 30;
+  const DESKTOP_SETTLE_MS = 2000;
+  const DESKTOP_APPROVE_GRACE_MS = 6000;
+  const DESKTOP_MIN_NOTIFY_SEC = 3;
+  const desktopTabs = new Map();
 
   let serverRole = false;
   let bridgeUrl = '';
@@ -29,6 +33,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
   const ui = self.GautoUI.createForegroundUI();
   let pool = null;
   let leaseCtl = null;
+  let historyCtl = null;
 
   const ctx = {
     getMode: () => serverMode,
@@ -40,7 +45,11 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
     noteActivity: () => { lastActivitySec = Date.now() / 1000; },
     markDirty: () => { statusDirty = true; scheduleStatusPush(); },
     emitEvent: (kind, fields = {}) => sendBridgeFrame({ type: 'EVENT', kind, fields }),
-    isLeased: (tabId) => Boolean(leaseCtl && leaseCtl.isLeased(tabId)),
+    emitDiag: (kind, severity = 'warn', fields = {}) => {
+      if (serverRole) sendBridgeFrame({ type: 'DIAG', kind, severity, fields });
+    },
+    isLeased: (tabId) => Boolean((leaseCtl && leaseCtl.isLeased(tabId)) || (historyCtl && historyCtl.isHistoryTab(tabId))),
+    isHistoryTab: (tabId) => Boolean(historyCtl && historyCtl.isHistoryTab(tabId)),
     getLeaseIdForTab: (tabId) => (leaseCtl ? leaseCtl.getLeaseIdForTab(tabId) : ''),
     getActiveLeaseCount: () => (leaseCtl ? leaseCtl.getActiveCount() : 0),
     getLeasedNormUrls: () => (leaseCtl ? leaseCtl.getLeasedNormUrls(self.GautoPool.normUrl) : []),
@@ -55,12 +64,15 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
         const ok = await chrome.tabs.sendMessage(tabId, { type: 'LEASE_GET_SNAPSHOT' });
         if (ok?.report) return;
       } catch (_) {}
-      await chrome.scripting.executeScript({ target: { tabId }, files: serverRole ? SERVER_CONTENT_FILES : CONTENT_FILES }).catch(() => {});
+      await chrome.scripting.executeScript({ target: { tabId }, files: serverRole ? SERVER_CONTENT_FILES : CONTENT_FILES }).catch((err) => {
+        ctx.emitDiag('ext_inject_failed', 'error', { tab_id: tabId, error: String(err?.message || err || 'inject_failed') });
+      });
     }
   };
 
   pool = self.GautoPool.createPoolController(ctx);
   leaseCtl = self.GautoLease.createLeaseController(ctx, ui);
+  historyCtl = self.GautoHistory.createHistoryController(ctx, ui);
 
   function sendBridgeFrame(doc) {
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -142,7 +154,10 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
         await applyServerModeFrame(msg);
       } else if (msg.type === 'RPC' && msg.id) {
         try {
-          const out = await leaseCtl.handleRpc(msg.action, msg.payload || {}, { deadlineMs: Number(msg.deadline_ms) || 0 });
+          const isHist = String(msg.action || '').startsWith('history_');
+          const out = isHist
+            ? await historyCtl.handleRpc(msg.action, msg.payload || {}, { deadlineMs: Number(msg.deadline_ms) || 0 })
+            : await leaseCtl.handleRpc(msg.action, msg.payload || {}, { deadlineMs: Number(msg.deadline_ms) || 0 });
           sendOnSock({ reply_to: msg.id, gen: msg.gen, ok: true, http_status: out.httpStatus || 200, data: out.data });
         } catch (err) {
           sendOnSock({
@@ -210,6 +225,163 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
     return { ok: true, notifId };
   }
 
+  function pathOfUrl(u) {
+    try { return new URL(u).pathname || ''; } catch (_) { return ''; }
+  }
+
+  function ensureDesktopTab(tabId) {
+    let st = desktopTabs.get(tabId);
+    if (!st) {
+      st = {
+        running: false, runStartedAt: 0, quietSince: 0, activeStreams: new Set(),
+        domGenerating: false, domPending: false, approveGraceUntil: 0, settleTimer: null, lastPath: ''
+      };
+      desktopTabs.set(tabId, st);
+    }
+    return st;
+  }
+
+  function clearDesktopSettleTimer(st) {
+    if (st && st.settleTimer) { clearTimeout(st.settleTimer); st.settleTimer = null; }
+  }
+
+  function resetDesktopTab(tabId, clearNotif = false) {
+    const st = desktopTabs.get(tabId);
+    if (st) clearDesktopSettleTimer(st);
+    desktopTabs.delete(tabId);
+    if (clearNotif) {
+      clearNotificationsForTab(tabId).catch(() => {});
+      chrome.tabs.sendMessage(tabId, { type: 'GAA_DISMISS_ALERT' }).catch(() => {});
+    }
+  }
+
+  function markDesktopActive(tabId, now) {
+    const st = ensureDesktopTab(tabId);
+    clearDesktopSettleTimer(st);
+    st.quietSince = 0;
+    st.approveGraceUntil = 0;
+    if (!st.running) {
+      st.running = true;
+      st.runStartedAt = now;
+      clearNotificationsForTab(tabId).catch(() => {});
+      chrome.tabs.sendMessage(tabId, { type: 'GAA_DISMISS_ALERT' }).catch(() => {});
+    }
+  }
+
+  async function finalizeDesktopRun(tabId) {
+    if (serverRole) return;
+    const st = desktopTabs.get(tabId);
+    if (!st || !st.running) return;
+    st.settleTimer = null;
+    const now = Date.now();
+    if (st.activeStreams.size > 0 || st.domGenerating || st.domPending) return;
+    if (now < st.approveGraceUntil) { scheduleDesktopSettle(tabId); return; }
+    const live = await chrome.tabs.sendMessage(tabId, { type: 'GAA_CHECK_ACTIVE' }).catch(() => null);
+    if (!desktopTabs.has(tabId) || !st.running || st.activeStreams.size > 0) return;
+    if (live?.ok && (live.generating || live.pending || live.thinking)) {
+      st.domGenerating = Boolean(live.generating);
+      st.domPending = Boolean(live.pending);
+      st.quietSince = 0;
+      if (!st.domGenerating && !st.domPending) {
+        st.settleTimer = setTimeout(() => finalizeDesktopRun(tabId), 1000);
+      }
+      return;
+    }
+    const endTs = st.quietSince || now;
+    const durationSec = Math.max(0, Math.round((endTs - st.runStartedAt) / 1000));
+    st.running = false;
+    st.runStartedAt = 0;
+    st.quietSince = 0;
+    st.approveGraceUntil = 0;
+    const { settings } = await getDesktopState();
+    const minSec = DESKTOP_MIN_NOTIFY_SEC;
+    if (!settings.notifyOnComplete || durationSec < minSec) return;
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return;
+    await raiseTaskAlert(tab, { kind: 'completed', pageTitle: tab.title, durationSec });
+    chrome.tabs.sendMessage(tabId, { type: 'GAA_SHOW_ALERT', kind: 'completed', durationSec }).catch(() => {});
+  }
+
+  function scheduleDesktopSettle(tabId) {
+    if (serverRole) return;
+    const st = desktopTabs.get(tabId);
+    if (!st || !st.running) return;
+    if (st.activeStreams.size > 0 || st.domGenerating || st.domPending) {
+      clearDesktopSettleTimer(st);
+      st.quietSince = 0;
+      return;
+    }
+    const now = Date.now();
+    if (!st.quietSince) st.quietSince = now;
+    const settleLeft = Math.max(0, (st.quietSince + DESKTOP_SETTLE_MS) - now);
+    const graceLeft = Math.max(0, st.approveGraceUntil - now);
+    const waitMs = Math.max(settleLeft, graceLeft);
+    clearDesktopSettleTimer(st);
+    st.settleTimer = setTimeout(() => finalizeDesktopRun(tabId), waitMs);
+  }
+
+  function onDesktopStreamStart(tabId, reqId) {
+    if (tabId <= 0) return;
+    const st = ensureDesktopTab(tabId);
+    st.activeStreams.add(reqId);
+    markDesktopActive(tabId, Date.now());
+  }
+
+  function onDesktopStreamEnd(tabId, reqId) {
+    const st = desktopTabs.get(tabId);
+    if (!st) return;
+    st.activeStreams.delete(reqId);
+    if (st.activeStreams.size === 0) st.domGenerating = false;
+    scheduleDesktopSettle(tabId);
+  }
+
+  function noteDesktopApproved(tabId) {
+    if (serverRole || !tabId) return;
+    const st = desktopTabs.get(tabId);
+    if (!st || !st.running) return;
+    st.approveGraceUntil = Date.now() + DESKTOP_APPROVE_GRACE_MS;
+    scheduleDesktopSettle(tabId);
+  }
+
+  function onDesktopActivity(tab, msg) {
+    if (serverRole || !tab?.id) return;
+    const tabId = tab.id;
+    const nextPath = pathOfUrl(msg.url || tab.url || '');
+    const existing = desktopTabs.get(tabId);
+    if (existing && existing.lastPath && nextPath && existing.lastPath !== nextPath) {
+      resetDesktopTab(tabId, true);
+    }
+    const st = ensureDesktopTab(tabId);
+    if (nextPath) st.lastPath = nextPath;
+    st.domGenerating = Boolean(msg.generating);
+    st.domPending = Boolean(msg.pending);
+    if (st.domGenerating) {
+      markDesktopActive(tabId, Date.now());
+    } else if (st.domPending) {
+      clearDesktopSettleTimer(st);
+      st.quietSince = 0;
+    } else {
+      scheduleDesktopSettle(tabId);
+    }
+  }
+
+  if (chrome.notifications?.onClicked) {
+    chrome.notifications.onClicked.addListener(async (notifId) => {
+      const m = /^gaa-alert-(\d+)-(\d+)-/.exec(String(notifId || ''));
+      await chrome.notifications.clear(notifId).catch(() => {});
+      if (!m) return;
+      const tabId = Number(m[1]);
+      const winId = Number(m[2]);
+      if (winId > 0 && chrome.windows?.update) {
+        await chrome.windows.update(winId, { focused: true }).catch(() => {});
+      }
+      if (tabId > 0) {
+        await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+        chrome.tabs.sendMessage(tabId, { type: 'GAA_DISMISS_ALERT' }).catch(() => {});
+      }
+    });
+  }
+
   async function broadcastDesktopScan(reason) {
     const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
     let notified = 0;
@@ -222,15 +394,27 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
   }
 
   chrome.webRequest.onBeforeRequest.addListener(
-    (d) => { if (serverRole && d.url.includes('StreamGenerate')) pool.onStreamStart(d.tabId, d.requestId); },
+    (d) => {
+      if (!d.url.includes('StreamGenerate')) return;
+      if (serverRole) pool.onStreamStart(d.tabId, d.requestId);
+      else onDesktopStreamStart(d.tabId, d.requestId);
+    },
     { urls: ['https://gemini.google.com/*', 'http://127.0.0.1:18080/*'] }
   );
   chrome.webRequest.onCompleted.addListener(
-    (d) => { if (serverRole && d.url.includes('StreamGenerate')) pool.onStreamEnd(d.tabId, d.requestId); },
+    (d) => {
+      if (!d.url.includes('StreamGenerate')) return;
+      if (serverRole) pool.onStreamEnd(d.tabId, d.requestId);
+      else onDesktopStreamEnd(d.tabId, d.requestId);
+    },
     { urls: ['https://gemini.google.com/*', 'http://127.0.0.1:18080/*'] }
   );
   chrome.webRequest.onErrorOccurred.addListener(
-    (d) => { if (serverRole && d.url.includes('StreamGenerate')) pool.onStreamEnd(d.tabId, d.requestId); },
+    (d) => {
+      if (!d.url.includes('StreamGenerate')) return;
+      if (serverRole) pool.onStreamEnd(d.tabId, d.requestId);
+      else onDesktopStreamEnd(d.tabId, d.requestId);
+    },
     { urls: ['https://gemini.google.com/*', 'http://127.0.0.1:18080/*'] }
   );
 
@@ -247,15 +431,20 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
       }
       return;
     }
-    if (!url.startsWith('https://gemini.google.com/')) return;
+    if (!url.startsWith('https://gemini.google.com/')) { resetDesktopTab(tabId, true); return; }
+    if (changeInfo.url) {
+      const st = desktopTabs.get(tabId);
+      const nextPath = pathOfUrl(changeInfo.url);
+      if (st && st.lastPath && nextPath && st.lastPath !== nextPath) resetDesktopTab(tabId, true);
+    }
     const { settings } = await getDesktopState();
     if (settings.preventDiscard && tab.autoDiscardable !== false) chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
     if (settings.enabled && changeInfo.status === 'complete') chrome.tabs.sendMessage(tabId, { type: 'GAA_SCAN', reason: 'tabUpdated' }).catch(() => {});
   });
 
   chrome.tabs.onRemoved.addListener((tabId) => {
-    if (serverRole) { leaseCtl.onTabRemoved(tabId); pool.reconcile(); ctx.markDirty(); }
-    else clearNotificationsForTab(tabId).catch(() => {});
+    if (serverRole) { leaseCtl.onTabRemoved(tabId); historyCtl.onTabRemoved(tabId); pool.reconcile(); ctx.markDirty(); }
+    else resetDesktopTab(tabId, true);
   });
 
   chrome.alarms.onAlarm.addListener(async (a) => {
@@ -272,6 +461,16 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
         sendResponse({ ok: true });
         return;
       }
+      if (msg?.type === 'GAUTO_DIAG' && serverRole) {
+        const fields = { ...(msg.fields || {}) };
+        if (fields.attachSnapshot) {
+          delete fields.attachSnapshot;
+          fields.snapshot = pool.buildIncidentSnapshot();
+        }
+        ctx.emitDiag(String(msg.kind || 'unknown_diag'), String(msg.severity || 'warn'), fields);
+        sendResponse({ ok: true });
+        return;
+      }
       if (msg?.type === 'GAA_RECORD_CLICK') {
         if (serverRole) {
           totalApproved += 1;
@@ -284,6 +483,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
           });
           ctx.markDirty();
         } else {
+          if (tab?.id) noteDesktopApproved(tab.id);
           await appendDesktopLog({
             ts: Date.now(), tabId: tab?.id || null, tabTitle: tab?.title || msg.pageTitle || 'Gemini',
             url: tab?.url || msg.url || '', buttonText: msg.buttonText || '', mode: msg.mode || 'DOM',
@@ -316,11 +516,19 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
             });
             ctx.markDirty();
           } else {
+            if (tab?.id) noteDesktopApproved(tab.id);
             await appendDesktopLog({
               ts: Date.now(), tabId: tab?.id, tabTitle: tab?.title || 'Gemini', url: tab?.url || '',
               buttonText: msg.buttonText || '', mode: 'CDP-Trusted', snippet: (msg.snippet || '').slice(0, 140)
             });
           }
+        } else if (serverRole) {
+          ctx.emitDiag('trusted_click_failed', 'error', {
+            url: tab?.url || '', title: tab?.title || '', button: msg.buttonText || '',
+            reason: String(res?.reason || 'trusted_click_failed'),
+            snippet: (msg.snippet || '').slice(0, 160),
+            snapshot: pool.buildIncidentSnapshot()
+          });
         }
         sendResponse(res);
         return;
@@ -330,6 +538,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
         sendResponse({ ok: true });
         return;
       }
+      if (msg?.type === 'GAA_DESKTOP_ACTIVITY') { onDesktopActivity(tab, msg); sendResponse({ ok: true }); return; }
       if (msg?.type === 'GAA_TASK_ALERT') { sendResponse(await raiseTaskAlert(tab, msg)); return; }
       if (msg?.type === 'GAA_CLEAR_ALERT') { if (tab?.id) await clearNotificationsForTab(tab.id); sendResponse({ ok: true }); return; }
       if (msg?.type === 'GAA_SCAN_ALL_NOW') { sendResponse({ ok: true, ...(await broadcastDesktopScan('popup')) }); return; }
@@ -378,6 +587,20 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
   chrome.storage.onChanged.addListener((_changes, area) => {
     if (area === 'managed') syncManagedConfig().catch(() => {});
   });
+
+  const swErrCooldowns = new Map();
+  const reportSwError = (ev) => {
+    if (!serverRole) return;
+    const msg = String(ev?.message || ev?.reason?.message || ev?.reason || 'sw_error').slice(0, 160);
+    const now = Date.now();
+    if (now - (swErrCooldowns.get(msg) || 0) < 10000) return;
+    swErrCooldowns.set(msg, now);
+    ctx.emitDiag('ext_runtime_error', 'error', { source: 'service_worker', message: msg });
+  };
+  if (typeof self.addEventListener === 'function') {
+    self.addEventListener('error', reportSwError);
+    self.addEventListener('unhandledrejection', reportSwError);
+  }
 
   async function boot() {
     chrome.alarms.create('gaa-heartbeat', { periodInMinutes: 0.5 });
