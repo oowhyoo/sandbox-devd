@@ -1,16 +1,22 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import os
 import pathlib
+import secrets
 import signal
 import struct
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Optional
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+EXT_ID = "epafeeafgjmplilgakdbjbgiihcanbnd"
+ALLOWED_WS_ORIGIN = f"chrome-extension://{EXT_ID}"
+MANAGED_POLICY_PATH = pathlib.Path("/etc/chromium/policies/managed/gauto.json")
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_WS_BYTES = 16 * 1024 * 1024
 
@@ -31,8 +37,11 @@ class BridgeConfig:
     tab_stagger_sec: float = field(default_factory=lambda: float(os.environ.get("GAUTO_TAB_STAGGER_SEC", "10.0")))
     ws_wait_sec: float = 3.0
     ping_sec: float = 15.0
+    ws_token: Optional[str] = None
 
     def __post_init__(self):
+        if self.ws_token is None:
+            self.ws_token = _load_default_ws_token()
         if self.sock_path is None:
             env_sock = os.environ.get("GAUTO_LEASE_SOCK", "")
             self.sock_path = pathlib.Path(env_sock) if env_sock else (self.state_dir / "supervisor.sock")
@@ -75,14 +84,38 @@ async def _read_ws_json(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 return json.loads(frag.decode("utf-8", errors="replace"))
 
 
-async def _handshake_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
+def _load_default_ws_token() -> str:
+    env_tok = os.environ.get("GAUTO_WS_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    try:
+        doc = json.loads(MANAGED_POLICY_PATH.read_text(encoding="utf-8"))
+        return str((((doc.get("3rdparty") or {}).get("extensions") or {}).get(EXT_ID) or {}).get("wsToken") or "").strip()
+    except Exception:
+        return ""
+
+
+def _reject_ws(writer: asyncio.StreamWriter) -> bool:
+    writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    writer.close()
+    return False
+
+
+async def _handshake_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, expected_token: str = "") -> bool:
     raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
     lines = raw.decode("latin-1", errors="replace").split("\r\n")
+    parts = (lines[0] if lines else "").split(" ")
+    if len(parts) < 2 or parts[0].upper() != "GET":
+        return _reject_ws(writer)
+    parsed = urllib.parse.urlsplit(parts[1])
     headers = {k.strip().lower(): v.strip() for ln in lines[1:] if ":" in ln for k, v in [ln.split(":", 1)]}
-    key = headers.get("sec-websocket-key", "")
-    if not key:
-        writer.close()
-        return False
+    key, origin = headers.get("sec-websocket-key", ""), headers.get("origin", "")
+    if not key or parsed.path != "/ws" or not hmac.compare_digest(origin, ALLOWED_WS_ORIGIN):
+        return _reject_ws(writer)
+    if expected_token:
+        got = (urllib.parse.parse_qs(parsed.query).get("token") or [""])[0]
+        if not hmac.compare_digest(got, expected_token):
+            return _reject_ws(writer)
     accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
     writer.write(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii"))
     await writer.drain()
@@ -105,6 +138,7 @@ class ExtensionBridge:
         self.auth_required_since, self.dirty, self.stopping = 0.0, True, False
         self.ws_writer: Optional[asyncio.StreamWriter] = None
         self.ws_ready, self.ws_port_bound = asyncio.Event(), self.cfg.ws_port
+        self.boot_id, self.ws_gen = secrets.token_hex(4), 0
         self.rpc_seq, self.pending_rpcs, self.idem_inflight, self.idem_cache = 0, {}, {}, {}
         self.summary = self._initial_summary(now)
         self._check_control_file(now, push=False)
@@ -225,8 +259,10 @@ class ExtensionBridge:
         })
         self.dirty = True
 
-    async def _handle_ws_message(self, msg: dict) -> None:
+    async def _handle_ws_message(self, msg: dict, conn_gen: int) -> None:
         if "reply_to" in msg:
+            if msg.get("gen") is not None and int(msg.get("gen")) != conn_gen:
+                return
             fut = self.pending_rpcs.pop(str(msg["reply_to"]), None)
             if fut and not fut.done():
                 fut.set_result(msg)
@@ -245,10 +281,18 @@ class ExtensionBridge:
         self.pending_rpcs.clear()
 
     async def _handle_ws_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if not await _handshake_ws(reader, writer):
+        try:
+            ok = await _handshake_ws(reader, writer, self.cfg.ws_token or "")
+        except Exception:
+            writer.close()
+            return
+        if not ok:
             return
         if self.ws_writer and not self.ws_writer.is_closing():
             self.ws_writer.close()
+            self._fail_pending_rpcs()
+        self.ws_gen += 1
+        conn_gen = self.ws_gen
         self.ws_writer = writer
         self.ws_ready.set()
         await self._send_ws_json(self._mode_frame())
@@ -257,7 +301,7 @@ class ExtensionBridge:
                 doc = await _read_ws_json(reader, writer, self.cfg.ping_sec * 3)
                 if doc is None:
                     break
-                await self._handle_ws_message(doc)
+                await self._handle_ws_message(doc, conn_gen)
         except Exception:
             pass
         finally:
@@ -288,9 +332,11 @@ class ExtensionBridge:
 
     async def _call_ext_rpc(self, action: str, payload: dict, timeout: float = 45.0) -> tuple:
         self.rpc_seq += 1
-        rid, fut = f"r_{self.rpc_seq}", asyncio.get_running_loop().create_future()
+        conn_gen = self.ws_gen
+        rid, fut = f"r_{self.boot_id}_{conn_gen}_{self.rpc_seq}", asyncio.get_running_loop().create_future()
+        deadline_ms = int((time.time() + timeout) * 1000)
         self.pending_rpcs[rid] = fut
-        if not await self._send_ws_json({"id": rid, "type": "RPC", "action": action, "payload": payload}):
+        if not await self._send_ws_json({"id": rid, "gen": conn_gen, "deadline_ms": deadline_ms, "type": "RPC", "action": action, "payload": payload}):
             self.pending_rpcs.pop(rid, None)
             raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "failed to send to extension")
         try:

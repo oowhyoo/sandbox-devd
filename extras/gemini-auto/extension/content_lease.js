@@ -55,7 +55,7 @@
       }
       await sleep(160);
     }
-    return !sawPresent;
+    return false;
   }
 
   async function readBaselineMode() {
@@ -99,18 +99,16 @@
 
   async function waitComposer(requireTaskToggle = false, timeoutMs = 12000) {
     const deadline = Date.now() + timeoutMs;
-    let seenComposerAt = 0;
+    let sawComposer = false;
     while (Date.now() < deadline) {
       const ce = document.querySelector('rich-textarea [contenteditable="true"]');
       if (ce && window.__GeminiReflexCore) {
-        if (!requireTaskToggle) return { ok: true };
-        if (document.querySelector('gem-segmented-button[data-value="40"] button')) return { ok: true };
-        seenComposerAt = seenComposerAt || Date.now();
-        if (Date.now() - seenComposerAt >= 4000) return { ok: true };
+        sawComposer = true;
+        if (!requireTaskToggle || document.querySelector('gem-segmented-button[data-value="40"] button')) return { ok: true };
       }
       await sleep(180);
     }
-    return { ok: false, code: 'ERR_COMPOSER_NOT_READY' };
+    return { ok: false, code: (requireTaskToggle && sawComposer) ? 'ERR_TASK_TOGGLE_MISSING' : 'ERR_COMPOSER_NOT_READY' };
   }
 
   function fillComposerText(text) {
@@ -165,10 +163,11 @@
       'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"]), [data-test-id="send-button-container"] button:not([disabled]):not([aria-disabled="true"])'
     );
     if (!btn) return { ok: false, code: 'ERR_SUBMIT_BUTTON_NOT_READY' };
+    if (spec.deadlineMs && Date.now() >= Number(spec.deadlineMs)) return { ok: false, code: 'ERR_RPC_DEADLINE_EXCEEDED' };
+    clickSynthetic(btn);
     activeTurnSeq = Number(spec.turnSeq) || (activeTurnSeq + 1);
     baselineRespCount = filled.respCount;
     if (hooks && typeof hooks.resetPhase === 'function') hooks.resetPhase();
-    clickSynthetic(btn);
     if (hooks && typeof hooks.scheduleSync === 'function') hooks.scheduleSync(40);
     return {
       ok: true,
@@ -210,6 +209,7 @@
 
   window.__gautoLeaseCtl = {
     getTurnState: () => ({ turnSeq: activeTurnSeq, baselineRespCount }),
+    syncTurnSeq: (seq, baseResp) => { if (Number(seq) > activeTurnSeq) { activeTurnSeq = Number(seq); if (baseResp !== undefined) baselineRespCount = Number(baseResp) || 0; } return { ok: true, turnSeq: activeTurnSeq }; },
     extractLatestResponse,
     waitComposer,
     readBaselineMode,

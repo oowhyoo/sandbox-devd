@@ -13,7 +13,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
 
   let serverRole = false;
   let bridgeUrl = '';
-  let serverMode = 'guard';
+  let serverMode = 'standby';
   let maxTabs = 8;
   let appOrigin = 'https://gemini.google.com';
   let tabStaggerSec = 10.0;
@@ -47,6 +47,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
     getAuthState: () => (pool ? pool.getAuthState() : 'CHECKING'),
     isCaptchaHalt: () => Boolean(pool && pool.isCaptchaHalt()),
     getPoolRec: (tabId) => (pool ? pool.getRec(tabId) : null),
+    getHubTabId: () => (pool ? pool.getHubTabId() : 0),
     onLeaseReport: (tabId, rec) => { if (leaseCtl) leaseCtl.onLeaseReport(tabId, rec); },
     onContentReport: (tab, docId, report) => { if (pool) pool.onContentReport(tab, docId, report); },
     ensureTabInjected: async (tabId) => {
@@ -119,34 +120,41 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
   function connectBridge() {
     if (!serverRole || !bridgeUrl) return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-    try { ws = new WebSocket(bridgeUrl); } catch (_) {
+    let sock = null;
+    try { sock = new WebSocket(bridgeUrl); ws = sock; } catch (_) {
       wsReconnectTimer = setTimeout(connectBridge, 1000);
       return;
     }
-    ws.onopen = () => { statusDirty = true; scheduleStatusPush(); };
-    ws.onmessage = async (ev) => {
+    const sendOnSock = (doc) => {
+      if (ws === sock && sock.readyState === WebSocket.OPEN) {
+        try { sock.send(JSON.stringify(doc)); } catch (_) {}
+      }
+    };
+    sock.onopen = () => { if (ws === sock) { statusDirty = true; scheduleStatusPush(); } };
+    sock.onmessage = async (ev) => {
+      if (ws !== sock) return;
       let msg = null;
       try { msg = JSON.parse(String(ev.data || '{}')); } catch (_) { return; }
       if (msg.type === 'SET_MODE') {
         await applyServerModeFrame(msg);
       } else if (msg.type === 'RPC' && msg.id) {
         try {
-          const out = await leaseCtl.handleRpc(msg.action, msg.payload || {});
-          sendBridgeFrame({ reply_to: msg.id, ok: true, http_status: out.httpStatus || 200, data: out.data });
+          const out = await leaseCtl.handleRpc(msg.action, msg.payload || {}, { deadlineMs: Number(msg.deadline_ms) || 0 });
+          sendOnSock({ reply_to: msg.id, gen: msg.gen, ok: true, http_status: out.httpStatus || 200, data: out.data });
         } catch (err) {
-          sendBridgeFrame({
-            reply_to: msg.id, ok: false, http_status: err.httpStatus || 502,
+          sendOnSock({
+            reply_to: msg.id, gen: msg.gen, ok: false, http_status: err.httpStatus || 502,
             error: { code: err.code || 'ERR_RPC_FAILED', message: String(err.message || err) }
           });
         }
       }
     };
-    ws.onclose = () => {
-      ws = null;
+    sock.onclose = () => {
+      if (ws === sock) ws = null;
       if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
       wsReconnectTimer = setTimeout(connectBridge, 800);
     };
-    ws.onerror = () => { try { ws.close(); } catch (_) {} };
+    sock.onerror = () => { try { sock.close(); } catch (_) {} };
   }
 
   async function getDesktopState() {
@@ -284,7 +292,16 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
       }
       if (msg?.type === 'GAA_TRUSTED_CLICK') {
         const t0 = Number(msg.detectedEpochMs) || Date.now();
-        const res = await ui.performTrustedClick(tab?.id, msg.pid || msg.uid, serverRole);
+        const reqDocId = sender?.documentId || '';
+        const canExec = () => {
+          if (serverRole && serverMode !== 'guard') return false;
+          if (reqDocId && tab?.id) {
+            const rec = pool.getRec(tab.id);
+            if (rec && rec.docId && rec.docId !== reqDocId) return false;
+          }
+          return true;
+        };
+        const res = await ui.performTrustedClick(tab?.id, msg.pid || msg.uid, serverRole, canExec);
         if (res.ok) {
           if (serverRole) {
             totalApproved += 1;
@@ -333,11 +350,13 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js');
   async function boot() {
     chrome.alarms.create('gaa-heartbeat', { periodInMinutes: 0.5 });
     let managed = {};
-    try { managed = await chrome.storage.managed.get(['role', 'bridgeUrl']); } catch (_) {}
+    try { managed = await chrome.storage.managed.get(['role', 'bridgeUrl', 'wsToken']); } catch (_) {}
     if (managed?.role === 'server') {
       serverRole = true;
-      bridgeUrl = String(managed.bridgeUrl || 'ws://127.0.0.1:9223/ws');
-      await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, appOrigin } });
+      const rawUrl = String(managed.bridgeUrl || 'ws://127.0.0.1:9223/ws');
+      const tok = String(managed.wsToken || '').trim();
+      bridgeUrl = (tok && !rawUrl.includes('token=')) ? `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(tok)}` : rawUrl;
+      await chrome.storage.local.set({ gaaServerState: { active: true, mode: 'standby', appOrigin } });
       await leaseCtl.rehydrate();
       connectBridge();
       setInterval(() => {

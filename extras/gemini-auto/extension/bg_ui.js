@@ -48,8 +48,9 @@
       }
     }
 
-    async function trustedClickRaw(tabId, pid, activateFirst) {
+    async function trustedClickRaw(tabId, pid, activateFirst, canExecute) {
       if (!tabId || !pid || debuggerBusy.has(tabId)) return { ok: false, reason: 'busy_or_no_tab' };
+      if (canExecute && !canExecute()) return { ok: false, reason: 'mode_or_doc_changed' };
       debuggerBusy.add(tabId);
       const target = { tabId };
       let attached = false;
@@ -99,9 +100,9 @@
       }
     }
 
-    function performTrustedClick(tabId, pid, serverMode) {
-      if (!serverMode) return trustedClickRaw(tabId, pid, false);
-      return enqueue(0, () => trustedClickRaw(tabId, pid, true));
+    function performTrustedClick(tabId, pid, serverMode, canExecute) {
+      if (!serverMode) return trustedClickRaw(tabId, pid, false, canExecute);
+      return enqueue(0, () => trustedClickRaw(tabId, pid, true, canExecute));
     }
 
     return { enqueue, performTrustedClick };

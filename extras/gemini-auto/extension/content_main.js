@@ -273,6 +273,7 @@
       LEASE_RESTORE_MODE: () => ctl.selectModeId(msg.modeId, true),
       LEASE_ACTUATE_TURN: () => ctl.actuateTurn(msg.spec || {}, { resetPhase: () => phaseTracker.reset(), scheduleSync: scheduleStateSync }),
       LEASE_STOP: async () => ctl.stopGeneration(),
+      LEASE_SYNC_TURN: async () => ctl.syncTurnSeq(msg.turnSeq, msg.baselineRespCount),
       LEASE_RENAME_CHAT: () => ctl.renameChat(msg.chatPath, msg.newTitle)
     };
     const fn = asyncMap[msg?.type];

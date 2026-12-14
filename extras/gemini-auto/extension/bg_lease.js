@@ -2,24 +2,16 @@
   'use strict';
 
   const MAX_WORKER_LEASES = 5;
-  const DIFFICULTY_MODE_IDS = {
-    simple: '56fdd199312815e2',
-    standard: '797f3d0293f288ad',
-    hard: '95a4c0abcba24364'
-  };
+  const DIFFICULTY_MODE_IDS = { simple: '56fdd199312815e2', standard: '797f3d0293f288ad', hard: '95a4c0abcba24364' };
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function makeRpcError(httpStatus, code, message) {
-    const err = new Error(message || code);
-    err.httpStatus = httpStatus;
-    err.code = code;
-    return err;
+    const err = new Error(message || code); err.httpStatus = httpStatus; err.code = code; return err;
   }
 
   function randomLeaseId() {
-    const arr = new Uint8Array(6);
-    crypto.getRandomValues(arr);
+    const arr = new Uint8Array(6); crypto.getRandomValues(arr);
     return 'ls_' + Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
   }
 
@@ -27,8 +19,30 @@
     const leases = new Map();
     const tabToLease = new Map();
     const perLeaseChain = new Map();
-    let reservedCount = 0;
+    const pendingCreates = new Set();
+    const rpcIdemInflight = new Map();
+    const rpcIdemCache = new Map();
     let hubBaselineCache = { tabId: 0, modeId: '', ts: 0 };
+
+    function checkDeadline(deadlineMs) {
+      if (deadlineMs && Date.now() >= deadlineMs) throw makeRpcError(504, 'ERR_RPC_DEADLINE_EXCEEDED', 'RPC deadline exceeded before dispatch');
+    }
+
+    async function runIdempotent(key, fn) {
+      if (!key) return fn();
+      if (rpcIdemCache.has(key)) return rpcIdemCache.get(key);
+      if (rpcIdemInflight.has(key)) return rpcIdemInflight.get(key);
+      const p = fn();
+      rpcIdemInflight.set(key, p);
+      try {
+        const res = await p;
+        if (rpcIdemCache.size >= 128) rpcIdemCache.delete(rpcIdemCache.keys().next().value);
+        rpcIdemCache.set(key, res);
+        return res;
+      } finally {
+        rpcIdemInflight.delete(key);
+      }
+    }
 
     async function persistLeases() {
       const obj = {};
@@ -40,13 +54,16 @@
       const data = await chrome.storage.session.get({ gautoLeases: {} }).catch(() => ({ gautoLeases: {} }));
       const allTabs = await chrome.tabs.query({}).catch(() => []);
       const liveIds = new Set(allTabs.map((t) => t.id));
-      leases.clear();
-      tabToLease.clear();
+      leases.clear(); tabToLease.clear();
       for (const [lid, raw] of Object.entries(data.gautoLeases || {})) {
         if (raw && raw.tabId && liveIds.has(raw.tabId)) {
           raw.dispatching = false;
-          leases.set(lid, raw);
-          tabToLease.set(raw.tabId, lid);
+          if (raw.pendingTurnSeq && raw.pendingTurnSeq > raw.turnSeq) {
+            const snap = await sendTabMsg(raw.tabId, { type: 'LEASE_GET_SNAPSHOT' }, 1500);
+            if (snap?.report && Number(snap.report.turnSeq) >= raw.pendingTurnSeq) raw.turnSeq = raw.pendingTurnSeq;
+            raw.pendingTurnSeq = 0;
+          }
+          leases.set(lid, raw); tabToLease.set(raw.tabId, lid);
         }
       }
       await persistLeases();
@@ -66,14 +83,22 @@
       return null;
     }
 
-    async function readHubBaselineMode() {
+    async function resolveHubTab() {
+      const knownId = ctx.getHubTabId ? ctx.getHubTabId() : 0;
+      if (knownId) {
+        const t = await chrome.tabs.get(knownId).catch(() => null);
+        if (t?.id) return t;
+      }
+      const hubNorm = `${ctx.getAppOrigin()}/app`;
       const allTabs = await chrome.tabs.query({});
-      const hub = allTabs.find((t) => t.pinned && t.id);
+      return allTabs.find((t) => t.id && t.pinned && (t.url || '').startsWith(hubNorm)) || allTabs.find((t) => t.id && t.pinned) || null;
+    }
+
+    async function readHubBaselineMode() {
+      const hub = await resolveHubTab();
       if (!hub) return '';
       const now = Date.now();
-      if (hubBaselineCache.tabId === hub.id && hubBaselineCache.modeId && (now - hubBaselineCache.ts) < 120000) {
-        return hubBaselineCache.modeId;
-      }
+      if (hubBaselineCache.tabId === hub.id && hubBaselineCache.modeId && (now - hubBaselineCache.ts) < 120000) return hubBaselineCache.modeId;
       const res = await sendTabMsg(hub.id, { type: 'LEASE_READ_BASELINE_MODE' }, 2500);
       const base = String(res?.baselineModeId || '');
       if (base) hubBaselineCache = { tabId: hub.id, modeId: base, ts: now };
@@ -82,8 +107,7 @@
 
     async function restoreHubMode(baseline, selected) {
       if (!baseline || !selected || baseline === selected) return;
-      const allTabs = await chrome.tabs.query({});
-      const hub = allTabs.find((t) => t.pinned && t.id);
+      const hub = await resolveHubTab();
       if (hub) await sendTabMsg(hub.id, { type: 'LEASE_RESTORE_MODE', modeId: baseline }, 2500).catch(() => {});
     }
 
@@ -139,6 +163,10 @@
       if (!lease || lease.dispatching) return;
       if (rec.url) lease.chatUrl = rec.url;
       if (rec.title) lease.title = rec.title;
+      if (!rec.awaitingNewDocFrom && rec.turnSeq === 0 && lease.turnSeq > 0) {
+        chrome.tabs.sendMessage(tabId, { type: 'LEASE_SYNC_TURN', turnSeq: lease.turnSeq, baselineRespCount: lease.baselineRespCount }).catch(() => {});
+        rec.turnSeq = lease.turnSeq;
+      }
       if (!rec.awaitingNewDocFrom && rec.turnSeq === lease.turnSeq) {
         if (rec.isGenerating || rec.phase === 'RUNNING' || rec.phase === 'SETTLING' || rec.respCount > lease.baselineRespCount || rec.activeStreams.size > 0) {
           lease.sawTurnActivity = true;
@@ -156,6 +184,7 @@
         if (quiet) {
           if (rec.phase === 'COMPLETED') return 'TURN_COMPLETED';
           if (rec.phase === 'SETTLING') return 'SETTLING';
+          if (rec.respCount > lease.baselineRespCount && (now - (lease.turnStartedAt || 0)) >= 1500) return 'TURN_COMPLETED';
         }
       }
       if (lease.sawTurnActivity || rec?.isGenerating || (rec?.activeStreams?.size > 0)) return 'RUNNING';
@@ -190,61 +219,57 @@
       return next;
     }
 
-    async function createLease(payload) {
+    async function createLease(payload, opts = {}) {
       const diff = validateDifficulty(payload.difficulty);
       const prompt = requirePrompt(payload.prompt);
+      const deadlineMs = Number(opts.deadlineMs) || 0;
       if (ctx.isCaptchaHalt()) throw makeRpcError(503, 'ERR_CAPTCHA_HALT', 'captcha challenge active');
       if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(503, 'ERR_AUTH_REQUIRED', 'Google session signed out');
-      if ((leases.size + reservedCount) >= MAX_WORKER_LEASES) {
-        throw makeRpcError(429, 'ERR_LEASE_CAPACITY', 'max 5 concurrent worker leases reached');
-      }
-      reservedCount += 1;
+      if ((leases.size + pendingCreates.size) >= MAX_WORKER_LEASES) throw makeRpcError(429, 'ERR_LEASE_CAPACITY', 'max 5 concurrent worker leases reached');
       const leaseId = randomLeaseId();
+      pendingCreates.add(leaseId);
       const hubUrl = `${ctx.getAppOrigin()}/app`;
       let tab = null;
       try {
-        const hubBase = await readHubBaselineMode().catch(() => '');
         tab = await chrome.tabs.create({ url: hubUrl, active: false, pinned: false });
         const rec = {
           leaseId, tabId: tab.id, chatUrl: hubUrl, title: '', desiredTitle: '',
-          difficulty: diff, turnSeq: 1, baselineRespCount: 0, sawTurnActivity: false,
-          dispatching: true, approvals: 0, createdAt: Date.now()
+          difficulty: diff, turnSeq: 1, pendingTurnSeq: 1, baselineRespCount: 0, sawTurnActivity: false,
+          dispatching: true, approvals: 0, createdAt: Date.now(), turnStartedAt: Date.now()
         };
-        leases.set(leaseId, rec);
-        tabToLease.set(tab.id, leaseId);
-        reservedCount -= 1;
+        leases.set(leaseId, rec); tabToLease.set(tab.id, leaseId); pendingCreates.delete(leaseId); await persistLeases();
 
         const ready = await sendTabMsg(tab.id, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: true, timeoutMs: 12000 }, 13000);
         if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');
+        checkDeadline(deadlineMs);
 
         const modeId = DIFFICULTY_MODE_IDS[diff];
         const act = await ui.enqueue(1, async () => {
-          await chrome.tabs.update(tab.id, { active: true });
-          return sendTabMsg(tab.id, {
-            type: 'LEASE_ACTUATE_TURN',
-            spec: { turnSeq: 1, modeId, ensureTask: true, prompt, interrupt: false }
-          }, 8000);
+          checkDeadline(deadlineMs);
+          const hubBase = await readHubBaselineMode().catch(() => '');
+          let res = null;
+          try {
+            await chrome.tabs.update(tab.id, { active: true });
+            res = await sendTabMsg(tab.id, {
+              type: 'LEASE_ACTUATE_TURN',
+              spec: { turnSeq: 1, modeId, ensureTask: true, prompt, interrupt: false, deadlineMs }
+            }, 8000);
+            return res;
+          } finally {
+            await restoreHubMode(hubBase || res?.baselineModeId || '', modeId).catch(() => {});
+          }
         });
         if (!act?.ok) throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
 
-        rec.baselineRespCount = Number(act.respCountBefore) || 0;
-        rec.dispatching = false;
+        rec.baselineRespCount = Number(act.respCountBefore) || 0; rec.pendingTurnSeq = 0; rec.turnStartedAt = Date.now(); rec.dispatching = false;
         const landedUrl = await awaitChatUrl(tab.id, true).catch(() => '');
         if (landedUrl) rec.chatUrl = landedUrl;
-        await restoreHubMode(hubBase || act.baselineModeId || '', modeId).catch(() => {});
         if (payload.title) scheduleAsyncRename(leaseId, payload.title);
         await persistLeases();
         ctx.markDirty();
-        return {
-          httpStatus: 201,
-          data: {
-            ok: true, lease_id: leaseId, target_id: String(tab.id), chat_url: rec.chatUrl,
-            difficulty: diff, turn_seq: 1, desired_title: rec.desiredTitle
-          }
-        };
+        return { httpStatus: 201, data: { ok: true, lease_id: leaseId, target_id: String(tab.id), chat_url: rec.chatUrl, difficulty: diff, turn_seq: 1, desired_title: rec.desiredTitle } };
       } catch (err) {
-        if (!leases.has(leaseId)) reservedCount = Math.max(0, reservedCount - 1);
-        leases.delete(leaseId);
+        pendingCreates.delete(leaseId); leases.delete(leaseId);
         if (tab?.id) { tabToLease.delete(tab.id); await chrome.tabs.remove(tab.id).catch(() => {}); }
         await persistLeases();
         if (err.httpStatus) throw err;
@@ -252,9 +277,10 @@
       }
     }
 
-    function sendTurn(payload) {
+    function sendTurn(payload, opts = {}) {
       const leaseId = String(payload.lease_id || '');
       const prompt = requirePrompt(payload.prompt);
+      const deadlineMs = Number(opts.deadlineMs) || 0;
       return withLeaseLock(leaseId, async () => {
         const lease = leases.get(leaseId);
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${leaseId}`);
@@ -264,34 +290,36 @@
         const modeId = newDiff !== lease.difficulty ? DIFFICULTY_MODE_IDS[newDiff] : '';
         const nextSeq = lease.turnSeq + 1;
         lease.dispatching = true;
+        lease.pendingTurnSeq = nextSeq;
+        await persistLeases();
         try {
           const ready = await sendTabMsg(lease.tabId, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: false, timeoutMs: 12000 }, 13000);
           if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');
+          checkDeadline(deadlineMs);
           const act = await ui.enqueue(1, async () => {
-            await chrome.tabs.update(lease.tabId, { active: true });
-            return sendTabMsg(lease.tabId, {
-              type: 'LEASE_ACTUATE_TURN',
-              spec: { turnSeq: nextSeq, modeId, ensureTask: false, prompt, interrupt: Boolean(payload.interrupt) }
-            }, 8000);
+            checkDeadline(deadlineMs);
+            const hubBase = modeId ? await readHubBaselineMode().catch(() => '') : '';
+            let res = null;
+            try {
+              await chrome.tabs.update(lease.tabId, { active: true });
+              res = await sendTabMsg(lease.tabId, {
+                type: 'LEASE_ACTUATE_TURN',
+                spec: { turnSeq: nextSeq, modeId, ensureTask: false, prompt, interrupt: Boolean(payload.interrupt), deadlineMs }
+              }, 8000);
+              return res;
+            } finally {
+              if (modeId) await restoreHubMode(hubBase || res?.baselineModeId || '', modeId).catch(() => {});
+            }
           });
           if (!act?.ok) throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
-          lease.difficulty = newDiff;
-          lease.turnSeq = nextSeq;
-          lease.baselineRespCount = Number(act.respCountBefore) || 0;
-          lease.sawTurnActivity = false;
+          lease.difficulty = newDiff; lease.turnSeq = nextSeq; lease.baselineRespCount = Number(act.respCountBefore) || 0; lease.sawTurnActivity = false; lease.turnStartedAt = Date.now();
         } catch (err) {
           if (err.httpStatus) throw err;
           throw makeRpcError(502, 'ERR_ACTUATION_FAILED', String(err?.message || err));
-        } finally {
-          lease.dispatching = false;
-        }
+        } finally { lease.pendingTurnSeq = 0; lease.dispatching = false; }
         if (payload.title) scheduleAsyncRename(leaseId, payload.title);
-        await persistLeases();
-        ctx.markDirty();
-        return {
-          httpStatus: 200,
-          data: { ok: true, lease_id: leaseId, turn_seq: lease.turnSeq, difficulty: lease.difficulty, desired_title: lease.desiredTitle }
-        };
+        await persistLeases(); ctx.markDirty();
+        return { httpStatus: 200, data: { ok: true, lease_id: leaseId, turn_seq: lease.turnSeq, difficulty: lease.difficulty, desired_title: lease.desiredTitle } };
       });
     }
 
@@ -310,31 +338,27 @@
       return withLeaseLock(leaseId, async () => {
         const lease = leases.get(leaseId);
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${leaseId}`);
-        leases.delete(leaseId);
-        tabToLease.delete(lease.tabId);
-        perLeaseChain.delete(leaseId);
-        await chrome.tabs.remove(lease.tabId).catch(() => {});
-        await persistLeases();
-        ctx.emitEvent('lease_released', { lease_id: leaseId, url: lease.chatUrl || '' });
-        ctx.markDirty();
+        leases.delete(leaseId); tabToLease.delete(lease.tabId); perLeaseChain.delete(leaseId);
+        await chrome.tabs.remove(lease.tabId).catch(() => {}); await persistLeases();
+        ctx.emitEvent('lease_released', { lease_id: leaseId, url: lease.chatUrl || '' }); ctx.markDirty();
         return { httpStatus: 200, data: { ok: true, lease_id: leaseId } };
       });
     }
 
-    async function handleRpc(action, payload) {
-      if (action === 'create_lease') return createLease(payload || {});
-      if (action === 'send_turn') return sendTurn(payload || {});
+    async function handleRpc(action, payload, opts = {}) {
+      const p = payload || {};
+      const rid = String(p.request_id || '');
+      if (action === 'create_lease') return runIdempotent(rid ? `create:${rid}` : '', () => createLease(p, opts));
+      if (action === 'send_turn') return runIdempotent(rid ? `turn:${p.lease_id || ''}:${rid}` : '', () => sendTurn(p, opts));
       if (action === 'stop_turn') return stopTurn(payload || {});
       if (action === 'release_lease') return releaseLease(payload || {});
       if (action === 'get_lease') {
-        const lid = String(payload?.lease_id || '');
-        const lease = leases.get(lid);
+        const lid = String(p.lease_id || ''), lease = leases.get(lid);
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${lid}`);
         return { httpStatus: 200, data: { ok: true, lease: await serializeLease(lease, true) } };
       }
       if (action === 'list_leases') {
-        const items = [];
-        for (const lease of leases.values()) items.push(await serializeLease(lease, false));
+        const items = []; for (const lease of leases.values()) items.push(await serializeLease(lease, false));
         return { httpStatus: 200, data: { ok: true, leases: items } };
       }
       throw makeRpcError(400, 'ERR_UNKNOWN_ACTION', `unknown action: ${action}`);
@@ -352,7 +376,7 @@
       },
       isLeased: (tabId) => tabToLease.has(tabId),
       getLeaseIdForTab: (tabId) => tabToLease.get(tabId) || '',
-      getActiveCount: () => leases.size + reservedCount,
+      getActiveCount: () => leases.size + pendingCreates.size,
       getLeasedNormUrls: (normFn) => [...leases.values()].map((l) => normFn(l.chatUrl)).filter(Boolean)
     };
   }

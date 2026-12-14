@@ -6,6 +6,9 @@
     },
     "bridgeUrl": {
       "type": "string"
+    },
+    "wsToken": {
+      "type": "string"
     }
   }
 }

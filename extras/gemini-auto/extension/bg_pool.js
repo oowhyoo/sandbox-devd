@@ -33,6 +33,7 @@
     let captchaHalt = false;
     let lastTabOpenTs = 0;
     let totalRefreshes = 0;
+    let lastHubTabId = 0;
     let reconciling = false;
 
     function ensureRec(tabId, initUrl = '', title = '') {
@@ -172,24 +173,33 @@
       const healthyAtHub = atHub.filter((t) => ensureRec(t.id, t.url).hasAppShell);
       const chosen = healthyAtHub.find((t) => t.pinned) || healthyAtHub[0] || atHub.find((t) => t.pinned) || atHub[0];
       if (chosen) {
+        lastHubTabId = chosen.id;
         if (!chosen.pinned) await chrome.tabs.update(chosen.id, { pinned: true, autoDiscardable: false }).catch(() => {});
         for (const t of nonLeased) {
           if (t.id !== chosen.id && t.pinned) await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
         }
         return chosen;
       }
+      if (authState === 'AUTH_REQUIRED' || (nonLeased.length > 0 && nonLeased.every((t) => ensureRec(t.id, t.url).authRequired))) {
+        return nonLeased[0] || null;
+      }
       if ((now - lastTabOpenTs) < staggerMs) return null;
       if (nonLeased.length < passiveBudget) {
         const created = await chrome.tabs.create({ url: hubUrl, pinned: true, active: false }).catch(() => null);
         if (created?.id) {
+          lastHubTabId = created.id;
           lastTabOpenTs = now;
           ensureRec(created.id, hubUrl);
           ctx.emitEvent('hub_tab_opened', { url: hubUrl, target_id: String(created.id) });
         }
         return created;
       }
-      const victim = nonLeased.find((t) => !t.pinned && !ensureRec(t.id, t.url).isGenerating);
+      const victim = nonLeased.find((t) => {
+        const r = ensureRec(t.id, t.url);
+        return !t.pinned && !r.isGenerating && !r.anyPendingCard && r.activeStreams.size === 0 && !r.captchaChallenge;
+      });
       if (victim) {
+        lastHubTabId = victim.id;
         markNavigating(victim.id, hubUrl);
         await chrome.tabs.update(victim.id, { url: hubUrl, pinned: true }).catch(() => {});
         lastTabOpenTs = now;
@@ -318,7 +328,7 @@
         updateAuthVerdict(managed, now);
         if (ctx.getMode() === 'guard' && !captchaHalt) {
           const nonLeased = managed.filter((t) => !ctx.isLeased(t.id));
-          const passiveBudget = Math.max(3, ctx.getMaxTabs());
+          const passiveBudget = Math.max(4, ctx.getMaxTabs());
           const staggerMs = Math.max(200, ctx.getTabStaggerSec() * 1000);
           const hubUrl = `${origin}/app`, hubNorm = normUrl(hubUrl);
           const hubTab = await ensurePinnedHub(nonLeased, hubUrl, hubNorm, passiveBudget, staggerMs, now);
@@ -363,7 +373,7 @@
       markNavigating, onStreamStart, onStreamEnd, onContentReport,
       noteClick: (id) => { const r = byTabId.get(id); if (r) r.lastClickTs = r.lastActiveTs = r.lastHotTs = Date.now(); },
       setSeedRefreshes: (n) => { if (n > totalRefreshes) totalRefreshes = n; },
-      getAuthState: () => authState, isCaptchaHalt: () => captchaHalt,
+      getAuthState: () => authState, isCaptchaHalt: () => captchaHalt, getHubTabId: () => lastHubTabId,
       reconcile, buildSummary
     };
   }

@@ -184,7 +184,7 @@
     function tick(now = Date.now()) {
       const reasons = getActiveReasons(now), active = reasons.length > 0;
       if (phase === 'IDLE' || phase === 'COMPLETED') {
-        if (reasons.includes('stop-btn') || reasons.includes('thinking-indicator')) {
+        if (reasons.includes('stop-btn') || reasons.includes('thinking-indicator') || reasons.includes('resp-growth')) {
           runStartedAt = now; settlingAt = 0; sampleLatestResponse(now); setPhase('RUNNING');
           if (typeof opts.onRunStart === 'function') opts.onRunStart();
         }

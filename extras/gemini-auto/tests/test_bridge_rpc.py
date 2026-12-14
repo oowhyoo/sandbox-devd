@@ -15,7 +15,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "app"))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from bridge import BridgeConfig, ExtensionBridge
+from bridge import ALLOWED_WS_ORIGIN, BridgeConfig, ExtensionBridge
 
 
 def _client_ws_frame(opcode: int, payload: bytes) -> bytes:
@@ -55,7 +55,7 @@ class FakeExtensionPeer:
         self.port = port
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        req = f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {ALLOWED_WS_ORIGIN}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         self.sock.sendall(req.encode("ascii"))
         buf = b""
         while b"\r\n\r\n" not in buf:
@@ -130,9 +130,9 @@ class FakeExtensionPeer:
 
 
 class BridgeRPCTests(unittest.TestCase):
-    def _start_bridge(self, ws_wait_sec: float = 0.25):
+    def _start_bridge(self, ws_wait_sec: float = 0.25, ws_token: str = ""):
         td = pathlib.Path(tempfile.mkdtemp(prefix="gauto-bridge-"))
-        cfg = BridgeConfig(state_dir=td, ws_port=0, ws_wait_sec=ws_wait_sec, ping_sec=0.4)
+        cfg = BridgeConfig(state_dir=td, ws_port=0, ws_wait_sec=ws_wait_sec, ping_sec=0.4, ws_token=ws_token)
         bridge = ExtensionBridge(cfg)
         loop = asyncio.new_event_loop()
         ready = threading.Event()
@@ -266,6 +266,26 @@ class BridgeRPCTests(unittest.TestCase):
         c_cap, d_cap = self._unix_req(cfg.sock_path, "POST", "/v1/wake", json_body={})
         self.assertEqual((c_cap, d_cap["error"]["code"]), (503, "ERR_CAPTCHA_HALT"))
 
+
+
+    def test_ws_handshake_auth_rejects_bad_origin_path_token(self):
+        _td, _cfg, bridge = self._start_bridge(ws_wait_sec=0.3, ws_token="sec_tok_123")
+        port = bridge.ws_port_bound
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        cases = [
+            f"GET /ws?token=sec_tok_123 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            f"GET /wrong?token=sec_tok_123 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {ALLOWED_WS_ORIGIN}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            f"GET /ws?token=wrong_tok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {ALLOWED_WS_ORIGIN}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        ]
+        for req in cases:
+            with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+                s.sendall(req.encode("ascii"))
+                resp = s.recv(1024).decode("latin-1", errors="replace")
+                self.assertIn("403 Forbidden", resp)
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+            ok_req = f"GET /ws?token=sec_tok_123 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {ALLOWED_WS_ORIGIN}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            s.sendall(ok_req.encode("ascii"))
+            self.assertIn("101 Switching Protocols", s.recv(1024).decode("latin-1", errors="replace"))
 
     def test_harnesscheck_gate(self):
         import importlib.util

@@ -21,8 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /etc/chromium/policies/managed \
-    && printf '%s\n' '{"3rdparty":{"extensions":{"epafeeafgjmplilgakdbjbgiihcanbnd":{"role":"server","bridgeUrl":"ws://127.0.0.1:9223/ws"}}}}' \
-       > /etc/chromium/policies/managed/gauto.json \
+    && python3 -c 'import json,secrets; p={"3rdparty":{"extensions":{"epafeeafgjmplilgakdbjbgiihcanbnd":{"role":"server","bridgeUrl":"ws://127.0.0.1:9223/ws","wsToken":secrets.token_hex(24)}}}}; open("/etc/chromium/policies/managed/gauto.json","w").write(json.dumps(p)+"\n")' \
     && chmod 0644 /etc/chromium/policies/managed/gauto.json
 
 RUN groupadd -g 1000 gauto 2>/dev/null || true \
