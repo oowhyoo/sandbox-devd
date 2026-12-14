@@ -335,7 +335,9 @@
           const hubTab = await ensurePinnedHub(nonLeased, hubUrl, hubNorm, passiveBudget, staggerMs, now);
           if (hubTab?.id && (now - Math.max(ensureRec(hubTab.id, hubTab.url).sampleTs, lastHubNudgeTs)) >= 8000) {
             lastHubNudgeTs = now;
-            chrome.tabs.sendMessage(hubTab.id, { type: 'GAUTO_PUSH_NOW' }).catch(() => ctx.ensureTabInjected(hubTab.id));
+            chrome.tabs.sendMessage(hubTab.id, { type: 'GAUTO_PUSH_NOW' })
+              .then((res) => { if (res?.report) onContentReport(hubTab, '', res.report); })
+              .catch(() => ctx.ensureTabInjected(hubTab.id));
           }
           if (authState === 'OK') {
             await syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now);
@@ -360,7 +362,12 @@
           title: t.title || r.title || '', is_hub: role === 'HUB', role,
           lease_id: leaseId || null, state: r.stateLabel, dom_state: r.domState,
           is_task_chat: Boolean(r.isTaskChat), active_streams: r.activeStreams.size,
-          bytes_rx: 0, quiet_sec: null
+          bytes_rx: 0, quiet_sec: null,
+          ...(role === 'HUB' ? {
+            sample_age_s: r.sampleTs ? Math.round((now - r.sampleTs) / 1000) : null,
+            sidebar_total: r.sidebarLinks.length,
+            sidebar_hot: r.sidebarLinks.filter((l) => l.priority > 0).slice(0, 5)
+          } : {})
         };
       });
       return {

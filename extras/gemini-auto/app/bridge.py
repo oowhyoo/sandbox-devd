@@ -375,15 +375,22 @@ class ExtensionBridge:
         finally:
             self.idem_inflight.pop(idem_key, None)
 
+    async def _reload_extension(self) -> tuple:
+        if not self.ws_ready.is_set():
+            raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "extension WebSocket not connected")
+        prev_gen = self.ws_gen
+        if not await self._send_ws_json({"type": "RELOAD_EXT"}):
+            raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "failed to send reload frame")
+        self.log_event("extension_reload_requested")
+        deadline = time.monotonic() + 4.0
+        while (self.ws_gen == prev_gen or not self.ws_ready.is_set()) and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        reconnected = self.ws_gen > prev_gen and self.ws_ready.is_set()
+        return 200, {"ok": reconnected, "reloading": True, "reconnected": reconnected}
+
     async def _dispatch_root(self, method: str, path: str, body: dict) -> Optional[tuple]:
         if (method, path) == ("POST", "/v1/reload-ext"):
-            if not self.ws_ready.is_set():
-                raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "extension WebSocket not connected")
-            ok = await self._send_ws_json({"type": "RELOAD_EXT"})
-            if not ok:
-                raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "failed to send reload frame")
-            self.log_event("extension_reload_requested")
-            return 200, {"ok": True, "reloading": True}
+            return await self._reload_extension()
         if (method, path) in (("GET", "/v1/health"), ("POST", "/v1/wake")):
             woke = await self._require_ws_and_env(wake=(method == "POST"))
             return 200, {"ok": True, "mode": self.mode, "woke": woke, "auth_state": self.summary["auth_state"], "active_leases": self.summary["active_leases"]}
