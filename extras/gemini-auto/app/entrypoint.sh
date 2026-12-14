@@ -4,6 +4,7 @@ set -euo pipefail
 mkdir -p /data/profile /data/state /data/home
 rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie \
       /tmp/.X99-lock /tmp/.X11-unix/X99 /tmp/gauto-exit
+rm -rf "/data/profile/Default/Service Worker/ScriptCache" "/data/profile/Default/Service Worker/Database"
 
 Xvfb :99 -screen 0 1280x800x24 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
 XVFB_PID=$!

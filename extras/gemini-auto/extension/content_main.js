@@ -65,7 +65,7 @@
       }
     }
     const errLink = document.querySelector('[data-test-id="sidenav-error-action-link"]');
-    if (errLink) {
+    if (errLink && !/(accounts\.google\.com|\/signin)/i.test(errLink.getAttribute('href') || '')) {
       lastSidenavFixTs = now;
       try { errLink.click(); } catch (_) {}
       addTimer(pushStateNow, 300);
