@@ -34,6 +34,7 @@
     let lastTabOpenTs = 0;
     let totalRefreshes = 0;
     let lastHubTabId = 0;
+    let lastHubNudgeTs = 0;
     let reconciling = false;
 
     function ensureRec(tabId, initUrl = '', title = '') {
@@ -332,6 +333,10 @@
           const staggerMs = Math.max(200, ctx.getTabStaggerSec() * 1000);
           const hubUrl = `${origin}/app`, hubNorm = normUrl(hubUrl);
           const hubTab = await ensurePinnedHub(nonLeased, hubUrl, hubNorm, passiveBudget, staggerMs, now);
+          if (hubTab?.id && (now - Math.max(ensureRec(hubTab.id, hubTab.url).sampleTs, lastHubNudgeTs)) >= 8000) {
+            lastHubNudgeTs = now;
+            chrome.tabs.sendMessage(hubTab.id, { type: 'GAUTO_PUSH_NOW' }).catch(() => ctx.ensureTabInjected(hubTab.id));
+          }
           if (authState === 'OK') {
             await syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now);
           }

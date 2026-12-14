@@ -334,7 +334,7 @@
     const root = document.documentElement || document.body;
     if (root) {
       state.observer = new MutationObserver(onMutations);
-      state.observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'aria-disabled', 'class', 'style', 'hidden'] });
+      state.observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'aria-disabled', 'class', 'style', 'hidden', 'fonticon', 'data-mat-icon-name'] });
     }
 
     return {
