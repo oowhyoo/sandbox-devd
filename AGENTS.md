@@ -4,7 +4,7 @@
 
 - Format & vet: `gofmt -w . && go vet ./...`
 - Cross-OS static check: `GOOS=windows GOARCH=amd64 go vet ./...`
-- Harness & AST gate: `./ops/verify-harness.sh`
+- Harness & AST gate: `go test ./ops/harnesscheck`
 - Full race suite: `go test -race ./...`
 
 ## Core Invariants & Red Lines

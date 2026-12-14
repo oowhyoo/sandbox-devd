@@ -40,15 +40,27 @@ var capabilitySlices = map[string]bool{
 }
 
 func main() {
-	var errs []string
-	var warns []string
+	warns, errs := runAllChecks(".")
+	for _, w := range warns {
+		fmt.Fprintf(os.Stderr, "WARN: %s\n", w)
+	}
+	if len(errs) > 0 {
+		for _, e := range errs {
+			fmt.Fprintf(os.Stderr, "FAIL: %s\n", e)
+		}
+		fmt.Fprintln(os.Stderr, refactorHint)
+		os.Exit(2)
+	}
+}
 
-	walkErr := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+func runAllChecks(root string) ([]string, []string) {
+	var warns, errs []string
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if strings.HasPrefix(d.Name(), ".") && path != "." {
+			if strings.HasPrefix(d.Name(), ".") && path != root {
 				return filepath.SkipDir
 			}
 			return nil
@@ -64,17 +76,8 @@ func main() {
 	if walkErr != nil {
 		errs = append(errs, fmt.Sprintf("walk error: %v", walkErr))
 	}
-
-	for _, w := range warns {
-		fmt.Fprintf(os.Stderr, "WARN: %s\n", w)
-	}
-	if len(errs) > 0 {
-		for _, e := range errs {
-			fmt.Fprintf(os.Stderr, "FAIL: %s\n", e)
-		}
-		fmt.Fprintln(os.Stderr, refactorHint)
-		os.Exit(2)
-	}
+	errs = append(errs, runRepoChecks()...)
+	return warns, errs
 }
 
 func analyzeGoFile(path string) ([]string, []string) {
