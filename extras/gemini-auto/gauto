@@ -338,14 +338,27 @@ def _print_timers_line(st: dict, running: bool):
     )
 
 
-def _print_status_tabs(tabs: list, agg: dict):
+def _hub_diag_suffix(t: dict, mode: str) -> str:
+    if t.get("role") != "HUB" and not t.get("is_hub"):
+        return ""
+    age = t.get("sample_age_s")
+    total = t.get("sidebar_total")
+    hot = len(t.get("sidebar_hot") or [])
+    if age is None and total is None:
+        return " | [HUB-DIAG-MISSING]" if mode == "guard" else ""
+    stale = " [STALE]" if (mode == "guard" and (age is None or int(age) > 30)) else ""
+    return f" | sample={age}s sidebar={total}(hot={hot}){stale}"
+
+
+def _print_status_tabs(tabs: list, agg: dict, mode: str = ""):
     passive = [t for t in tabs if t.get("role") != "LEASED"]
     leased = [t for t in tabs if t.get("role") == "LEASED"]
     print(f"Tabs ({len(passive)} passive/hub, {len(leased)} leased):")
     for i, t in enumerate(passive, 1):
         title = (t.get("title") or t.get("url") or "untitled")[:44]
         rec = agg.get(norm_url(t.get("url", "")), {})
-        print(f"  [{i}] {t.get('state', '-'):32s} | clicks={rec.get('clicks', 0):<2d} ref={rec.get('refreshes', 0):<2d} | {title}")
+        hub_info = _hub_diag_suffix(t, mode)
+        print(f"  [{i}] {t.get('state', '-'):32s} | clicks={rec.get('clicks', 0):<2d} ref={rec.get('refreshes', 0):<2d} | {title}{hub_info}")
     for i, t in enumerate(leased, 1):
         title = (t.get("title") or t.get("url") or "untitled")[:44]
         rec = agg.get(norm_url(t.get("url", "")), {})
@@ -369,7 +382,7 @@ def cmd_status(args):
     tot_clicks = sum(r["clicks"] for r in agg.values())
     tot_refs = sum(r["refreshes"] for r in agg.values())
     print(f"Counters  : auto_approved={tot_clicks} | dead_stream_refreshes={tot_refs}")
-    _print_status_tabs(st.get("tabs") or [], agg)
+    _print_status_tabs(st.get("tabs") or [], agg, str(st.get("mode") or ""))
 
 
 def cmd_stats(args):

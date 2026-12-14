@@ -303,6 +303,24 @@ class BridgeRPCTests(unittest.TestCase):
         mod.check_all_js(errs)
         self.assertEqual(errs, [])
 
+    def test_runtime_invariants_guard_regressions(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn('"BrowserSignin":0', dockerfile)
+        entrypoint = (root / "app" / "entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn('/data/profile/Default/Service Worker/ScriptCache', entrypoint)
+        self.assertIn('/data/profile/Default/Service Worker/Database', entrypoint)
+        self.assertNotIn('Default/Cookies', entrypoint)
+        content_main = (root / "extension" / "content_main.js").read_text(encoding="utf-8")
+        self.assertIn("sidenav-error-action-link", content_main)
+        self.assertIn("accounts\\.google\\.com|\\/signin", content_main)
+        reflex_core = (root / "extension" / "reflex_core.js").read_text(encoding="utf-8")
+        self.assertIn("'fonticon'", reflex_core)
+        self.assertIn("'data-mat-icon-name'", reflex_core)
+        gauto_src = (root / "gauto").read_text(encoding="utf-8")
+        self.assertNotIn("ext_ok = _post_unix_reload_ext", gauto_src)
+        self.assertIn("[STALE]", gauto_src)
+
 
 if __name__ == "__main__":
     unittest.main()
