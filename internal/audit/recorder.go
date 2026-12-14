@@ -123,6 +123,9 @@ func (rec *Recorder) Middleware(next http.Handler) http.Handler {
 		next.ServeHTTP(capW, r)
 		capW.finalize(&ev)
 		ev.DurMS = time.Since(start).Milliseconds()
+		if shouldSkipPostAudit(r, ev) {
+			return
+		}
 		rec.Append(ev)
 	})
 }
@@ -135,6 +138,26 @@ func shouldSkipAudit(r *http.Request, meta metaInfo) bool {
 		return true
 	}
 	return false
+}
+
+func shouldSkipPostAudit(r *http.Request, ev Event) bool {
+	if ev.HTTPStatus != http.StatusOK || ev.ExitCode != 0 || ev.Retries != 0 {
+		return false
+	}
+	if ev.Op == "job-logs-poll" || ev.Op == "job-wait-poll" {
+		return true
+	}
+	if ev.Op == "job-logs" || ev.Op == "job-wait" {
+		q := r.URL.Query()
+		if hasNonZeroOffset(q.Get("stdout_offset")) || hasNonZeroOffset(q.Get("stderr_offset")) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonZeroOffset(raw string) bool {
+	return raw != "" && raw != "0"
 }
 
 func parseMeta(raw string, r *http.Request) metaInfo {
@@ -240,21 +263,11 @@ func (rec *Recorder) warnLocked(err error) {
 }
 
 var (
-	reSecretBearer = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	reSecretDevd   = regexp.MustCompile(`\b(dvk1_[0-9a-fA-F]+|dvt1\.[A-Za-z0-9._-]+)`)
-	reSecretKV     = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|api_?key|secret|password|passwd|pwd))\s*([:=])\s*['"]?[^\s'"]+['"]?`)
-	reContextDoc   = regexp.MustCompile(`\b(AGENTS\.md|ARCHITECTURE\.md|GLOSSARY\.md|nodes\.md|docs/nodes/[A-Za-z0-9._/-]+\.md)\b`)
-	reRawSSHPS     = regexp.MustCompile(`\bssh\b[^\n]*(powershell|pwsh)`)
-	reRawRmRF      = regexp.MustCompile(`\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r`)
-	reDotenv       = regexp.MustCompile(`(^|[\s/"'(])\.env(\.[A-Za-z0-9_-]+)?($|[\s/"')])`)
+	reContextDoc = regexp.MustCompile(`\b(AGENTS\.md|ARCHITECTURE\.md|GLOSSARY\.md|nodes\.md|docs/nodes/[A-Za-z0-9._/-]+\.md)\b`)
+	reRawSSHPS   = regexp.MustCompile(`\bssh\b[^\n]*(powershell|pwsh)`)
+	reRawRmRF    = regexp.MustCompile(`\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r`)
+	reDotenv     = regexp.MustCompile(`(^|[\s/"'(])\.env(\.[A-Za-z0-9_-]+)?($|[\s/"')])`)
 )
-
-func RedactText(s string) string {
-	s = reSecretBearer.ReplaceAllString(s, "Bearer [REDACTED]")
-	s = reSecretDevd.ReplaceAllString(s, "[REDACTED]")
-	s = reSecretKV.ReplaceAllString(s, "${1}${2}[REDACTED]")
-	return s
-}
 
 func truncateRunes(s string, maxLen int) string {
 	r := []rune(s)
@@ -325,12 +338,20 @@ func extractCmdHead(text string) string {
 	return ""
 }
 
+var ignoredShellTools = map[string]bool{
+	"set": true, "if": true, "then": true, "else": true, "elif": true, "fi": true,
+	"for": true, "do": true, "done": true, "while": true, "until": true,
+	"case": true, "esac": true, "in": true, "export": true, "local": true,
+	"readonly": true, "unset": true, "return": true, "exit": true,
+	"true": true, "false": true, "{": true, "}": true, "[": true, "[[": true, "(": true,
+}
+
 func extractTools(argv []string, shell string) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(tok string) {
 		tok = filepath.Base(strings.Trim(tok, `"'`))
-		if tok == "" || tok == "." || tok == "/" || seen[tok] || len(out) >= 5 {
+		if tok == "" || tok == "." || tok == "/" || ignoredShellTools[tok] || seen[tok] || len(out) >= 5 {
 			return
 		}
 		seen[tok] = true
@@ -340,24 +361,48 @@ func extractTools(argv []string, shell string) []string {
 		add(argv[0])
 		return out
 	}
+	heredocEnd := ""
 	for _, line := range strings.Split(shell, "\n") {
 		t := strings.TrimSpace(line)
+		if heredocEnd != "" {
+			if t == heredocEnd {
+				heredocEnd = ""
+			}
+			continue
+		}
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
-		fields := strings.Fields(t)
-		for _, f := range fields {
-			if strings.Contains(f, "=") && !strings.HasPrefix(f, "-") {
-				continue
-			}
-			add(f)
-			break
-		}
+		addLineFirstTool(t, add)
+		heredocEnd = detectHeredocEnd(t)
 		if len(out) >= 5 {
 			break
 		}
 	}
 	return out
+}
+
+func addLineFirstTool(line string, add func(string)) {
+	for _, f := range strings.Fields(line) {
+		if strings.Contains(f, "=") && !strings.HasPrefix(f, "-") {
+			continue
+		}
+		add(f)
+		return
+	}
+}
+
+func detectHeredocEnd(line string) string {
+	idx := strings.Index(line, "<<")
+	if idx < 0 || strings.HasPrefix(line[idx:], "<<<") {
+		return ""
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(line[idx+2:], "-"))
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Trim(fields[0], `"'`)
 }
 
 func extractContextDocs(text string) []string {

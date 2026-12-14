@@ -18,22 +18,33 @@ import (
 
 func parsePullArgs(args []string) ([]string, string, bool, error) {
 	includeAll := false
+	cwd := ""
 	var pos []string
-	for _, a := range args {
-		if a == "--include-all" {
+	for i := 0; i < len(args); {
+		a := args[i]
+		switch {
+		case a == "--include-all":
 			includeAll = true
-		} else if strings.HasPrefix(a, "-") {
+			i++
+		case (a == "-C" || a == "--cwd") && i+1 < len(args):
+			cwd = args[i+1]
+			i += 2
+		case strings.HasPrefix(a, "--cwd="):
+			cwd = strings.TrimPrefix(a, "--cwd=")
+			i++
+		case strings.HasPrefix(a, "-"):
 			return nil, "", false, fmt.Errorf("unknown option %q", a)
-		} else {
+		default:
 			pos = append(pos, a)
+			i++
 		}
 	}
 	if len(pos) < 2 {
-		return nil, "", false, errors.New("usage: devctl pull [--include-all] <remote_path>... <local_path>")
+		return nil, "", false, errors.New("usage: devctl [-C DIR] pull [--include-all] <remote_path>... <local_path>")
 	}
 	remotes := make([]string, len(pos)-1)
 	for i := 0; i < len(pos)-1; i++ {
-		remotes[i] = normalizeRemotePath(pos[i])
+		remotes[i] = resolveRemoteWithCWD(cwd, pos[i])
 	}
 	return remotes, pos[len(pos)-1], includeAll, nil
 }

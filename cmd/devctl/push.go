@@ -52,6 +52,7 @@ func putLocalFileViaPool(localPath, queryStr, digest string, gzipBody bool, time
 type pushOpts struct {
 	localPath  string
 	remotePath string
+	cwd        string
 	mode       string
 	includeAll bool
 }
@@ -63,6 +64,12 @@ func parsePushArgs(args []string) (pushOpts, error) {
 		switch {
 		case args[i] == "--include-all":
 			opts.includeAll = true
+			i++
+		case (args[i] == "-C" || args[i] == "--cwd") && i+1 < len(args):
+			opts.cwd = args[i+1]
+			i += 2
+		case strings.HasPrefix(args[i], "--cwd="):
+			opts.cwd = strings.TrimPrefix(args[i], "--cwd=")
 			i++
 		case args[i] == "--mode" && i+1 < len(args):
 			opts.mode = args[i+1]
@@ -78,10 +85,10 @@ func parsePushArgs(args []string) (pushOpts, error) {
 		}
 	}
 	if len(pos) != 2 {
-		return opts, errors.New("usage: devctl push [--include-all] <local_path> <remote_path> [--mode OCTAL]")
+		return opts, errors.New("usage: devctl [-C DIR] push [--include-all] <local_path> <remote_path> [--mode OCTAL]")
 	}
 	opts.localPath = pos[0]
-	opts.remotePath = normalizeRemotePath(pos[1])
+	opts.remotePath = resolveRemoteWithCWD(opts.cwd, pos[1])
 	return opts, nil
 }
 

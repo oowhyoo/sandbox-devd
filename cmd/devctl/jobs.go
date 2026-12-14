@@ -246,11 +246,21 @@ func makeDeadline(timeoutSec int) time.Time {
 	return time.Now().Add(time.Duration(timeoutSec) * time.Second)
 }
 
+func jobPollOp(base string, isPoll bool) string {
+	if isPoll {
+		return base + "-poll"
+	}
+	return base
+}
+
 func streamJobLogs(jobID string, follow bool, timeoutSec int, errPrefix string) int {
 	var outOff, errOff int64
 	deadline := makeDeadline(timeoutSec)
+	poll := false
 	for {
-		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff, "job-logs")
+		op := jobPollOp("job-logs", poll)
+		poll = true
+		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff, op)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s (%s): %v\n", errPrefix, jobID, err)
 			return 1
@@ -276,8 +286,11 @@ func waitJobWithTail(jobID string, timeoutSec, tailLines int) int {
 	var outOff, errOff int64
 	var outBuf, errBuf []byte
 	deadline := makeDeadline(timeoutSec)
+	poll := false
 	for {
-		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff, "job-wait")
+		op := jobPollOp("job-wait", poll)
+		poll = true
+		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff, op)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "devctl job wait (%s): %v\n", jobID, err)
 			return 1

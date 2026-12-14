@@ -251,6 +251,29 @@ func normalizeRemotePath(raw string) string {
 	return raw
 }
 
+func resolveRemoteWithCWD(cwd, raw string) string {
+	p := normalizeRemotePath(raw)
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" || isAbsOrTildeRemotePath(p) {
+		return p
+	}
+	base := strings.TrimRight(normalizeRemotePath(cwd), "/\\")
+	if base == "" {
+		return p
+	}
+	return base + "/" + strings.TrimLeft(p, "/\\")
+}
+
+func isAbsOrTildeRemotePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") || p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+		return true
+	}
+	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
+}
+
 func sha256File(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
