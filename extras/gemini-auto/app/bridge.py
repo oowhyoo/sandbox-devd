@@ -377,7 +377,10 @@ class ExtensionBridge:
 
     async def _reload_extension(self) -> tuple:
         if not self.ws_ready.is_set():
-            raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "extension WebSocket not connected")
+            try:
+                await asyncio.wait_for(self.ws_ready.wait(), timeout=min(self.cfg.ws_wait_sec, 4.0))
+            except asyncio.TimeoutError as exc:
+                raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "extension WebSocket not connected") from exc
         prev_gen = self.ws_gen
         if not await self._send_ws_json({"type": "RELOAD_EXT"}):
             raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "failed to send reload frame")
