@@ -248,14 +248,22 @@ func assignTrailing(spec *taskSpec, rest []string, asShell bool) {
 		return
 	}
 	if len(spec.Argv) > 0 {
-		spec.Argv = append(spec.Argv, rest...)
+		spec.Argv = append(spec.Argv, normalizeArgv(rest)...)
 		return
 	}
 	if asShell {
 		spec.Shell = joinShellRest(rest)
 		return
 	}
-	spec.Argv = rest
+	spec.Argv = normalizeArgv(rest)
+}
+
+func normalizeArgv(tokens []string) []string {
+	out := make([]string, len(tokens))
+	for i, tok := range tokens {
+		out[i] = normalizeRemoteArgvToken(tok)
+	}
+	return out
 }
 
 func parseTaskWithStdinFallback(args []string, allowShell, positionalIsShell bool) (taskSpec, error) {

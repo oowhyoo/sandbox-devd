@@ -19,6 +19,7 @@ type captureWriter struct {
 	errBytes int64
 	exitCode *int
 	lineBuf  bytes.Buffer
+	errBuf   bytes.Buffer
 }
 
 func newCaptureWriter(w http.ResponseWriter, isNDJSON bool) *captureWriter {
@@ -41,6 +42,10 @@ func (c *captureWriter) Flush() {
 func (c *captureWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	if n > 0 {
+		if c.status >= http.StatusBadRequest && c.errBuf.Len() < maxErrCaptureBytes {
+			rem := maxErrCaptureBytes - c.errBuf.Len()
+			c.errBuf.Write(p[:min(n, rem)])
+		}
 		if c.isNDJSON {
 			c.consumeNDJSON(p[:n])
 		} else {
@@ -95,6 +100,9 @@ func (c *captureWriter) finalize(ev *Event) {
 	ev.HTTPStatus = c.status
 	ev.OutBytes = c.outBytes
 	ev.ErrBytes = c.errBytes
+	if c.status >= http.StatusBadRequest {
+		ev.Err = extractErrorSummary(c.errBuf.Bytes())
+	}
 	if c.exitCode != nil {
 		ev.ExitCode = *c.exitCode
 		return
@@ -102,6 +110,47 @@ func (c *captureWriter) finalize(ev *Event) {
 	if c.status >= 400 {
 		ev.ExitCode = 1
 	}
+}
+
+func extractErrorSummary(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	msg := parseErrorField(raw)
+	if msg == "" {
+		msg = trimmed
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	return truncateRunes(RedactText(msg), maxErrSummaryRunes)
+}
+
+func parseErrorField(raw []byte) string {
+	var env struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) != nil || len(env.Error) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(env.Error, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(env.Error, &obj) != nil {
+		return ""
+	}
+	code, msg := strings.TrimSpace(obj.Code), strings.TrimSpace(obj.Message)
+	if code != "" && msg != "" {
+		return code + ": " + msg
+	}
+	if code != "" {
+		return code
+	}
+	return msg
 }
 
 func inspectPatchRequest(r *http.Request, ev *Event) {

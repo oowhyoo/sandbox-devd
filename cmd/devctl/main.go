@@ -98,6 +98,10 @@ func dispatchMain(argv []string) int {
 	if len(argv) == 1 && (argv[0] == "--pool-stop" || argv[0] == "pool-stop") {
 		return stopPoolDaemon()
 	}
+	if len(argv) == 1 && (argv[0] == "--version" || argv[0] == "-V") {
+		fmt.Printf("devctl %s\n", clientVersion)
+		return 0
+	}
 	if len(argv) == 0 {
 		return runStdinOrHelp()
 	}

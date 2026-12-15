@@ -128,14 +128,40 @@ func Analyze(opts AnalyzeOptions) (Report, error) {
 }
 
 func loadAuditEvents(path string, cutoff time.Time) ([]parsedEvent, int, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, 0, err
+	}
+	var out []parsedEvent
+	skipped := 0
+	for _, p := range auditLogPaths(path) {
+		n, err := appendAuditFile(p, cutoff, &out)
+		skipped += n
+		if err != nil {
+			return nil, skipped, err
+		}
+	}
+	return out, skipped, nil
+}
+
+func auditLogPaths(path string) []string {
+	var paths []string
+	for i := maxBackups; i >= 1; i-- {
+		rot := fmt.Sprintf("%s.%d", path, i)
+		if _, err := os.Stat(rot); err == nil {
+			paths = append(paths, rot)
+		}
+	}
+	return append(paths, path)
+}
+
+func appendAuditFile(path string, cutoff time.Time, out *[]parsedEvent) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	var out []parsedEvent
 	skipped := 0
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -153,10 +179,10 @@ func loadAuditEvents(path string, cutoff time.Time) ([]parsedEvent, int, error) 
 			continue
 		}
 		if cutoff.IsZero() || !ts.Before(cutoff) {
-			out = append(out, parsedEvent{Event: ev, at: ts})
+			*out = append(*out, parsedEvent{Event: ev, at: ts})
 		}
 	}
-	return out, skipped, sc.Err()
+	return skipped, sc.Err()
 }
 
 func loadGautoEvents(path string, cutoff time.Time) (map[string]gautoStats, int) {

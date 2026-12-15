@@ -1,7 +1,10 @@
 package main
 
 import (
+	"io"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -97,5 +100,67 @@ func TestParsePushAndPullWithCWD(t *testing.T) {
 	wantRemotes := []string{"projects/app/README.md", "~/other.md"}
 	if !reflect.DeepEqual(remotes, wantRemotes) || localTarget != "/tmp/out" {
 		t.Fatalf("got remotes=%v local=%q, want %v /tmp/out", remotes, localTarget, wantRemotes)
+	}
+}
+
+func TestDispatchMainVersionFlag(t *testing.T) {
+	for _, flag := range []string{"--version", "-V"} {
+		t.Run(flag, func(t *testing.T) {
+			oldOut := os.Stdout
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("pipe: %v", err)
+			}
+			os.Stdout = w
+			code := dispatchMain([]string{flag})
+			_ = w.Close()
+			os.Stdout = oldOut
+			out, _ := io.ReadAll(r)
+			_ = r.Close()
+
+			if code != 0 {
+				t.Fatalf("dispatchMain(%q) exit = %d, want 0", flag, code)
+			}
+			got := strings.TrimSpace(string(out))
+			if !strings.Contains(got, clientVersion) {
+				t.Fatalf("dispatchMain(%q) stdout = %q, want substring %q", flag, got, clientVersion)
+			}
+		})
+	}
+}
+
+func TestNormalizeLocalHomeAcrossSubcommands(t *testing.T) {
+	localHome := "/tmp/local-sandbox-home"
+	t.Setenv("HOME", localHome)
+	t.Setenv("DEVCTL_STATE_DIR", t.TempDir())
+	t.Setenv("DEVCTL_AUTO_TILDE", "1")
+	saveRemoteHome("/home/remote_user")
+
+	pOpts, err := parsePatchArgs([]string{"-C", localHome + "/projects/app", "-f", localHome + "/local.patch"})
+	if err != nil {
+		t.Fatalf("parsePatchArgs: %v", err)
+	}
+	if pOpts.cwd != "~/projects/app" {
+		t.Fatalf("patch cwd = %q, want %q", pOpts.cwd, "~/projects/app")
+	}
+	if pOpts.filePath != localHome+"/local.patch" {
+		t.Fatalf("patch local filePath was unexpectedly rewritten: %q", pOpts.filePath)
+	}
+
+	rOpts, err := parseReadArgs([]string{"-C", localHome + "/projects/app", localHome + "/projects/app/main.go"})
+	if err != nil {
+		t.Fatalf("parseReadArgs: %v", err)
+	}
+	if rOpts.cwd != "~/projects/app" || rOpts.targetPath != "~/projects/app/main.go" {
+		t.Fatalf("read opts = (%q, %q), want (~/projects/app, ~/projects/app/main.go)", rOpts.cwd, rOpts.targetPath)
+	}
+
+	spec, err := parseTaskArgs([]string{"--", localHome + "/.local/bin/win-browser", "open", localHome + "/projects/app"}, true, true)
+	if err != nil {
+		t.Fatalf("parseTaskArgs: %v", err)
+	}
+	wantArgv := []string{"/home/remote_user/.local/bin/win-browser", "open", "/home/remote_user/projects/app"}
+	if !reflect.DeepEqual(spec.Argv, wantArgv) {
+		t.Fatalf("run-argv = %v, want %v", spec.Argv, wantArgv)
 	}
 }

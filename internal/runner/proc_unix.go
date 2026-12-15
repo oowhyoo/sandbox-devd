@@ -74,12 +74,17 @@ func buildUnixPath(homeDir string) string {
 }
 
 func platformShellCommand(shellScript string) (string, []string, func(), error) {
-	return "/bin/bash", []string{"-eo", "pipefail", "-c", shellScript}, nil, nil
+	return "/bin/bash", []string{"-e", "-c", shellScript}, nil, nil
 }
 
 func resolveExecutable(prog string, args []string, cwd, pathVal string) (string, []string, error) {
 	if strings.Contains(prog, "/") {
 		cand := prog
+		if strings.HasPrefix(cand, "~/") {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				cand = filepath.Join(home, cand[2:])
+			}
+		}
 		if !filepath.IsAbs(cand) {
 			cand = filepath.Join(cwd, cand)
 		}

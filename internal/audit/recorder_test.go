@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestRecorderRotationAndConcurrency(t *testing.T) {
@@ -141,5 +143,155 @@ func TestShouldSkipPostAuditAndExtractTools(t *testing.T) {
 	}
 	if len(tools) != 2 || tools[0] != "python3" || tools[1] != "git" {
 		t.Fatalf("extractTools got %v, want [python3 git]", tools)
+	}
+}
+
+func TestAnalyzeIncludesRotatedAuditLogs(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.jsonl")
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	writeEvents := func(path string, evs []Event) {
+		t.Helper()
+		var buf strings.Builder
+		for _, ev := range evs {
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			buf.Write(raw)
+			buf.WriteByte('\n')
+		}
+		if err := os.WriteFile(path, []byte(buf.String()), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	writeEvents(logPath+".2", []Event{
+		{TS: now.Add(-30 * time.Hour).Format(time.RFC3339Nano), SID: "s1", Seq: 1, CVer: "0.4.3", SVer: "0.4.3", Op: "status", HTTPStatus: 200},
+		{TS: now.Add(-10 * time.Hour).Format(time.RFC3339Nano), SID: "s1", Seq: 2, CVer: "0.4.3", SVer: "0.4.3", Op: "run-shell", HTTPStatus: 200},
+	})
+	writeEvents(logPath+".1", []Event{
+		{TS: now.Add(-5 * time.Hour).Format(time.RFC3339Nano), SID: "s1", Seq: 3, CVer: "0.4.3", SVer: "0.4.3", Op: "job-wait", HTTPStatus: 200},
+	})
+	writeEvents(logPath, []Event{
+		{TS: now.Add(-1 * time.Hour).Format(time.RFC3339Nano), SID: "s1", Seq: 4, CVer: "0.4.3", SVer: "0.4.3", Op: "status", HTTPStatus: 200},
+	})
+
+	rep, err := Analyze(AnalyzeOptions{LogPath: logPath, Since: 24 * time.Hour, Now: now})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if rep.TotalEvents != 3 {
+		t.Fatalf("TotalEvents = %d, want 3 (should include rotated .1 and .2)", rep.TotalEvents)
+	}
+	if rep.Redundancy.OpCounts["job-wait"] != 1 {
+		t.Fatalf("job-wait count = %d, want 1", rep.Redundancy.OpCounts["job-wait"])
+	}
+}
+
+func TestRedactTextBooleanFlagsNotOverRedacted(t *testing.T) {
+	ghCmd := "gh repo create my-repo --private --source=. --remote=origin --push"
+	if got := RedactText(ghCmd); got != ghCmd {
+		t.Fatalf("over-redacted gh command:\n got: %q\nwant: %q", got, ghCmd)
+	}
+
+	privatePos := "gh repo create my-repo --private my-desc"
+	if got := RedactText(privatePos); got != privatePos {
+		t.Fatalf("over-redacted positional arg after --private:\n got: %q\nwant: %q", got, privatePos)
+	}
+
+	nextFlag := "tool --token --verbose"
+	if got := RedactText(nextFlag); got != nextFlag {
+		t.Fatalf("over-redacted subsequent flag:\n got: %q\nwant: %q", got, nextFlag)
+	}
+
+	privKey := "tool --private-key supersecretkey --out file.pem"
+	gotPrivKey := RedactText(privKey)
+	if strings.Contains(gotPrivKey, "supersecretkey") || !strings.Contains(gotPrivKey, "--out file.pem") {
+		t.Fatalf("unexpected --private-key redaction: %q", gotPrivKey)
+	}
+}
+
+func TestMiddlewareCapturesRedactedErrorSummary(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.jsonl")
+	rec := NewRecorder(logPath, "0.4.3+test")
+
+	runReq := func(status int, body string) Event {
+		t.Helper()
+		h := rec.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+		req := httptest.NewRequest(http.MethodPost, "/v1/patch", nil)
+		req.Header.Set(HeaderMeta, "sid=s1&seq=1&cver=0.4.3&op=patch")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read audit log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		var ev Event
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &ev); err != nil {
+			t.Fatalf("unmarshal last event: %v", err)
+		}
+		return ev
+	}
+
+	ev409 := runReq(http.StatusConflict, `{"error":{"code":"ERR_CONFLICT","message":"not a directory"},"ok":false}`)
+	if ev409.Err != "ERR_CONFLICT: not a directory" {
+		t.Fatalf("409 ev.Err = %q, want %q", ev409.Err, "ERR_CONFLICT: not a directory")
+	}
+
+	ev422 := runReq(http.StatusUnprocessableEntity, `{"error":"Failed to find context --token topsecret"}`)
+	if !strings.Contains(ev422.Err, "Failed to find context") || strings.Contains(ev422.Err, "topsecret") {
+		t.Fatalf("422 ev.Err = %q, want redacted context failure", ev422.Err)
+	}
+
+	ev200 := runReq(http.StatusOK, `{"ok":true}`)
+	if ev200.Err != "" {
+		t.Fatalf("200 ev.Err = %q, want empty", ev200.Err)
+	}
+}
+
+func TestAnalyzeFrictionRetriesFiltersNormalDevWorkflow(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.jsonl")
+	base := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	evs := []Event{
+		// Normal TDD loop: pytest fails (200, exit=1) -> patch fixes code (not a retry).
+		{TS: base.Format(time.RFC3339Nano), SID: "s1", Seq: 1, CWD: "projects/app", Op: "run-argv", CmdHead: ".venv/bin/pytest -q", HTTPStatus: 200, ExitCode: 1},
+		{TS: base.Add(10 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 2, CWD: "projects/app", Op: "patch", CmdHead: "1 file(s): app.py", HTTPStatus: 200, ExitCode: 0},
+		// Unrelated probe: which fails (200, exit=1) -> cat file (not a retry).
+		{TS: base.Add(100 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 3, CWD: "projects/app", Op: "run-argv", CmdHead: "which pytest", HTTPStatus: 200, ExitCode: 1},
+		{TS: base.Add(102 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 4, CWD: "projects/app", Op: "run-shell", CmdHead: "cat tests/foo.py", HTTPStatus: 200, ExitCode: 0},
+		// True friction #1: devd HTTP 422 on patch -> retried 15s later.
+		{TS: base.Add(200 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 5, CWD: "projects/app", Op: "patch", CmdHead: "1 file(s): app.py", HTTPStatus: 422, ExitCode: 1},
+		{TS: base.Add(215 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 6, CWD: "projects/app", Op: "patch", CmdHead: "1 file(s): app.py", HTTPStatus: 200, ExitCode: 0},
+		// True friction #2: same op + same cmd retried after exit=1.
+		{TS: base.Add(300 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 7, CWD: "projects/app", Op: "run-argv", CmdHead: "git commit -F /tmp/msg", HTTPStatus: 200, ExitCode: 1},
+		{TS: base.Add(310 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 8, CWD: "projects/app", Op: "run-argv", CmdHead: "git commit -F /tmp/msg", HTTPStatus: 200, ExitCode: 0},
+	}
+
+	var buf strings.Builder
+	for _, ev := range evs {
+		raw, _ := json.Marshal(ev)
+		buf.Write(raw)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(logPath, []byte(buf.String()), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+
+	rep, err := Analyze(AnalyzeOptions{LogPath: logPath, Now: base.Add(time.Hour)})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if rep.FrictionRetries.Count != 2 {
+		t.Fatalf("FrictionRetries.Count = %d, want 2 (clusters=%+v)", rep.FrictionRetries.Count, rep.FrictionRetries.Clusters)
 	}
 }

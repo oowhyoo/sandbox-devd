@@ -251,6 +251,25 @@ func normalizeRemotePath(raw string) string {
 	return raw
 }
 
+func normalizeRemoteArgvToken(raw string) string {
+	p := normalizeRemotePath(raw)
+	if p == raw {
+		return raw
+	}
+	rHomeBytes, err := os.ReadFile(remoteHomeCachePath())
+	rHome := strings.TrimRight(strings.TrimSpace(string(rHomeBytes)), "/")
+	if err != nil || rHome == "" {
+		return p
+	}
+	if p == "~" {
+		return rHome
+	}
+	if strings.HasPrefix(p, "~/") {
+		return rHome + p[1:]
+	}
+	return p
+}
+
 func resolveRemoteWithCWD(cwd, raw string) string {
 	p := normalizeRemotePath(raw)
 	cwd = strings.TrimSpace(cwd)

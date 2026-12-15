@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"devd/internal/archiveio"
 	"devd/internal/auth"
@@ -101,7 +102,7 @@ func putRawFile(w http.ResponseWriter, body io.Reader, opts putOptions) {
 	parent := filepath.Dir(opts.canon)
 	if opts.mkdirs {
 		if err := os.MkdirAll(parent, 0o755); err != nil {
-			auth.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
+			writeMkdirError(w, err)
 			return
 		}
 	}
@@ -265,7 +266,17 @@ func writeGuardError(w http.ResponseWriter, err error) {
 		auth.WriteError(w, http.StatusForbidden, "ERR_PATH_OUTSIDE_ROOT", err.Error())
 	case errors.Is(err, pathguard.ErrProtectedPath):
 		auth.WriteError(w, http.StatusForbidden, "ERR_PROTECTED_PATH", err.Error())
+	case errors.Is(err, syscall.ENOTDIR):
+		auth.WriteError(w, http.StatusConflict, "ERR_CONFLICT", err.Error())
 	default:
 		auth.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
 	}
+}
+
+func writeMkdirError(w http.ResponseWriter, err error) {
+	if errors.Is(err, syscall.ENOTDIR) {
+		auth.WriteError(w, http.StatusConflict, "ERR_CONFLICT", err.Error())
+		return
+	}
+	auth.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
 }

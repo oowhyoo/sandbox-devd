@@ -93,7 +93,7 @@ func computeRetries(bySID map[string][]parsedEvent) RetryReport {
 			if prev.ExitCode == 0 && prev.HTTPStatus < 400 {
 				continue
 			}
-			if gap := cur.at.Sub(prev.at).Seconds(); gap >= 0 && gap <= 45 && prev.CWD == cur.CWD {
+			if gap, ok := frictionRetryGap(prev, cur); ok {
 				clusters = append(clusters, RetryCluster{
 					SID: sid, CWD: cur.CWD, GapSec: gap, FirstCmd: prev.CmdHead, RetryCmd: cur.CmdHead,
 				})
@@ -101,6 +101,31 @@ func computeRetries(bySID map[string][]parsedEvent) RetryReport {
 		}
 	}
 	return RetryReport{Count: len(clusters), Clusters: clusters}
+}
+
+func frictionRetryGap(prev, cur parsedEvent) (float64, bool) {
+	gap := cur.at.Sub(prev.at).Seconds()
+	if gap < 0 || gap > 45 {
+		return 0, false
+	}
+	if prev.HTTPStatus >= 400 && (prev.CWD == cur.CWD || prev.Op == cur.Op) {
+		return gap, true
+	}
+	if prev.CWD == cur.CWD && prev.Op == cur.Op && sameRetryHead(prev.CmdHead, cur.CmdHead) {
+		return gap, true
+	}
+	return 0, false
+}
+
+func sameRetryHead(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	fa, fb := strings.Fields(a), strings.Fields(b)
+	return len(fa) > 0 && len(fb) > 0 && fa[0] == fb[0]
 }
 
 func computeFragmentation(bySID map[string][]parsedEvent) FragmentationReport {

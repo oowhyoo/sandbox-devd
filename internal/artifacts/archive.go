@@ -23,7 +23,7 @@ func (h *Handler) putTarGzArchive(w http.ResponseWriter, body io.Reader, opts pu
 	defer os.Remove(tmpArchive)
 
 	if err := os.MkdirAll(opts.canon, 0o755); err != nil {
-		auth.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
+		writeMkdirError(w, err)
 		return
 	}
 	f, err := os.Open(tmpArchive)

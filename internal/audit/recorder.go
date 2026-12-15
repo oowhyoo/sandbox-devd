@@ -18,11 +18,13 @@ import (
 )
 
 const (
-	HeaderMeta      = "X-Devctl-Meta"
-	defaultMaxBytes = 10 * 1024 * 1024
-	maxBackups      = 4
-	maxCmdHeadRunes = 160
-	maxPeekBody     = 256 * 1024
+	HeaderMeta         = "X-Devctl-Meta"
+	defaultMaxBytes    = 10 * 1024 * 1024
+	maxBackups         = 4
+	maxCmdHeadRunes    = 160
+	maxErrSummaryRunes = 200
+	maxErrCaptureBytes = 4096
+	maxPeekBody        = 256 * 1024
 )
 
 type Event struct {
@@ -47,6 +49,7 @@ type Event struct {
 	ReqBytes     int64    `json:"req_bytes"`
 	OutBytes     int64    `json:"out_bytes"`
 	ErrBytes     int64    `json:"err_bytes"`
+	Err          string   `json:"err,omitempty"`
 }
 
 type metaInfo struct {

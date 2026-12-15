@@ -63,7 +63,7 @@ func parsePatchArgs(args []string) (patchCLIOpts, error) {
 				return opts, fmt.Errorf("-C requires a directory")
 			}
 			i++
-			opts.cwd = args[i]
+			opts.cwd = normalizeRemotePath(args[i])
 		case "-f", "--file":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("-f requires a local patch file path")

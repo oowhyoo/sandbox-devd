@@ -78,10 +78,10 @@ func RedactText(s string) string {
 }
 
 func redactToken(tok string, prevExpectsSecret bool) (string, bool) {
-	if prevExpectsSecret {
+	inner := trimTokenEdges(tok)
+	if prevExpectsSecret && !strings.HasPrefix(inner, "-") {
 		return replaceInner(tok, redactedMarker), false
 	}
-	inner := trimTokenEdges(tok)
 	if strings.EqualFold(inner, "bearer") || isSensitiveFlag(inner) {
 		return tok, true
 	}
@@ -114,7 +114,11 @@ func isSensitiveFlag(inner string) bool {
 	if !strings.HasPrefix(inner, "--") || strings.ContainsAny(inner, "=:") {
 		return false
 	}
-	return hasSensitiveKeySegment(strings.TrimLeft(inner, "-"))
+	name := strings.TrimLeft(inner, "-")
+	if strings.EqualFold(name, "private") {
+		return false
+	}
+	return hasSensitiveKeySegment(name)
 }
 
 func redactKVToken(tok string) (string, bool) {

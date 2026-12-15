@@ -68,7 +68,7 @@ func applyReadArg(opts *readCLIOpts, args []string, i int) (int, error) {
 		if i+1 >= len(args) {
 			return i, fmt.Errorf("-C requires a directory")
 		}
-		opts.cwd = args[i+1]
+		opts.cwd = normalizeRemotePath(args[i+1])
 		return i + 1, nil
 	case "--lines", "-L":
 		if i+1 >= len(args) {
@@ -89,7 +89,7 @@ func applyReadArg(opts *readCLIOpts, args []string, i int) (int, error) {
 	if opts.targetPath != "" {
 		return i, fmt.Errorf("unexpected argument %q", a)
 	}
-	opts.targetPath = a
+	opts.targetPath = normalizeRemotePath(a)
 	return i, nil
 }
 
