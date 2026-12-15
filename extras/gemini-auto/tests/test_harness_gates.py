@@ -38,6 +38,18 @@ class HarnessGatesTest(unittest.TestCase):
                     msg=f"{path.name} failed node --check:\n{proc.stderr}",
                 )
 
+    def test_extension_version_bump_rule(self):
+        sys.path.insert(0, str(ROOT / "ops"))
+        import harnesscheck
+
+        self.assertEqual(harnesscheck.verify_ext_version_bump("4.0.1", "4.0.1", ["extension/README.md"]), "")
+        self.assertEqual(harnesscheck.verify_ext_version_bump("4.0.2", "4.0.1", ["extension/background.js"]), "")
+        self.assertEqual(harnesscheck.verify_ext_version_bump("4.1.0", "4.0.9", ["extension/popup.js"]), "")
+        err = harnesscheck.verify_ext_version_bump("4.0.1", "4.0.1", ["extension/background.js"])
+        self.assertIn("without bumping version", err)
+        err_bad = harnesscheck.verify_ext_version_bump("bad", "4.0.1", ["extension/background.js"])
+        self.assertIn("invalid semver", err_bad)
+
     def test_harnesscheck_gates(self):
         proc = subprocess.run(
             [sys.executable, str(ROOT / "ops" / "harnesscheck.py")],

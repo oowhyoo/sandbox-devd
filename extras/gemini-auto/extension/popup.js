@@ -5,6 +5,8 @@ const chkOnlyCmd = document.getElementById("chkOnlyCmd");
 const chkPreventDiscard = document.getElementById("chkPreventDiscard");
 const selDelay = document.getElementById("selDelay");
 const statusDot = document.getElementById("statusDot");
+const extVer = document.getElementById("extVer");
+const updateBanner = document.getElementById("updateBanner");
 const valApproved = document.getElementById("valApproved");
 const valLiveTabs = document.getElementById("valLiveTabs");
 const suspendedBanner = document.getElementById("suspendedBanner");
@@ -24,6 +26,35 @@ function formatTime(ts) {
   return d.toLocaleTimeString("zh-CN", { hour12: false });
 }
 
+function parseSemver(v) {
+  return String(v || "0.0.0").split(".").map((n) => Number.parseInt(n, 10) || 0);
+}
+
+function isVersionNewer(diskVer, memVer) {
+  const a = parseSemver(diskVer);
+  const b = parseSemver(memVer);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+  }
+  return false;
+}
+
+async function checkDiskVersionUpdate() {
+  const memVer = chrome.runtime.getManifest()?.version || "0.0.0";
+  if (extVer) extVer.textContent = `v${memVer}`;
+  if (!updateBanner) return;
+  try {
+    const resp = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    const disk = await resp.json();
+    if (disk?.version && isVersionNewer(disk.version, memVer)) {
+      updateBanner.textContent = `磁盘已同步至 v${disk.version}（当前运行 v${memVer}），请在 chrome://extensions/ 点击刷新生效。`;
+      updateBanner.style.display = "block";
+    } else {
+      updateBanner.style.display = "none";
+    }
+  } catch (_) {}
+}
+
 function renderLogs(logs) {
   logList.innerHTML = "";
   if (!logs || logs.length === 0) {
@@ -40,7 +71,8 @@ function renderLogs(logs) {
 
     const meta = document.createElement("div");
     meta.className = "log-meta";
-    meta.textContent = `[${formatTime(item.ts)}] ${item.buttonText || "允许"} (${item.mode})`;
+    const verTag = item.extVersion ? ` v${item.extVersion}` : "";
+    meta.textContent = `[${formatTime(item.ts)}] ${item.buttonText || "允许"} (${item.mode}${verTag})`;
 
     const title = document.createElement("div");
     title.style.color = "#e2e8f0";
@@ -152,3 +184,4 @@ btnInspect.addEventListener("click", async () => {
 });
 
 refreshOverview();
+checkDiskVersionUpdate();

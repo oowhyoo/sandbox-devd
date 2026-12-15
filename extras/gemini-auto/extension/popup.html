@@ -205,9 +205,12 @@
     <div class="title">
       <span id="statusDot" class="dot"></span>
       <span>Gemini 全自动同意</span>
+      <span id="extVer" style="font-size:11px;color:#94a3b8;font-weight:500;"></span>
     </div>
     <input type="checkbox" id="chkEnabled" title="总开关" />
   </div>
+
+  <div id="updateBanner" class="warn-banner"></div>
 
   <div id="suspendedBanner" class="warn-banner">
     检测到 <strong id="suspendedCount">0</strong> 个 Gemini 标签页已被第三方休眠插件挂起（挂起后无法接收流式响应）。建议在休眠插件中将 <code>gemini.google.com</code> 加入白名单。

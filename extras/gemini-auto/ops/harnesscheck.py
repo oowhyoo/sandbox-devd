@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import ast
+import json
 import pathlib
 import re
 import subprocess
@@ -134,12 +135,58 @@ def check_agents_md(errs: list) -> None:
         errs.append("AGENTS.md: contains invisible Unicode control characters")
 
 
+def parse_semver(ver: str) -> tuple:
+    parts = str(ver or "").strip().split(".")
+    if len(parts) < 2 or not all(p.isdigit() for p in parts):
+        return ()
+    return tuple(int(p) for p in parts)
+
+
+def verify_ext_version_bump(cur_ver: str, head_ver: str, changed_files: list) -> str:
+    runtime_changed = [f for f in changed_files if not f.endswith(("README.md", "manifest.json"))]
+    if not runtime_changed:
+        return ""
+    cur_t, head_t = parse_semver(cur_ver), parse_semver(head_ver)
+    if not cur_t:
+        return f"extension/manifest.json: invalid semver version {cur_ver!r}"
+    if head_t and cur_t <= head_t:
+        return f"extension/manifest.json: extension runtime files changed ({', '.join(runtime_changed[:3])}) without bumping version ({cur_ver} <= HEAD {head_ver})"
+    return ""
+
+
+def check_extension_version_bump(errs: list) -> None:
+    manifest_path = REPO / "extension" / "manifest.json"
+    if not manifest_path.exists():
+        errs.append("missing extension/manifest.json")
+        return
+    cur_ver = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("version") or "")
+    if not parse_semver(cur_ver):
+        errs.append(f"extension/manifest.json: invalid semver version {cur_ver!r}")
+        return
+    diff = subprocess.run(["git", "diff", "--name-only", "HEAD", "--", "extension"], cwd=str(REPO), capture_output=True, text=True)
+    if diff.returncode != 0:
+        return
+    changed = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()]
+    if not changed:
+        return
+    prefix = subprocess.run(["git", "rev-parse", "--show-prefix"], cwd=str(REPO), capture_output=True, text=True)
+    rel_manifest = f"{prefix.stdout.strip()}extension/manifest.json"
+    head_show = subprocess.run(["git", "show", f"HEAD:{rel_manifest}"], cwd=str(REPO), capture_output=True, text=True)
+    if head_show.returncode != 0:
+        return
+    head_ver = str(json.loads(head_show.stdout).get("version") or "")
+    msg = verify_ext_version_bump(cur_ver, head_ver, changed)
+    if msg:
+        errs.append(msg)
+
+
 def main() -> None:
     errs = []
     check_agents_md(errs)
     for p in discover_py_targets():
         check_python_file(p, errs)
     check_all_js(errs)
+    check_extension_version_bump(errs)
     if errs:
         for e in errs:
             print("FAIL:", e)

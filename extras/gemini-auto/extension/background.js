@@ -10,9 +10,12 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   const CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_history.js', 'content_main.js', 'notifier.js'];
   const SERVER_CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_history.js', 'content_main.js'];
   const MAX_LOGS = 30;
+  const MAX_DESKTOP_DIAG_LOGS = 150;
   const DESKTOP_SETTLE_MS = 2000;
   const DESKTOP_APPROVE_GRACE_MS = 6000;
   const DESKTOP_MIN_NOTIFY_SEC = 3;
+  const DESKTOP_SESSION_KEY = 'gaaDesktopTabsV1';
+  const EXT_VERSION = (chrome.runtime?.getManifest?.() || {}).version || '0.0.0';
   const desktopTabs = new Map();
 
   let serverRole = false;
@@ -28,6 +31,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   let statusDirty = true;
   let statusPushBusy = false;
   let logWriteQueue = Promise.resolve();
+  let diagWriteQueue = Promise.resolve();
   let dynOriginRegistered = '';
 
   const ui = self.GautoUI.createForegroundUI();
@@ -194,10 +198,57 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   function appendDesktopLog(entry) {
     logWriteQueue = logWriteQueue.then(async () => {
       const { totalApproved: cnt, logs } = await getDesktopState();
-      await chrome.storage.local.set({ totalApproved: cnt + 1, logs: [entry, ...logs].slice(0, MAX_LOGS) });
+      const stamped = { extVersion: EXT_VERSION, ...entry };
+      await chrome.storage.local.set({ totalApproved: cnt + 1, logs: [stamped, ...logs].slice(0, MAX_LOGS) });
       await updateBadge();
     }).catch(() => {});
     return logWriteQueue;
+  }
+
+  function appendDesktopDiag(kind, severity = 'info', fields = {}) {
+    if (serverRole) return Promise.resolve();
+    const entry = { ts: Date.now(), extVersion: EXT_VERSION, kind: String(kind), severity: String(severity), ...fields };
+    diagWriteQueue = diagWriteQueue.then(async () => {
+      const d = await chrome.storage.local.get({ desktopDiagLogs: [] });
+      const prev = Array.isArray(d.desktopDiagLogs) ? d.desktopDiagLogs : [];
+      await chrome.storage.local.set({ desktopDiagLogs: [entry, ...prev].slice(0, MAX_DESKTOP_DIAG_LOGS) });
+    }).catch(() => {});
+    return diagWriteQueue;
+  }
+
+  function persistDesktopTabs() {
+    if (serverRole || !chrome.storage?.session) return;
+    const snap = {};
+    for (const [tid, st] of desktopTabs.entries()) {
+      snap[String(tid)] = {
+        running: st.running, runStartedAt: st.runStartedAt, quietSince: st.quietSince,
+        domGenerating: st.domGenerating, domPending: st.domPending, approveGraceUntil: st.approveGraceUntil,
+        lastPath: st.lastPath, pageOpenedAt: st.pageOpenedAt, triggerSource: st.triggerSource
+      };
+    }
+    chrome.storage.session.set({ [DESKTOP_SESSION_KEY]: snap }).catch(() => {});
+  }
+
+  async function hydrateDesktopTabs() {
+    if (serverRole || !chrome.storage?.session) return;
+    try {
+      const d = await chrome.storage.session.get(DESKTOP_SESSION_KEY);
+      const snap = d?.[DESKTOP_SESSION_KEY];
+      if (!snap || typeof snap !== 'object') return;
+      for (const [k, v] of Object.entries(snap)) {
+        const tid = Number(k);
+        if (!tid || desktopTabs.has(tid) || !v || typeof v !== 'object') continue;
+        desktopTabs.set(tid, {
+          running: Boolean(v.running), runStartedAt: Number(v.runStartedAt) || 0,
+          quietSince: Number(v.quietSince) || 0, activeStreams: new Set(),
+          domGenerating: Boolean(v.domGenerating), domPending: Boolean(v.domPending),
+          approveGraceUntil: Number(v.approveGraceUntil) || 0, settleTimer: null,
+          lastPath: String(v.lastPath || ''), pageOpenedAt: Number(v.pageOpenedAt) || Date.now(),
+          triggerSource: String(v.triggerSource || ''), sawIdle: true, coldOpenLogged: false
+        });
+        if (v.running) scheduleDesktopSettle(tid);
+      }
+    } catch (_) {}
   }
 
   async function clearNotificationsForTab(tabId) {
@@ -219,6 +270,15 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
       message: isWarn ? `${msg.reason || '自动审批未生效'}\n${msg.snippet || ''}`.trim() : (msg.pageTitle || tab.title || 'Gemini').slice(0, 60),
       silent: true, requireInteraction: true, priority: 2
     });
+    appendDesktopDiag('alert_shown', isWarn ? 'warn' : 'info', {
+      kind: isWarn ? 'attention' : 'completed',
+      tabId: tab.id,
+      tabTitle: String(msg.pageTitle || tab.title || '').slice(0, 80),
+      reason: String(msg.reason || ''),
+      durationSec: Number(msg.durationSec) || 0,
+      trigger: String(msg.trigger || ''),
+      snippet: String(msg.snippet || '').slice(0, 120)
+    });
     return { ok: true, notifId };
   }
 
@@ -231,7 +291,8 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
     if (!st) {
       st = {
         running: false, runStartedAt: 0, quietSince: 0, activeStreams: new Set(),
-        domGenerating: false, domPending: false, approveGraceUntil: 0, settleTimer: null, lastPath: ''
+        domGenerating: false, domPending: false, approveGraceUntil: 0, settleTimer: null,
+        lastPath: '', pageOpenedAt: Date.now(), triggerSource: '', sawIdle: false, coldOpenLogged: false
       };
       desktopTabs.set(tabId, st);
     }
@@ -246,13 +307,14 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
     const st = desktopTabs.get(tabId);
     if (st) clearDesktopSettleTimer(st);
     desktopTabs.delete(tabId);
+    persistDesktopTabs();
     if (clearNotif) {
       clearNotificationsForTab(tabId).catch(() => {});
       chrome.tabs.sendMessage(tabId, { type: 'GAA_DISMISS_ALERT' }).catch(() => {});
     }
   }
 
-  function markDesktopActive(tabId, now) {
+  function markDesktopActive(tabId, now, source = 'dom') {
     const st = ensureDesktopTab(tabId);
     clearDesktopSettleTimer(st);
     st.quietSince = 0;
@@ -260,8 +322,13 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
     if (!st.running) {
       st.running = true;
       st.runStartedAt = now;
+      st.triggerSource = source;
+      persistDesktopTabs();
       clearNotificationsForTab(tabId).catch(() => {});
       chrome.tabs.sendMessage(tabId, { type: 'GAA_DISMISS_ALERT' }).catch(() => {});
+    } else if (source === 'stream' && st.triggerSource !== 'stream') {
+      st.triggerSource = 'stream';
+      persistDesktopTabs();
     }
   }
 
@@ -286,16 +353,25 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
     }
     const endTs = st.quietSince || now;
     const durationSec = Math.max(0, Math.round((endTs - st.runStartedAt) / 1000));
+    const trigger = st.triggerSource || 'dom';
     st.running = false;
     st.runStartedAt = 0;
     st.quietSince = 0;
     st.approveGraceUntil = 0;
+    st.triggerSource = '';
+    persistDesktopTabs();
     const { settings } = await getDesktopState();
     const minSec = DESKTOP_MIN_NOTIFY_SEC;
-    if (!settings.notifyOnComplete || durationSec < minSec) return;
+    if (!settings.notifyOnComplete || durationSec < minSec) {
+      appendDesktopDiag('alert_suppressed', 'info', {
+        reason: !settings.notifyOnComplete ? 'notify_disabled' : 'too_short',
+        tabId, durationSec, minSec, trigger
+      });
+      return;
+    }
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) return;
-    await raiseTaskAlert(tab, { kind: 'completed', pageTitle: tab.title, durationSec });
+    await raiseTaskAlert(tab, { kind: 'completed', pageTitle: tab.title, durationSec, trigger });
     chrome.tabs.sendMessage(tabId, { type: 'GAA_SHOW_ALERT', kind: 'completed', durationSec }).catch(() => {});
   }
 
@@ -321,7 +397,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
     if (tabId <= 0) return;
     const st = ensureDesktopTab(tabId);
     st.activeStreams.add(reqId);
-    markDesktopActive(tabId, Date.now());
+    markDesktopActive(tabId, Date.now(), 'stream');
   }
 
   function onDesktopStreamEnd(tabId, reqId) {
@@ -349,15 +425,33 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
       resetDesktopTab(tabId, true);
     }
     const st = ensureDesktopTab(tabId);
-    if (nextPath) st.lastPath = nextPath;
+    if (nextPath && st.lastPath !== nextPath) {
+      st.lastPath = nextPath;
+      st.pageOpenedAt = Date.now();
+      st.sawIdle = false;
+      st.coldOpenLogged = false;
+    }
     st.domGenerating = Boolean(msg.generating);
     st.domPending = Boolean(msg.pending);
     if (st.domGenerating) {
-      markDesktopActive(tabId, Date.now());
+      const now = Date.now();
+      const pageAgeMs = now - (st.pageOpenedAt || now);
+      if (!st.running && st.activeStreams.size === 0 && !st.sawIdle) {
+        if (!st.coldOpenLogged) {
+          st.coldOpenLogged = true;
+          appendDesktopDiag('alert_suppressed', 'info', {
+            reason: 'cold_open_dom_hydration', tabId, tabTitle: String(tab.title || '').slice(0, 80),
+            pageAgeMs, url: String(msg.url || tab.url || '').slice(0, 140)
+          });
+        }
+        return;
+      }
+      markDesktopActive(tabId, now, 'dom');
     } else if (st.domPending) {
       clearDesktopSettleTimer(st);
       st.quietSince = 0;
     } else {
+      st.sawIdle = true;
       scheduleDesktopSettle(tabId);
     }
   }
@@ -459,13 +553,20 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
         sendResponse({ ok: true });
         return;
       }
-      if (msg?.type === 'GAUTO_DIAG' && serverRole) {
+      if (msg?.type === 'GAUTO_DIAG') {
         const fields = { ...(msg.fields || {}) };
-        if (fields.attachSnapshot) {
+        if (serverRole) {
+          if (fields.attachSnapshot) {
+            delete fields.attachSnapshot;
+            fields.snapshot = pool.buildIncidentSnapshot();
+          }
+          ctx.emitDiag(String(msg.kind || 'unknown_diag'), String(msg.severity || 'warn'), fields);
+        } else {
           delete fields.attachSnapshot;
-          fields.snapshot = pool.buildIncidentSnapshot();
+          await appendDesktopDiag(String(msg.kind || 'unknown_diag'), String(msg.severity || 'warn'), {
+            tabId: tab?.id || null, tabTitle: String(tab?.title || '').slice(0, 80), ...fields
+          });
         }
-        ctx.emitDiag(String(msg.kind || 'unknown_diag'), String(msg.severity || 'warn'), fields);
         sendResponse({ ok: true });
         return;
       }
@@ -527,12 +628,20 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
             snippet: (msg.snippet || '').slice(0, 160),
             snapshot: pool.buildIncidentSnapshot()
           });
+        } else {
+          await appendDesktopDiag('trusted_click_failed', 'error', {
+            tabId: tab?.id || null, tabTitle: String(tab?.title || '').slice(0, 80),
+            url: tab?.url || '', button: msg.buttonText || '',
+            reason: String(res?.reason || 'trusted_click_failed'),
+            snippet: (msg.snippet || '').slice(0, 120)
+          });
         }
         sendResponse(res);
         return;
       }
-      if (msg?.type === 'GAUTO_FUSE_TRIPPED' && serverRole) {
-        ctx.emitEvent('loop_fuse_tripped', { url: msg.url || '', title: msg.title || '' });
+      if (msg?.type === 'GAUTO_FUSE_TRIPPED') {
+        if (serverRole) ctx.emitEvent('loop_fuse_tripped', { url: msg.url || '', title: msg.title || '' });
+        else await appendDesktopDiag('loop_fuse_tripped', 'warn', { tabId: tab?.id || null, url: msg.url || '', tabTitle: String(msg.title || '').slice(0, 80) });
         sendResponse({ ok: true });
         return;
       }
@@ -552,11 +661,11 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
       if (msg?.type === 'GAA_GET_OVERVIEW') {
         const all = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
         const liveTabs = all.map((t) => ({ id: t.id, windowId: t.windowId, title: t.title || t.url, url: t.url, active: t.active }));
-        sendResponse({ ok: true, ...(await getDesktopState()), liveTabs, suspendedTabs: [] });
+        sendResponse({ ok: true, extVersion: EXT_VERSION, ...(await getDesktopState()), liveTabs, suspendedTabs: [] });
         return;
       }
       if (msg?.type === 'GAA_CLEAR_LOGS') {
-        await chrome.storage.local.set({ totalApproved: 0, logs: [] });
+        await chrome.storage.local.set({ totalApproved: 0, logs: [], desktopDiagLogs: [] });
         await updateBadge();
         sendResponse({ ok: true });
         return;
@@ -597,12 +706,12 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
 
   const swErrCooldowns = new Map();
   const reportSwError = (ev) => {
-    if (!serverRole) return;
     const msg = String(ev?.message || ev?.reason?.message || ev?.reason || 'sw_error').slice(0, 160);
     const now = Date.now();
     if (now - (swErrCooldowns.get(msg) || 0) < 10000) return;
     swErrCooldowns.set(msg, now);
-    ctx.emitDiag('ext_runtime_error', 'error', { source: 'service_worker', message: msg });
+    if (serverRole) ctx.emitDiag('ext_runtime_error', 'error', { source: 'service_worker', message: msg });
+    else appendDesktopDiag('ext_runtime_error', 'error', { source: 'service_worker', message: msg });
   };
   if (typeof self.addEventListener === 'function') {
     self.addEventListener('error', reportSwError);
@@ -612,7 +721,10 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   async function boot() {
     chrome.alarms.create('gaa-heartbeat', { periodInMinutes: 0.5 });
     const isSrv = await syncManagedConfig();
-    if (!isSrv) await chrome.storage.local.set({ gaaServerState: { active: false, mode: 'guard' } });
+    if (!isSrv) {
+      await chrome.storage.local.set({ gaaServerState: { active: false, mode: 'guard' } });
+      await hydrateDesktopTabs();
+    }
     await updateBadge();
   }
 
