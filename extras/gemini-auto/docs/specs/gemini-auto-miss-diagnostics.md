@@ -36,9 +36,9 @@
       "kind": "card_skipped",
       "severity": "warn",
       "fields": {
-        "chat_id": "a8c0e8a5a9dec5ec",
-        "url": "https://gemini.google.com/app/a8c0e8a5a9dec5ec",
-        "title": "雷神加速器自动化插件开发",
+        "chat_id": "samplechat000001",
+        "url": "https://gemini.google.com/app/samplechat000001",
+        "title": "Sample Task Conversation",
         "reason": "button_not_visible",
         "button": "允许",
         "snippet": "..."

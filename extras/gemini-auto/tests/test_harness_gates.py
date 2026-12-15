@@ -1,0 +1,57 @@
+import pathlib
+import py_compile
+import subprocess
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+class HarnessGatesTest(unittest.TestCase):
+    def test_python_files_compile(self):
+        py_files = [
+            ROOT / "gauto",
+            ROOT / "gswarm",
+            ROOT / "ghistory",
+            ROOT / "ops" / "harnesscheck.py",
+        ]
+        for sub in ("app", "swarm", "history", "tests"):
+            py_files.extend(sorted((ROOT / sub).glob("*.py")))
+        for path in py_files:
+            with self.subTest(file=str(path.relative_to(ROOT))):
+                py_compile.compile(str(path), doraise=True)
+
+    def test_extension_js_syntax(self):
+        js_files = sorted((ROOT / "extension").glob("*.js"))
+        self.assertTrue(js_files, "Expected extension/*.js files")
+        for path in js_files:
+            with self.subTest(file=str(path.relative_to(ROOT))):
+                proc = subprocess.run(
+                    ["node", "--check", str(path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"{path.name} failed node --check:\n{proc.stderr}",
+                )
+
+    def test_harnesscheck_gates(self):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "ops" / "harnesscheck.py")],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"harnesscheck.py failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -38,39 +38,48 @@ class FakeHistoryExtensionPeer(FakeExtensionPeer):
         if self.busy_error:
             self.send_json({"reply_to": rid, "ok": False, "http_status": 409, "error": {"code": "ERR_HISTORY_BUSY", "message": "busy"}})
             return
-        if action == "history_list":
-            if self.list_error:
-                st, code, m = self.list_error
-                self.send_json({"reply_to": rid, "ok": False, "http_status": st, "error": {"code": code, "message": m}})
-                return
-            max_n = int(p.get("max_items") or 0)
-            items = self.history_items[:max_n] if max_n > 0 else list(self.history_items)
-            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "items": items, "complete": max_n == 0, "total": len(items)}})
+        handlers = {
+            "history_list": self._handle_history_list,
+            "history_export": self._handle_history_export,
+            "history_delete": self._handle_history_delete,
+        }
+        handler = handlers.get(action)
+        if handler:
+            handler(rid, p)
+
+    def _handle_history_list(self, rid: str, payload: dict) -> None:
+        if self.list_error:
+            st, code, m = self.list_error
+            self.send_json({"reply_to": rid, "ok": False, "http_status": st, "error": {"code": code, "message": m}})
             return
-        if action == "history_export":
-            cid = str(p.get("chat_id") or "")
-            self.export_calls.append(cid)
-            if cid in self.fail_export_ids:
-                st, code, m = self.fail_export_ids[cid]
-                self.send_json({"reply_to": rid, "ok": False, "http_status": st, "error": {"code": code, "message": m}})
-                return
-            chat = self.history_chats.get(cid)
-            if not chat:
-                self.send_json({"reply_to": rid, "ok": False, "http_status": 404, "error": {"code": "ERR_CHAT_NOT_FOUND", "message": cid}})
-                return
-            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "chat": chat}})
+        max_n = int(payload.get("max_items") or 0)
+        items = self.history_items[:max_n] if max_n > 0 else list(self.history_items)
+        self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "items": items, "complete": max_n == 0, "total": len(items)}})
+
+    def _handle_history_export(self, rid: str, payload: dict) -> None:
+        cid = str(payload.get("chat_id") or "")
+        self.export_calls.append(cid)
+        if cid in self.fail_export_ids:
+            st, code, m = self.fail_export_ids[cid]
+            self.send_json({"reply_to": rid, "ok": False, "http_status": st, "error": {"code": code, "message": m}})
             return
-        if action == "history_delete":
-            cid = str(p.get("chat_id") or "")
-            self.deleted_calls.append(cid)
-            if cid in self.protected_ids:
-                self.send_json({"reply_to": rid, "ok": False, "http_status": 409, "error": {"code": "ERR_PROTECTED_CHAT", "message": f"protected: {cid}"}})
-                return
-            if cid in self.fail_delete_ids:
-                st, code, m = self.fail_delete_ids[cid]
-                self.send_json({"reply_to": rid, "ok": False, "http_status": st, "error": {"code": code, "message": m}})
-                return
-            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "chat_id": cid, "deleted": True}})
+        chat = self.history_chats.get(cid)
+        if not chat:
+            self.send_json({"reply_to": rid, "ok": False, "http_status": 404, "error": {"code": "ERR_CHAT_NOT_FOUND", "message": cid}})
+            return
+        self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "chat": chat}})
+
+    def _handle_history_delete(self, rid: str, payload: dict) -> None:
+        cid = str(payload.get("chat_id") or "")
+        self.deleted_calls.append(cid)
+        if cid in self.protected_ids:
+            self.send_json({"reply_to": rid, "ok": False, "http_status": 409, "error": {"code": "ERR_PROTECTED_CHAT", "message": f"protected: {cid}"}})
+            return
+        if cid in self.fail_delete_ids:
+            st, code, m = self.fail_delete_ids[cid]
+            self.send_json({"reply_to": rid, "ok": False, "http_status": st, "error": {"code": code, "message": m}})
+            return
+        self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "chat_id": cid, "deleted": True}})
 
 
 class HistoryCliContractTests(unittest.TestCase):

@@ -128,8 +128,12 @@ if [ -f skill/SKILL.md ]; then
     exit 2
   fi
   if ! python3 - << 'SKILLPY'
-import pathlib, re, sys
-priv = re.compile(r"(?:\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|\b192\.168\.\d{1,3}\.\d{1,3}\b|\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b|ffmx_debian|devctl\.dpdns\.org)")
+import os, pathlib, re, sys
+pat = r"(?:\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|\b192\.168\.\d{1,3}\.\d{1,3}\b|\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b)"
+extra = os.environ.get("HARNESS_EXTRA_PRIVATE_REGEX", "").strip()
+if extra:
+    pat = f"(?:{pat}|{extra})"
+priv = re.compile(pat)
 errs = []
 for f in sorted(pathlib.Path("skill").rglob("*.md")) + sorted(pathlib.Path("skill").rglob("*.tmpl")):
     m = priv.search(f.read_text(encoding="utf-8"))

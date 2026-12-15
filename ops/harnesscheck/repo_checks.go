@@ -13,7 +13,7 @@ import (
 
 var (
 	reSkillRev  = regexp.MustCompile(`<!-- skill-rev: v[0-9]+\.[0-9]+\.[0-9]+ -->`)
-	rePrivateID = regexp.MustCompile(`(?:\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|\b192\.168\.\d{1,3}\.\d{1,3}\b|\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b|ffmx_debian|devctl\.dpdns\.org)`)
+	rePrivateID = regexp.MustCompile(`(?:\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|\b192\.168\.\d{1,3}\.\d{1,3}\b|\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b)`)
 )
 
 func runRepoChecks() []string {
@@ -122,8 +122,16 @@ func scanSkillPrivateRefs(root string) []string {
 		if rerr != nil {
 			return nil
 		}
-		if m := rePrivateID.FindString(string(b)); m != "" {
+		text := string(b)
+		if m := rePrivateID.FindString(text); m != "" {
 			errs = append(errs, fmt.Sprintf("%s: contains private/personal reference %q", path, m))
+		}
+		if extra := strings.TrimSpace(os.Getenv("HARNESS_EXTRA_PRIVATE_REGEX")); extra != "" {
+			if reExtra, cerr := regexp.Compile(extra); cerr == nil {
+				if m := reExtra.FindString(text); m != "" {
+					errs = append(errs, fmt.Sprintf("%s: contains private/personal reference %q", path, m))
+				}
+			}
 		}
 		return nil
 	})

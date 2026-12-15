@@ -83,16 +83,16 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [] } 
 }
 
 async function testSoftSyncBounceDoesNotCoolOrDuplicate() {
-  const chatUrl = 'https://gemini.google.com/app/9a405fb78abb7aa5';
+  const chatUrl = 'https://gemini.google.com/app/samplechat000001';
   const h = createPoolHarness({
     maxTabs: 5,
     tabStaggerSec: 1,
     initialTabs: [
       { id: 1, url: 'https://gemini.google.com/app', pinned: true, title: 'Google Gemini' },
-      { id: 2, url: chatUrl, pinned: false, title: 'Debian服务器连接与文档读取' }
+      { id: 2, url: chatUrl, pinned: false, title: 'Sample Task Conversation' }
     ]
   });
-  const links = [{ url: chatUrl, label: 'Debian服务器连接与文档读取', rank: 1, icons: ['flag'], priority: 2 }];
+  const links = [{ url: chatUrl, label: 'Sample Task Conversation', rank: 1, icons: ['flag'], priority: 2 }];
   h.reportHub(links);
   h.reportTab(2, { url: chatUrl, anyPendingCard: false });
   await h.pool.reconcile();
@@ -149,8 +149,8 @@ async function testRealRedirectBounceStillCoolsAfterGrace() {
 }
 
 async function testDuplicatePassiveTabsAreDeduplicated() {
-  const stuckUrl = 'https://gemini.google.com/app/9a405fb78abb7aa5';
-  const ipv6Url = 'https://gemini.google.com/app/49b51741159d1f73';
+  const stuckUrl = 'https://gemini.google.com/app/samplechat000001';
+  const ipv6Url = 'https://gemini.google.com/app/samplechat000002';
   const h = createPoolHarness({
     maxTabs: 4,
     tabStaggerSec: 1,
@@ -277,7 +277,7 @@ async function testUnannouncedBriefHubBounceDoesNotCool() {
 }
 
 async function testSoftSyncBounceToHubDoesNotResetSoftSyncCount() {
-  const stuckUrl = 'https://gemini.google.com/app/9a405fb78abb7aa5';
+  const stuckUrl = 'https://gemini.google.com/app/samplechat000001';
   const h = createPoolHarness({
     maxTabs: 4,
     tabStaggerSec: 1,

@@ -409,6 +409,98 @@ def _container_http(cname: str, path: str) -> str:
     ).strip()
 
 
+def _verify_initial_clicks_and_status(state_dir: pathlib.Path, get_mock_state):
+    deadline = time.time() + 22
+    while time.time() < deadline:
+        try:
+            ms = get_mock_state()
+            if "chat_dom_1111" in ms["clicked"] and "chat_trusted_2222" in ms["clicked"]:
+                break
+        except Exception:
+            pass
+        time.sleep(0.4)
+    ms = get_mock_state()
+    assert ms["clicked"].get("chat_dom_1111") == "0", f"Expected DOM-Instant click on chat_dom_1111, got {ms}"
+    assert ms["clicked"].get("chat_trusted_2222") == "1", f"Expected chrome.debugger isTrusted=1 click on chat_trusted_2222, got {ms}"
+    print("[PASS] 1/8 Unpacked MV3 extension loaded + Pinned Hub sidenav expand + DOM-Instant & chrome.debugger isTrusted click")
+
+    idle_tab = None
+    st = {}
+    for _ in range(15):
+        st = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
+        assert st.get("engine") == "ext-v4", f"Expected engine=ext-v4, got {st}"
+        idle_tab = next((t for t in st["tabs"] if "chat_idle_3333" in t["url"]), None)
+        if idle_tab and idle_tab["state"] != "INIT":
+            break
+        time.sleep(0.4)
+    assert idle_tab and idle_tab["state"] == "WATCHING", f"TTS Stop button falsely triggered thinking: idle_tab={idle_tab} st={st}"
+    print("[PASS] 2/8 Pinned Hub status.json (engine=ext-v4) & TTS Stop anti-false-positive")
+
+
+def _verify_reactive_and_core_probe(get_mock_state):
+    _container_http(CONTAINER_NAME, "/trigger_cmd?cmd=inject_dyn")
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        ms_dyn = get_mock_state()
+        if "chat_dynamic_realtime" in ms_dyn["clicked"] and "dlg_clicked" in ms_dyn:
+            break
+        time.sleep(0.1)
+    ms_dyn = get_mock_state()
+    assert "chat_dynamic_realtime" in ms_dyn["clicked"], f"Dynamic card not clicked: {ms_dyn}"
+    e2e_latency_ms = ms_dyn["clicked_ts"]["chat_dynamic_realtime"] - ms_dyn["dyn_inj_ts"]
+    assert e2e_latency_ms < 250, f"Expected <250ms reactive click, got {e2e_latency_ms}ms"
+    assert not ms_dyn.get("dlg_clicked"), f"Non-confirmation dialog was falsely clicked: {ms_dyn}"
+    print(f"[PASS] 3/8 Pure reactive background-tab click in {e2e_latency_ms}ms + non-confirmation dialog safety")
+
+    _container_http(CONTAINER_NAME, "/trigger_cmd?cmd=probe_core")
+    pr = None
+    for _ in range(20):
+        pr = get_mock_state().get("probe_result")
+        if pr:
+            break
+        time.sleep(0.15)
+    assert pr and pr.get("ok") and pr.get("stealth"), f"reflex_core probe or MV3 isolated-world stealth failed: {pr}"
+    assert pr["cmdOnly"] == ["c-cmd"] and pr["allCnt"] == 2 and not pr["sideFP"], f"core locator mismatch: {pr}"
+    assert pr["phases"] == ["IDLE", "RUNNING", "SETTLING", "COMPLETED"], f"phase tracker mismatch: {pr}"
+    print("[PASS] 4/8 Single-source reflex_core (onlyCommandCards, sidebar thinking anti-FP, 4-phase tracker)")
+
+
+def _verify_lru_and_bounce_cooldown(state_dir: pathlib.Path, get_mock_state):
+    _container_http(CONTAINER_NAME, "/add_fifth_chat")
+    deadline = time.time() + 14
+    while time.time() < deadline:
+        ms = get_mock_state()
+        if "chat_fifth_5555" in ms["clicked"]:
+            break
+        time.sleep(0.4)
+    assert "chat_fifth_5555" in ms["clicked"], f"LRU rotation failed to open & click 5th chat: {ms}"
+    events_txt = (state_dir / "events.jsonl").read_text(encoding="utf-8")
+    assert "tab_rotated" in events_txt, "Expected tab_rotated event when passive pool was full"
+    print("[PASS] 6/8 Live SPA sidebar update + cold-first LRU passive tab rotation")
+
+    _container_http(CONTAINER_NAME, "/add_bounce_chat")
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if "tab_redirect_bounce_cooled" in (state_dir / "events.jsonl").read_text(encoding="utf-8"):
+            break
+        time.sleep(0.4)
+    assert "tab_redirect_bounce_cooled" in (state_dir / "events.jsonl").read_text(encoding="utf-8")
+    print("[PASS] 7/8 Redirect-bounce 120s cooldown prevents rotation storm")
+
+
+def _verify_ttl_standby_and_wake(state_dir: pathlib.Path):
+    (state_dir / "control.json").write_text(json.dumps({
+        "mode": "guard", "ttl_sec": 2, "idle_sec": 120, "max_tabs": 4, "started_at": time.time(),
+    }), encoding="utf-8")
+    time.sleep(3.5)
+    st = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
+    assert st["mode"] == "standby" and st["running"] is True and st["stop_reason"] == "ttl_expired", f"Expected standby ttl_expired, got {st}"
+
+    w_code, w_doc = _unix_rpc(state_dir / "supervisor.sock", "POST", "/v1/wake", {})
+    assert w_code == 200 and w_doc["mode"] == "guard" and w_doc["woke"] is True
+    print("[PASS] 8/8 TTL standby transition (running=True) + /v1/wake instant recovery")
+
+
 def run_selftest():
     tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="gauto-v4-selftest-"))
     try:
@@ -442,92 +534,12 @@ def run_selftest():
         def get_mock_state() -> dict:
             return json.loads(_container_http(CONTAINER_NAME, "/state"))
 
-        deadline = time.time() + 22
-        while time.time() < deadline:
-            try:
-                ms = get_mock_state()
-                if "chat_dom_1111" in ms["clicked"] and "chat_trusted_2222" in ms["clicked"]:
-                    break
-            except Exception:
-                pass
-            time.sleep(0.4)
-        ms = get_mock_state()
-        assert ms["clicked"].get("chat_dom_1111") == "0", f"Expected DOM-Instant click on chat_dom_1111, got {ms}"
-        assert ms["clicked"].get("chat_trusted_2222") == "1", f"Expected chrome.debugger isTrusted=1 click on chat_trusted_2222, got {ms}"
-        print("[PASS] 1/8 Unpacked MV3 extension loaded + Pinned Hub sidenav expand + DOM-Instant & chrome.debugger isTrusted click")
-
-        idle_tab = None
-        for _ in range(15):
-            st = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
-            assert st.get("engine") == "ext-v4", f"Expected engine=ext-v4, got {st}"
-            idle_tab = next((t for t in st["tabs"] if "chat_idle_3333" in t["url"]), None)
-            if idle_tab and idle_tab["state"] != "INIT":
-                break
-            time.sleep(0.4)
-        assert idle_tab and idle_tab["state"] == "WATCHING", f"TTS Stop button falsely triggered thinking: idle_tab={idle_tab} st={st}"
-        print("[PASS] 2/8 Pinned Hub status.json (engine=ext-v4) & TTS Stop anti-false-positive")
-
-        _container_http(CONTAINER_NAME, "/trigger_cmd?cmd=inject_dyn")
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
-            ms_dyn = get_mock_state()
-            if "chat_dynamic_realtime" in ms_dyn["clicked"] and "dlg_clicked" in ms_dyn:
-                break
-            time.sleep(0.1)
-        ms_dyn = get_mock_state()
-        assert "chat_dynamic_realtime" in ms_dyn["clicked"], f"Dynamic card not clicked: {ms_dyn}"
-        e2e_latency_ms = ms_dyn["clicked_ts"]["chat_dynamic_realtime"] - ms_dyn["dyn_inj_ts"]
-        assert e2e_latency_ms < 250, f"Expected <250ms reactive click, got {e2e_latency_ms}ms"
-        assert not ms_dyn.get("dlg_clicked"), f"Non-confirmation dialog was falsely clicked: {ms_dyn}"
-        print(f"[PASS] 3/8 Pure reactive background-tab click in {e2e_latency_ms}ms + non-confirmation dialog safety")
-
-        _container_http(CONTAINER_NAME, "/trigger_cmd?cmd=probe_core")
-        pr = None
-        for _ in range(20):
-            pr = get_mock_state().get("probe_result")
-            if pr:
-                break
-            time.sleep(0.15)
-        assert pr and pr.get("ok") and pr.get("stealth"), f"reflex_core probe or MV3 isolated-world stealth failed: {pr}"
-        assert pr["cmdOnly"] == ["c-cmd"] and pr["allCnt"] == 2 and not pr["sideFP"], f"core locator mismatch: {pr}"
-        assert pr["phases"] == ["IDLE", "RUNNING", "SETTLING", "COMPLETED"], f"phase tracker mismatch: {pr}"
-        print("[PASS] 4/8 Single-source reflex_core (onlyCommandCards, sidebar thinking anti-FP, 4-phase tracker)")
-
+        _verify_initial_clicks_and_status(state_dir, get_mock_state)
+        _verify_reactive_and_core_probe(get_mock_state)
         _verify_task_mode_lease_rpc(state_dir, get_mock_state)
         _verify_history_e2e(state_dir, get_mock_state)
-
-        _container_http(CONTAINER_NAME, "/add_fifth_chat")
-        deadline = time.time() + 14
-        while time.time() < deadline:
-            ms = get_mock_state()
-            if "chat_fifth_5555" in ms["clicked"]:
-                break
-            time.sleep(0.4)
-        assert "chat_fifth_5555" in ms["clicked"], f"LRU rotation failed to open & click 5th chat: {ms}"
-        events_txt = (state_dir / "events.jsonl").read_text(encoding="utf-8")
-        assert "tab_rotated" in events_txt, "Expected tab_rotated event when passive pool was full"
-        print("[PASS] 6/8 Live SPA sidebar update + cold-first LRU passive tab rotation")
-
-        _container_http(CONTAINER_NAME, "/add_bounce_chat")
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            if "tab_redirect_bounce_cooled" in (state_dir / "events.jsonl").read_text(encoding="utf-8"):
-                break
-            time.sleep(0.4)
-        assert "tab_redirect_bounce_cooled" in (state_dir / "events.jsonl").read_text(encoding="utf-8")
-        print("[PASS] 7/8 Redirect-bounce 120s cooldown prevents rotation storm")
-
-        (state_dir / "control.json").write_text(json.dumps({
-            "mode": "guard", "ttl_sec": 2, "idle_sec": 120, "max_tabs": 4, "started_at": time.time(),
-        }), encoding="utf-8")
-        time.sleep(3.5)
-        st = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
-        assert st["mode"] == "standby" and st["running"] is True and st["stop_reason"] == "ttl_expired", f"Expected standby ttl_expired, got {st}"
-
-        w_code, w_doc = _unix_rpc(state_dir / "supervisor.sock", "POST", "/v1/wake", {})
-        assert w_code == 200 and w_doc["mode"] == "guard" and w_doc["woke"] is True
-        print("[PASS] 8/8 TTL standby transition (running=True) + /v1/wake instant recovery")
-
+        _verify_lru_and_bounce_cooldown(state_dir, get_mock_state)
+        _verify_ttl_standby_and_wake(state_dir)
         _verify_diagnostics_e2e(state_dir)
         print("ALL_SELFTESTS_PASSED")
     except Exception:

@@ -77,7 +77,7 @@ class TestDiagStoreAndCli(unittest.TestCase):
         now = 1_700_000_000.0
         ev_file = self.state_dir / diag_store.EVENTS_FILENAME
         ev_lines = [
-            json.dumps({"ts": "2026-12-15T04:00:00+0800", "epoch": now - 4000, "kind": "auto_approved", "url": "https://gemini.google.com/app/chatA111", "title": "雷神插件"}),
+            json.dumps({"ts": "2026-12-15T04:00:00+0800", "epoch": now - 4000, "kind": "auto_approved", "url": "https://gemini.google.com/app/chatA111", "title": "测试会话A"}),
             "{corrupt json line",
             json.dumps({"ts": "2026-12-15T04:50:00+0800", "epoch": now - 600, "kind": "entered_standby", "reason": "auth_required"}),
         ]
@@ -86,17 +86,17 @@ class TestDiagStoreAndCli(unittest.TestCase):
             self.state_dir,
             "sidebar_signal_changed",
             severity="info",
-            fields={"url": "https://gemini.google.com/app/chatA111", "title": "雷神插件", "rank": 1, "icons": ["flag"], "priority": 2},
+            fields={"url": "https://gemini.google.com/app/chatA111", "title": "测试会话A", "rank": 1, "icons": ["flag"], "priority": 2},
             now=now - 300,
         )
         diag_store.append_diag(
             self.state_dir,
             "card_click_exhausted",
             severity="error",
-            fields={"url": "https://gemini.google.com/app/chatA111", "title": "雷神插件", "reason": "cdp_failed"},
+            fields={"url": "https://gemini.google.com/app/chatA111", "title": "测试会话A", "reason": "cdp_failed"},
             now=now - 100,
         )
-        chat_rows = diag_store.query_logs(self.state_dir, diag_store.LogQuery(chat="雷神", limit=20), now=now)
+        chat_rows = diag_store.query_logs(self.state_dir, diag_store.LogQuery(chat="测试会话", limit=20), now=now)
         self.assertEqual([r["kind"] for r in chat_rows], ["auto_approved", "sidebar_signal_changed", "card_click_exhausted"])
         err_rows = diag_store.query_logs(self.state_dir, diag_store.LogQuery(errors_only=True, since_sec=1800, limit=20), now=now)
         self.assertEqual([r["kind"] for r in err_rows], ["entered_standby", "card_click_exhausted"])
