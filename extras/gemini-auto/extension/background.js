@@ -147,10 +147,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
       if (ws !== sock) return;
       let msg = null;
       try { msg = JSON.parse(String(ev.data || '{}')); } catch (_) { return; }
-      if (msg.type === 'RELOAD_EXT') {
-        chrome.runtime.reload();
-        return;
-      } else if (msg.type === 'SET_MODE') {
+      if (msg.type === 'SET_MODE') {
         await applyServerModeFrame(msg);
       } else if (msg.type === 'RPC' && msg.id) {
         try {
@@ -411,6 +408,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   );
   chrome.webRequest.onErrorOccurred.addListener(
     (d) => {
+      if (serverRole && d.tabId > 0) pool.onNetworkError(d.tabId, d.error || '');
       if (!d.url.includes('StreamGenerate')) return;
       if (serverRole) pool.onStreamEnd(d.tabId, d.requestId);
       else onDesktopStreamEnd(d.tabId, d.requestId);
@@ -536,6 +534,15 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
       if (msg?.type === 'GAUTO_FUSE_TRIPPED' && serverRole) {
         ctx.emitEvent('loop_fuse_tripped', { url: msg.url || '', title: msg.title || '' });
         sendResponse({ ok: true });
+        return;
+      }
+      if (msg?.type === 'GAUTO_TRUSTED_EXPAND_SIDENAV' && serverRole) {
+        const tid = tab?.id;
+        const allowed = Boolean(tid && (tab?.pinned || tid === pool.getHubTabId() || historyCtl.isHistoryTab(tid)));
+        const res = allowed
+          ? await ui.performTrustedSidenavExpand(tid, () => serverRole && serverMode === 'guard')
+          : { ok: false, reason: 'not_hub_or_history_tab' };
+        sendResponse(res);
         return;
       }
       if (msg?.type === 'GAA_DESKTOP_ACTIVITY') { onDesktopActivity(tab, msg); sendResponse({ ok: true }); return; }

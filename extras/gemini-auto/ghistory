@@ -37,8 +37,10 @@ def _cmd_list(args, client: HistoryClient, store: HistoryStore) -> int:
 
 def _cmd_export(args, client: HistoryClient, store: HistoryStore) -> int:
     opts = {
-        "ids": args.ids, "ids_file": args.ids_file, "all_records": args.all_records,
+        "ids": ",".join(args.ids_list), "ids_file": args.ids_file, "all_records": args.all_records,
         "force": args.force, "include_thoughts_md": args.include_thoughts_md, "delay_range": args.delay_range,
+        "scroll_timeout_sec": args.scroll_timeout_sec,
+        "progress": not args.quiet,
     }
     res = run_export(client, store, opts)
     msg = (
@@ -94,12 +96,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     p_exp = sub.add_parser("export", help="Incrementally export chats to local JSON and Markdown archive")
-    p_exp.add_argument("--ids", default="", help="Comma-separated chat IDs")
+    p_exp.add_argument("--ids", "--chat-id", "--chat", dest="ids_list", action="append", default=[], help="Comma-separated chat IDs")
     p_exp.add_argument("--ids-file", default="", help="File with one chat ID per line")
     p_exp.add_argument("--all", dest="all_records", action="store_true", help="Export all active records in index.json")
     p_exp.add_argument("--force", action="store_true", help="Re-export even if already present locally")
     p_exp.add_argument("--include-thoughts-md", action="store_true", help="Include <details> Thinking block in Markdown")
     p_exp.add_argument("--delay-range", default="0.8,1.5", help="Per-chat delay range in seconds (min,max)")
+    p_exp.add_argument("--scroll-timeout-sec", type=int, default=360, help="Max upward scroll seconds per chat (default 360, max 1200)")
+    p_exp.add_argument("--quiet", action="store_true", help="Suppress per-chat stderr progress lines")
     p_exp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     p_plan = sub.add_parser("plan", help="Filter local index/archive offline and emit a Deletion Plan")

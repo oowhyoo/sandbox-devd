@@ -188,10 +188,10 @@ HTML_HUB = (
     "<!DOCTYPE html><html><head><title>Mock Gemini Hub</title></head><body>"
     "<chat-app>"
     "<a href='https://accounts.google.com/SignOutOptions'>Account</a>"
-    "<button data-test-id='side-nav-menu-button' onclick=\"document.getElementById('sn').style.width='260px'\">Menu</button>"
+    "<button data-test-id='side-nav-menu-button' aria-expanded='__EXPANDED__' onclick=\"document.getElementById('sn').style.width='260px';document.getElementById('cl').style.display='block';this.setAttribute('aria-expanded','true')\">Menu</button>"
     "<bard-sidenav id='sn' style='display:block;width:__WIDTH__px;overflow:hidden'>"
     "<a href='/app'>New Chat</a>"
-    "<conversations-list id='cl' style='display:block;max-height:140px;overflow-y:auto'>__LINKS__</conversations-list>"
+    "<conversations-list id='cl' style='display:__CL_DISP__;max-height:140px;overflow-y:auto'>__LINKS__</conversations-list>"
     "</bard-sidenav>"
     + COMPOSER_WIDGET +
     "<script>"
@@ -354,9 +354,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if u.path == "/app/chat_bounced_9999":
             self.send_response(302); self.send_header("Location", "/app"); self.end_headers(); return
         if u.path == "/app":
-            w = "20" if STATE["sidenav_collapsed"] else "260"
+            collapsed = STATE["sidenav_collapsed"]
             STATE["sidenav_collapsed"] = False
-            body = HTML_HUB.replace("__WIDTH__", w).replace("__LINKS__", render_links())
+            w = "72" if collapsed else "260"
+            exp = "false" if collapsed else "true"
+            cl_disp = "none" if collapsed else "block"
+            init_links = "" if collapsed else render_links()
+            body = (
+                HTML_HUB.replace("__WIDTH__", w)
+                .replace("__EXPANDED__", exp)
+                .replace("__CL_DISP__", cl_disp)
+                .replace("__LINKS__", init_links)
+            )
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers()
             self.wfile.write(body.encode()); return
         if u.path.startswith("/app/"):

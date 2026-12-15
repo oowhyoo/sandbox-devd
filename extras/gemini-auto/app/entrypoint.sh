@@ -5,6 +5,9 @@ mkdir -p /data/profile /data/state /data/home
 rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie \
       /tmp/.X99-lock /tmp/.X11-unix/X99 /tmp/gauto-exit
 rm -rf "/data/profile/Default/Service Worker/ScriptCache" "/data/profile/Default/Service Worker/Database"
+if [[ -f "/data/profile/Default/Preferences" ]]; then
+    sed -i 's/"exit_type":"Crashed"/"exit_type":"Normal"/g; s/"exited_cleanly":false/"exited_cleanly":true/g' "/data/profile/Default/Preferences" 2>/dev/null || true
+fi
 
 Xvfb :99 -screen 0 1280x800x24 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
 XVFB_PID=$!
@@ -38,6 +41,7 @@ chromium \
     --window-position=0,0 \
     --no-first-run \
     --no-default-browser-check \
+    --hide-crash-restore-bubble \
     --disable-quic \
     --disable-gpu \
     --num-raster-threads=2 \

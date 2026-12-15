@@ -2,7 +2,10 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import pathlib
+import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -114,7 +117,25 @@ class TestDiagStoreAndCli(unittest.TestCase):
             now=now - 60,
         )
         st_file = self.state_dir / "status.json"
-        st_file.write_text(json.dumps({"mode": "guard", "auth_state": "OK", "tabs": []}), encoding="utf-8")
+        st_file.write_text(
+            json.dumps({
+                "mode": "guard",
+                "auth_state": "OK",
+                "tabs": [{
+                    "url": "https://gemini.google.com/app",
+                    "title": "Google Gemini",
+                    "role": "HUB",
+                    "is_hub": True,
+                    "state": "WATCHING",
+                    "sample_age_s": 1,
+                    "last_delta_s": 14,
+                    "hub_refresh_s": 42,
+                    "sidebar_total": 20,
+                    "sidebar_hot": [],
+                }],
+            }),
+            encoding="utf-8",
+        )
 
         with mock.patch.object(gauto, "STATE_DIR", self.state_dir), \
              mock.patch.object(gauto, "EVENTS_FILE", ev_file), \
@@ -134,6 +155,8 @@ class TestDiagStoreAndCli(unittest.TestCase):
                 gauto.cmd_status(args_status)
             self.assertIn("Recent Anomalies (last 24h):", buf_status.getvalue())
             self.assertIn("auth_required_detected", buf_status.getvalue())
+            self.assertIn("delta=14s", buf_status.getvalue())
+            self.assertIn("refresh=42s", buf_status.getvalue())
 
             buf_stats = io.StringIO()
             args_stats = gauto.build_parser().parse_args(["stats", "--json"])
@@ -142,6 +165,192 @@ class TestDiagStoreAndCli(unittest.TestCase):
             stats_rows = json.loads(buf_stats.getvalue())
             self.assertEqual(len(stats_rows), 1)
             self.assertEqual(stats_rows[0]["clicks"], 1)
+
+    def test_gauto_shot_atomic_write_json_and_stopped_guard(self):
+        gauto = _load_gauto_module()
+        fake_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I4sIIBBBBB", 13, b"IHDR", 1280, 800, 8, 2, 0, 0, 0)
+            + b"\x00\x00\x00\x00"
+        )
+        default_out = self.state_dir / "latest_screen.png"
+
+        with mock.patch.object(gauto, "STATE_DIR", self.state_dir), \
+             mock.patch.object(gauto, "container_info", return_value={"status": "exited"}):
+            args_stopped = gauto.build_parser().parse_args(["shot", "--json"])
+            buf_err = io.StringIO()
+            with redirect_stdout(buf_err), self.assertRaises(SystemExit) as cm:
+                gauto.cmd_shot(args_stopped)
+            self.assertEqual(cm.exception.code, 1)
+            err_doc = json.loads(buf_err.getvalue())
+            self.assertFalse(err_doc["ok"])
+            self.assertFalse(default_out.exists())
+
+        fake_proc = mock.Mock(returncode=0, stdout=fake_png, stderr=b"")
+        with mock.patch.object(gauto, "STATE_DIR", self.state_dir), \
+             mock.patch.object(gauto, "container_info", return_value={"status": "running"}), \
+             mock.patch.object(gauto.subprocess, "run", return_value=fake_proc):
+            args_def = gauto.build_parser().parse_args(["shot", "--json"])
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                gauto.cmd_shot(args_def)
+            doc = json.loads(buf_ok.getvalue())
+            self.assertTrue(doc["ok"])
+            self.assertEqual(doc["path"], str(default_out))
+            self.assertEqual((doc["width"], doc["height"]), (1280, 800))
+            self.assertEqual(default_out.read_bytes(), fake_png)
+
+            custom_out = self.state_dir / "sub" / "custom.png"
+            args_out = gauto.build_parser().parse_args(["shot", "--out", str(custom_out)])
+            buf_txt = io.StringIO()
+            with redirect_stdout(buf_txt):
+                gauto.cmd_shot(args_out)
+            self.assertEqual(custom_out.read_bytes(), fake_png)
+            self.assertIn("1280x800", buf_txt.getvalue())
+
+    def test_gauto_build_online_first_hotswap_and_old_image_gc(self):
+        gauto = _load_gauto_module()
+        ctrl_file = self.state_dir / "control.json"
+        ctrl_file.write_text(
+            json.dumps({"mode": "guard", "ttl_sec": 36000, "idle_sec": 0, "max_tabs": 6, "started_at": 100.0}),
+            encoding="utf-8",
+        )
+        call_order = []
+
+        # Case 1: docker build fails while container is running -> container is NOT stopped/removed
+        def fail_on_build(cmd, check=True, capture=False):
+            call_order.append(list(cmd))
+            if cmd[:2] == ["docker", "image"]:
+                return mock.Mock(returncode=0, stdout="sha256:old111\n", stderr="")
+            if cmd[:2] == ["docker", "build"]:
+                raise subprocess.CalledProcessError(1, cmd)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        import subprocess
+        with mock.patch.object(gauto, "CONTROL_FILE", ctrl_file), \
+             mock.patch.object(gauto, "container_info", return_value={"status": "running"}), \
+             mock.patch.object(gauto, "run_cmd", side_effect=fail_on_build):
+            with self.assertRaises(subprocess.CalledProcessError):
+                gauto.cmd_build(None)
+        self.assertFalse(any(c[:2] in (["docker", "stop"], ["docker", "rm"]) for c in call_order))
+
+        # Case 2: docker build succeeds while running -> build BEFORE stop/rm, relaunches container, rmi old image
+        call_order.clear()
+        inspect_ids = iter(["sha256:old111\n", "sha256:new222\n"])
+
+        def succeed_hotswap(cmd, check=True, capture=False):
+            call_order.append(list(cmd))
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                return mock.Mock(returncode=0, stdout=next(inspect_ids), stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        (self.state_dir / "supervisor.sock").write_text("", encoding="utf-8")
+        with mock.patch.object(gauto, "STATE_DIR", self.state_dir), \
+             mock.patch.object(gauto, "CONTROL_FILE", ctrl_file), \
+             mock.patch.object(gauto, "container_info", side_effect=[{"status": "running"}, None]), \
+             mock.patch.object(gauto, "image_exists", return_value=True), \
+             mock.patch.object(gauto, "_inspect_label", return_value=gauto.dockerfile_sha()), \
+             mock.patch.object(gauto, "run_cmd", side_effect=succeed_hotswap):
+            gauto.cmd_build(None)
+        saved_ctrl = json.loads(ctrl_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved_ctrl["started_at"], 100.0, "Hot-swap must preserve original started_at TTL anchor")
+
+        verbs = [c[:2] for c in call_order]
+        build_idx = verbs.index(["docker", "build"])
+        stop_idx = verbs.index(["docker", "stop"])
+        run_idx = verbs.index(["docker", "run"])
+        rmi_idx = verbs.index(["docker", "rmi"])
+        self.assertLess(build_idx, stop_idx, "docker build must run before stopping running container")
+        self.assertLess(stop_idx, run_idx, "new container must start after old container stops")
+        self.assertIn(["docker", "rmi", "sha256:old111"], call_order)
+        self.assertGreater(rmi_idx, stop_idx)
+
+        # Case 3: container was NOT running -> builds & cleans old image, does NOT start container
+        call_order.clear()
+        inspect_ids_stopped = iter(["sha256:old222\n", "sha256:new333\n"])
+
+        def succeed_stopped(cmd, check=True, capture=False):
+            call_order.append(list(cmd))
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                return mock.Mock(returncode=0, stdout=next(inspect_ids_stopped), stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(gauto, "CONTROL_FILE", ctrl_file), \
+             mock.patch.object(gauto, "container_info", return_value=None), \
+             mock.patch.object(gauto, "run_cmd", side_effect=succeed_stopped):
+            gauto.cmd_build(None)
+        self.assertFalse(any(c[:2] == ["docker", "run"] for c in call_order))
+        self.assertIn(["docker", "rmi", "sha256:old222"], call_order)
+        build_cmd = next(c for c in call_order if c[:2] == ["docker", "build"])
+        self.assertIn("gauto.browser_signin=0", build_cmd)
+
+    def test_browser_signin_label_skips_docker_exec_and_precommit_hook(self):
+        gauto = _load_gauto_module()
+        df_txt = (REPO_DIR / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn('gauto.browser_signin="0"', df_txt)
+
+        want_sha = gauto.dockerfile_sha()
+        seen_cmds = []
+
+        def fake_labeled_inspect(cmd, check=True, capture=False):
+            seen_cmds.append(list(cmd))
+            if cmd[:2] == ["docker", "inspect"]:
+                fmt = cmd[3]
+                if "gauto.dockerfile_sha" in fmt:
+                    return mock.Mock(returncode=0, stdout=f"{want_sha}\n", stderr="")
+                if "gauto.browser_signin" in fmt:
+                    return mock.Mock(returncode=0, stdout="0\n", stderr="")
+            raise AssertionError(f"Unexpected command when label present: {cmd}")
+
+        with mock.patch.object(gauto, "run_cmd", side_effect=fake_labeled_inspect):
+            health = gauto.read_image_health({"status": "running"})
+        self.assertEqual(health["browser_signin_policy"], 0)
+        self.assertFalse(health["image_stale"])
+        self.assertFalse(any(c[:2] == ["docker", "exec"] for c in seen_cmds))
+
+        # Unlabeled container falls back to docker exec
+        fallback_cmds = []
+
+        def fake_unlabeled(cmd, check=True, capture=False):
+            fallback_cmds.append(list(cmd))
+            if cmd[:2] == ["docker", "inspect"]:
+                fmt = cmd[3]
+                if "gauto.dockerfile_sha" in fmt:
+                    return mock.Mock(returncode=0, stdout=f"{want_sha}\n", stderr="")
+                return mock.Mock(returncode=0, stdout="<no value>\n", stderr="")
+            if cmd[:2] == ["docker", "exec"]:
+                return mock.Mock(returncode=0, stdout='{"BrowserSignin": 0}\n', stderr="")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with mock.patch.object(gauto, "run_cmd", side_effect=fake_unlabeled):
+            health_fb = gauto.read_image_health({"status": "running"})
+        self.assertEqual(health_fb["browser_signin_policy"], 0)
+        self.assertTrue(any(c[:2] == ["docker", "exec"] for c in fallback_cmds))
+
+        # Verify version-controlled ops/pre-commit routing in an isolated temp git repo
+        hook_src = REPO_DIR / "ops" / "pre-commit"
+        self.assertTrue(hook_src.is_file(), f"Expected tracked hook script at {hook_src}")
+        repo_tmp = self.state_dir / "hook_repo"
+        (repo_tmp / "extras" / "gemini-auto" / "ops").mkdir(parents=True)
+        (repo_tmp / "ops").mkdir(parents=True)
+        log_file = repo_tmp / "ran.log"
+        sub_gate = repo_tmp / "extras" / "gemini-auto" / "ops" / "verify-harness.sh"
+        root_gate = repo_tmp / "ops" / "verify-harness.sh"
+        sub_gate.write_text(f"#!/usr/bin/env bash\necho sub >> {log_file}\n", encoding="utf-8")
+        root_gate.write_text(f"#!/usr/bin/env bash\necho root >> {log_file}\n", encoding="utf-8")
+        sub_gate.chmod(0o755)
+        root_gate.chmod(0o755)
+        subprocess.run(["git", "init", "-q"], cwd=str(repo_tmp), check=True)
+        (repo_tmp / "extras" / "gemini-auto" / "a.txt").write_text("1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "extras/gemini-auto/a.txt"], cwd=str(repo_tmp), check=True)
+        subprocess.run(["bash", str(hook_src)], cwd=str(repo_tmp), check=True)
+        self.assertEqual(log_file.read_text(encoding="utf-8").splitlines(), ["sub"])
+
+        log_file.unlink()
+        (repo_tmp / "root.txt").write_text("2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "root.txt"], cwd=str(repo_tmp), check=True)
+        subprocess.run(["bash", str(hook_src)], cwd=str(repo_tmp), check=True)
+        self.assertEqual(log_file.read_text(encoding="utf-8").splitlines(), ["sub", "root"])
 
 
 if __name__ == "__main__":

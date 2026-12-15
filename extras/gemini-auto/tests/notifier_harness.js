@@ -614,6 +614,168 @@ async function runTests() {
     assert.strictEqual(h.createdNotifications.length, 1, 'Should fire once thinking-dots-animation clears');
   });
 
+  // Test 11: Structural sidenav auto-expands via conversations-list visibility / aria-expanded (zero pixel-width reliance)
+  await test('T11_structural_sidenav_auto_heals_without_pixel_thresholds', async () => {
+    const h = createHarness({ url: 'https://gemini.google.com/app', hidden: false });
+    const signOut = new FakeElement('a', { href: 'https://accounts.google.com/SignOutOptions' }, 'Account');
+    h.appRoot.appendChild(signOut);
+    const outer = new FakeElement('bard-sidenav');
+    const list = new FakeElement('conversations-list');
+    list.style.display = 'none';
+    const btn = new FakeElement('button', { 'data-test-id': 'side-nav-menu-button', 'aria-expanded': 'false' });
+    let clicks = 0;
+    btn.addEventListener('click', () => {
+      clicks += 1;
+      const opening = list.style.display === 'none';
+      list.style.display = opening ? 'block' : 'none';
+      btn.setAttribute('aria-expanded', opening ? 'true' : 'false');
+    });
+    outer.appendChild(btn);
+    outer.appendChild(list);
+    h.appRoot.appendChild(outer);
+
+    await h.clock.advance(35000);
+    await h.win.chrome.storage.local.set({ gaaServerState: { active: true, mode: 'guard' } });
+    await h.clock.advance(500);
+    assert.strictEqual(clicks, 1, 'Hidden conversations-list should trigger structural menu button click regardless of outer width');
+    assert.strictEqual(list.style.display, 'block', 'conversations-list should now be visible');
+
+    // Even if outer width shrinks to 40px, visible conversations-list + aria-expanded=true must NOT toggle closed
+    outer.getBoundingClientRect = () => ({ width: 40, height: 800, left: 0, top: 0 });
+    await h.clock.advance(35000);
+    h.win.__GAA_INSTANCE__.scan();
+    await h.clock.advance(500);
+    assert.strictEqual(clicks, 1, 'Visible conversations-list must never be toggled back closed regardless of pixel width');
+  });
+
+  // Test 12: Hover-gated collapsed rail without mounted menu button escalates to GAUTO_TRUSTED_EXPAND_SIDENAV
+  await test('T12_hover_gated_sidenav_escalates_to_trusted_expand', async () => {
+    const h = createHarness({ url: 'https://gemini.google.com/app', hidden: false });
+    const signOut = new FakeElement('a', { href: 'https://accounts.google.com/SignOutOptions' }, 'Account');
+    h.appRoot.appendChild(signOut);
+    const outer = new FakeElement('bard-sidenav');
+    const logoBtn = new FakeElement('button', { class: 'brand-logo-btn' });
+    outer.appendChild(logoBtn);
+    h.appRoot.appendChild(outer);
+
+    let trustedExpandCalls = 0;
+    const origSend = h.win.chrome.runtime.sendMessage;
+    h.win.chrome.runtime.sendMessage = (msg, cb) => {
+      if (msg && msg.type === 'GAUTO_TRUSTED_EXPAND_SIDENAV') {
+        trustedExpandCalls += 1;
+        const list = new FakeElement('conversations-list');
+        outer.appendChild(list);
+        if (cb) cb({ ok: true });
+        return Promise.resolve({ ok: true });
+      }
+      return origSend(msg, cb);
+    };
+
+    await h.clock.advance(35000);
+    await h.win.chrome.storage.local.set({ gaaServerState: { active: true, mode: 'guard' } });
+    await h.clock.advance(1000);
+    assert.strictEqual(trustedExpandCalls, 1, 'Hover-gated collapsed rail should request GAUTO_TRUSTED_EXPAND_SIDENAV');
+  });
+
+  // Test 13: GautoUI.performTrustedSidenavExpand dispatches isolated-world probe + CDP hover/click packets + verify (never blind-clicks Search)
+  await test('T13_bg_ui_trusted_sidenav_expand_cdp_packets_and_no_blind_click', async () => {
+    const cdpCommands = [];
+    let hovered = false;
+    let opened = false;
+    let allowReveal = true;
+    const fakeChrome = {
+      tabs: {
+        update: async () => ({}),
+        sendMessage: async (_tid, msg) => {
+          assert.strictEqual(msg.type, 'GAUTO_LOCATE_SIDENAV_TARGET');
+          if (opened) return { state: 'already_open' };
+          if (msg.phase === 'hover') return { state: 'hover', x: 28, y: 36 };
+          if (msg.phase === 'click') return (hovered && allowReveal) ? { state: 'button', x: 30, y: 38 } : { state: 'no_button' };
+          if (msg.phase === 'verify') return { state: opened ? 'already_open' : 'closed' };
+          return { state: 'no_anchor' };
+        }
+      },
+      debugger: {
+        attach: async () => {},
+        detach: async () => {},
+        sendCommand: async (_target, method, params) => {
+          cdpCommands.push({ method, params });
+          if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved' && params.x === 28) hovered = true;
+          if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && params.x === 30) opened = true;
+          return {};
+        }
+      }
+    };
+    const uiSandbox = { console, Date, Math, Number, Boolean, String, Promise, Set, setTimeout: (fn) => { setImmediate(fn); return 1; }, chrome: fakeChrome, self: {} };
+    vm.runInNewContext(loadScript('bg_ui.js'), uiSandbox, { filename: 'bg_ui.js' });
+    const ui = uiSandbox.self.GautoUI.createForegroundUI();
+
+    // Case A: Hover reveals menu button -> mouseMoved(28,36), then mouseMoved/Pressed/Released(30,38), ZERO Runtime.evaluate
+    const okRes = await ui.performTrustedSidenavExpand(1, () => true);
+    assert.strictEqual(okRes.ok, true);
+    assert(!cdpCommands.some((c) => c.method === 'Runtime.evaluate'), 'Must never execute MAIN-world Runtime.evaluate (ADR-004)');
+    assert.deepStrictEqual(
+      cdpCommands.map((c) => `${c.params.type}@${c.params.x},${c.params.y}`),
+      ['mouseMoved@28,36', 'mouseMoved@30,38', 'mousePressed@30,38', 'mouseReleased@30,38']
+    );
+
+    // Case B: Hover does NOT reveal menu button -> must NOT blind-click hover coords (prevents clicking Search button)
+    cdpCommands.length = 0;
+    hovered = false;
+    opened = false;
+    allowReveal = false;
+    const noBtnRes = await ui.performTrustedSidenavExpand(1, () => true);
+    assert.strictEqual(noBtnRes.ok, false);
+    assert.strictEqual(noBtnRes.reason, 'no_menu_button');
+    assert(!cdpCommands.some((c) => c.params.type === 'mousePressed'), 'Must never dispatch mousePressed when menu button is absent');
+  });
+
+  // Test 14: GautoUI.performTrustedClick uses isolated-world GAA_TRUSTED_BTN_PROBE and zero Runtime.evaluate
+  await test('T14_bg_ui_trusted_click_isolated_world_probe_zero_runtime_evaluate', async () => {
+    const cdpCommands = [];
+    let attachCount = 0;
+    let cleared = false;
+    const fakeChrome = {
+      tabs: {
+        update: async () => ({}),
+        sendMessage: async (_tid, msg) => {
+          assert.strictEqual(msg.type, 'GAA_TRUSTED_BTN_PROBE');
+          assert.strictEqual(msg.pid, 'pid-42');
+          if (msg.phase === 'prep') return cleared ? { state: 'cleared' } : { state: 'ready', x: 512, y: 420 };
+          if (msg.phase === 'verify') return { cleared };
+          return null;
+        }
+      },
+      debugger: {
+        attach: async () => { attachCount += 1; },
+        detach: async () => {},
+        sendCommand: async (_target, method, params) => {
+          cdpCommands.push({ method, params });
+          if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') cleared = true;
+          return {};
+        }
+      }
+    };
+    const uiSandbox = { console, Date, Math, Number, Boolean, String, Promise, Set, setTimeout: (fn) => { setImmediate(fn); return 1; }, chrome: fakeChrome, self: {} };
+    vm.runInNewContext(loadScript('bg_ui.js'), uiSandbox, { filename: 'bg_ui.js' });
+    const ui = uiSandbox.self.GautoUI.createForegroundUI();
+
+    const res = await ui.performTrustedClick(101, 'pid-42', true, () => true);
+    assert.strictEqual(res.ok, true);
+    assert(!cdpCommands.some((c) => c.method === 'Runtime.evaluate'), 'Must never call MAIN-world Runtime.evaluate');
+    assert.deepStrictEqual(
+      cdpCommands.map((c) => `${c.params.type}@${c.params.x},${c.params.y}`),
+      ['mouseMoved@512,420', 'mousePressed@512,420', 'mouseReleased@512,420']
+    );
+
+    // Already cleared button should short-circuit before attaching chrome.debugger
+    attachCount = 0;
+    const res2 = await ui.performTrustedClick(101, 'pid-42', true, () => true);
+    assert.strictEqual(res2.ok, true);
+    assert.strictEqual(res2.reason, 'already_cleared');
+    assert.strictEqual(attachCount, 0, 'Already cleared button must not attach debugger');
+  });
+
   const failed = results.filter((r) => !r.pass);
   console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`);
   process.exit(failed.length ? 1 : 0);

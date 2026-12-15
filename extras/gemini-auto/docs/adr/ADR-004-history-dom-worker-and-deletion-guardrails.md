@@ -16,6 +16,7 @@ Batch listing, exporting, and deleting `/app/<id>` **Chat Record** entries requi
 - MUST: Locate sidebar items, message containers (`user-query`, `model-response`, `model-thoughts`), and deletion menu/dialog controls strictly via structural DOM selectors (no bilingual text regexes), queuing foreground UI interactions at lower priority than P0 confirmation-card auto-approvals.
 - MUST: Enforce **Active Session Guard** (blocking deletion of **Pinned `/app` Hub**, active **Passive Guard Tab**, active **Worker Lease**, and pinned conversations unless explicitly overridden), default `delete` invocations to `dry-run`, and require a verified local **Trash Backup** on the host before issuing each cloud deletion.
 - MUST: Abort any in-flight history batch immediately upon `auth_required`, `captcha_challenge`, or consecutive upstream failures so progress remains resumable from the host **History Index** and **Export Archive**.
+- MUST NOT: Invoke CDP `Runtime.evaluate` anywhere in `extension/*.js`; compute all DOM state and bounding boxes inside MV3 isolated-world content scripts via `chrome.tabs.sendMessage` and restrict `chrome.debugger` strictly to `Input.dispatchMouseEvent`.
 
 ## Verify
 

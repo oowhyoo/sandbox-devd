@@ -199,8 +199,8 @@ class BridgeRPCTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(h["auth_state"], "OK")
         rc, rdoc = self._unix_req(cfg.sock_path, "POST", "/v1/reload-ext", json_body={})
-        self.assertEqual(rc, 200)
-        self.assertTrue(rdoc.get("reloading"))
+        self.assertEqual(rc, 404)
+        self.assertFalse(rdoc.get("ok", True))
 
         # Concurrent create_lease with identical request_id coalesces to strictly 1 WS RPC
         peer.rpc_delay = 0.08
@@ -303,6 +303,36 @@ class BridgeRPCTests(unittest.TestCase):
         mod.check_all_js(errs)
         self.assertEqual(errs, [])
 
+    def test_harnesscheck_rejects_pixel_threshold_heuristics(self):
+        import importlib.util
+        hc_path = pathlib.Path(__file__).resolve().parent.parent / "ops" / "harnesscheck.py"
+        spec = importlib.util.spec_from_file_location("harnesscheck", hc_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_js = pathlib.Path(tmp) / "bad_sidenav.js"
+            bad_js.write_text(
+                "if (sidenav.getBoundingClientRect().width < 160) { btn.click(); }\n",
+                encoding="utf-8",
+            )
+            errs = []
+            mod.check_js_file(bad_js, False, errs)
+            self.assertTrue(
+                any("pixel-threshold" in e for e in errs),
+                f"Expected pixel-threshold violation, got: {errs}",
+            )
+            bad_cdp = pathlib.Path(tmp) / "bad_cdp.js"
+            bad_cdp.write_text(
+                "chrome.debugger.sendCommand(t, 'Runtime.evaluate', { expression: '1+1' });\n",
+                encoding="utf-8",
+            )
+            errs_cdp = []
+            mod.check_js_file(bad_cdp, False, errs_cdp)
+            self.assertTrue(
+                any("Runtime.evaluate" in e for e in errs_cdp),
+                f"Expected Runtime.evaluate violation, got: {errs_cdp}",
+            )
+
     def test_runtime_invariants_guard_regressions(self):
         root = pathlib.Path(__file__).resolve().parent.parent
         dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
@@ -310,6 +340,7 @@ class BridgeRPCTests(unittest.TestCase):
         entrypoint = (root / "app" / "entrypoint.sh").read_text(encoding="utf-8")
         self.assertIn('/data/profile/Default/Service Worker/ScriptCache', entrypoint)
         self.assertIn('/data/profile/Default/Service Worker/Database', entrypoint)
+        self.assertIn('--hide-crash-restore-bubble', entrypoint)
         self.assertNotIn('Default/Cookies', entrypoint)
         content_main = (root / "extension" / "content_main.js").read_text(encoding="utf-8")
         self.assertIn("sidenav-error-action-link", content_main)

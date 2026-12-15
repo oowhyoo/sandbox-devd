@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 import os
 import pathlib
 import re
 import socket
+import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 REPO_DIR = pathlib.Path(__file__).resolve().parent
@@ -23,6 +27,80 @@ CONTROL_FILE = STATE_DIR / "control.json"
 EVENTS_FILE = STATE_DIR / "events.jsonl"
 
 IMAGE_NAME = "gemini-auto:latest"
+DOCKERFILE_LABEL = "gauto.dockerfile_sha"
+BROWSER_SIGNIN_LABEL = "gauto.browser_signin"
+
+
+def dockerfile_sha() -> str:
+    df = REPO_DIR / "Dockerfile"
+    if not df.is_file():
+        return ""
+    return hashlib.sha256(df.read_bytes()).hexdigest()[:12]
+
+
+def _inspect_label(target: str, label: str = DOCKERFILE_LABEL) -> str:
+    res = run_cmd(
+        ["docker", "inspect", "-f", f'{{{{index .Config.Labels "{label}"}}}}', target],
+        check=False, capture=True,
+    )
+    if res.returncode != 0:
+        return ""
+    val = res.stdout.strip()
+    return "" if val in ("", "<no value>") else val
+
+
+def _inspect_image_id(image_ref: str) -> str:
+    res = run_cmd(["docker", "image", "inspect", "-f", "{{.Id}}", image_ref], check=False, capture=True)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def _read_saved_control() -> dict:
+    if CONTROL_FILE.is_file():
+        try:
+            doc = json.loads(CONTROL_FILE.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                return doc
+        except Exception:
+            pass
+    return {"mode": "guard", "ttl_sec": 7200, "idle_sec": 2700, "max_tabs": 6}
+
+
+def _read_container_browser_signin(running: bool):
+    if not running:
+        return None
+    labeled = _inspect_label(CONTAINER_NAME, BROWSER_SIGNIN_LABEL)
+    if labeled != "":
+        try:
+            return int(labeled)
+        except ValueError:
+            pass
+    res = run_cmd(
+        ["docker", "exec", CONTAINER_NAME, "cat", "/etc/chromium/policies/managed/gauto.json"],
+        check=False, capture=True,
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        return json.loads(res.stdout).get("BrowserSignin")
+    except Exception:
+        return None
+
+
+def read_image_health(cinfo: dict) -> dict:
+    want = dockerfile_sha()
+    img_sha = _inspect_label(IMAGE_NAME)
+    ctr_sha = _inspect_label(CONTAINER_NAME) if cinfo else ""
+    running = bool(cinfo and cinfo.get("status") == "running")
+    bs = _read_container_browser_signin(running)
+    active_sha = ctr_sha if cinfo else img_sha
+    stale = bool(want and active_sha != want) or (running and bs != 0)
+    return {
+        "dockerfile_sha": want,
+        "image_sha": img_sha,
+        "container_sha": ctr_sha,
+        "browser_signin_policy": bs,
+        "image_stale": stale,
+    }
 CONTAINER_NAME = "gemini-auto"
 
 
@@ -158,6 +236,9 @@ def ensure_container_running(port: int = 6080):
     if info:
         run_cmd(["docker", "start", CONTAINER_NAME], capture=True)
         return True
+    want_sha, img_sha = dockerfile_sha(), _inspect_label(IMAGE_NAME)
+    if want_sha and img_sha != want_sha:
+        print(f"[gauto] WARNING: Docker image {IMAGE_NAME} is stale (image={img_sha or 'unlabeled'} vs Dockerfile={want_sha}). Run `./gauto build` to apply Dockerfile/policy changes.")
     docker_cmd = [
         "docker", "run", "-d", "--init",
         "--name", CONTAINER_NAME,
@@ -178,10 +259,55 @@ def ensure_container_running(port: int = 6080):
 
 
 def cmd_build(_args):
-    _graceful_remove_container(container_info())
-    print(f"[gauto] Building sandbox image {IMAGE_NAME} ...")
-    run_cmd(["docker", "build", "-t", IMAGE_NAME, str(REPO_DIR)])
-    print(f"[gauto] Build complete: {IMAGE_NAME}")
+    prev_info = container_info()
+    was_running = bool(prev_info and prev_info.get("status") == "running")
+    old_img_id = _inspect_image_id(IMAGE_NAME)
+    sha = dockerfile_sha()
+    print(f"[gauto] Building sandbox image {IMAGE_NAME} (Dockerfile={sha}) ...")
+    run_cmd([
+        "docker", "build",
+        "--label", f"{DOCKERFILE_LABEL}={sha}",
+        "--label", f"{BROWSER_SIGNIN_LABEL}=0",
+        "-t", IMAGE_NAME, str(REPO_DIR),
+    ])
+    new_img_id = _inspect_image_id(IMAGE_NAME)
+    print(f"[gauto] Build complete: {IMAGE_NAME} ({sha})")
+    if prev_info:
+        _graceful_remove_container(prev_info)
+    if was_running:
+        ctrl = _read_saved_control()
+        mode = str(ctrl.get("mode") or "guard")
+        write_control(
+            mode,
+            ttl_sec=int(ctrl.get("ttl_sec") or 0),
+            idle_sec=int(ctrl.get("idle_sec") or 0),
+            max_tabs=int(ctrl.get("max_tabs") or 6),
+            started_at=ctrl.get("started_at"),
+        )
+        ensure_container_running()
+        if mode == "login":
+            toggle_vnc(True)
+        _wait_supervisor_ready(timeout_sec=6.0)
+        print(f"[gauto] Hot-swapped running container into new image (mode={mode}).")
+    if old_img_id and new_img_id and old_img_id != new_img_id:
+        run_cmd(["docker", "rmi", old_img_id], check=False, capture=True)
+
+
+def _wait_supervisor_ready(timeout_sec: float = 6.0) -> None:
+    sock = STATE_DIR / "supervisor.sock"
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if sock.exists():
+            try:
+                if not stat.S_ISSOCK(sock.stat().st_mode):
+                    return
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+                    cli.settimeout(0.25)
+                    cli.connect(str(sock))
+                return
+            except OSError:
+                pass
+        time.sleep(0.1)
 
 
 def cmd_login(args):
@@ -214,30 +340,6 @@ def cmd_start(args):
             except Exception:
                 pass
     cmd_status(argparse.Namespace(json=False))
-
-
-def _post_unix_reload_ext(timeout_sec: float = 4.0) -> bool:
-    sock_path = STATE_DIR / "supervisor.sock"
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        if sock_path.exists():
-            try:
-                import http.client
-                conn = http.client.HTTPConnection("localhost", timeout=2.0)
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(2.0)
-                s.connect(str(sock_path))
-                conn.sock = s
-                conn.request("POST", "/v1/reload-ext", body=b"{}", headers={"Content-Type": "application/json"})
-                resp = conn.getresponse()
-                resp.read()
-                conn.close()
-                if resp.status == 200:
-                    return True
-            except Exception:
-                pass
-        time.sleep(0.3)
-    return False
 
 
 def cmd_reload(_args):
@@ -351,8 +453,14 @@ def _hub_diag_suffix(t: dict, mode: str) -> str:
     hot = len(t.get("sidebar_hot") or [])
     if age is None and total is None:
         return " | [HUB-DIAG-MISSING]" if mode == "guard" else ""
+    parts = [f"sample={age}s"]
+    if t.get("last_delta_s") is not None:
+        parts.append(f"delta={int(t['last_delta_s'])}s")
+    if t.get("hub_refresh_s") is not None:
+        parts.append(f"refresh={int(t['hub_refresh_s'])}s")
+    parts.append(f"sidebar={total}(hot={hot})")
     stale = " [STALE]" if (mode == "guard" and (age is None or int(age) > 30)) else ""
-    return f" | sample={age}s sidebar={total}(hot={hot}){stale}"
+    return f" | {' '.join(parts)}{stale}"
 
 
 def _print_status_tabs(tabs: list, agg: dict, mode: str = ""):
@@ -371,15 +479,27 @@ def _print_status_tabs(tabs: list, agg: dict, mode: str = ""):
         print(f"  [L{i}] {t.get('state', '-'):31s} | clicks={rec.get('clicks', 0):<2d} ref={rec.get('refreshes', 0):<2d} | {lid} | {title}")
 
 
+def _format_image_health_line(health: dict, running: bool) -> str:
+    bs = health.get("browser_signin_policy")
+    bs_txt = str(bs) if bs is not None else ("missing" if running else "-")
+    if health.get("image_stale"):
+        cur = health.get("container_sha") or health.get("image_sha") or "unlabeled"
+        want = health.get("dockerfile_sha") or "?"
+        return f"Image     : STALE (current={cur} vs Dockerfile={want}, run ./gauto build) | BrowserSignin={bs_txt}"
+    return f"Image     : OK ({health.get('dockerfile_sha') or '-'}) | BrowserSignin={bs_txt}"
+
+
 def cmd_status(args):
     cinfo = container_info()
     running = bool(cinfo and cinfo["status"] == "running")
     st = _read_status_file()
+    health = read_image_health(cinfo)
     anomalies = recent_anomalies(STATE_DIR, limit=3)
     if args.json:
-        print(json.dumps({"container": cinfo, "supervisor": st, "recent_anomalies": anomalies}, ensure_ascii=False, indent=2))
+        print(json.dumps({"container": cinfo, "image_health": health, "supervisor": st, "recent_anomalies": anomalies}, ensure_ascii=False, indent=2))
         return
     print(f"Container : {cinfo['status'].upper() if cinfo else 'STOPPED'}")
+    print(_format_image_health_line(health, running))
     if st:
         print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')}")
         _print_timers_line(st, running)
@@ -432,6 +552,47 @@ def cmd_logs(args):
         print(format_log_line(rec))
 
 
+def _emit_shot_error(as_json: bool, message: str) -> None:
+    if as_json:
+        print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+    else:
+        print(f"[gauto] ERROR: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def cmd_shot(args):
+    cinfo = container_info()
+    if not cinfo or cinfo.get("status") != "running":
+        _emit_shot_error(bool(args.json), "container gemini-auto is not running")
+    proc = subprocess.run(
+        ["docker", "exec", CONTAINER_NAME, "python3", "/opt/gauto/x11_shot.py"],
+        capture_output=True,
+    )
+    png = proc.stdout or b""
+    if proc.returncode != 0 or len(png) < 24 or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip() or "invalid PNG capture"
+        _emit_shot_error(bool(args.json), f"X11 capture failed: {err}")
+    width, height = struct.unpack(">II", png[16:24])
+    out_path = pathlib.Path(args.out).expanduser() if args.out else (STATE_DIR / "latest_screen.png")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=str(out_path.parent), prefix=f".{out_path.name}.", delete=False) as tf:
+            tf.write(png)
+            tmp_path = pathlib.Path(tf.name)
+        tmp_path.replace(out_path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    if args.json:
+        print(json.dumps({
+            "ok": True, "path": str(out_path), "width": width, "height": height, "bytes": len(png)
+        }, ensure_ascii=False))
+        return
+    print(f"[gauto] Saved {width}x{height} X11 screenshot ({len(png)} bytes) -> {out_path}")
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="gauto", description="Containerized Gemini Auto-Approve & Dead-Stream Guard")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -465,6 +626,10 @@ def build_parser():
     p_logs.add_argument("--errors", action="store_true", help="Show only anomalies, misses, failures, and standby events")
     p_logs.add_argument("--since", type=parse_duration, default=0, help="Show entries within duration (e.g. 30m, 2h, 7d)")
     p_logs.add_argument("--json", action="store_true", help="Output raw JSON array")
+
+    p_shot = sub.add_parser("shot", help="Capture headless :99 X11 screen to PNG")
+    p_shot.add_argument("--out", default="", help="Output PNG path (default: state/latest_screen.png)")
+    p_shot.add_argument("--json", action="store_true", help="Output raw JSON metadata")
     return p
 
 
@@ -480,6 +645,7 @@ def main():
         "status": cmd_status,
         "stats": cmd_stats,
         "logs": cmd_logs,
+        "shot": cmd_shot,
     }
     dispatch[args.cmd](args)
 

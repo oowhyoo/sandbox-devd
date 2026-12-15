@@ -27,17 +27,18 @@ def extract_chat_id_from_url(url: str) -> str:
 
 
 class HistoryClient:
-    def __init__(self, sock_path: pathlib.Path, status_file: Optional[pathlib.Path] = None, timeout: float = 95.0):
+    def __init__(self, sock_path: pathlib.Path, status_file: Optional[pathlib.Path] = None, timeout: float = 300.0):
         self.sock_path = pathlib.Path(sock_path)
         self.status_file = pathlib.Path(status_file) if status_file else self.sock_path.parent / "status.json"
         self.timeout = timeout
 
-    def _request(self, method: str, path: str, payload: Optional[dict] = None) -> tuple:
+    def _request(self, method: str, path: str, payload: Optional[dict] = None, req_timeout: float = 0.0) -> tuple:
         if not self.sock_path.exists():
             return 503, {"ok": False, "error": {"code": "ERR_SUPERVISOR_OFFLINE", "message": f"missing socket: {self.sock_path}"}}
-        conn = http.client.HTTPConnection("localhost", timeout=self.timeout)
+        eff_timeout = max(self.timeout, req_timeout)
+        conn = http.client.HTTPConnection("localhost", timeout=eff_timeout)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
+        sock.settimeout(eff_timeout)
         try:
             sock.connect(str(self.sock_path))
             conn.sock = sock
@@ -64,8 +65,9 @@ class HistoryClient:
         payload = {"max_items": max_items, "scroll_delay_ms": scroll_delay_ms, "idle_rounds": idle_rounds}
         return self._request("POST", "/v1/history/list", payload)
 
-    def export_chat(self, chat_id: str, timeout_ms: int = 15000) -> tuple:
-        return self._request("POST", "/v1/history/export", {"chat_id": chat_id, "timeout_ms": timeout_ms})
+    def export_chat(self, chat_id: str, timeout_ms: int = 15000, scroll_timeout_ms: int = 360000) -> tuple:
+        payload = {"chat_id": chat_id, "timeout_ms": timeout_ms, "scroll_timeout_ms": scroll_timeout_ms}
+        return self._request("POST", "/v1/history/export", payload, req_timeout=scroll_timeout_ms / 1000.0 + 60.0)
 
     def delete_chat(self, chat_id: str, allow_pinned: bool = False) -> tuple:
         return self._request("POST", "/v1/history/delete", {"chat_id": chat_id, "allow_pinned": bool(allow_pinned)})

@@ -48,50 +48,30 @@
       }
     }
 
-    async function trustedClickRaw(tabId, pid, activateFirst, canExecute) {
-      if (!tabId || !pid || debuggerBusy.has(tabId)) return { ok: false, reason: 'busy_or_no_tab' };
-      if (canExecute && !canExecute()) return { ok: false, reason: 'mode_or_doc_changed' };
+    async function dispatchClickPoint(target, pt) {
+      for (const pkt of [
+        { type: 'mouseMoved', x: pt.x, y: pt.y, button: 'none' },
+        { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1 },
+        { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1 }
+      ]) {
+        await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', pkt);
+      }
+    }
+
+    async function withDebuggerLock(tabId, canExecute, cancelReason, body) {
+      if (!tabId || debuggerBusy.has(tabId)) return { ok: false, reason: 'busy_or_no_tab' };
+      if (canExecute && !canExecute()) return { ok: false, reason: cancelReason };
       debuggerBusy.add(tabId);
       const target = { tabId };
       let attached = false;
+      const attach = async () => {
+        if (!attached) {
+          await chrome.debugger.attach(target, '1.3');
+          attached = true;
+        }
+      };
       try {
-        if (activateFirst) {
-          await chrome.tabs.update(tabId, { active: true }).catch(() => {});
-          await sleep(45);
-        }
-        await chrome.debugger.attach(target, '1.3');
-        attached = true;
-        const sel = JSON.stringify(`[data-gaa-pid="${pid}"]`);
-        const prepExpr = `(() => {
-          const el = document.querySelector(${sel});
-          if (!el || !el.isConnected || el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return { state: 'cleared' };
-          const host = el.closest('gem-button');
-          if (host && (host.classList.contains('gem-button-disabled') || host.getAttribute('aria-disabled') === 'true')) return { state: 'cleared' };
-          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-          const r = el.getBoundingClientRect();
-          if (r.width <= 0 || r.height <= 0) return { state: 'hidden' };
-          return { state: 'ready', x: Math.max(1, Math.round(r.left + r.width / 2)), y: Math.max(1, Math.round(r.top + r.height / 2)) };
-        })()`;
-        const evalRes = await chrome.debugger.sendCommand(target, 'Runtime.evaluate', { expression: prepExpr, returnByValue: true });
-        const prep = evalRes?.result?.value;
-        if (!prep || prep.state === 'cleared') return { ok: true, reason: 'already_cleared' };
-        if (prep.state !== 'ready') return { ok: false, reason: 'button_hidden' };
-        for (const pkt of [
-          { type: 'mouseMoved', x: prep.x, y: prep.y, button: 'none' },
-          { type: 'mousePressed', x: prep.x, y: prep.y, button: 'left', buttons: 1, clickCount: 1 },
-          { type: 'mouseReleased', x: prep.x, y: prep.y, button: 'left', buttons: 0, clickCount: 1 }
-        ]) {
-          await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', pkt);
-        }
-        await sleep(220);
-        const verifyExpr = `(() => {
-          const el = document.querySelector(${sel});
-          if (!el || !el.isConnected || el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return true;
-          const host = el.closest('gem-button');
-          return Boolean(host && (host.classList.contains('gem-button-disabled') || host.getAttribute('aria-disabled') === 'true'));
-        })()`;
-        const verRes = await chrome.debugger.sendCommand(target, 'Runtime.evaluate', { expression: verifyExpr, returnByValue: true });
-        return verRes?.result?.value ? { ok: true, point: prep } : { ok: false, reason: 'click_unverified' };
+        return await body(target, attach);
       } catch (err) {
         return { ok: false, reason: String(err?.message || err) };
       } finally {
@@ -100,12 +80,61 @@
       }
     }
 
+    async function trustedClickRaw(tabId, pid, activateFirst, canExecute) {
+      if (!pid) return { ok: false, reason: 'busy_or_no_tab' };
+      return withDebuggerLock(tabId, canExecute, 'mode_or_doc_changed', async (target, attach) => {
+        if (activateFirst) {
+          await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+          await sleep(45);
+        }
+        const prep = await chrome.tabs.sendMessage(tabId, { type: 'GAA_TRUSTED_BTN_PROBE', pid, phase: 'prep' }).catch(() => null);
+        if (!prep) return { ok: false, reason: 'no_content_responder' };
+        if (prep.state === 'cleared') return { ok: true, reason: 'already_cleared' };
+        if (prep.state !== 'ready') return { ok: false, reason: 'button_hidden' };
+        await attach();
+        await dispatchClickPoint(target, prep);
+        await sleep(220);
+        const ver = await chrome.tabs.sendMessage(tabId, { type: 'GAA_TRUSTED_BTN_PROBE', pid, phase: 'verify' }).catch(() => null);
+        return ver?.cleared ? { ok: true, point: { x: prep.x, y: prep.y } } : { ok: false, reason: 'click_unverified' };
+      });
+    }
+
     function performTrustedClick(tabId, pid, serverMode, canExecute) {
       if (!serverMode) return trustedClickRaw(tabId, pid, false, canExecute);
       return enqueue(0, () => trustedClickRaw(tabId, pid, true, canExecute));
     }
 
-    return { enqueue, performTrustedClick };
+    async function trustedExpandSidenavRaw(tabId, canExecute) {
+      return withDebuggerLock(tabId, canExecute, 'mode_changed', async (target, attach) => {
+        const probe = await chrome.tabs.sendMessage(tabId, { type: 'GAUTO_LOCATE_SIDENAV_TARGET', phase: 'hover' }).catch(() => null);
+        if (!probe) return { ok: false, reason: 'no_content_responder' };
+        if (probe.state === 'already_open') return { ok: true, reason: 'already_open' };
+        if (probe.state !== 'hover' && probe.state !== 'button') return { ok: false, reason: probe.state || 'no_anchor' };
+
+        await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+        await sleep(45);
+        await attach();
+        let pt = probe.state === 'button' ? { x: probe.x, y: probe.y } : null;
+        if (!pt) {
+          await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: probe.x, y: probe.y, button: 'none' });
+          await sleep(150);
+          const afterHover = await chrome.tabs.sendMessage(tabId, { type: 'GAUTO_LOCATE_SIDENAV_TARGET', phase: 'click' }).catch(() => null);
+          if (afterHover?.state === 'already_open') return { ok: true, reason: 'already_open' };
+          if (afterHover?.state !== 'button') return { ok: false, reason: 'no_menu_button' };
+          pt = { x: afterHover.x, y: afterHover.y };
+        }
+        await dispatchClickPoint(target, pt);
+        await sleep(220);
+        const ver = await chrome.tabs.sendMessage(tabId, { type: 'GAUTO_LOCATE_SIDENAV_TARGET', phase: 'verify' }).catch(() => null);
+        return ver?.state === 'already_open' ? { ok: true, point: pt } : { ok: false, reason: 'expand_unverified' };
+      });
+    }
+
+    function performTrustedSidenavExpand(tabId, canExecute) {
+      return enqueue(1, () => trustedExpandSidenavRaw(tabId, canExecute));
+    }
+
+    return { enqueue, performTrustedClick, performTrustedSidenavExpand };
   }
 
   self.GautoUI = { createForegroundUI };

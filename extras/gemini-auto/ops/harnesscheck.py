@@ -8,6 +8,10 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parent.parent
 CORE_EXT_JS = REPO / "extension" / "reflex_core.js"
 BANNED_REGEX_RE = re.compile(r"DANGER_RE|DANGER_DIALOG_RE|PROMPT_CUE_RE|EXACT_CONFIRM_RE|NEGATIVE_BTN_RE|COMMAND_ONLY_CUE_RE")
+PIXEL_THRESHOLD_RE = re.compile(
+    r"(?:\.(?:width|height|left|top|right|bottom|clientWidth|clientHeight|offsetWidth|offsetHeight)\s*(?:[<>]=?|[!=]==?)\s*(?!0(?:\.0+)?\b)\d+(?:\.\d+)?)"
+    r"|(?:\b(?!0(?:\.0+)?\b)\d+(?:\.\d+)?\s*(?:[<>]=?|[!=]==?)\s*[a-zA-Z0-9_$.()]+\.(?:width|height|left|top|right|bottom|clientWidth|clientHeight|offsetWidth|offsetHeight)\b)"
+)
 
 MAX_PY_FILE_LINES = 800
 MAX_JS_FILE_LINES = 800
@@ -91,11 +95,17 @@ def check_python_file(path: pathlib.Path, errs: list) -> None:
 def check_js_file(path: pathlib.Path, require_structural: bool, errs: list) -> None:
     src = path.read_text(encoding="utf-8")
     lines = src.splitlines()
-    rel = path.relative_to(REPO)
+    rel = path.relative_to(REPO) if path.is_relative_to(REPO) else path.name
     if len(lines) > MAX_JS_FILE_LINES:
         errs.append(f"{rel}: {len(lines)} lines > {MAX_JS_FILE_LINES}")
     if BANNED_REGEX_RE.search(src):
         errs.append(f"{rel}: forbidden text-regex button heuristic detected (see ADR-001)")
+    if PIXEL_THRESHOLD_RE.search(src):
+        errs.append(f"{rel}: forbidden pixel-threshold layout heuristic detected (see ADR-001)")
+    if "chrome.runtime.reload(" in src:
+        errs.append(f"{rel}: forbidden chrome.runtime.reload() call (Chromium 156 disables unpacked extension)")
+    if "Runtime.evaluate" in src:
+        errs.append(f"{rel}: forbidden MAIN-world CDP Runtime.evaluate call (see ADR-004)")
     if require_structural and ("remy-confirmation-card-v2" not in src or "primary-button" not in src):
         errs.append(f"{rel}: missing structural remy-confirmation-card-v2 primary-button locator")
     chk = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)

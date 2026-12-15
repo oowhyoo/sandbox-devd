@@ -2,10 +2,18 @@
   'use strict';
   if (window.top !== window) return;
 
+  const core = window.__GeminiReflexCore;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const CHAT_PATH_RE = /^\/app\/([a-zA-Z0-9_-]{4,})$/;
   const EXCLUDE_LINK_SEL = 'conversation-action-menu, top-bar-actions, message-actions, model-response, user-query';
   const PIN_ICON_NAMES = new Set(['keep', 'push_pin', 'pin']);
+
+  function silenceGuardInHistoryTab() {
+    if (window.__GAA_INSTANCE__ && typeof window.__GAA_INSTANCE__.destroy === 'function') {
+      try { window.__GAA_INSTANCE__.destroy(); } catch (_) {}
+      window.__GAA_INSTANCE__ = null;
+    }
+  }
 
   function checkPageHealth() {
     const curHref = location.href || '';
@@ -21,15 +29,16 @@
   }
 
   async function ensureSidenavOpen() {
-    const sidenav = document.querySelector('bard-sidenav, side-navigation-content, mat-sidenav');
-    if (!sidenav) return;
-    const cs = getComputedStyle(sidenav);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || sidenav.getBoundingClientRect().width < 60) {
-      const btn = document.querySelector('button[data-test-id="side-nav-menu-button"]');
-      if (btn) {
-        try { btn.click(); } catch (_) {}
-        await sleep(260);
-      }
+    if (core && core.isSidenavOpen()) return;
+    if (core) core.dispatchHoverReveal(core.findSidenavAnchor());
+    const btn = core ? core.findSidenavMenuBtn() : document.querySelector('button[data-test-id="side-nav-menu-button"]');
+    if (btn) {
+      try { btn.click(); } catch (_) {}
+      await sleep(260);
+    }
+    if (core && !core.isSidenavOpen() && chrome.runtime?.sendMessage) {
+      await chrome.runtime.sendMessage({ type: 'GAUTO_TRUSTED_EXPAND_SIDENAV' }).catch(() => {});
+      await sleep(240);
     }
   }
 
@@ -44,7 +53,13 @@
       }
       cur = cur.parentElement;
     }
-    return list || document.querySelector('bard-sidenav, side-navigation-content, mat-sidenav') || document.scrollingElement;
+    return (
+      list ||
+      document.querySelector('side-navigation-content') ||
+      document.querySelector('mat-sidenav') ||
+      document.querySelector('bard-sidenav') ||
+      document.scrollingElement
+    );
   }
 
   function isRowPinned(row) {
@@ -130,7 +145,27 @@
     const langMatch = cls.match(/language-([a-zA-Z0-9_+#.-]+)/);
     const lang = langMatch ? langMatch[1] : '';
     const text = (code.textContent || '').replace(/\r/g, '').replace(/\n$/, '');
-    return `\n\`\`\`${lang}\n${text}\n\`\`\`\n\n`;
+    const runs = text.match(/`{3,}/g) || [];
+    const maxTicks = runs.reduce((m, s) => Math.max(m, s.length), 2);
+    const fence = '`'.repeat(Math.max(3, maxTicks + 1));
+    return `\n${fence}${lang}\n${text}\n${fence}\n\n`;
+  }
+
+  function tableToMarkdown(table) {
+    const rows = Array.from(table.querySelectorAll('tr'));
+    if (!rows.length) return '';
+    const matrix = rows.map((tr) =>
+      Array.from(tr.children)
+        .filter((c) => c.tagName && /^(th|td)$/i.test(c.tagName))
+        .map((c) => domToMarkdown(c).replace(/\s*\n+\s*/g, ' ').replace(/\|/g, '\\|').trim())
+    ).filter((r) => r.length > 0);
+    if (!matrix.length) return '';
+    const cols = matrix.reduce((m, r) => Math.max(m, r.length), 0);
+    const pad = (r) => Array.from({ length: cols }, (_, i) => r[i] || '');
+    const head = `| ${pad(matrix[0]).join(' | ')} |`;
+    const sep = `| ${Array.from({ length: cols }, () => '---').join(' | ')} |`;
+    const body = matrix.slice(1).map((r) => `| ${pad(r).join(' | ')} |`);
+    return `\n${[head, sep, ...body].join('\n')}\n\n`;
   }
 
   function domToMarkdown(node) {
@@ -141,7 +176,23 @@
     if (['script', 'style', 'button', 'mat-icon', 'message-actions', 'remy-confirmation-card-v2', 'model-thoughts', 'thinking-dots-animation'].includes(tag)) {
       return '';
     }
-    if (node.classList && (node.classList.contains('thoughts-container') || node.classList.contains('thinking-dots-animation'))) {
+    if (node.classList && (
+      node.classList.contains('thoughts-container') ||
+      node.classList.contains('thinking-dots-animation') ||
+      node.classList.contains('cdk-visually-hidden') ||
+      node.classList.contains('sr-only') ||
+      node.classList.contains('visually-hidden')
+    )) {
+      return '';
+    }
+    if (node.classList && (node.classList.contains('katex-display') || node.classList.contains('katex'))) {
+      const ann = node.querySelector('annotation[encoding="application/x-tex"]');
+      if (ann) {
+        const tex = (ann.textContent || '').trim();
+        if (tex) return node.classList.contains('katex-display') ? `\n$$\n${tex}\n$$\n\n` : `$${tex}$`;
+      }
+    }
+    if (node.classList && node.classList.contains('katex-mathml')) {
       return '';
     }
     if (tag === 'pre') return extractCodeBlock(node);
@@ -149,12 +200,22 @@
       const pre = node.querySelector('pre');
       if (pre) return extractCodeBlock(pre);
     }
+    if (tag === 'table') return tableToMarkdown(node);
     if (tag === 'br') return '\n';
     const inner = Array.from(node.childNodes).map(domToMarkdown).join('');
     if (tag === 'code') return inner.includes('\n') ? `\n\`\`\`\n${inner}\n\`\`\`\n` : `\`${inner}\``;
     if (/^h[1-6]$/.test(tag)) return `\n${'#'.repeat(Number(tag[1]))} ${inner.trim()}\n\n`;
     if (tag === 'p') return `${inner.trim()}\n\n`;
-    if (tag === 'li') return `- ${inner.trim().replace(/\n+/g, '\n  ')}\n`;
+    if (tag === 'li') {
+      const pTag = node.parentElement ? node.parentElement.tagName.toLowerCase() : '';
+      let bullet = '-';
+      if (pTag === 'ol') {
+        const sibs = Array.from(node.parentElement.children).filter((c) => c.tagName && c.tagName.toLowerCase() === 'li');
+        const idx = sibs.indexOf(node);
+        bullet = `${idx >= 0 ? idx + 1 : 1}.`;
+      }
+      return `${bullet} ${inner.trim().replace(/\n+/g, '\n  ')}\n`;
+    }
     if (tag === 'ul' || tag === 'ol') return `\n${inner}\n`;
     if (tag === 'a') {
       const href = node.getAttribute('href') || '';
@@ -189,6 +250,73 @@
     return out;
   }
 
+  function findChatScroller() {
+    const firstTurn = document.querySelector('user-query, model-response');
+    let cur = firstTurn ? firstTurn.parentElement : null;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const st = getComputedStyle(cur);
+      const oy = st.overflowY || '';
+      if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && cur.scrollHeight > cur.clientHeight + 4) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return (
+      document.querySelector('infinite-scroller') ||
+      document.querySelector('[data-test-id="chat-history-container"]') ||
+      document.querySelector('chat-window-content') ||
+      document.scrollingElement
+    );
+  }
+
+  async function loadAllEarlierTurns(opts = {}) {
+    const stepWaitMs = Math.max(300, Math.min(6000, Number(opts.scroll_delay_ms) || 2200));
+    const idleRounds = Math.max(1, Math.min(8, Number(opts.idle_rounds) || 2));
+    const maxScrollMs = Math.max(5000, Math.min(1200000, Number(opts.scroll_timeout_ms) || 360000));
+    const deadline = Date.now() + maxScrollMs;
+    let stable = 0;
+    let rounds = 0;
+    let reachedTop = false;
+    let scroller = findChatScroller();
+
+    while (Date.now() < deadline) {
+      if (!scroller || !scroller.isConnected) scroller = findChatScroller();
+      if (!scroller) {
+        reachedTop = true;
+        break;
+      }
+      if (scroller.scrollTop === 0 && scroller.scrollHeight <= scroller.clientHeight + 4) {
+        reachedTop = true;
+        break;
+      }
+      const prevCount = document.querySelectorAll('user-query, model-response').length;
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -600, bubbles: true }));
+      rounds += 1;
+      let grew = false;
+      const stepDeadline = Math.min(deadline, Date.now() + stepWaitMs);
+      while (Date.now() < stepDeadline) {
+        await sleep(140);
+        if (document.querySelectorAll('user-query, model-response').length > prevCount) {
+          await sleep(80);
+          grew = true;
+          break;
+        }
+      }
+      if (grew) {
+        stable = 0;
+      } else {
+        stable += 1;
+        if (stable >= idleRounds) {
+          reachedTop = true;
+          break;
+        }
+      }
+    }
+    return { rounds, complete: reachedTop };
+  }
+
   async function extractChatTranscript(opts = {}) {
     const health = checkPageHealth();
     if (!health.ok) return health;
@@ -200,6 +328,7 @@
     }
     const postHealth = checkPageHealth();
     if (!postHealth.ok) return postHealth;
+    const scrollMeta = await loadAllEarlierTurns(opts);
 
     const m = CHAT_PATH_RE.exec(location.pathname || '');
     const chatId = String(opts.chat_id || (m ? m[1] : '')).trim();
@@ -238,6 +367,8 @@
         url: location.origin + location.pathname,
         title: cleanTitle,
         captured_at: new Date().toISOString(),
+        complete: scrollMeta.complete,
+        scroll_rounds: scrollMeta.rounds,
         turns
       }
     };
@@ -309,6 +440,10 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'GAUTO_LOCATE_SIDENAV_TARGET' && core) {
+      sendResponse(core.locateSidenavTarget(msg.phase || 'hover'));
+      return false;
+    }
     const handlers = {
       HISTORY_LIST: () => listSidebarChats(msg.opts || {}),
       HISTORY_EXPORT: () => extractChatTranscript(msg.opts || {}),
@@ -316,6 +451,7 @@
     };
     const fn = handlers[msg?.type];
     if (!fn) return false;
+    silenceGuardInHistoryTab();
     fn().then(sendResponse).catch((err) => {
       sendResponse({ ok: false, httpStatus: 502, code: 'ERR_HISTORY_CONTENT_FAILED', message: String(err?.message || err) });
     });

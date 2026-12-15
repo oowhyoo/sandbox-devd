@@ -1,6 +1,7 @@
 import json
 import pathlib
 import random
+import sys
 import time
 from typing import Callable, Optional
 
@@ -93,49 +94,67 @@ def _resolve_export_ids(store: HistoryStore, opts: dict) -> list:
     return validate_chat_ids(ids)
 
 
-def _export_one(client: HistoryClient, store: HistoryStore, cid: str, inc_thoughts: bool) -> tuple:
-    status, doc = client.export_chat(cid)
+def _log_progress(enabled: bool, line: str) -> None:
+    if enabled:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+
+
+def _export_one(client: HistoryClient, store: HistoryStore, cid: str, cfg: dict) -> tuple:
+    status, doc = client.export_chat(cid, scroll_timeout_ms=cfg["scroll_timeout_ms"])
     if status == 200 and doc.get("ok") and isinstance(doc.get("chat"), dict):
         chat = dict(doc["chat"])
         chat["chat_id"] = cid
-        store.save_exported_chat(chat, include_thoughts=inc_thoughts)
-        return True, 200, "", ""
+        store.save_exported_chat(chat, include_thoughts=cfg["inc_thoughts"])
+        meta = {"turns": len(chat.get("turns") or []), "complete": bool(chat.get("complete", True)), "title": str(chat.get("title") or cid)[:36]}
+        return True, 200, "", "", meta
     st, code, msg = _extract_error(status, doc)
-    return False, st, code, msg
+    return False, st, code, msg, {}
 
 
 def _run_export_loop(client: HistoryClient, store: HistoryStore, target_ids: list, cfg: dict, sleep_fn) -> dict:
-    exported, skipped, failed = [], [], []
-    consec_fails, aborted_reason, remaining = 0, "", []
+    exported, skipped, failed, incomplete = [], [], [], []
+    consec_fails, aborted_reason, remaining, total = 0, "", [], len(target_ids)
+    index_doc = store.load_index()
     for idx, cid in enumerate(target_ids):
-        if not cfg["force"] and store.is_exported(cid):
+        if not cfg["force"] and store.is_exported(cid, index_doc=index_doc):
             skipped.append(cid)
             continue
-        ok, st, code, msg = _export_one(client, store, cid, cfg["inc_thoughts"])
+        t0 = time.monotonic()
+        ok, st, code, msg, meta = _export_one(client, store, cid, cfg)
+        dt = time.monotonic() - t0
         if ok:
             exported.append(cid)
             consec_fails = 0
+            if not meta.get("complete", True):
+                incomplete.append(cid)
+            _log_progress(cfg["progress"], f"[ghistory] [{idx + 1}/{total}] OK {cid} turns={meta.get('turns', 0)} complete={meta.get('complete', True)} ({dt:.1f}s) | {meta.get('title', '')}")
         else:
             failed.append({"chat_id": cid, "code": code, "message": msg})
             consec_fails += 1
+            _log_progress(cfg["progress"], f"[ghistory] [{idx + 1}/{total}] FAIL {cid} {code}: {msg} ({dt:.1f}s)")
             aborted_reason = _breaker_reason(st, code, consec_fails)
             if aborted_reason:
                 remaining = target_ids[idx + 1 :]
+                _log_progress(cfg["progress"], f"[ghistory] ABORT {aborted_reason} remaining={len(remaining)}")
                 break
         if idx + 1 < len(target_ids):
             _sleep_jitter(cfg["delay_range"], sleep_fn)
     return {
         "ok": not aborted_reason, "attempted": len(target_ids),
-        "exported": exported, "skipped": skipped, "failed": failed,
+        "exported": exported, "skipped": skipped, "failed": failed, "incomplete": incomplete,
         "aborted_reason": aborted_reason or None, "remaining_ids": remaining,
     }
 
 
 def run_export(client: HistoryClient, store: HistoryStore, opts: dict, sleep_fn: Callable[[float], None] = time.sleep) -> dict:
+    scroll_sec = max(5, min(1200, int(opts.get("scroll_timeout_sec") or 360)))
     cfg = {
         "delay_range": parse_delay_range(opts.get("delay_range") or "", (0.8, 1.5)),
         "force": bool(opts.get("force")),
         "inc_thoughts": bool(opts.get("include_thoughts_md")),
+        "scroll_timeout_ms": scroll_sec * 1000,
+        "progress": bool(opts.get("progress")),
     }
     target_ids = _resolve_export_ids(store, opts)
     with store.lock():

@@ -16,6 +16,7 @@ Gemini's web UI is a first-party Angular application with stable component tags 
 - MUST: Locate confirmation buttons strictly by `<remy-confirmation-card-v2>` + `gem-button.primary-button` (with `gem-button:not(.secondary-button)` structural fallback) and generating state by `gem-icon-button.send-button.stop`.
 - MUST: Restrict `MutationObserver` `attributes` callbacks to O(1) `matches`/`closest` checks (never subtree `querySelector` on document-wide attribute mutations).
 - MUST NOT: Reintroduce bilingual button-text regexes (`DANGER_RE`, `EXACT_CONFIRM_RE`, etc.).
+- MUST NOT: Infer component collapsed/expanded state from hardcoded pixel-dimension thresholds (such as `.width < 60` or `.width < 160`) or hardcoded screen coordinates; determine layout state strictly from semantic DOM structure (`<conversations-list>` presence, `aria-expanded`, `aria-hidden`) and zero/non-zero layout-box checks (`width > 0`).
 
 ## Verify
 

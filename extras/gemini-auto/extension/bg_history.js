@@ -70,17 +70,26 @@
     async function checkActiveSessionGuard(chatId) {
       const origin = ctx.getAppOrigin();
       const targetPath = `/app/${chatId}`;
+      const targetNorm = `${origin}${targetPath}`;
+      if (ctx.getLeasedNormUrls && ctx.getLeasedNormUrls().includes(targetNorm)) {
+        throw makeRpcError(409, 'ERR_PROTECTED_CHAT', `chat is active in WORKER lease: ${chatId}`);
+      }
       const tabs = await chrome.tabs.query({}).catch(() => []);
       const hubId = ctx.getHubTabId();
       for (const t of tabs) {
         if (!t.id || t.id === historyTabId) continue;
-        let p = '';
-        try {
-          const u = new URL(t.url || '');
-          if (u.origin !== origin) continue;
-          p = u.pathname.replace(/\/+$/, '');
-        } catch (_) { continue; }
-        if (p !== targetPath) continue;
+        const rec = ctx.getPoolRec ? ctx.getPoolRec(t.id) : null;
+        const candidateUrls = [t.url || '', rec?.url || '', rec?.intendedUrl || ''];
+        const matched = candidateUrls.some((raw) => {
+          if (!raw) return false;
+          try {
+            const u = new URL(raw);
+            return u.origin === origin && u.pathname.replace(/\/+$/, '') === targetPath;
+          } catch (_) {
+            return false;
+          }
+        });
+        if (!matched) continue;
         if (t.id === hubId || t.pinned) {
           throw makeRpcError(409, 'ERR_PROTECTED_CHAT', `chat is active in HUB tab: ${chatId}`);
         }
@@ -115,10 +124,11 @@
     async function handleExport(payload) {
       const chatId = String(payload?.chat_id || '').trim();
       if (!CHAT_ID_RE.test(chatId)) throw makeRpcError(400, 'ERR_INVALID_INPUT', `invalid chat_id: ${chatId}`);
+      const scrollMs = Math.max(5000, Math.min(1200000, Number(payload?.scroll_timeout_ms) || 360000));
       const origin = ctx.getAppOrigin();
       const tabId = await ensureHistoryTab(`${origin}/app/${chatId}`);
       const res = unwrapContentResult(
-        await sendHistoryMsg(tabId, { type: 'HISTORY_EXPORT', opts: { ...payload, chat_id: chatId } }, 25000),
+        await sendHistoryMsg(tabId, { type: 'HISTORY_EXPORT', opts: { ...payload, chat_id: chatId } }, scrollMs + 30000),
         'ERR_HISTORY_EXPORT_FAILED'
       );
       return { httpStatus: 200, data: res };

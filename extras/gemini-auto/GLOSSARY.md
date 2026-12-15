@@ -52,6 +52,10 @@ _Avoid_: skip list, protection flag
 The live state indicator observed for a **Chat Record** inside the **Pinned `/app` Hub** sidebar, comprising its list rank, raw icon set (such as `flag`, `progress_activity`, or unrecognized icons), and derived priority.
 _Avoid_: sidebar status, hot flag, nav icon
 
+**Stale Flag**:
+A **Sidebar Signal** `flag` state that persists on a **Chat Record** in the **Pinned `/app` Hub** even after its mounted **Passive Guard Tab** escalates through SPA soft-sync and a full tab reload without finding any pending confirmation card or active generation stream, causing the tab to emit a `stale_flag_orphaned_card` **Diagnostic Trace**, back off, and yield eviction priority to active hot chats.
+_Avoid_: stuck tab, ghost flag, zombie approval
+
 **Guard Event**:
 A lifecycle or outcome record emitted by the container runtime (such as auto-approval, tab opening, stall refresh, or standby transition) that drives cumulative counters and audit history.
 _Avoid_: audit log, metric event

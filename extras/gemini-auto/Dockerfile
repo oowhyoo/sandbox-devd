@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN mkdir -p /etc/chromium/policies/managed \
     && python3 -c 'import json,secrets; t=secrets.token_hex(24); p={"BrowserSignin":0,"3rdparty":{"extensions":{"epafeeafgjmplilgakdbjbgiihcanbnd":{"role":"server","bridgeUrl":f"ws://127.0.0.1:9223/ws?token={t}","wsToken":t}}}}; open("/etc/chromium/policies/managed/gauto.json","w").write(json.dumps(p)+"\n")' \
     && chmod 0644 /etc/chromium/policies/managed/gauto.json
+LABEL gauto.browser_signin="0"
 
 RUN groupadd -g 1000 gauto 2>/dev/null || true \
     && useradd -m -u 1000 -g 1000 -s /bin/bash gauto 2>/dev/null || true

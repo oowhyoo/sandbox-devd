@@ -11,6 +11,8 @@
   const CMD_NODE_SEL = 'pre, code, code-block, .code-block, .command, [data-test-id*="command"], [data-test-id*="code"]';
   const PENDING_CARD_SEL = 'remy-confirmation-card-v2 gem-button:not(.secondary-button) button:not([disabled]):not([aria-disabled="true"])';
   const PENDING_REVEAL_CSS = 'response-element.pending:has(remy-confirmation-card-v2), .attachment-container.pending:has(remy-confirmation-card-v2) { display: block !important; }';
+  const SIDENAV_MENU_BTN_SEL = 'button[data-test-id="side-nav-menu-button"]';
+  const MAX_TAIL_SKIP_SCAN = 4;
 
   function checkVisible(el, strict) {
     if (!el || !el.isConnected) return false;
@@ -65,20 +67,42 @@
     return isButtonReady(btn) ? btn : null;
   }
 
+  function collectCandidateCards(includeSkips) {
+    const seen = new Set();
+    const out = [];
+    const activeBtns = document.querySelectorAll(PENDING_CARD_SEL);
+    for (let i = activeBtns.length - 1; i >= 0; i--) {
+      const card = activeBtns[i].closest(CARD_SEL);
+      if (card && !seen.has(card)) { seen.add(card); out.push(card); }
+    }
+    if (includeSkips) {
+      const allCards = document.querySelectorAll(CARD_SEL);
+      const stopAt = Math.max(0, allCards.length - MAX_TAIL_SKIP_SCAN);
+      for (let i = allCards.length - 1; i >= stopAt; i--) {
+        const card = allCards[i];
+        if (!seen.has(card)) { seen.add(card); out.push(card); }
+      }
+    }
+    return out;
+  }
+
   function findConfirmCandidates(opts = {}) {
     const attrPrefix = opts.attrPrefix || 'gauto', cooldownMs = Number(opts.cooldownMs ?? 5000);
-    const onlyCommandCards = !!opts.onlyCommandCards, cards = document.querySelectorAll(CARD_SEL), now = Date.now();
+    const onlyCommandCards = !!opts.onlyCommandCards, includeSkips = opts.includeSkips !== false;
+    const cards = collectCandidateCards(includeSkips), now = Date.now();
     let anyPending = false;
     const targets = [], skips = [];
-    for (let i = cards.length - 1; i >= 0; i--) {
+    for (let i = 0; i < cards.length; i++) {
       const card = cards[i];
       if (onlyCommandCards && !isCommandCard(card)) continue;
       const anyBtn = card.querySelector('gem-button.primary-button button') || card.querySelector('gem-button:not(.secondary-button) button');
       const rawBtn = findRawPrimaryButton(card, attrPrefix);
       if (!rawBtn) {
-        const reason = !anyBtn ? 'no_primary_button'
-          : (anyBtn.getAttribute(`data-${attrPrefix}-exhausted`) === '1' ? 'already_exhausted' : 'button_disabled');
-        skips.push({ card, el: anyBtn || null, reason, label: extractText(anyBtn, 40), snippet: extractText(card, 160) });
+        if (includeSkips) {
+          const reason = !anyBtn ? 'no_primary_button'
+            : (anyBtn.getAttribute(`data-${attrPrefix}-exhausted`) === '1' ? 'already_exhausted' : 'button_disabled');
+          skips.push({ card, el: anyBtn || null, reason, label: extractText(anyBtn, 40), snippet: extractText(card, 160) });
+        }
         continue;
       }
       anyPending = true;
@@ -136,6 +160,82 @@
     const hasThinking = hasThinkingIndicator(), hasStopButton = hasComposerStopButton();
     const domState = hasPendingCard ? 'WAITING_APPROVAL' : (hasThinking ? 'THINKING' : (hasStopButton ? 'TOOL_RUNNING' : 'IDLE'));
     return { domState, hasPendingCard, hasThinking, hasStopButton };
+  }
+
+  function findSidenavMenuBtn() {
+    return (
+      document.querySelector('button[data-test-id="side-nav-menu-button"]') ||
+      document.querySelector('button[data-test-id="bard-sidenav-menu-button"]') ||
+      document.querySelector('[data-test-id="bard-sidenav-menu-button"] button') ||
+      document.querySelector('[data-test-id="side-nav-menu-button"]') ||
+      document.querySelector('[data-test-id="bard-sidenav-menu-button"]')
+    );
+  }
+
+  function findSidenavAnchor() {
+    return (
+      document.querySelector('bard-sidenav-header') ||
+      document.querySelector('side-navigation-content') ||
+      document.querySelector('mat-sidenav') ||
+      document.querySelector('bard-sidenav')
+    );
+  }
+
+  function dispatchHoverReveal(target) {
+    if (!target) return;
+    for (const type of ['pointerover', 'mouseover', 'mouseenter']) {
+      try {
+        const Ev = type.startsWith('pointer') && typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+        target.dispatchEvent(new Ev(type, { bubbles: true, cancelable: true }));
+      } catch (_) {}
+    }
+  }
+
+  function isSidenavOpen() {
+    const menuBtn = findSidenavMenuBtn();
+    if (menuBtn && menuBtn.getAttribute('aria-expanded') === 'false') return false;
+    const sidenav = document.querySelector('side-navigation-content') || document.querySelector('mat-sidenav') || document.querySelector('bard-sidenav');
+    if (sidenav) {
+      if (sidenav.getAttribute('aria-hidden') === 'true' || sidenav.hasAttribute('collapsed') || sidenav.classList.contains('collapsed') || sidenav.closest('[aria-hidden="true"], [hidden]')) return false;
+      const scs = getComputedStyle(sidenav), sr = sidenav.getBoundingClientRect();
+      if (scs.display === 'none' || scs.visibility === 'hidden' || sr.width <= 0 || sr.height <= 0) return false;
+    }
+    const list = document.querySelector('conversations-list');
+    if (!list || list.getAttribute('aria-hidden') === 'true' || list.closest('[aria-hidden="true"], [hidden]')) return false;
+    const lcs = getComputedStyle(list), lr = list.getBoundingClientRect();
+    return lcs.display !== 'none' && lcs.visibility !== 'hidden' && lr.width > 0 && lr.height > 0;
+  }
+
+  function locateSidenavTarget(phase = 'hover') {
+    if (isSidenavOpen()) return { state: 'already_open' };
+    if (phase === 'verify') return { state: 'closed' };
+    const menuBtn = findSidenavMenuBtn();
+    if (menuBtn) {
+      const r = menuBtn.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        return { state: 'button', x: Math.max(1, Math.round(r.left + r.width / 2)), y: Math.max(1, Math.round(r.top + r.height / 2)) };
+      }
+    }
+    if (phase === 'click') return { state: 'no_button' };
+    const anchor = findSidenavAnchor();
+    if (!anchor) return { state: 'no_anchor' };
+    const r = anchor.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return { state: 'hidden_anchor' };
+    const cell = Math.min(r.width, r.height);
+    return { state: 'hover', x: Math.max(1, Math.round(r.left + cell / 2)), y: Math.max(1, Math.round(r.top + cell / 2)) };
+  }
+
+  function probeTrustedButton(pid, phase = 'prep', ns = 'gaa') {
+    if (!pid) return phase === 'verify' ? { cleared: true } : { state: 'cleared' };
+    const el = document.querySelector(`[data-${ns}-pid="${pid}"]`);
+    if (!isButtonEnabled(el)) {
+      return phase === 'verify' ? { cleared: true } : { state: 'cleared' };
+    }
+    if (phase === 'verify') return { cleared: false };
+    try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return { state: 'hidden' };
+    return { state: 'ready', x: Math.max(1, Math.round(r.left + r.width / 2)), y: Math.max(1, Math.round(r.top + r.height / 2)) };
   }
 
   function matchesSelfOrAncestor(node, sel) {
@@ -396,8 +496,11 @@
   }
 
   window.__GeminiReflexCore = {
-    CARD_SEL, CMD_NODE_SEL, PENDING_REVEAL_CSS, isLayoutVisible, isShown, isButtonEnabled, isButtonReady,
+    CARD_SEL, CMD_NODE_SEL, PENDING_REVEAL_CSS, SIDENAV_MENU_BTN_SEL, isLayoutVisible, isShown, isButtonEnabled, isButtonReady,
     extractText, isCommandCard, findRawPrimaryButton, findPrimaryButton, findConfirmCandidates, dispatchSyntheticClick,
-    hasComposerStopButton, hasThinkingIndicator, hasPendingElement, classifyDomActivity, syncRevealCss, createPhaseTracker, mount
+    hasComposerStopButton, hasThinkingIndicator, hasPendingElement, classifyDomActivity,
+    findSidenavMenuBtn, findSidenavAnchor, dispatchHoverReveal, isSidenavOpen, locateSidenavTarget,
+    probeTrustedButton,
+    syncRevealCss, createPhaseTracker, mount
   };
 })();

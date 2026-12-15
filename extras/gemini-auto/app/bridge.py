@@ -389,25 +389,7 @@ class ExtensionBridge:
         finally:
             self.idem_inflight.pop(idem_key, None)
 
-    async def _reload_extension(self) -> tuple:
-        if not self.ws_ready.is_set():
-            try:
-                await asyncio.wait_for(self.ws_ready.wait(), timeout=min(self.cfg.ws_wait_sec, 4.0))
-            except asyncio.TimeoutError as exc:
-                raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "extension WebSocket not connected") from exc
-        prev_gen = self.ws_gen
-        if not await self._send_ws_json({"type": "RELOAD_EXT"}):
-            raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "failed to send reload frame")
-        self.log_event("extension_reload_requested")
-        deadline = time.monotonic() + 4.0
-        while (self.ws_gen == prev_gen or not self.ws_ready.is_set()) and time.monotonic() < deadline:
-            await asyncio.sleep(0.1)
-        reconnected = self.ws_gen > prev_gen and self.ws_ready.is_set()
-        return 200, {"ok": reconnected, "reloading": True, "reconnected": reconnected}
-
     async def _dispatch_root(self, method: str, path: str, body: dict) -> Optional[tuple]:
-        if (method, path) == ("POST", "/v1/reload-ext"):
-            return await self._reload_extension()
         if (method, path) in (("GET", "/v1/health"), ("POST", "/v1/wake")):
             woke = await self._require_ws_and_env(wake=(method == "POST"))
             return 200, {"ok": True, "mode": self.mode, "woke": woke, "auth_state": self.summary["auth_state"], "active_leases": self.summary["active_leases"]}
@@ -423,7 +405,8 @@ class ExtensionBridge:
             return await self._call_ext_rpc("history_list", body, timeout=90.0)
         if (method, path) == ("POST", "/v1/history/export"):
             await self._require_ws_and_env(wake=False)
-            return await self._call_ext_rpc("history_export", body, timeout=45.0)
+            scroll_ms = max(5000, min(1200000, int(body.get("scroll_timeout_ms") or 360000)))
+            return await self._call_ext_rpc("history_export", body, timeout=scroll_ms / 1000.0 + 45.0)
         if (method, path) == ("POST", "/v1/history/delete"):
             await self._require_ws_and_env(wake=False)
             return await self._call_ext_rpc("history_delete", body, timeout=45.0)

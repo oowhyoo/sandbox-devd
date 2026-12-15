@@ -153,6 +153,8 @@ class HistoryStore:
                 "first_seen_at": prev.get("first_seen_at") or now,
                 "last_seen_at": now,
                 "exported_at": prev.get("exported_at"),
+                "exported_complete": prev.get("exported_complete"),
+                "exported_turns": prev.get("exported_turns"),
                 "deleted_at": prev.get("deleted_at"),
                 "status": prev.get("status") if prev.get("deleted_at") else "active",
             }
@@ -162,9 +164,16 @@ class HistoryStore:
     def chat_paths(self, chat_id: str) -> tuple:
         return self.chats_dir / f"{chat_id}.json", self.chats_dir / f"{chat_id}.md"
 
-    def is_exported(self, chat_id: str) -> bool:
+    def is_exported(self, chat_id: str, index_doc: Optional[dict] = None) -> bool:
         jpath, mpath = self.chat_paths(chat_id)
-        return jpath.is_file() and mpath.is_file() and jpath.stat().st_size > 0 and mpath.stat().st_size > 0
+        if not (jpath.is_file() and mpath.is_file() and jpath.stat().st_size > 0 and mpath.stat().st_size > 0):
+            return False
+        idx = index_doc if isinstance(index_doc, dict) else self.load_index()
+        rec = idx.get("records", {}).get(chat_id)
+        if isinstance(rec, dict) and isinstance(rec.get("exported_complete"), bool):
+            return bool(rec["exported_complete"])
+        doc = self.load_exported_chat(chat_id)
+        return isinstance(doc, dict) and doc.get("complete") is not False
 
     def load_exported_chat(self, chat_id: str) -> Optional[dict]:
         jpath, _ = self.chat_paths(chat_id)
@@ -192,6 +201,8 @@ class HistoryStore:
             "first_seen_at": prev.get("first_seen_at") or now,
             "last_seen_at": prev.get("last_seen_at") or now,
             "exported_at": now,
+            "exported_complete": bool(chat.get("complete", True)),
+            "exported_turns": len(chat.get("turns") or []),
             "deleted_at": prev.get("deleted_at"),
             "status": prev.get("status") or "active",
         }

@@ -3,6 +3,13 @@
 
   const NON_TASK_GRACE_MS = 15000;
   const BOUNCE_COOLDOWN_MS = 120000;
+  const SOFT_SYNC_GRACE_MS = 5000;
+  const REDIRECT_BOUNCE_DWELL_MS = 3000;
+  const FLAG_ESCALATE_MS = 15000;
+  const MAX_STALE_SOFT_SYNCS = 3;
+  const STALE_SOFT_SYNC_BACKOFF_MS = 300000;
+  const HUB_NET_ERR_COOLDOWN_MS = 45000;
+  const HUB_IDLE_RELOAD_MS = 180000;
   const HOT_PIN_MS = 600000;
   const REMOTE_STALL_MS = 120000;
   const DEAD_STREAM_MS = 15000;
@@ -47,7 +54,26 @@
     let totalRefreshes = 0;
     let lastHubTabId = 0;
     let lastHubNudgeTs = 0;
+    let lastHubReloadTs = Date.now();
+    let lastSidebarChangeTs = Date.now();
+    let hubNetErrorTs = 0;
     let reconciling = false;
+
+    function resolveTabRole(tabId, isPinned) {
+      if (ctx.getLeaseIdForTab(tabId)) return 'LEASED';
+      if (ctx.isHistoryTab && ctx.isHistoryTab(tabId)) return 'HISTORY';
+      return isPinned ? 'HUB' : 'PASSIVE';
+    }
+
+    function isStaleFlag(r) {
+      return (
+        r.sidebarPrio >= 2 &&
+        !r.anyPendingCard &&
+        !r.isGenerating &&
+        r.activeStreams.size === 0 &&
+        r.softSyncCount >= MAX_STALE_SOFT_SYNCS
+      );
+    }
 
     function emitDiagThrottled(kind, severity, fields, key, cooldownMs) {
       const now = Date.now();
@@ -67,8 +93,7 @@
       }));
       const tabs = [];
       for (const r of byTabId.values()) {
-        const lid = ctx.getLeaseIdForTab(r.tabId);
-        const role = lid ? 'LEASED' : (r.tabId === lastHubTabId ? 'HUB' : 'PASSIVE');
+        const role = resolveTabRole(r.tabId, r.tabId === lastHubTabId);
         tabs.push({
           chat_id: chatIdOf(r.url), role, state: r.stateLabel || 'INIT', dom_state: r.domState || 'IDLE',
           is_generating: Boolean(r.isGenerating), any_pending_card: Boolean(r.anyPendingCard),
@@ -103,12 +128,14 @@
         const prev = prevSidebarByChat.get(cid);
         if (prev) {
           if (prev.iconsKey !== iconsKey || prev.priority !== prio) {
+            lastSidebarChangeTs = Date.now();
             ctx.emitDiag('sidebar_signal_changed', 'info', {
               chat_id: cid, url: l.url, title: l.label || '', rank,
               prev_icons: prev.icons, icons, prev_priority: prev.priority, priority: prio
             });
           }
         } else if (prio > 0 || icons.length > 0) {
+          lastSidebarChangeTs = Date.now();
           ctx.emitDiag('sidebar_signal_changed', 'info', {
             chat_id: cid, url: l.url, title: l.label || '', rank,
             prev_icons: [], icons, prev_priority: 0, priority: prio
@@ -133,7 +160,7 @@
           phase: 'IDLE', turnSeq: 0, baselineRespCount: 0, respCount: 0, latestResponse: '',
           sidebarPrio: 0, sidebarLinks: [], activeStreams: new Set(), lastStreamEndTs: 0,
           attachedTs: now, sampleTs: 0, lastMutTs: now, lastActiveTs: now, lastHotTs: 0,
-          lastClickTs: 0, lastSyncTs: 0, softSyncCount: 0, reloadTimes: [], stateLabel: 'INIT'
+          lastClickTs: 0, lastSyncTs: 0, softSyncCount: 0, hubLandedTs: 0, reloadTimes: [], stateLabel: 'INIT'
         };
         byTabId.set(tabId, r);
       }
@@ -142,11 +169,15 @@
 
     function markNavigating(tabId, newUrl) {
       const r = ensureRec(tabId, newUrl);
+      const prevTarget = normUrl(r.intendedUrl || r.url);
+      const sameTarget = Boolean(newUrl && prevTarget && normUrl(newUrl) === prevTarget);
       r.awaitingNewDocFrom = r.docId || '__nav__';
       r.docInvalidTs = Date.now();
       if (newUrl) r.url = r.intendedUrl = newUrl;
       r.activeStreams.clear();
       r.hasAppShell = false;
+      r.hubLandedTs = 0;
+      if (!sameTarget) r.softSyncCount = 0;
       r.authRequired = isAuthUrl(newUrl);
       r.captchaChallenge = isCaptchaUrl(newUrl);
     }
@@ -165,6 +196,15 @@
       r.activeStreams.delete(reqId);
       r.lastStreamEndTs = Date.now();
       ctx.markDirty();
+    }
+
+    function onNetworkError(tabId, errorText = '') {
+      const err = String(errorText || '');
+      if (!err || err === 'net::ERR_ABORTED' || err === 'net::ERR_BLOCKED_BY_CLIENT') return;
+      const now = Date.now();
+      if (tabId === lastHubTabId) hubNetErrorTs = now;
+      const r = byTabId.get(tabId);
+      if (r) r.netErrorTs = now;
     }
 
     function onContentReport(tab, docId, report) {
@@ -209,10 +249,22 @@
 
       const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
       const intNorm = normUrl(r.intendedUrl);
-      if (!tab.pinned && !ctx.isLeased(tab.id) && r.hasAppShell && intNorm.startsWith(`${hubNorm}/`) && normUrl(r.url) === hubNorm) {
-        bouncedUrls.set(intNorm, now + BOUNCE_COOLDOWN_MS);
-        ctx.emitEvent('tab_redirect_bounce_cooled', { intended_url: r.intendedUrl, landed_url: r.url });
-        r.intendedUrl = r.url;
+      const curNorm = normUrl(r.url);
+      if (curNorm !== hubNorm) {
+        r.hubLandedTs = 0;
+      } else if (!tab.pinned && !ctx.isLeased(tab.id) && r.hasAppShell && intNorm.startsWith(`${hubNorm}/`)) {
+        const awaitingHardEscalation = r.softSyncCount === 1 && (now - r.lastSyncTs) < (FLAG_ESCALATE_MS + REDIRECT_BOUNCE_DWELL_MS);
+        if ((now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS || awaitingHardEscalation) {
+          r.hubLandedTs = 0;
+        } else {
+          if (!r.hubLandedTs) r.hubLandedTs = now;
+          if ((now - r.hubLandedTs) >= REDIRECT_BOUNCE_DWELL_MS) {
+            bouncedUrls.set(intNorm, now + BOUNCE_COOLDOWN_MS);
+            ctx.emitEvent('tab_redirect_bounce_cooled', { intended_url: r.intendedUrl, landed_url: r.url });
+            r.intendedUrl = r.url;
+            r.hubLandedTs = 0;
+          }
+        }
       }
       ctx.onLeaseReport(tab.id, r);
       ctx.markDirty();
@@ -222,8 +274,11 @@
       if (r.captchaChallenge || isCaptchaUrl(r.url)) return 'CAPTCHA_HALT';
       if (r.authRequired || isAuthUrl(r.url)) return ctx.getMode() === 'login' ? 'SIGNING_IN' : 'AUTH_REQUIRED';
       if (ctx.getMode() === 'login') return r.hasAppShell ? 'LOGIN_READY' : 'SIGNING_IN';
-      if (r.anyPendingCard || r.domState === 'WAITING_APPROVAL' || (r.sidebarPrio >= 2 && (now - r.lastClickTs) >= 25000)) {
+      if (r.anyPendingCard || r.domState === 'WAITING_APPROVAL') {
         return (now - r.lastClickTs) < 25000 ? 'WAITING_CARD_COMMIT' : 'WAITING_APPROVAL';
+      }
+      if (r.sidebarPrio >= 2 && (now - r.lastClickTs) >= 25000) {
+        return isStaleFlag(r) ? 'STALE_FLAG' : 'WAITING_APPROVAL';
       }
       if (!r.isGenerating) return 'WATCHING';
       const idleSec = Math.max(0, Math.round((now - r.lastMutTs) / 1000));
@@ -333,32 +388,99 @@
       ctx.markDirty();
     }
 
+    async function dedupePassiveTabs(passiveTabs, hubNorm) {
+      const groups = new Map();
+      for (const t of passiveTabs) {
+        const r = ensureRec(t.id, t.url);
+        const nu = normUrl(t.url || r.url);
+        if (!nu || nu === hubNorm) continue;
+        if (!groups.has(nu)) groups.set(nu, []);
+        groups.get(nu).push(t);
+      }
+      const closedIds = new Set();
+      for (const group of groups.values()) {
+        if (group.length <= 1) continue;
+        group.sort((a, b) => {
+          const ra = ensureRec(a.id, a.url), rb = ensureRec(b.id, b.url);
+          const pa = ra.anyPendingCard ? 1 : 0, pb = rb.anyPendingCard ? 1 : 0;
+          const ga = (ra.isGenerating || ra.activeStreams.size > 0) ? 1 : 0;
+          const gb = (rb.isGenerating || rb.activeStreams.size > 0) ? 1 : 0;
+          const ha = ra.hasAppShell ? 1 : 0, hb = rb.hasAppShell ? 1 : 0;
+          return (pb - pa) || (gb - ga) || (hb - ha) || (ra.attachedTs - rb.attachedTs);
+        });
+        for (const dup of group.slice(1)) {
+          await chrome.tabs.remove(dup.id).catch(() => {});
+          byTabId.delete(dup.id);
+          closedIds.add(dup.id);
+          ctx.emitEvent('duplicate_tab_closed', { url: dup.url || '', tab_id: dup.id });
+        }
+      }
+      return closedIds;
+    }
+
     async function syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now) {
       const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
       const hubRec = hubTab ? ensureRec(hubTab.id, hubTab.url) : null;
-      const links = (hubRec && hubRec.hasAppShell && !hubRec.awaitingNewDocFrom) ? hubRec.sidebarLinks : [];
-      const passive = nonLeased.filter((t) => !t.pinned);
+      const hubReady = Boolean(hubRec && hubRec.hasAppShell && !hubRec.awaitingNewDocFrom);
+      const links = hubReady ? hubRec.sidebarLinks : [];
+      const closedDupIds = await dedupePassiveTabs(nonLeased.filter((t) => !t.pinned), hubNorm);
+      const activeNonLeased = closedDupIds.size ? nonLeased.filter((t) => !closedDupIds.has(t.id)) : nonLeased;
+      const passive = activeNonLeased.filter((t) => !t.pinned);
       const prioByUrl = new Map(links.map((l) => [normUrl(l.url), Number(l.priority) || 0]));
 
       for (const t of passive) {
         const r = ensureRec(t.id, t.url);
-        const raw = prioByUrl.get(normUrl(r.url)) || 0;
-        r.sidebarPrio = raw;
-        if (raw >= 2 && !r.anyPendingCard && (now - r.lastClickTs) >= 25000 && (now - r.lastSyncTs) >= 35000) {
-          r.lastSyncTs = now;
-          chrome.tabs.sendMessage(t.id, { type: 'GAA_SOFT_SYNC_IF_NEEDED', path: new URL(r.url).pathname, force: true })
-            .then((res) => {
-              if (res && !res.ok && res.reason !== 'cooldown' && res.reason !== 'already_active') {
-                ctx.emitDiag('soft_sync_failed', 'warn', { url: r.url, title: r.title, reason: String(res.reason || 'unknown') });
+        const effUrl = (r.intendedUrl && normUrl(r.intendedUrl) !== hubNorm) ? r.intendedUrl : r.url;
+        if (hubReady) {
+          const raw = prioByUrl.get(normUrl(effUrl)) || 0;
+          r.sidebarPrio = raw;
+          const inSyncGrace = (now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS;
+          if (!inSyncGrace && (raw < 2 || r.anyPendingCard || r.isGenerating || r.activeStreams.size > 0)) {
+            r.softSyncCount = 0;
+          }
+          const syncInterval = r.softSyncCount >= MAX_STALE_SOFT_SYNCS ? STALE_SOFT_SYNC_BACKOFF_MS : FLAG_ESCALATE_MS;
+          const canEscalate = (
+            raw >= 2 && !r.anyPendingCard && !r.isGenerating && r.activeStreams.size === 0 &&
+            (now - r.lastClickTs) >= 25000 && (now - r.lastSyncTs) >= syncInterval && normUrl(effUrl) !== hubNorm
+          );
+          if (canEscalate) {
+            r.lastSyncTs = now;
+            r.softSyncCount += 1;
+            if (r.softSyncCount === 1) {
+              chrome.tabs.sendMessage(t.id, { type: 'GAA_SOFT_SYNC_IF_NEEDED', path: new URL(effUrl).pathname, force: true })
+                .then((res) => {
+                  if (res && !res.ok && res.reason !== 'cooldown' && res.reason !== 'already_active') {
+                    ctx.emitDiag('soft_sync_failed', 'warn', { url: effUrl, title: r.title, reason: String(res.reason || 'unknown') });
+                  }
+                })
+                .catch(() => {
+                  ctx.emitDiag('soft_sync_failed', 'warn', { url: effUrl, title: r.title, reason: 'send_message_failed' });
+                });
+              ctx.emitEvent('sidebar_flag_soft_synced', { url: effUrl, title: r.title });
+            } else if (r.softSyncCount === 2) {
+              markNavigating(t.id, effUrl);
+              if (normUrl(t.url || r.url) !== normUrl(effUrl)) {
+                await chrome.tabs.update(t.id, { url: effUrl }).catch(() => {});
+              } else {
+                await chrome.tabs.reload(t.id).catch(() => {});
               }
-            })
-            .catch(() => {
-              ctx.emitDiag('soft_sync_failed', 'warn', { url: r.url, title: r.title, reason: 'send_message_failed' });
-            });
-          ctx.emitEvent('sidebar_flag_soft_synced', { url: r.url, title: r.title });
+              ctx.emitEvent('sidebar_flag_hard_reloaded', { url: effUrl, title: r.title });
+            } else {
+              if (r.softSyncCount > MAX_STALE_SOFT_SYNCS && normUrl(r.url) !== hubNorm) {
+                chrome.tabs.sendMessage(t.id, { type: 'GAA_SOFT_SYNC_IF_NEEDED', path: new URL(effUrl).pathname, force: true }).catch(() => {});
+              }
+              const cid = chatIdOf(effUrl);
+              emitDiagThrottled('stale_flag_orphaned_card', 'warn', {
+                chat_id: cid, url: effUrl, title: r.title, soft_sync_count: r.softSyncCount,
+                reason: 'flag_persisted_after_hard_reload',
+                snapshot: buildIncidentSnapshot(now)
+              }, `stale_flag:${cid}`, STALE_SOFT_SYNC_BACKOFF_MS);
+            }
+          }
         }
         await checkStallAndReload(t, r, now);
       }
+      if (!hubReady) return;
 
       for (const [bu, exp] of bouncedUrls.entries()) { if (exp <= now) bouncedUrls.delete(bu); }
       for (const l of links) {
@@ -371,14 +493,25 @@
         }
       }
       const skip = new Set([hubNorm, ...ctx.getLeasedNormUrls(), ...bouncedUrls.keys()]);
+      const staleFlagUrls = new Set();
+      for (const t of passive) {
+        const r = ensureRec(t.id, t.url);
+        const eff = (r.intendedUrl && normUrl(r.intendedUrl) !== hubNorm) ? r.intendedUrl : r.url;
+        if (isStaleFlag(r)) staleFlagUrls.add(normUrl(eff));
+      }
       const desired = links
         .filter((l) => (Number(l.priority) || 0) > 0 && normUrl(l.url) && !skip.has(normUrl(l.url)))
+        .sort((a, b) => (staleFlagUrls.has(normUrl(a.url)) ? 1 : 0) - (staleFlagUrls.has(normUrl(b.url)) ? 1 : 0))
         .slice(0, Math.max(1, passiveBudget - 1));
       const desiredSet = new Set(desired.map((l) => normUrl(l.url)));
       const mounted = new Set();
-      for (const t of nonLeased) {
+      for (const t of activeNonLeased) {
         const r = ensureRec(t.id, t.url);
-        if (!r.authRequired) { mounted.add(normUrl(t.url || r.url)); mounted.add(normUrl(r.intendedUrl)); }
+        if (!r.authRequired) {
+          mounted.add(normUrl(t.url));
+          mounted.add(normUrl(r.url));
+          mounted.add(normUrl(r.intendedUrl));
+        }
       }
 
       const staggerReady = (now - lastTabOpenTs) >= staggerMs;
@@ -395,7 +528,7 @@
         for (const item of desired) {
           const nu = normUrl(item.url);
           if (mounted.has(nu)) continue;
-          if (nonLeased.length < passiveBudget) {
+          if (activeNonLeased.length < passiveBudget) {
             const created = await chrome.tabs.create({ url: item.url, active: false, pinned: false }).catch(() => null);
             if (created?.id) {
               lastTabOpenTs = now;
@@ -412,9 +545,11 @@
           });
           candidates.sort((a, b) => {
             const ra = ensureRec(a.id), rb = ensureRec(b.id);
+            const sa = isStaleFlag(ra) ? 0 : 1;
+            const sb = isStaleFlag(rb) ? 0 : 1;
             const ha = (ra.lastHotTs > 0 && (now - ra.lastHotTs) < HOT_PIN_MS) ? 1 : 0;
             const hb = (rb.lastHotTs > 0 && (now - rb.lastHotTs) < HOT_PIN_MS) ? 1 : 0;
-            return (ha - hb) || (ra.lastHotTs - rb.lastHotTs) || (ra.lastActiveTs - rb.lastActiveTs);
+            return (sa - sb) || (ha - hb) || (ra.lastHotTs - rb.lastHotTs) || (ra.lastActiveTs - rb.lastActiveTs);
           });
           if (candidates[0]) {
             const vic = candidates[0], vr = ensureRec(vic.id, vic.url), oldUrl = vr.url;
@@ -469,6 +604,18 @@
           const staggerMs = Math.max(200, ctx.getTabStaggerSec() * 1000);
           const hubUrl = `${origin}/app`, hubNorm = normUrl(hubUrl);
           const hubTab = await ensurePinnedHub(nonLeased, hubUrl, hubNorm, passiveBudget, staggerMs, now);
+          if (hubTab?.id && authState === 'OK' && ctx.getActiveLeaseCount() === 0) {
+            const netErrDue = hubNetErrorTs > lastHubReloadTs && (now - lastHubReloadTs) >= HUB_NET_ERR_COOLDOWN_MS;
+            const idleDue = (now - lastSidebarChangeTs) >= HUB_IDLE_RELOAD_MS && (now - lastHubReloadTs) >= HUB_IDLE_RELOAD_MS;
+            if (netErrDue || idleDue) {
+              lastHubReloadTs = now;
+              lastSidebarChangeTs = now;
+              hubNetErrorTs = 0;
+              markNavigating(hubTab.id, hubUrl);
+              await chrome.tabs.reload(hubTab.id).catch(() => {});
+              ctx.emitEvent('hub_heartbeat_refreshed', { url: hubUrl, reason: netErrDue ? 'network_error' : 'idle_heartbeat' });
+            }
+          }
           if (hubTab?.id && (now - Math.max(ensureRec(hubTab.id, hubTab.url).sampleTs, lastHubNudgeTs)) >= 8000) {
             lastHubNudgeTs = now;
             chrome.tabs.sendMessage(hubTab.id, { type: 'GAUTO_PUSH_NOW' })
@@ -491,7 +638,7 @@
       const tabsDto = managed.map((t) => {
         const r = ensureRec(t.id, t.url, t.title);
         const leaseId = ctx.getLeaseIdForTab(t.id);
-        const role = leaseId ? 'LEASED' : (t.pinned ? 'HUB' : 'PASSIVE');
+        const role = resolveTabRole(t.id, t.pinned);
         r.stateLabel = computeStateLabel(t, r, now);
         return {
           url: t.url || r.url, intended_url: r.intendedUrl || t.url || r.url,
@@ -501,6 +648,8 @@
           bytes_rx: 0, quiet_sec: null,
           ...(role === 'HUB' ? {
             sample_age_s: r.sampleTs ? Math.round((now - r.sampleTs) / 1000) : null,
+            last_delta_s: Math.max(0, Math.round((now - lastSidebarChangeTs) / 1000)),
+            hub_refresh_s: Math.max(0, Math.round((now - lastHubReloadTs) / 1000)),
             sidebar_total: r.sidebarLinks.length,
             sidebar_hot: r.sidebarLinks.filter((l) => l.priority > 0).slice(0, 5)
           } : {})
@@ -518,7 +667,7 @@
 
     return {
       normUrl, isCaptchaUrl, ensureRec, getRec: (id) => byTabId.get(id),
-      markNavigating, onStreamStart, onStreamEnd, onContentReport,
+      markNavigating, onStreamStart, onStreamEnd, onNetworkError, onContentReport,
       noteClick: (id) => { const r = byTabId.get(id); if (r) r.lastClickTs = r.lastActiveTs = r.lastHotTs = Date.now(); },
       setSeedRefreshes: (n) => { if (n > totalRefreshes) totalRefreshes = n; },
       getAuthState: () => authState, isCaptchaHalt: () => captchaHalt, getHubTabId: () => lastHubTabId,

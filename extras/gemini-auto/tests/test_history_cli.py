@@ -201,6 +201,16 @@ class HistoryCliContractTests(unittest.TestCase):
         self.assertEqual(doc3["exported"], ["chat_aaa1"])
         self.assertEqual(self.peer.export_calls, ["chat_aaa1"])
 
+        # --chat-id and --chat aliases resolve identically to --ids
+        self.peer.export_calls.clear()
+        rc_alias1, doc_alias1, _, _ = self._run_cli("export", "--chat-id", "chat_aaa1", "--force", "--delay-range", "0,0", "--json")
+        self.assertEqual(rc_alias1, 0)
+        self.assertEqual(doc_alias1["exported"], ["chat_aaa1"])
+        rc_alias2, doc_alias2, _, _ = self._run_cli("export", "--chat", "chat_aaa1", "--force", "--delay-range", "0,0", "--json")
+        self.assertEqual(rc_alias2, 0)
+        self.assertEqual(doc_alias2["exported"], ["chat_aaa1"])
+        self.assertEqual(self.peer.export_calls, ["chat_aaa1", "chat_aaa1"])
+
         # 3 consecutive failures circuit breaker
         self.peer.fail_export_ids["chat_bbb2"] = (502, "ERR_UPSTREAM", "boom1")
         self.peer.fail_export_ids["chat_ccc3"] = (502, "ERR_UPSTREAM", "boom2")

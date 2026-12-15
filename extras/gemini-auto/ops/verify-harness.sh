@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-python3 -m py_compile app/bridge.py gauto gswarm swarm/*.py ops/harnesscheck.py tests/*.py
+python3 -m py_compile app/*.py gauto gswarm ghistory swarm/*.py history/*.py ops/harnesscheck.py tests/*.py
 for f in extension/*.js; do
   node --check "$f"
 done

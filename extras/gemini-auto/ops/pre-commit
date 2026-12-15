@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED="$(git diff --cached --name-only)"
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+# Clear parent git-commit hook env vars so temporary git repos/worktrees inside unit tests stay isolated
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX
+
+if printf '%s\n' "$STAGED" | grep -q '^extras/gemini-auto/'; then
+  ./extras/gemini-auto/ops/verify-harness.sh
+fi
+
+if printf '%s\n' "$STAGED" | grep -qv '^extras/gemini-auto/'; then
+  ./ops/verify-harness.sh
+fi
