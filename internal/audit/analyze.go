@@ -205,19 +205,21 @@ func loadGautoEvents(path string, cutoff time.Time) (map[string]gautoStats, int)
 
 func consumeGautoLine(line string, cutoff time.Time, dst map[string]gautoStats) bool {
 	var raw struct {
-		TS        string `json:"ts"`
-		Event     string `json:"event"`
-		Type      string `json:"type"`
-		SID       string `json:"sid"`
-		SessionID string `json:"session_id"`
-		URL       string `json:"url"`
-		TabURL    string `json:"tab_url"`
+		TS        string  `json:"ts"`
+		Epoch     float64 `json:"epoch"`
+		Event     string  `json:"event"`
+		Type      string  `json:"type"`
+		Kind      string  `json:"kind"`
+		SID       string  `json:"sid"`
+		SessionID string  `json:"session_id"`
+		URL       string  `json:"url"`
+		TabURL    string  `json:"tab_url"`
 	}
 	if json.Unmarshal([]byte(line), &raw) != nil {
 		return false
 	}
-	if !cutoff.IsZero() && raw.TS != "" {
-		if ts, err := time.Parse(time.RFC3339Nano, raw.TS); err == nil && ts.Before(cutoff) {
+	if !cutoff.IsZero() {
+		if ts, ok := parseGautoTime(raw.TS, raw.Epoch); ok && ts.Before(cutoff) {
 			return true
 		}
 	}
@@ -225,10 +227,7 @@ func consumeGautoLine(line string, cutoff time.Time, dst map[string]gautoStats) 
 	if sid == "" {
 		return true
 	}
-	kind := raw.Event
-	if kind == "" {
-		kind = raw.Type
-	}
+	kind := firstNonEmpty(raw.Event, raw.Type, raw.Kind)
 	st := dst[sid]
 	if kind == "auto_approved" {
 		st.autoApproved++
@@ -237,6 +236,33 @@ func consumeGautoLine(line string, cutoff time.Time, dst map[string]gautoStats) 
 	}
 	dst[sid] = st
 	return true
+}
+
+func parseGautoTime(tsStr string, epoch float64) (time.Time, bool) {
+	if epoch > 0 {
+		sec := int64(epoch)
+		nsec := int64((epoch - float64(sec)) * 1e9)
+		return time.Unix(sec, nsec).UTC(), true
+	}
+	tsStr = strings.TrimSpace(tsStr)
+	if tsStr == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999-0700"} {
+		if ts, err := time.Parse(layout, tsStr); err == nil {
+			return ts.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func extractGautoSID(vals ...string) string {

@@ -295,3 +295,54 @@ func TestAnalyzeFrictionRetriesFiltersNormalDevWorkflow(t *testing.T) {
 		t.Fatalf("FrictionRetries.Count = %d, want 2 (clusters=%+v)", rep.FrictionRetries.Count, rep.FrictionRetries.Clusters)
 	}
 }
+
+func TestAnalyzeJoinsGautoKindURLEpoch(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.jsonl")
+	gautoPath := filepath.Join(dir, "events.jsonl")
+	now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+
+	ev := Event{
+		TS:         now.Add(-30 * time.Minute).Format(time.RFC3339Nano),
+		SID:        "a89cbd61451e5893",
+		Seq:        1,
+		CWD:        "projects/app",
+		Op:         "run-argv",
+		CmdHead:    "go test ./...",
+		HTTPStatus: 200,
+		ExitCode:   0,
+	}
+	rawEv, _ := json.Marshal(ev)
+	if err := os.WriteFile(logPath, append(rawEv, '\n'), 0o600); err != nil {
+		t.Fatalf("write audit log: %v", err)
+	}
+
+	// 2026-12-15T20:25:43+0800 == 2026-12-15T12:25:43Z (within 1h window before now=13:00Z)
+	// 2026-12-15T18:00:00+0800 == 2026-12-15T10:00:00Z (outside 1h window, must be filtered by cutoff)
+	gautoLines := strings.Join([]string{
+		`{"ts":"2026-12-15T20:25:43+0800","epoch":1797337543.39,"kind":"auto_approved","url":"https://gemini.google.com/app/a89cbd61451e5893"}`,
+		`{"ts":"2026-12-15T20:26:10+0800","epoch":1797337570.12,"kind":"auto_approved","url":"https://gemini.google.com/app/a89cbd61451e5893"}`,
+		`{"ts":"2026-12-15T20:27:00+0800","kind":"remote_stall_refreshed","url":"https://gemini.google.com/app/a89cbd61451e5893"}`,
+		`{"ts":"2026-12-15T18:00:00+0800","epoch":1797328800.0,"kind":"auto_approved","url":"https://gemini.google.com/app/a89cbd61451e5893"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(gautoPath, []byte(gautoLines), 0o600); err != nil {
+		t.Fatalf("write gauto log: %v", err)
+	}
+
+	rep, err := Analyze(AnalyzeOptions{
+		LogPath:   logPath,
+		GautoPath: gautoPath,
+		Since:     time.Hour,
+		Now:       now,
+	})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if len(rep.Versions) != 1 {
+		t.Fatalf("Versions len = %d, want 1", len(rep.Versions))
+	}
+	got := rep.Versions[0]
+	if got.AutoApproved != 2 || got.RemoteStallRefreshed != 1 {
+		t.Fatalf("version gauto stats = (auto=%d, stall=%d), want (2, 1)", got.AutoApproved, got.RemoteStallRefreshed)
+	}
+}

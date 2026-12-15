@@ -43,9 +43,16 @@ if os.name != "nt":
     os.chmod(cfg_dir, 0o700)
     os.chmod(engine_dst, 0o700)
     os.chmod(cli_dst, 0o700)
-    if os.access("/usr/local/bin", os.W_OK):
-        shutil.copy2(src_bin, "/usr/local/bin/devctl")
-        os.chmod("/usr/local/bin/devctl", 0o755)
+    sys_bin_dir = os.environ.get("DEVCTL_SYSTEM_BIN_DIR", "/usr/local/bin").strip()
+    if sys_bin_dir and os.path.abspath(sys_bin_dir) != os.path.abspath(bin_dir) and os.access(sys_bin_dir, os.W_OK):
+        sys_dst = os.path.join(sys_bin_dir, "devctl")
+        try:
+            if os.path.lexists(sys_dst):
+                os.unlink(sys_dst)
+            os.symlink(cli_dst, sys_dst)
+        except OSError:
+            shutil.copy2(src_bin, sys_dst)
+            os.chmod(sys_dst, 0o755)
 shutil.copy2(os.path.join(here, "config.json"), os.path.join(cfg_dir, "config.json"))
 if os.name != "nt":
     os.chmod(os.path.join(cfg_dir, "config.json"), 0o600)
