@@ -58,6 +58,7 @@
     let lastSidebarChangeTs = Date.now();
     let hubNetErrorTs = 0;
     let reconciling = false;
+    const getHubUrl = () => (ctx.getAppBase ? ctx.getAppBase() : `${ctx.getAppOrigin()}/app`);
 
     function resolveTabRole(tabId, isPinned) {
       if (ctx.getLeaseIdForTab(tabId)) return 'LEASED';
@@ -247,7 +248,7 @@
       }
       if (r.authRequired) r.sidebarLinks = [];
 
-      const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
+      const hubNorm = normUrl(getHubUrl());
       const intNorm = normUrl(r.intendedUrl);
       const curNorm = normUrl(r.url);
       if (curNorm !== hubNorm) {
@@ -343,6 +344,9 @@
         const created = await chrome.tabs.create({ url: hubUrl, pinned: true, active: false }).catch(() => null);
         if (created?.id) {
           lastHubTabId = created.id;
+          for (const t of nonLeased) {
+            if (t.id !== created.id && t.pinned) await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
+          }
           lastTabOpenTs = now;
           ensureRec(created.id, hubUrl);
           ctx.emitEvent('hub_tab_opened', { url: hubUrl, target_id: String(created.id) });
@@ -357,6 +361,9 @@
         lastHubTabId = victim.id;
         markNavigating(victim.id, hubUrl);
         await chrome.tabs.update(victim.id, { url: hubUrl, pinned: true }).catch(() => {});
+        for (const t of nonLeased) {
+          if (t.id !== victim.id && t.pinned) await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
+        }
         lastTabOpenTs = now;
         ctx.emitEvent('hub_tab_opened', { url: hubUrl, target_id: String(victim.id) });
       }
@@ -419,7 +426,7 @@
     }
 
     async function syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now) {
-      const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
+      const hubNorm = normUrl(getHubUrl());
       const hubRec = hubTab ? ensureRec(hubTab.id, hubTab.url) : null;
       const hubReady = Boolean(hubRec && hubRec.hasAppShell && !hubRec.awaitingNewDocFrom);
       const links = hubReady ? hubRec.sidebarLinks : [];
@@ -602,7 +609,7 @@
           const nonLeased = managed.filter((t) => !ctx.isLeased(t.id));
           const passiveBudget = Math.max(4, ctx.getMaxTabs());
           const staggerMs = Math.max(200, ctx.getTabStaggerSec() * 1000);
-          const hubUrl = `${origin}/app`, hubNorm = normUrl(hubUrl);
+          const hubUrl = getHubUrl(), hubNorm = normUrl(hubUrl);
           const hubTab = await ensurePinnedHub(nonLeased, hubUrl, hubNorm, passiveBudget, staggerMs, now);
           if (hubTab?.id && authState === 'OK' && ctx.getActiveLeaseCount() === 0) {
             const netErrDue = hubNetErrorTs > lastHubReloadTs && (now - lastHubReloadTs) >= HUB_NET_ERR_COOLDOWN_MS;

@@ -67,9 +67,12 @@
       return res;
     }
 
+    const getAppBase = () => (ctx.getAppBase ? ctx.getAppBase() : `${ctx.getAppOrigin()}/app`);
+    const getAppPrefix = () => (ctx.getAppPathPrefix ? ctx.getAppPathPrefix() : '');
+
     async function checkActiveSessionGuard(chatId) {
       const origin = ctx.getAppOrigin();
-      const targetPath = `/app/${chatId}`;
+      const targetPath = `${getAppPrefix()}/app/${chatId}`;
       const targetNorm = `${origin}${targetPath}`;
       if (ctx.getLeasedNormUrls && ctx.getLeasedNormUrls().includes(targetNorm)) {
         throw makeRpcError(409, 'ERR_PROTECTED_CHAT', `chat is active in WORKER lease: ${chatId}`);
@@ -112,8 +115,7 @@
     }
 
     async function handleList(payload) {
-      const origin = ctx.getAppOrigin();
-      const tabId = await ensureHistoryTab(`${origin}/app`);
+      const tabId = await ensureHistoryTab(getAppBase());
       const res = unwrapContentResult(
         await sendHistoryMsg(tabId, { type: 'HISTORY_LIST', opts: payload || {} }, 80000),
         'ERR_HISTORY_LIST_FAILED'
@@ -125,8 +127,7 @@
       const chatId = String(payload?.chat_id || '').trim();
       if (!CHAT_ID_RE.test(chatId)) throw makeRpcError(400, 'ERR_INVALID_INPUT', `invalid chat_id: ${chatId}`);
       const scrollMs = Math.max(5000, Math.min(1200000, Number(payload?.scroll_timeout_ms) || 360000));
-      const origin = ctx.getAppOrigin();
-      const tabId = await ensureHistoryTab(`${origin}/app/${chatId}`);
+      const tabId = await ensureHistoryTab(`${getAppBase()}/${chatId}`);
       const res = unwrapContentResult(
         await sendHistoryMsg(tabId, { type: 'HISTORY_EXPORT', opts: { ...payload, chat_id: chatId } }, scrollMs + 30000),
         'ERR_HISTORY_EXPORT_FAILED'
@@ -138,8 +139,7 @@
       const chatId = String(payload?.chat_id || '').trim();
       if (!CHAT_ID_RE.test(chatId)) throw makeRpcError(400, 'ERR_INVALID_INPUT', `invalid chat_id: ${chatId}`);
       await checkActiveSessionGuard(chatId);
-      const origin = ctx.getAppOrigin();
-      const tabId = await ensureHistoryTab(`${origin}/app`);
+      const tabId = await ensureHistoryTab(getAppBase());
       const res = await ui.enqueue(1, async () => {
         ensureEnvReady();
         await checkActiveSessionGuard(chatId);

@@ -70,10 +70,13 @@
     return Boolean(document.querySelector('chat-app, bard-sidenav-container, bard-sidenav, conversations-list, rich-textarea')) && (!signInLink || hasAuthedUi);
   }
 
+  const HUB_PATH_RE = /^(?:\/u\/\d+)?\/app$/;
+  const CHAT_PATH_RE = /^(?:\/u\/\d+)?\/app\/([a-zA-Z0-9_-]{4,})$/;
+
   function healSidenavIfNeeded() {
     const now = Date.now();
     if (!isGuardEnabled() || (now - lastSidenavFixTs <= 30000)) return;
-    const isHubRoute = (location.pathname || '').replace(/\/+$/, '') === '/app';
+    const isHubRoute = HUB_PATH_RE.test((location.pathname || '').replace(/\/+$/, ''));
     if (isHubRoute && hasAuthenticatedShell() && !core.isSidenavOpen()) {
       const header = core.findSidenavAnchor();
       core.dispatchHoverReveal(header);
@@ -107,7 +110,7 @@
       if (a.closest('conversation-action-menu, top-bar-actions, message-actions, model-response, user-query')) return;
       try {
         const u = new URL(a.href, location.origin);
-        if (u.origin !== location.origin || !/^\/app\/[a-zA-Z0-9_-]{4,}$/.test(u.pathname) || seen.has(u.href)) return;
+        if (u.origin !== location.origin || !CHAT_PATH_RE.test(u.pathname) || seen.has(u.href)) return;
         seen.add(u.href);
         const label = (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
         const low = label.toLowerCase();
@@ -127,14 +130,15 @@
   function softSyncChat(expectedPath, force = false) {
     const now = Date.now(), curPath = location.pathname || '';
     if (!isGuardEnabled() || (!force && !document.hidden)) return { ok: false, reason: 'foreground_or_disabled' };
-    if (!/^\/app\/[a-zA-Z0-9_-]{4,}$/.test(curPath)) return { ok: false, reason: 'not_chat_route' };
+    if (!CHAT_PATH_RE.test(curPath)) return { ok: false, reason: 'not_chat_route' };
     if (expectedPath && expectedPath !== curPath) return { ok: false, reason: 'path_mismatch' };
     if (!force && (core.hasPendingElement() || core.hasThinkingIndicator())) return { ok: false, reason: 'already_active' };
     if (!force && (now - lastApprovedTs < SOFT_SYNC_COOLDOWN_MS || now - lastSoftSyncTs < SOFT_SYNC_COOLDOWN_MS)) {
       return { ok: false, reason: 'cooldown' };
     }
     healSidenavIfNeeded();
-    const home = document.querySelector('a[href="/app"], [data-test-id="new-chat-button"] a, [data-test-id="new-chat-button"]');
+    const homePath = curPath.replace(/\/app\/.*$/, '/app');
+    const home = document.querySelector(`a[href="${homePath}"], a[href="/app"], [data-test-id="new-chat-button"] a, [data-test-id="new-chat-button"]`);
     const target = document.querySelector(`a[href="${curPath}"], a[href$="${curPath}"]`);
     if (!home || !target) return { ok: false, reason: 'nav_anchors_missing' };
     lastSoftSyncTs = now;

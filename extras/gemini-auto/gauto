@@ -62,7 +62,7 @@ def _read_saved_control() -> dict:
                 return doc
         except Exception:
             pass
-    return {"mode": "guard", "ttl_sec": 7200, "idle_sec": 2700, "max_tabs": 6}
+    return {"mode": "guard", "ttl_sec": 7200, "idle_sec": 2700, "max_tabs": 6, "authuser": 0}
 
 
 def _read_container_browser_signin(running: bool):
@@ -183,14 +183,18 @@ def ensure_dirs():
     HOME_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def write_control(mode: str, ttl_sec: int, idle_sec: int, max_tabs: int, started_at: float = None):
+def write_control(mode: str, ttl_sec: int, idle_sec: int, max_tabs: int, opts: dict = None):
     ensure_dirs()
+    opts = opts or {}
+    saved_au = int(_read_saved_control().get("authuser") or 0)
+    authuser = max(0, int(saved_au if opts.get("authuser") is None else opts.get("authuser")))
     doc = {
         "mode": mode,
         "ttl_sec": ttl_sec,
         "idle_sec": idle_sec,
         "max_tabs": max_tabs,
-        "started_at": started_at or time.time(),
+        "authuser": authuser,
+        "started_at": opts.get("started_at") or time.time(),
     }
     tmp = CONTROL_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
@@ -282,7 +286,7 @@ def cmd_build(_args):
             ttl_sec=int(ctrl.get("ttl_sec") or 0),
             idle_sec=int(ctrl.get("idle_sec") or 0),
             max_tabs=int(ctrl.get("max_tabs") or 6),
-            started_at=ctrl.get("started_at"),
+            opts={"started_at": ctrl.get("started_at"), "authuser": ctrl.get("authuser")},
         )
         ensure_container_running()
         if mode == "login":
@@ -311,7 +315,7 @@ def _wait_supervisor_ready(timeout_sec: float = 6.0) -> None:
 
 
 def cmd_login(args):
-    write_control("login", ttl_sec=0, idle_sec=0, max_tabs=6)
+    write_control("login", ttl_sec=0, idle_sec=0, max_tabs=6, opts={"authuser": getattr(args, "authuser", None)})
     ensure_container_running(port=args.port)
     time.sleep(1.5)
     toggle_vnc(True)
@@ -324,7 +328,7 @@ def cmd_login(args):
 
 def cmd_start(args):
     launch_ts = time.time()
-    write_control("guard", ttl_sec=args.ttl, idle_sec=args.idle, max_tabs=args.max_tabs, started_at=launch_ts)
+    write_control("guard", ttl_sec=args.ttl, idle_sec=args.idle, max_tabs=args.max_tabs, opts={"started_at": launch_ts, "authuser": args.authuser})
     cold_started = ensure_container_running(port=args.port)
     if cold_started:
         time.sleep(1.5)
@@ -501,7 +505,8 @@ def cmd_status(args):
     print(f"Container : {cinfo['status'].upper() if cinfo else 'STOPPED'}")
     print(_format_image_health_line(health, running))
     if st:
-        print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')}")
+        auth_slot = f" | Account: /u/{st.get('authuser')}" if int(st.get("authuser") or 0) > 0 else ""
+        print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')}{auth_slot}")
         _print_timers_line(st, running)
         agg = aggregate_tab_events()
         tot_clicks = sum(r["clicks"] for r in agg.values())
@@ -601,11 +606,13 @@ def build_parser():
 
     p_login = sub.add_parser("login", help="Enable temporary noVNC desktop for Google sign-in")
     p_login.add_argument("--port", type=int, default=6080, help="Host port for noVNC web UI (default: 6080)")
+    p_login.add_argument("--authuser", type=int, default=None, help="Google multi-account slot (0=/app, 1=/u/1/app; default: keep saved)")
 
     p_start = sub.add_parser("start", help="Switch to or start background auto-approve guard")
     p_start.add_argument("--ttl", type=parse_duration, default=parse_duration("2h"), help="Max runtime before auto-stop (default: 2h, 0=unlimited)")
     p_start.add_argument("--idle", type=parse_duration, default=parse_duration("45m"), help="Auto-stop after inactivity (default: 45m, 0=unlimited)")
     p_start.add_argument("--max-tabs", type=int, default=6, help="Max concurrent Gemini tabs (default: 6)")
+    p_start.add_argument("--authuser", type=int, default=None, help="Google multi-account slot (0=/app, 1=/u/1/app; default: keep saved)")
     p_start.add_argument("--vnc", action="store_true", help="Keep noVNC enabled for live visual observation")
     p_start.add_argument("--port", type=int, default=6080, help="noVNC port (default: 6080)")
 

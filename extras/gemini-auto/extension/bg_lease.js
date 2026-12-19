@@ -89,7 +89,7 @@
         const t = await chrome.tabs.get(knownId).catch(() => null);
         if (t?.id) return t;
       }
-      const hubNorm = `${ctx.getAppOrigin()}/app`;
+      const hubNorm = ctx.getAppBase ? ctx.getAppBase() : `${ctx.getAppOrigin()}/app`;
       const allTabs = await chrome.tabs.query({});
       return allTabs.find((t) => t.id && t.pinned && (t.url || '').startsWith(hubNorm)) || allTabs.find((t) => t.id && t.pinned) || null;
     }
@@ -228,7 +228,7 @@
       if ((leases.size + pendingCreates.size) >= MAX_WORKER_LEASES) throw makeRpcError(429, 'ERR_LEASE_CAPACITY', 'max 5 concurrent worker leases reached');
       const leaseId = randomLeaseId();
       pendingCreates.add(leaseId);
-      const hubUrl = `${ctx.getAppOrigin()}/app`;
+      const hubUrl = ctx.getAppBase ? ctx.getAppBase() : `${ctx.getAppOrigin()}/app`;
       let tab = null;
       try {
         tab = await chrome.tabs.create({ url: hubUrl, active: false, pinned: false });

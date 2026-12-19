@@ -140,6 +140,7 @@ class ExtensionBridge:
     def __init__(self, cfg: Optional[BridgeConfig] = None):
         self.cfg, now = cfg or BridgeConfig(), time.time()
         self.mode, self.max_tabs = os.environ.get("GAUTO_MODE", "guard"), max(2, int(os.environ.get("GAUTO_MAX_TABS", "8")))
+        self.authuser = max(0, int(os.environ.get("GAUTO_AUTHUSER", "0") or 0))
         self.ttl_sec, self.idle_sec = int(os.environ.get("GAUTO_TTL_SEC", "7200")), int(os.environ.get("GAUTO_IDLE_SEC", "2700"))
         self.mode_started_ts, self.standby_reason, self.control_sig = now, None, None
         self.auth_required_since, self.dirty, self.stopping = 0.0, True, False
@@ -184,7 +185,7 @@ class ExtensionBridge:
         self.dirty, now = False, time.time()
         dto = {
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "pid": os.getpid(), "engine": "ext-v4",
-            "mode": self.mode, "started_at": self.mode_started_ts, "last_activity_ts": self.summary["last_activity_ts"],
+            "mode": self.mode, "authuser": self.authuser, "started_at": self.mode_started_ts, "last_activity_ts": self.summary["last_activity_ts"],
             "ttl_sec": self.ttl_sec, "idle_limit_sec": self.idle_sec if self.idle_sec > 0 else None,
             "running": bool(running and not self.stopping), "stop_reason": self.standby_reason,
             "auth_state": self.summary["auth_state"], "active_leases": int(self.summary["active_leases"]),
@@ -197,7 +198,7 @@ class ExtensionBridge:
             self.dirty = True
 
     def _mode_frame(self) -> dict:
-        return {"id": "mode", "type": "SET_MODE", "mode": self.mode, "max_tabs": self.max_tabs, "app_origin": self.cfg.app_origin, "tab_stagger_sec": self.cfg.tab_stagger_sec, "total_approved": self.summary["total_approved"], "total_refreshes": self.summary["total_refreshes"]}
+        return {"id": "mode", "type": "SET_MODE", "mode": self.mode, "max_tabs": self.max_tabs, "authuser": self.authuser, "app_origin": self.cfg.app_origin, "tab_stagger_sec": self.cfg.tab_stagger_sec, "total_approved": self.summary["total_approved"], "total_refreshes": self.summary["total_refreshes"]}
 
     async def _send_ws_json(self, doc: dict) -> bool:
         if not self.ws_writer or self.ws_writer.is_closing():
@@ -224,11 +225,12 @@ class ExtensionBridge:
         self.control_sig, self.mode = sig, str(cfg.get("mode") or self.mode)
         self.ttl_sec, self.idle_sec = int(cfg.get("ttl_sec", self.ttl_sec)), int(cfg.get("idle_sec", self.idle_sec))
         self.max_tabs = max(2, int(cfg.get("max_tabs", self.max_tabs)))
+        self.authuser = max(0, int(cfg.get("authuser", self.authuser) or 0))
         self.mode_started_ts, self.standby_reason, self.dirty = float(cfg.get("started_at") or now), None, True
         if self.summary["auth_state"] == "AUTH_REQUIRED" and self.mode == "guard":
             self.auth_required_since = now
         if push:
-            self.log_event("config_reloaded", mode=self.mode, ttl_sec=self.ttl_sec, idle_sec=self.idle_sec, max_tabs=self.max_tabs)
+            self.log_event("config_reloaded", mode=self.mode, ttl_sec=self.ttl_sec, idle_sec=self.idle_sec, max_tabs=self.max_tabs, authuser=self.authuser)
         return True
 
     def _evaluate_breaker_reason(self, now: float) -> Optional[str]:

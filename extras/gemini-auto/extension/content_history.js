@@ -4,7 +4,7 @@
 
   const core = window.__GeminiReflexCore;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const CHAT_PATH_RE = /^\/app\/([a-zA-Z0-9_-]{4,})$/;
+  const CHAT_PATH_RE = /^(?:\/u\/\d+)?\/app\/([a-zA-Z0-9_-]{4,})$/;
   const EXCLUDE_LINK_SEL = 'conversation-action-menu, top-bar-actions, message-actions, model-response, user-query';
   const PIN_ICON_NAMES = new Set(['keep', 'push_pin', 'pin']);
 
