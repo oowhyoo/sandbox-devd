@@ -39,6 +39,24 @@ func seekSequence(lines, pattern []string, start int, eof bool) (int, bool) {
 	return 0, false
 }
 
+// seekAllSequence returns all matching start indices for pattern within lines
+// at or after start at the first matching tier in seekMatchers.
+func seekAllSequence(lines, pattern []string, start int) ([]int, bool) {
+	if len(pattern) == 0 || len(pattern) > len(lines) {
+		return nil, false
+	}
+	limit := len(lines) - len(pattern)
+	if start > limit {
+		return nil, false
+	}
+	for _, eq := range seekMatchers {
+		if matches := findAllWithMatcher(lines, pattern, start, limit, eq); len(matches) > 0 {
+			return matches, true
+		}
+	}
+	return nil, false
+}
+
 func findWithMatcher(lines, pattern []string, start, limit int, eq func(a, b string) bool) (int, bool) {
 	for i := start; i <= limit; i++ {
 		if matchSlice(lines[i:i+len(pattern)], pattern, eq) {
@@ -46,6 +64,16 @@ func findWithMatcher(lines, pattern []string, start, limit int, eq func(a, b str
 		}
 	}
 	return 0, false
+}
+
+func findAllWithMatcher(lines, pattern []string, start, limit int, eq func(a, b string) bool) []int {
+	var out []int
+	for i := start; i <= limit; i++ {
+		if matchSlice(lines[i:i+len(pattern)], pattern, eq) {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 func matchSlice(window, pattern []string, eq func(a, b string) bool) bool {
