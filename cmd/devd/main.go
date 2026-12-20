@@ -215,9 +215,11 @@ func runServe(args []string) error {
 func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) http.Handler {
 	mux := http.NewServeMux()
 	art := artifacts.NewHandler(guard)
-	runs := runner.NewHandler(guard)
+	spillDir := runner.DefaultSpillDir()
+	_ = guard.AddNoWritePrefix(spillDir)
+	runs := runner.NewHandlerWithSpillDir(guard, spillDir)
 	jb := jobs.NewHandler(jobMgr)
-	pt := patch.NewHandler(guard)
+	pt := patch.NewHandlerWithSpillDir(guard, spillDir)
 	mux.HandleFunc("GET /v1/health", clientembed.HandleHealth)
 	mux.HandleFunc("GET /v1/client", clientembed.HandleClient)
 	mux.HandleFunc("PUT /v1/artifacts", art.HandlePut)
