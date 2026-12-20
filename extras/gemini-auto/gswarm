@@ -8,6 +8,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from account_ctx import AccountError
 from swarm.git_ops import SwarmGitError
 from swarm.integrate import finalize_run, integrate_run
 from swarm.orchestrator import LaunchRequest, SteerRequest, SwarmOrchestrator
@@ -17,7 +18,8 @@ from swarm.preflight import load_and_validate_plan
 def _make_orch(args) -> SwarmOrchestrator:
     sdir = pathlib.Path(args.state_dir).expanduser() if getattr(args, "state_dir", None) else None
     sock = pathlib.Path(args.sock).expanduser() if getattr(args, "sock", None) else None
-    return SwarmOrchestrator(state_root=sdir, sock_path=sock)
+    account = getattr(args, "account", "") or None
+    return SwarmOrchestrator(state_root=sdir, sock_path=sock, account=account)
 
 
 def _cmd_launch(args) -> tuple:
@@ -86,6 +88,7 @@ def _cmd_finalize(args) -> tuple:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gswarm", description="Git worktree & Worker Lease swarm orchestrator")
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-a", "--account", default="", help="Account sandbox name (overrides GAUTO_ACCOUNT and default_account)")
     common.add_argument("--state-dir", default="", help="Override swarm state root directory")
     common.add_argument("--sock", default="", help="Override supervisor.sock path")
 
@@ -151,6 +154,9 @@ def main(argv=None) -> int:
         stream = sys.stdout if code == 0 else sys.stderr
         print(json.dumps(out, ensure_ascii=False, indent=2), file=stream)
         return code
+    except AccountError as exc:
+        print(json.dumps({"ok": False, "error": {"code": exc.code, "message": str(exc)}}, ensure_ascii=False), file=sys.stderr)
+        return 2
     except SwarmGitError as exc:
         print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, ensure_ascii=False), file=sys.stderr)
         return exc.exit_code

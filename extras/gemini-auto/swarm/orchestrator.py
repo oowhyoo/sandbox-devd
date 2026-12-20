@@ -7,6 +7,7 @@ import subprocess
 import time
 from typing import Optional
 
+from account_ctx import resolve_account
 from swarm.git_ops import (
     SwarmGitError,
     auto_commit_stray_edits,
@@ -99,12 +100,40 @@ def build_pointer_prompt(repo_name: str, task: dict, wt_dir: pathlib.Path) -> st
     )
 
 
+def _resolve_orchestrator_paths(
+    state_root: Optional[pathlib.Path],
+    sock_path: Optional[pathlib.Path],
+    account: Optional[str],
+) -> tuple:
+    env_state = os.environ.get("GSWARM_STATE_DIR", "").strip()
+    env_sock = os.environ.get("GSWARM_SOCK", "").strip()
+    eff_state = (
+        pathlib.Path(state_root).expanduser()
+        if state_root
+        else (pathlib.Path(env_state).expanduser() if env_state else None)
+    )
+    eff_sock = (
+        pathlib.Path(sock_path).expanduser()
+        if sock_path
+        else (pathlib.Path(env_sock).expanduser() if env_sock else None)
+    )
+    if eff_state is None or (account and eff_sock is None):
+        ctx = resolve_account(explicit=account or None)
+        eff_state = eff_state or ctx.account_dir
+        eff_sock = eff_sock or ctx.sock_path
+    elif eff_sock is None:
+        eff_sock = eff_state / "state" / "supervisor.sock"
+    return eff_state.resolve(), eff_sock.resolve()
+
+
 class SwarmOrchestrator:
-    def __init__(self, state_root: Optional[pathlib.Path] = None, sock_path: Optional[pathlib.Path] = None):
-        default_root = pathlib.Path(os.environ.get("GSWARM_STATE_DIR") or "~/.local/share/gemini-auto").expanduser()
-        self.state_root = pathlib.Path(state_root or default_root).resolve()
-        default_sock = pathlib.Path(os.environ.get("GSWARM_SOCK") or (self.state_root / "state" / "supervisor.sock")).expanduser()
-        self.sock_path = pathlib.Path(sock_path or default_sock).resolve()
+    def __init__(
+        self,
+        state_root: Optional[pathlib.Path] = None,
+        sock_path: Optional[pathlib.Path] = None,
+        account: Optional[str] = None,
+    ):
+        self.state_root, self.sock_path = _resolve_orchestrator_paths(state_root, sock_path, account)
         self.client = UnixLeaseClient(self.sock_path)
 
     def run_dir(self, run_id: str) -> pathlib.Path:
