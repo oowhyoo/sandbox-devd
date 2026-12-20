@@ -222,11 +222,15 @@ def ensure_container_running(ctx: account_ctx.AccountContext, port=None, runner=
             f"[gauto] WARNING: Docker image {IMAGE_NAME} is stale "
             f"(image={img_sha or 'unlabeled'} vs Dockerfile={want_sha}). Run `./gauto build` to apply Dockerfile/policy changes."
         )
+    b0, b1 = hashlib.sha256(ctx.name.encode("utf-8")).digest()[:2]
+    if (b0, b1) in ((0x00, 0x00), (0xFF, 0xFF)):
+        b1 = 0x01
+    mac_addr = f"02:42:ac:11:{b0:02x}:{b1:02x}"
     docker_cmd = [
         "docker", "run", "-d", "--init",
         "--name", ctx.container_name,
-        "--hostname", "gemini-auto-box",
-        "--mac-address", "02:42:ac:11:00:42",
+        "--hostname", f"gemini-auto-{ctx.name}",
+        "--mac-address", mac_addr,
         "--cap-add=SYS_ADMIN",
         "--shm-size=2g",
         "-p", f"{use_port}:6080",

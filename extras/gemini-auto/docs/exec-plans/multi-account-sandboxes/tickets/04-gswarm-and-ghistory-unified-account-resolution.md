@@ -4,7 +4,7 @@
 
 **Blocked by:** 01: Account Sandbox Registry and CLI Lifecycle
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance Criteria
 

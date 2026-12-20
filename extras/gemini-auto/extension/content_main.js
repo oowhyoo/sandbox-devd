@@ -74,12 +74,17 @@
   const CHAT_PATH_RE = /^\/app\/([a-zA-Z0-9_-]{4,})$/;
 
   function extractSignedInAccount() {
-    const sel = 'a[href*="SignOutOptions"][aria-label], button[aria-label][data-test-id*="account"], bard-sidenav [data-test-id*="account"], side-navigation-content [data-test-id*="profile"]';
-    const el = document.querySelector(sel);
+    const el = document.querySelector('a[href*="SignOutOptions"][aria-label]')
+      || document.querySelector('button[aria-label][data-test-id*="account"]')
+      || document.querySelector('bard-sidenav [data-test-id*="account"]')
+      || document.querySelector('side-navigation-content [data-test-id*="profile"]');
     if (!el) return null;
     const raw = (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim();
     if (!raw) return null;
-    const noEmail = raw.replace(/\s*\([^)]*@[^)]*\)\s*/g, ' ').trim();
+    const noEmail = raw
+      .replace(/\s*\([^)]*@[^)]*\)\s*/g, ' ')
+      .replace(/\S+@\S+\.\S+/g, ' ')
+      .trim();
     const sep = noEmail.match(/[:：]/);
     const after = sep ? noEmail.slice(sep.index + 1).trim() : noEmail;
     const label = (after || noEmail).replace(/\s+/g, ' ').trim().slice(0, 60);
@@ -150,7 +155,9 @@
       return { ok: false, reason: 'cooldown' };
     }
     healSidenavIfNeeded();
-    const home = document.querySelector('a[href="/app"], [data-test-id="new-chat-button"] a, [data-test-id="new-chat-button"]');
+    const home = document.querySelector('a[href="/app"]')
+      || document.querySelector('[data-test-id="new-chat-button"] a')
+      || document.querySelector('[data-test-id="new-chat-button"]');
     const target = document.querySelector(`a[href="${curPath}"], a[href$="${curPath}"]`);
     if (!home || !target) return { ok: false, reason: 'nav_anchors_missing' };
     lastSoftSyncTs = now;

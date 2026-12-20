@@ -4,7 +4,7 @@
 
 **Blocked by:** 03: gauto Multi-Sandbox Runtime, Status Overview, and Batch Ops, 04: gswarm and ghistory Unified Account Resolution
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance Criteria
 

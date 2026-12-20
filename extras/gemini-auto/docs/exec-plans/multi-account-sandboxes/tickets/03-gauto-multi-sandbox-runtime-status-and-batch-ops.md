@@ -4,7 +4,7 @@
 
 **Blocked by:** 01: Account Sandbox Registry and CLI Lifecycle, 02: Revert --authuser Debt and Add Signed-In Account Readout
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance Criteria
 

@@ -300,5 +300,40 @@ class TestGautoMultiSandbox(unittest.TestCase):
         self.assertIn("alpha", buf_err.getvalue())
 
 
+    def test_distinct_hostname_and_mac_address_per_account(self):
+        import account_ctx
+        import gauto_ops
+
+        alpha = account_ctx.add_account("alpha", root=self.root)
+        beta = account_ctx.add_account("beta", root=self.root)
+        calls = []
+
+        def fake_run(cmd, check=True, capture=False):
+            calls.append(list(cmd))
+            if cmd[:2] == ["docker", "inspect"]:
+                return mock.Mock(returncode=1, stdout="", stderr="No such object")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(gauto_ops, "dockerfile_sha", return_value=""):
+            gauto_ops.ensure_container_running(alpha, runner=fake_run)
+            gauto_ops.ensure_container_running(beta, runner=fake_run)
+
+        run_cmds = [c for c in calls if c[:2] == ["docker", "run"]]
+        self.assertEqual(len(run_cmds), 2)
+        h_alpha = run_cmds[0][run_cmds[0].index("--hostname") + 1]
+        h_beta = run_cmds[1][run_cmds[1].index("--hostname") + 1]
+        m_alpha = run_cmds[0][run_cmds[0].index("--mac-address") + 1]
+        m_beta = run_cmds[1][run_cmds[1].index("--mac-address") + 1]
+        self.assertEqual(h_alpha, "gemini-auto-alpha")
+        self.assertEqual(h_beta, "gemini-auto-beta")
+        self.assertNotEqual(h_alpha, h_beta)
+        self.assertRegex(m_alpha, r"^02:42:ac:11:[0-9a-f]{2}:[0-9a-f]{2}$")
+        self.assertRegex(m_beta, r"^02:42:ac:11:[0-9a-f]{2}:[0-9a-f]{2}$")
+        self.assertNotEqual(m_alpha, m_beta)
+        self.assertNotIn(m_alpha[-5:], ("00:00", "ff:ff"))
+        self.assertNotIn(m_beta[-5:], ("00:00", "ff:ff"))
+
+
+
 if __name__ == "__main__":
     unittest.main()
