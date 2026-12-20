@@ -392,6 +392,51 @@ class BridgeRPCTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(any(r.get("kind") == "bridge_ws_disconnected" for r in rows))
 
+    def test_signed_in_account_status_and_no_authuser(self):
+        td, _cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
+        peer = FakeExtensionPeer(bridge.ws_port_bound)
+        self.addCleanup(peer.close)
+        self.assertNotIn("authuser", bridge._mode_frame())
+
+        peer.send_json({
+            "type": "STATUS_PUSH",
+            "summary": {"auth_state": "OK", "active_leases": 0, "signed_in_account": "  Bob   Smith  "},
+        })
+        time.sleep(0.15)
+        st = json.loads((td / "status.json").read_text(encoding="utf-8"))
+        self.assertNotIn("authuser", st)
+        self.assertEqual(st["signed_in_account"], "Bob Smith")
+
+        peer.send_json({
+            "type": "STATUS_PUSH",
+            "summary": {"auth_state": "OK", "active_leases": 0, "signed_in_account": "Z" * 80},
+        })
+        time.sleep(0.15)
+        st = json.loads((td / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["signed_in_account"], "Z" * 60)
+
+        peer.send_json({
+            "type": "STATUS_PUSH",
+            "summary": {"auth_state": "AUTH_REQUIRED", "active_leases": 0, "signed_in_account": "Bob Smith"},
+        })
+        time.sleep(0.15)
+        st = json.loads((td / "status.json").read_text(encoding="utf-8"))
+        self.assertIsNone(st["signed_in_account"])
+
+    def test_no_authuser_or_u_n_routing_and_manifest_version(self):
+        import re
+        root = pathlib.Path(__file__).resolve().parent.parent
+        targets = [root / "gauto", root / "app" / "bridge.py", *sorted((root / "extension").glob("*.js"))]
+        bad_re = re.compile(r"--authuser|authuser|authUser|GAUTO_AUTHUSER|/u/\\d|/u/\d")
+        hits = []
+        for path in targets:
+            for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if bad_re.search(line):
+                    hits.append(f"{path.relative_to(root)}:{idx}: {line.strip()}")
+        self.assertEqual(hits, [], msg="Unexpected authuser / /u/N references:\n" + "\n".join(hits))
+        manifest = json.loads((root / "extension" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "4.0.4")
+
 
 if __name__ == "__main__":
     unittest.main()

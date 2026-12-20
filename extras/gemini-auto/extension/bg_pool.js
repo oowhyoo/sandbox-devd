@@ -58,7 +58,7 @@
     let lastSidebarChangeTs = Date.now();
     let hubNetErrorTs = 0;
     let reconciling = false;
-    const getHubUrl = () => (ctx.getAppBase ? ctx.getAppBase() : `${ctx.getAppOrigin()}/app`);
+    let signedInAccount = null;
 
     function resolveTabRole(tabId, isPinned) {
       if (ctx.getLeaseIdForTab(tabId)) return 'LEASED';
@@ -247,8 +247,17 @@
         }
       }
       if (r.authRequired) r.sidebarLinks = [];
+      if (tab.pinned) {
+        if (r.authRequired) signedInAccount = null;
+        else if (report.signedInAccount !== undefined) {
+          const clean = typeof report.signedInAccount === 'string'
+            ? report.signedInAccount.replace(/\s+/g, ' ').trim().slice(0, 60)
+            : '';
+          signedInAccount = clean || null;
+        }
+      }
 
-      const hubNorm = normUrl(getHubUrl());
+      const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
       const intNorm = normUrl(r.intendedUrl);
       const curNorm = normUrl(r.url);
       if (curNorm !== hubNorm) {
@@ -426,7 +435,7 @@
     }
 
     async function syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now) {
-      const hubNorm = normUrl(getHubUrl());
+      const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
       const hubRec = hubTab ? ensureRec(hubTab.id, hubTab.url) : null;
       const hubReady = Boolean(hubRec && hubRec.hasAppShell && !hubRec.awaitingNewDocFrom);
       const links = hubReady ? hubRec.sidebarLinks : [];
@@ -609,7 +618,7 @@
           const nonLeased = managed.filter((t) => !ctx.isLeased(t.id));
           const passiveBudget = Math.max(4, ctx.getMaxTabs());
           const staggerMs = Math.max(200, ctx.getTabStaggerSec() * 1000);
-          const hubUrl = getHubUrl(), hubNorm = normUrl(hubUrl);
+          const hubUrl = `${origin}/app`, hubNorm = normUrl(hubUrl);
           const hubTab = await ensurePinnedHub(nonLeased, hubUrl, hubNorm, passiveBudget, staggerMs, now);
           if (hubTab?.id && authState === 'OK' && ctx.getActiveLeaseCount() === 0) {
             const netErrDue = hubNetErrorTs > lastHubReloadTs && (now - lastHubReloadTs) >= HUB_NET_ERR_COOLDOWN_MS;
@@ -664,6 +673,7 @@
       });
       return {
         auth_state: authState, captcha_halt: captchaHalt,
+        signed_in_account: authState === 'AUTH_REQUIRED' ? null : signedInAccount,
         active_leases: ctx.getActiveLeaseCount(),
         last_activity_ts: ctx.getLastActivitySec(),
         total_approved: ctx.getTotalApproved(),

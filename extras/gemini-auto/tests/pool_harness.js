@@ -53,7 +53,7 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [] } 
     leaseByTabId,
     now: clock.now,
     advance: clock.advance,
-    reportHub(sidebarLinks) {
+    reportHub(sidebarLinks, extra = {}) {
       const hub = tabs.find((t) => t.pinned);
       assert(hub, 'Expected a pinned hub tab');
       pool.onContentReport(hub, 'hub-doc', {
@@ -61,7 +61,8 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [] } 
         title: 'Google Gemini',
         hasAppShell: true,
         authRequired: false,
-        sidebarLinks
+        sidebarLinks,
+        ...extra
       });
     },
     reportTab(tabId, report) {
@@ -460,6 +461,42 @@ async function testStrandedAppSoftSyncEscalatesToHardNavigateWithoutBounceCool()
   assert(h.events.some((e) => e.kind === 'sidebar_flag_hard_reloaded' && e.fields.url === chatUrl));
 }
 
+
+async function testSignedInAccountPropagatesAndClearsOnAuthRequired() {
+  const h = createPoolHarness({
+    maxTabs: 4,
+    initialTabs: [
+      { id: 1, url: 'https://gemini.google.com/app', pinned: true, title: 'Google Gemini' },
+      { id: 2, url: 'https://gemini.google.com/app/chat0000000001', pinned: false, title: 'Worker' }
+    ]
+  });
+
+  // Initial summary before Hub reports signedInAccount is null
+  assert.strictEqual((await h.pool.buildSummary()).signed_in_account, null);
+
+  // Hub report with whitespace-padded display label is trimmed and collapsed
+  h.reportHub([], { signedInAccount: '  Alice   Example  ' });
+  assert.strictEqual((await h.pool.buildSummary()).signed_in_account, 'Alice Example');
+
+  // Non-pinned tab cannot overwrite Hub signed_in_account
+  h.reportTab(2, { url: 'https://gemini.google.com/app/chat0000000001', signedInAccount: 'Other Person' });
+  assert.strictEqual((await h.pool.buildSummary()).signed_in_account, 'Alice Example');
+
+  // Labels longer than 60 chars are truncated to 60 chars
+  const longName = 'A'.repeat(75);
+  h.reportHub([], { signedInAccount: longName });
+  assert.strictEqual((await h.pool.buildSummary()).signed_in_account, 'A'.repeat(60));
+
+  // Explicit null clears signed_in_account
+  h.reportHub([], { signedInAccount: null });
+  assert.strictEqual((await h.pool.buildSummary()).signed_in_account, null);
+
+  // Signed-out Hub clears signed_in_account even if label was present
+  h.reportHub([], { signedInAccount: 'Alice Example' });
+  h.reportHub([], { authRequired: true, hasAppShell: false, signedInAccount: 'Alice Example' });
+  assert.strictEqual((await h.pool.buildSummary()).signed_in_account, null);
+}
+
 runHarnessTests([
   ['soft_sync_bounce_does_not_cool_or_duplicate', testSoftSyncBounceDoesNotCoolOrDuplicate],
   ['real_redirect_bounce_still_cools_after_grace', testRealRedirectBounceStillCoolsAfterGrace],
@@ -470,5 +507,6 @@ runHarnessTests([
   ['soft_sync_bounce_to_hub_does_not_reset_soft_sync_count', testSoftSyncBounceToHubDoesNotResetSoftSyncCount],
   ['dead_hub_push_channel_reloads_on_net_error_and_idle_heartbeat', testDeadHubPushChannelReloadsOnNetErrorAndIdleHeartbeat],
   ['flag_sync_escalates_from_soft_sync_to_hard_reload_to_stale_flag_diag', testFlagSyncEscalatesFromSoftSyncToHardReloadToStaleFlagDiag],
-  ['stranded_app_soft_sync_escalates_to_hard_navigate_without_bounce_cool', testStrandedAppSoftSyncEscalatesToHardNavigateWithoutBounceCool]
+  ['stranded_app_soft_sync_escalates_to_hard_navigate_without_bounce_cool', testStrandedAppSoftSyncEscalatesToHardNavigateWithoutBounceCool],
+  ['signed_in_account_propagates_and_clears_on_auth_required', testSignedInAccountPropagatesAndClearsOnAuthRequired]
 ]);

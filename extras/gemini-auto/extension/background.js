@@ -23,7 +23,6 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   let serverMode = 'standby';
   let maxTabs = 8;
   let appOrigin = 'https://gemini.google.com';
-  let authUser = 0;
   let tabStaggerSec = 10.0;
   let totalApproved = 0;
   let lastActivitySec = Date.now() / 1000;
@@ -43,10 +42,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   const ctx = {
     getMode: () => serverMode,
     getMaxTabs: () => maxTabs,
-    getAuthUser: () => authUser,
     getAppOrigin: () => appOrigin,
-    getAppBase: () => (authUser > 0 ? `${appOrigin}/u/${authUser}/app` : `${appOrigin}/app`),
-    getAppPathPrefix: () => (authUser > 0 ? `/u/${authUser}` : ''),
     getTabStaggerSec: () => tabStaggerSec,
     getTotalApproved: () => totalApproved,
     getLastActivitySec: () => lastActivitySec,
@@ -119,7 +115,6 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   async function applyServerModeFrame(msg) {
     serverMode = String(msg.mode || serverMode);
     maxTabs = Math.max(2, Number(msg.max_tabs) || maxTabs);
-    if (msg.authuser !== undefined) authUser = Math.max(0, parseInt(msg.authuser, 10) || 0);
     if (msg.app_origin) {
       appOrigin = String(msg.app_origin).replace(/\/+$/, '');
       await ensureOriginScripts(appOrigin);
@@ -127,7 +122,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
     if (msg.tab_stagger_sec !== undefined) tabStaggerSec = Number(msg.tab_stagger_sec) || tabStaggerSec;
     if (Number(msg.total_approved) > totalApproved) totalApproved = Number(msg.total_approved);
     if (Number(msg.total_refreshes) > 0) pool.setSeedRefreshes(Number(msg.total_refreshes));
-    await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, appOrigin, authUser } });
+    await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, appOrigin } });
     const tabs = await chrome.tabs.query({}).catch(() => []);
     for (const t of tabs) {
       if (t.id && (t.url || '').startsWith(appOrigin)) {
