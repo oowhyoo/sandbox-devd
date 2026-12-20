@@ -14,9 +14,11 @@ import tempfile
 import time
 
 REPO_DIR = pathlib.Path(__file__).resolve().parent
-if str(REPO_DIR / "app") not in sys.path:
-    sys.path.insert(0, str(REPO_DIR / "app"))
+for _p in (str(REPO_DIR), str(REPO_DIR / "app")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
+import account_ctx
 from diag_store import LogQuery, format_anomaly_line, format_log_line, query_logs, recent_anomalies
 DATA_DIR = pathlib.Path.home() / ".local" / "share" / "gemini-auto"
 PROFILE_DIR = DATA_DIR / "profile"
@@ -598,6 +600,90 @@ def cmd_shot(args):
     print(f"[gauto] Saved {width}x{height} X11 screenshot ({len(png)} bytes) -> {out_path}")
 
 
+
+def _inspect_container_status(container_name: str) -> str:
+    res = run_cmd(
+        ["docker", "inspect", "-f", "{{.State.Status}}", container_name],
+        check=False, capture=True,
+    )
+    return res.stdout.strip().lower() if res.returncode == 0 else ""
+
+
+def _account_row(ctx, default_name) -> dict:
+    raw_st = _inspect_container_status(ctx.container_name)
+    st = account_ctx.read_account_status(ctx)
+    signed = st.get("signed_in_account")
+    return {
+        "name": ctx.name,
+        "default": ctx.name == default_name,
+        "container_name": ctx.container_name,
+        "container_state": raw_st if raw_st in ("running", "paused") else "stopped",
+        "mode": str(st.get("mode") or "-"),
+        "auth_state": str(st.get("auth_state") or "-"),
+        "active_leases": account_ctx.count_active_leases(st),
+        "vnc_port": ctx.vnc_port,
+        "signed_in_account": str(signed) if isinstance(signed, str) and signed.strip() else None,
+        "note": ctx.note,
+    }
+
+
+def _cmd_account_add(args) -> None:
+    ctx = account_ctx.add_account(args.name, port=args.port, note=args.note)
+    is_def = account_ctx.load_config().get("default_account") == ctx.name
+    mark = " (default)" if is_def else ""
+    print(f"[gauto] Added account '{ctx.name}'{mark} | container={ctx.container_name} | port={ctx.vnc_port}")
+    if not args.no_login:
+        cmd_login(argparse.Namespace(port=ctx.vnc_port, authuser=None))
+
+
+def _cmd_account_ls(args) -> None:
+    accounts = account_ctx.list_accounts()
+    default_name = account_ctx.load_config().get("default_account")
+    rows = [_account_row(ctx, default_name) for ctx in accounts]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        print("[gauto] No account sandboxes registered. Run: gauto account add <name>")
+        return
+    for r in rows:
+        mark = "*" if r["default"] else " "
+        signed = r["signed_in_account"] or "-"
+        print(
+            f"{mark} {r['name']:<16s} | {r['container_state']:<7s} | mode={r['mode']:<7s} "
+            f"| auth={r['auth_state']:<13s} | leases={r['active_leases']} | port={r['vnc_port']} | {signed}"
+        )
+
+
+def _cmd_account_use(args) -> None:
+    ctx = account_ctx.use_account(args.name)
+    print(f"[gauto] Default account set to '{ctx.name}' (running sandboxes untouched).")
+
+
+def _cmd_account_rm(args) -> None:
+    ctx = account_ctx.load_account(args.name)
+    raw_st = _inspect_container_status(ctx.container_name)
+    account_ctx.check_remove_allowed(ctx, yes=bool(args.yes), container_status=raw_st)
+    if raw_st:
+        run_cmd(["docker", "rm", "-f", ctx.container_name], check=False, capture=True)
+    new_def = account_ctx.delete_account_files(ctx)
+    print(f"[gauto] Removed account '{ctx.name}'. Default account: {new_def or 'none'}.")
+
+
+def cmd_account(args) -> None:
+    handlers = {
+        "add": _cmd_account_add,
+        "ls": _cmd_account_ls,
+        "use": _cmd_account_use,
+        "rm": _cmd_account_rm,
+    }
+    try:
+        handlers[args.account_cmd](args)
+    except account_ctx.AccountError as exc:
+        print(f"[gauto] ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="gauto", description="Containerized Gemini Auto-Approve & Dead-Stream Guard")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -637,6 +723,21 @@ def build_parser():
     p_shot = sub.add_parser("shot", help="Capture headless :99 X11 screen to PNG")
     p_shot.add_argument("--out", default="", help="Output PNG path (default: state/latest_screen.png)")
     p_shot.add_argument("--json", action="store_true", help="Output raw JSON metadata")
+
+    p_acct = sub.add_parser("account", help="Manage isolated Account Sandboxes")
+    asub = p_acct.add_subparsers(dest="account_cmd", required=True)
+    p_a_add = asub.add_parser("add", help="Register a new Account Sandbox")
+    p_a_add.add_argument("name", help="Account name (^[a-z0-9][a-z0-9_-]{0,31}$)")
+    p_a_add.add_argument("--port", type=int, default=None, help="Explicit noVNC host port")
+    p_a_add.add_argument("--note", default="", help="Optional human note")
+    p_a_add.add_argument("--no-login", action="store_true", help="Do not launch noVNC login after creating")
+    p_a_ls = asub.add_parser("ls", help="List registered Account Sandboxes")
+    p_a_ls.add_argument("--json", action="store_true", help="Output raw JSON array")
+    p_a_use = asub.add_parser("use", help="Switch default Account Sandbox without stopping others")
+    p_a_use.add_argument("name", help="Registered account name")
+    p_a_rm = asub.add_parser("rm", help="Remove a stopped Account Sandbox")
+    p_a_rm.add_argument("name", help="Registered account name")
+    p_a_rm.add_argument("--yes", action="store_true", help="Confirm permanent deletion of sandbox directory")
     return p
 
 
@@ -653,6 +754,7 @@ def main():
         "stats": cmd_stats,
         "logs": cmd_logs,
         "shot": cmd_shot,
+        "account": cmd_account,
     }
     dispatch[args.cmd](args)
 
