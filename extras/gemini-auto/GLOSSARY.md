@@ -1,6 +1,12 @@
 # Gemini Auto
 
-Automated browser runtime and host orchestration tools for managing Gemini Web sessions, parallel task workers, and account conversation history inside an isolated Debian Chromium container.
+Automated browser runtime and host orchestration tools for managing Gemini Web sessions, parallel task workers, and account conversation history across isolated per-account Debian Chromium containers (**Account Sandbox** instances).
+
+## Multi-Account Isolation
+
+**Account Sandbox**:
+A named, self-contained local runtime unit—owning one isolated Chromium container, browser profile, guard state, and event log—bound to a single Google account.
+_Avoid_: account, profile, slot, instance
 
 ## Browser Runtime & Guard
 
