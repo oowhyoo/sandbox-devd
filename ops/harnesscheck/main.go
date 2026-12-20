@@ -35,6 +35,7 @@ var skeletonSlices = map[string]bool{
 var capabilitySlices = map[string]bool{
 	"clientembed": true,
 	"artifacts":   true,
+	"patch":       true,
 	"runner":      true,
 	"jobs":        true,
 }
