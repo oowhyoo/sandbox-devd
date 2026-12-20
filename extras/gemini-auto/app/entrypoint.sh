@@ -79,7 +79,12 @@ while [[ ! -f /tmp/gauto-exit ]]; do
     fi
     python3 /opt/gauto/bridge.py &
     BRIDGE_PID=$!
-    wait "$BRIDGE_PID" || true
+    wait -n "$CHROME_PID" "$BRIDGE_PID" || true
+    if ! kill -0 "$CHROME_PID" 2>/dev/null; then
+        kill -TERM "$BRIDGE_PID" 2>/dev/null || true
+        wait "$BRIDGE_PID" || true
+        break
+    fi
     if [[ ! -f /tmp/gauto-exit ]]; then
         sleep 0.5
     fi

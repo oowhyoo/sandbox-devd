@@ -497,6 +497,32 @@ async function testSignedInAccountPropagatesAndClearsOnAuthRequired() {
   assert.strictEqual((await h.pool.buildSummary()).signed_in_account, null);
 }
 
+async function testUnpinnedSingleHubSurvivesLoginToGuardTransition() {
+  const h = createPoolHarness({
+    maxTabs: 6,
+    initialTabs: [
+      { id: 1, url: 'https://gemini.google.com/app', pinned: false, title: 'Google Gemini' }
+    ]
+  });
+  h.reportTab(1, {
+    url: 'https://gemini.google.com/app',
+    hasAppShell: true,
+    isTaskChat: false,
+    isGenerating: false,
+    anyPendingCard: false,
+    sidebarLinks: []
+  });
+  h.advance(30000);
+  await h.pool.reconcile();
+  assert.strictEqual(h.tabs.length, 1, 'Sole unpinned /app tab must survive transition to guard mode');
+  assert.strictEqual(h.tabs[0].pinned, true, 'Sole /app tab must be pinned as Hub');
+  assert.strictEqual(
+    h.events.filter((e) => e.kind === 'non_task_tab_closed').length,
+    0,
+    'Newly pinned Hub tab must never be closed as non_task_tab_closed'
+  );
+}
+
 runHarnessTests([
   ['soft_sync_bounce_does_not_cool_or_duplicate', testSoftSyncBounceDoesNotCoolOrDuplicate],
   ['real_redirect_bounce_still_cools_after_grace', testRealRedirectBounceStillCoolsAfterGrace],
@@ -508,5 +534,6 @@ runHarnessTests([
   ['dead_hub_push_channel_reloads_on_net_error_and_idle_heartbeat', testDeadHubPushChannelReloadsOnNetErrorAndIdleHeartbeat],
   ['flag_sync_escalates_from_soft_sync_to_hard_reload_to_stale_flag_diag', testFlagSyncEscalatesFromSoftSyncToHardReloadToStaleFlagDiag],
   ['stranded_app_soft_sync_escalates_to_hard_navigate_without_bounce_cool', testStrandedAppSoftSyncEscalatesToHardNavigateWithoutBounceCool],
-  ['signed_in_account_propagates_and_clears_on_auth_required', testSignedInAccountPropagatesAndClearsOnAuthRequired]
+  ['signed_in_account_propagates_and_clears_on_auth_required', testSignedInAccountPropagatesAndClearsOnAuthRequired],
+  ['unpinned_single_hub_survives_login_to_guard_transition', testUnpinnedSingleHubSurvivesLoginToGuardTransition]
 ]);

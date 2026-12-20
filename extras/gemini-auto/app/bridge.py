@@ -194,6 +194,7 @@ class ExtensionBridge:
             "mode": self.mode, "started_at": self.mode_started_ts, "last_activity_ts": self.summary["last_activity_ts"],
             "ttl_sec": self.ttl_sec, "idle_limit_sec": self.idle_sec if self.idle_sec > 0 else None,
             "running": bool(running and not self.stopping), "stop_reason": self.standby_reason,
+            "ws_connected": bool(self.ws_ready.is_set()),
             "auth_state": self.summary["auth_state"], "signed_in_account": self.summary["signed_in_account"], "active_leases": int(self.summary["active_leases"]),
             "total_approved": int(self.summary["total_approved"]), "total_dead_stream_refreshes": int(self.summary["total_refreshes"]),
             "tabs": list(self.summary["tabs"]),
@@ -325,6 +326,7 @@ class ExtensionBridge:
         self.ws_writer = writer
         self.ws_ready.set()
         self.log_diag("bridge_ws_connected", severity="info", ws_gen=conn_gen)
+        self.write_status(running=True)
         await self._send_ws_json(self._mode_frame())
         disc_reason = "eof"
         try:
@@ -340,6 +342,8 @@ class ExtensionBridge:
                 self.ws_writer = None
                 self.ws_ready.clear()
                 self._fail_pending_rpcs()
+                if not self.stopping:
+                    self.write_status(running=True)
             self.log_diag("bridge_ws_disconnected", severity="warn", ws_gen=conn_gen, reason="stopping" if self.stopping else disc_reason)
             if not self.stopping:
                 writer.close()

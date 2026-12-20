@@ -275,7 +275,8 @@ def _render_single_status(ctx: account_ctx.AccountContext, as_json: bool) -> Non
     print(gauto_ops.format_image_health_line(health, running))
     if st:
         signed = st.get("signed_in_account") or "-"
-        print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')} | SignedIn: {signed}")
+        ws_tag = " | WS: DISCONNECTED" if st.get("ws_connected") is False else ""
+        print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')} | SignedIn: {signed}{ws_tag}")
         gauto_ops.print_timers_line(st, running)
         agg = gauto_ops.aggregate_tab_events(ctx)
         tot_clicks = sum(r["clicks"] for r in agg.values())

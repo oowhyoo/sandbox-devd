@@ -339,9 +339,15 @@
       const chosen = healthyAtHub.find((t) => t.pinned) || healthyAtHub[0] || atHub.find((t) => t.pinned) || atHub[0];
       if (chosen) {
         lastHubTabId = chosen.id;
-        if (!chosen.pinned) await chrome.tabs.update(chosen.id, { pinned: true, autoDiscardable: false }).catch(() => {});
+        if (!chosen.pinned) {
+          await chrome.tabs.update(chosen.id, { pinned: true, autoDiscardable: false }).catch(() => {});
+          chosen.pinned = true;
+        }
         for (const t of nonLeased) {
-          if (t.id !== chosen.id && t.pinned) await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
+          if (t.id !== chosen.id && t.pinned) {
+            await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
+            t.pinned = false;
+          }
         }
         return chosen;
       }
@@ -370,8 +376,12 @@
         lastHubTabId = victim.id;
         markNavigating(victim.id, hubUrl);
         await chrome.tabs.update(victim.id, { url: hubUrl, pinned: true }).catch(() => {});
+        victim.pinned = true;
         for (const t of nonLeased) {
-          if (t.id !== victim.id && t.pinned) await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
+          if (t.id !== victim.id && t.pinned) {
+            await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
+            t.pinned = false;
+          }
         }
         lastTabOpenTs = now;
         ctx.emitEvent('hub_tab_opened', { url: hubUrl, target_id: String(victim.id) });
@@ -436,12 +446,14 @@
 
     async function syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now) {
       const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
+      const hubId = hubTab?.id ?? null;
+      const isHubTab = (t) => Boolean(t.pinned || (hubId !== null && t.id === hubId));
       const hubRec = hubTab ? ensureRec(hubTab.id, hubTab.url) : null;
       const hubReady = Boolean(hubRec && hubRec.hasAppShell && !hubRec.awaitingNewDocFrom);
       const links = hubReady ? hubRec.sidebarLinks : [];
-      const closedDupIds = await dedupePassiveTabs(nonLeased.filter((t) => !t.pinned), hubNorm);
+      const closedDupIds = await dedupePassiveTabs(nonLeased.filter((t) => !isHubTab(t)), hubNorm);
       const activeNonLeased = closedDupIds.size ? nonLeased.filter((t) => !closedDupIds.has(t.id)) : nonLeased;
-      const passive = activeNonLeased.filter((t) => !t.pinned);
+      const passive = activeNonLeased.filter((t) => !isHubTab(t));
       const prioByUrl = new Map(links.map((l) => [normUrl(l.url), Number(l.priority) || 0]));
 
       for (const t of passive) {
@@ -591,7 +603,7 @@
           ctx.emitEvent('stale_auth_tab_closed', { url: r.url, title: r.title });
           return;
         }
-        if (r.isTaskChat === false && r.hasAppShell && !r.isGenerating && !r.anyPendingCard && r.sidebarPrio === 0 && !desiredSet.has(normUrl(r.url)) && (now - r.attachedTs) >= NON_TASK_GRACE_MS) {
+        if (r.isTaskChat === false && r.hasAppShell && !r.isGenerating && !r.anyPendingCard && r.sidebarPrio === 0 && normUrl(r.url) !== hubNorm && !desiredSet.has(normUrl(r.url)) && (now - r.attachedTs) >= NON_TASK_GRACE_MS) {
           await chrome.tabs.remove(t.id).catch(() => {});
           byTabId.delete(t.id);
           ctx.emitEvent('non_task_tab_closed', { url: r.url, title: r.title });
