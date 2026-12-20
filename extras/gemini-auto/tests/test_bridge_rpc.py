@@ -348,7 +348,7 @@ class BridgeRPCTests(unittest.TestCase):
         reflex_core = (root / "extension" / "reflex_core.js").read_text(encoding="utf-8")
         self.assertIn("'fonticon'", reflex_core)
         self.assertIn("'data-mat-icon-name'", reflex_core)
-        gauto_src = (root / "gauto").read_text(encoding="utf-8")
+        gauto_src = (root / "gauto").read_text(encoding="utf-8") + (root / "gauto_ops.py").read_text(encoding="utf-8")
         self.assertNotIn("ext_ok = _post_unix_reload_ext", gauto_src)
         self.assertIn("[STALE]", gauto_src)
 

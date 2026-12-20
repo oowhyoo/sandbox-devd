@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 import argparse
-import hashlib
 import json
-import os
 import pathlib
 import re
-import socket
-import stat
 import struct
 import subprocess
 import sys
@@ -19,105 +15,20 @@ for _p in (str(REPO_DIR), str(REPO_DIR / "app")):
         sys.path.insert(0, _p)
 
 import account_ctx
+import gauto_ops
 from diag_store import LogQuery, format_anomaly_line, format_log_line, query_logs, recent_anomalies
-DATA_DIR = pathlib.Path.home() / ".local" / "share" / "gemini-auto"
-PROFILE_DIR = DATA_DIR / "profile"
-STATE_DIR = DATA_DIR / "state"
-HOME_DIR = DATA_DIR / "home"
-STATUS_FILE = STATE_DIR / "status.json"
-CONTROL_FILE = STATE_DIR / "control.json"
-EVENTS_FILE = STATE_DIR / "events.jsonl"
 
-IMAGE_NAME = "gemini-auto:latest"
-DOCKERFILE_LABEL = "gauto.dockerfile_sha"
-BROWSER_SIGNIN_LABEL = "gauto.browser_signin"
+IMAGE_NAME = gauto_ops.IMAGE_NAME
+DOCKERFILE_LABEL = gauto_ops.DOCKERFILE_LABEL
+BROWSER_SIGNIN_LABEL = gauto_ops.BROWSER_SIGNIN_LABEL
+dockerfile_sha = gauto_ops.dockerfile_sha
+fmt_sec = gauto_ops.fmt_sec
+norm_url = gauto_ops.norm_url
+run_cmd = gauto_ops.run_cmd
 
 
-def dockerfile_sha() -> str:
-    df = REPO_DIR / "Dockerfile"
-    if not df.is_file():
-        return ""
-    return hashlib.sha256(df.read_bytes()).hexdigest()[:12]
-
-
-def _inspect_label(target: str, label: str = DOCKERFILE_LABEL) -> str:
-    res = run_cmd(
-        ["docker", "inspect", "-f", f'{{{{index .Config.Labels "{label}"}}}}', target],
-        check=False, capture=True,
-    )
-    if res.returncode != 0:
-        return ""
-    val = res.stdout.strip()
-    return "" if val in ("", "<no value>") else val
-
-
-def _inspect_image_id(image_ref: str) -> str:
-    res = run_cmd(["docker", "image", "inspect", "-f", "{{.Id}}", image_ref], check=False, capture=True)
-    return res.stdout.strip() if res.returncode == 0 else ""
-
-
-def _read_saved_control() -> dict:
-    if CONTROL_FILE.is_file():
-        try:
-            doc = json.loads(CONTROL_FILE.read_text(encoding="utf-8"))
-            if isinstance(doc, dict):
-                return doc
-        except Exception:
-            pass
-    return {"mode": "guard", "ttl_sec": 7200, "idle_sec": 2700, "max_tabs": 6}
-
-
-def _read_container_browser_signin(running: bool):
-    if not running:
-        return None
-    labeled = _inspect_label(CONTAINER_NAME, BROWSER_SIGNIN_LABEL)
-    if labeled != "":
-        try:
-            return int(labeled)
-        except ValueError:
-            pass
-    res = run_cmd(
-        ["docker", "exec", CONTAINER_NAME, "cat", "/etc/chromium/policies/managed/gauto.json"],
-        check=False, capture=True,
-    )
-    if res.returncode != 0:
-        return None
-    try:
-        return json.loads(res.stdout).get("BrowserSignin")
-    except Exception:
-        return None
-
-
-def read_image_health(cinfo: dict) -> dict:
-    want = dockerfile_sha()
-    img_sha = _inspect_label(IMAGE_NAME)
-    ctr_sha = _inspect_label(CONTAINER_NAME) if cinfo else ""
-    running = bool(cinfo and cinfo.get("status") == "running")
-    bs = _read_container_browser_signin(running)
-    active_sha = ctr_sha if cinfo else img_sha
-    stale = bool(want and active_sha != want) or (running and bs != 0)
-    return {
-        "dockerfile_sha": want,
-        "image_sha": img_sha,
-        "container_sha": ctr_sha,
-        "browser_signin_policy": bs,
-        "image_stale": stale,
-    }
-CONTAINER_NAME = "gemini-auto"
-
-
-def resolve_proxy_url() -> str:
-    val = os.environ.get("GAUTO_PROXY_URL", "").strip()
-    if val:
-        return val
-    cfg = pathlib.Path.home() / ".config" / "gemini-auto" / "env"
-    if not cfg.is_file():
-        return ""
-    for raw in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = raw.strip()
-        if line.startswith("GAUTO_PROXY_URL="):
-            return line.split("=", 1)[1].strip().strip("\"'")
-    return ""
+def read_image_health(ctx: account_ctx.AccountContext, cinfo: dict) -> dict:
+    return gauto_ops.read_image_health(ctx, cinfo, runner=run_cmd)
 
 
 def parse_duration(val: str) -> int:
@@ -129,141 +40,69 @@ def parse_duration(val: str) -> int:
         raise argparse.ArgumentTypeError(f"Invalid duration: {val} (use e.g. 30m, 2h, 0)")
     num = int(m.group(1))
     unit = m.group(2) or "s"
-    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
-    return num * mult
+    return num * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
 
 
-def fmt_sec(sec):
-    if sec is None:
-        return "unlimited"
-    sec = max(0, int(sec))
-    h, rem = divmod(sec, 3600)
-    m, s = divmod(rem, 60)
-    if h:
-        return f"{h}h{m:02d}m"
-    if m:
-        return f"{m}m{s:02d}s"
-    return f"{s}s"
+def _fail(msg: str, code: int = 1) -> None:
+    print(f"[gauto] ERROR: {msg}", file=sys.stderr)
+    raise SystemExit(code)
 
 
-def run_cmd(cmd, check=True, capture=False):
-    return subprocess.run(cmd, check=check, text=True, capture_output=capture)
-
-
-def image_exists() -> bool:
-    r = run_cmd(["docker", "image", "inspect", IMAGE_NAME], check=False, capture=True)
-    return r.returncode == 0
-
-
-def container_info():
-    r = run_cmd(
-        ["docker", "inspect", "-f", "{{.State.Status}}|{{.State.StartedAt}}", CONTAINER_NAME],
-        check=False,
-        capture=True,
-    )
-    if r.returncode != 0:
-        return None
-    parts = r.stdout.strip().split("|", 1)
-    return {"status": parts[0], "started_at": parts[1] if len(parts) > 1 else ""}
-
-
-def detect_lan_ips():
-    ips = []
+def _resolve_target(args) -> account_ctx.AccountContext:
     try:
-        out = subprocess.check_output(["hostname", "-I"], text=True).split()
-        for ip in out:
-            if (ip.startswith("192.168.") and not ip.startswith("192.168.122.")) or ip.startswith("100.") or ip.startswith("10."):
-                ips.append(ip)
-    except Exception:
-        pass
-    return ips or ["127.0.0.1"]
+        return account_ctx.resolve_account(explicit=getattr(args, "account", None))
+    except account_ctx.AccountError as exc:
+        _fail(str(exc))
 
 
-def ensure_dirs():
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    HOME_DIR.mkdir(parents=True, exist_ok=True)
+def _check_batch_flags(args, op: str) -> None:
+    if getattr(args, "account", None) and getattr(args, "all", False):
+        _fail(f"Cannot combine -a/--account with --all for `gauto {op}`.")
 
 
-def write_control(mode: str, ttl_sec: int, idle_sec: int, max_tabs: int, started_at: float = None):
-    ensure_dirs()
-    doc = {
-        "mode": mode,
-        "ttl_sec": ttl_sec,
-        "idle_sec": idle_sec,
-        "max_tabs": max_tabs,
-        "started_at": started_at or time.time(),
-    }
-    tmp = CONTROL_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    tmp.replace(CONTROL_FILE)
+def _run_batch(op: str, fn) -> None:
+    accounts = account_ctx.list_accounts()
+    if not accounts:
+        _fail("ERR_NO_ACCOUNT: No account sandboxes registered. Run `gauto account add <name>` first.")
+    failures = []
+    for ctx in accounts:
+        try:
+            fn(ctx)
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            failures.append((ctx.name, str(exc)))
+    ok_count = len(accounts) - len(failures)
+    print(f"[gauto] Batch {op}: {ok_count}/{len(accounts)} succeeded.")
+    if failures:
+        for name, err in failures:
+            print(f"[gauto] ERROR [{name}]: {err}", file=sys.stderr)
+        raise SystemExit(1)
 
 
-def toggle_vnc(enable: bool):
-    action = "start" if enable else "stop"
-    run_cmd(["docker", "exec", CONTAINER_NAME, "/opt/gauto/vnc-ctl.sh", action], check=False, capture=True)
-
-
-def _graceful_remove_container(info: dict):
-    if not info:
+def _hotswap_account(ctx: account_ctx.AccountContext, info: dict) -> None:
+    was_running = bool(info and info.get("status") == "running")
+    gauto_ops.graceful_remove_container(ctx.container_name, info, runner=run_cmd)
+    if not was_running:
         return
-    status = info.get("status")
-    if status == "paused":
-        run_cmd(["docker", "unpause", CONTAINER_NAME], check=False, capture=True)
-    if status in ("running", "paused"):
-        toggle_vnc(False)
-        run_cmd(["docker", "stop", "-t", "15", CONTAINER_NAME], check=False, capture=True)
-    run_cmd(["docker", "rm", "-f", CONTAINER_NAME], check=False, capture=True)
+    ctrl = gauto_ops.read_saved_control(ctx)
+    mode = str(ctrl.get("mode") or "guard")
+    gauto_ops.write_control(ctx, ctrl)
+    gauto_ops.ensure_container_running(ctx, port=ctx.vnc_port, runner=run_cmd, build_fn=cmd_build)
+    if mode == "login":
+        gauto_ops.toggle_vnc(ctx.container_name, True, runner=run_cmd)
+    gauto_ops.wait_supervisor_ready(ctx, timeout_sec=6.0)
+    print(f"[gauto] Hot-swapped {ctx.container_name} into new image (mode={mode}).")
 
 
-def ensure_container_running(port: int = 6080):
-    ensure_dirs()
-    if not image_exists():
-        cmd_build(None)
-    info = container_info()
-    if info:
-        cur_mounts = run_cmd(
-            ["docker", "inspect", "-f", '{{range .Mounts}}{{if eq .Destination "/opt/gauto"}}{{.Source}}{{end}}{{end}}|{{range .Mounts}}{{if eq .Destination "/opt/gauto-ext"}}{{.Source}}{{end}}{{end}}', CONTAINER_NAME],
-            check=False, capture=True,
-        ).stdout.strip()
-        want_mounts = f"{(REPO_DIR / 'app').resolve()}|{(REPO_DIR / 'extension').resolve()}"
-        if cur_mounts != want_mounts:
-            _graceful_remove_container(info)
-            info = None
-    if info and info["status"] == "paused":
-        run_cmd(["docker", "unpause", CONTAINER_NAME], capture=True)
-        return False
-    if info and info["status"] == "running":
-        return False
-    if info:
-        run_cmd(["docker", "start", CONTAINER_NAME], capture=True)
-        return True
-    want_sha, img_sha = dockerfile_sha(), _inspect_label(IMAGE_NAME)
-    if want_sha and img_sha != want_sha:
-        print(f"[gauto] WARNING: Docker image {IMAGE_NAME} is stale (image={img_sha or 'unlabeled'} vs Dockerfile={want_sha}). Run `./gauto build` to apply Dockerfile/policy changes.")
-    docker_cmd = [
-        "docker", "run", "-d", "--init",
-        "--name", CONTAINER_NAME,
-        "--hostname", "gemini-auto-box",
-        "--mac-address", "02:42:ac:11:00:42",
-        "--cap-add=SYS_ADMIN",
-        "--shm-size=2g",
-        "-p", f"{port}:6080",
-        "-e", "HOME=/data/home",
-        "-e", f"GAUTO_PROXY_URL={resolve_proxy_url()}",
-        "-v", f"{DATA_DIR}:/data",
-        "-v", f"{REPO_DIR / 'app'}:/opt/gauto:ro",
-        "-v", f"{REPO_DIR / 'extension'}:/opt/gauto-ext:ro",
-        IMAGE_NAME,
-    ]
-    run_cmd(docker_cmd, capture=True)
-    return True
-
-
-def cmd_build(_args):
-    prev_info = container_info()
-    was_running = bool(prev_info and prev_info.get("status") == "running")
-    old_img_id = _inspect_image_id(IMAGE_NAME)
+def cmd_build(_args) -> None:
+    accounts = account_ctx.list_accounts()
+    prev_existing = []
+    for ctx in accounts:
+        info = gauto_ops.container_info(ctx.container_name, runner=run_cmd)
+        if info:
+            prev_existing.append((ctx, info))
+    old_img_id = gauto_ops.inspect_image_id(IMAGE_NAME, runner=run_cmd)
     sha = dockerfile_sha()
     print(f"[gauto] Building sandbox image {IMAGE_NAME} (Dockerfile={sha}) ...")
     run_cmd([
@@ -272,244 +111,177 @@ def cmd_build(_args):
         "--label", f"{BROWSER_SIGNIN_LABEL}=0",
         "-t", IMAGE_NAME, str(REPO_DIR),
     ])
-    new_img_id = _inspect_image_id(IMAGE_NAME)
+    new_img_id = gauto_ops.inspect_image_id(IMAGE_NAME, runner=run_cmd)
     print(f"[gauto] Build complete: {IMAGE_NAME} ({sha})")
-    if prev_info:
-        _graceful_remove_container(prev_info)
-    if was_running:
-        ctrl = _read_saved_control()
-        mode = str(ctrl.get("mode") or "guard")
-        write_control(
-            mode,
-            ttl_sec=int(ctrl.get("ttl_sec") or 0),
-            idle_sec=int(ctrl.get("idle_sec") or 0),
-            max_tabs=int(ctrl.get("max_tabs") or 6),
-            started_at=ctrl.get("started_at"),
-        )
-        ensure_container_running()
-        if mode == "login":
-            toggle_vnc(True)
-        _wait_supervisor_ready(timeout_sec=6.0)
-        print(f"[gauto] Hot-swapped running container into new image (mode={mode}).")
+    failures = []
+    for ctx, info in prev_existing:
+        try:
+            _hotswap_account(ctx, info)
+        except Exception as exc:
+            failures.append((ctx.name, str(exc)))
     if old_img_id and new_img_id and old_img_id != new_img_id:
         run_cmd(["docker", "rmi", old_img_id], check=False, capture=True)
+    if failures:
+        for name, err in failures:
+            print(f"[gauto] ERROR [{name}]: hot-swap failed: {err}", file=sys.stderr)
+        raise SystemExit(1)
 
 
-def _wait_supervisor_ready(timeout_sec: float = 6.0) -> None:
-    sock = STATE_DIR / "supervisor.sock"
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        if sock.exists():
-            try:
-                if not stat.S_ISSOCK(sock.stat().st_mode):
-                    return
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
-                    cli.settimeout(0.25)
-                    cli.connect(str(sock))
-                return
-            except OSError:
-                pass
-        time.sleep(0.1)
-
-
-def cmd_login(args):
-    write_control("login", ttl_sec=0, idle_sec=0, max_tabs=6)
-    ensure_container_running(port=args.port)
+def _login_account(ctx: account_ctx.AccountContext, requested_port=None) -> None:
+    port = gauto_ops.validate_port_for_account(ctx, requested_port)
+    gauto_ops.write_control(ctx, {"mode": "login", "ttl_sec": 0, "idle_sec": 0, "max_tabs": 6})
+    gauto_ops.ensure_container_running(ctx, port=port, runner=run_cmd, build_fn=cmd_build)
     time.sleep(1.5)
-    toggle_vnc(True)
-    ips = detect_lan_ips()
-    print("[gauto] Login desktop active (noVNC). Hot-switching to `./gauto start` will NOT restart Chromium.")
+    gauto_ops.toggle_vnc(ctx.container_name, True, runner=run_cmd)
+    ips = gauto_ops.detect_lan_ips()
+    print(f"[gauto] Login desktop active for '{ctx.name}' (noVNC). Hot-switching to `gauto start -a {ctx.name}` will NOT restart Chromium.")
     for ip in ips:
-        print(f"  -> Open in browser: http://{ip}:{args.port}/vnc.html?autoconnect=1&resize=scale")
-    print("After signing into Google Gemini, run `./gauto start` to close noVNC and activate guard mode.")
+        print(f"  -> Open in browser: http://{ip}:{port}/vnc.html?autoconnect=1&resize=scale")
+    print(f"After signing into Google Gemini, run `./gauto start -a {ctx.name}` to close noVNC and activate guard mode.")
 
 
-def cmd_start(args):
+def cmd_login(args) -> None:
+    ctx = _resolve_target(args)
+    try:
+        _login_account(ctx, requested_port=args.port)
+    except account_ctx.AccountError as exc:
+        _fail(str(exc))
+
+
+def _start_account(ctx: account_ctx.AccountContext, args) -> None:
+    port = gauto_ops.validate_port_for_account(ctx, args.port)
     launch_ts = time.time()
-    write_control("guard", ttl_sec=args.ttl, idle_sec=args.idle, max_tabs=args.max_tabs, started_at=launch_ts)
-    cold_started = ensure_container_running(port=args.port)
+    gauto_ops.write_control(ctx, {
+        "mode": "guard",
+        "ttl_sec": args.ttl,
+        "idle_sec": args.idle,
+        "max_tabs": args.max_tabs,
+        "started_at": launch_ts,
+    })
+    cold_started = gauto_ops.ensure_container_running(ctx, port=port, runner=run_cmd, build_fn=cmd_build)
     if cold_started:
         time.sleep(1.5)
-    toggle_vnc(bool(args.vnc))
-
+    gauto_ops.toggle_vnc(ctx.container_name, bool(args.vnc), runner=run_cmd)
     for _ in range(24):
         time.sleep(0.5)
-        if STATUS_FILE.exists():
-            try:
-                st = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
-                if abs(float(st.get("started_at") or 0) - launch_ts) < 0.05 and st.get("auth_state") in ("OK", "AUTH_REQUIRED"):
-                    break
-            except Exception:
-                pass
-    cmd_status(argparse.Namespace(json=False))
+        st = account_ctx.read_account_status(ctx)
+        if st and abs(float(st.get("started_at") or 0) - launch_ts) < 0.05 and st.get("auth_state") in ("OK", "AUTH_REQUIRED"):
+            break
+    _render_single_status(ctx, as_json=False)
 
 
-def cmd_reload(_args):
-    info = container_info()
-    if not info or info["status"] != "running":
-        print("[gauto] Container is not running.")
+def cmd_start(args) -> None:
+    _check_batch_flags(args, "start")
+    if args.all:
+        if args.port is not None:
+            _fail("Cannot combine --port with --all.")
+        _run_batch("start", lambda ctx: _start_account(ctx, args))
         return
-    old_pid = _read_status_file().get("pid")
-    run_cmd(["docker", "exec", CONTAINER_NAME, "pkill", "-f", "/opt/gauto/bridge.py"], check=False, capture=True)
+    ctx = _resolve_target(args)
+    try:
+        _start_account(ctx, args)
+    except account_ctx.AccountError as exc:
+        _fail(str(exc))
+
+
+def _reload_account(ctx: account_ctx.AccountContext) -> None:
+    info = gauto_ops.container_info(ctx.container_name, runner=run_cmd)
+    if not info or info["status"] != "running":
+        print(f"[gauto] Container {ctx.container_name} is not running.")
+        return
+    old_pid = account_ctx.read_account_status(ctx).get("pid")
+    run_cmd(["docker", "exec", ctx.container_name, "pkill", "-f", "/opt/gauto/bridge.py"], check=False, capture=True)
     deadline = time.time() + 8.0
     reloaded = False
     while time.time() < deadline:
         time.sleep(0.3)
-        st = _read_status_file()
+        st = account_ctx.read_account_status(ctx)
         if st.get("running") and st.get("pid") and st.get("pid") != old_pid:
             reloaded = True
             break
-    msg = "[gauto] Hot-reloaded bridge.py (Chromium session untouched)." if reloaded else "[gauto] Warning: reload wait timed out."
+    msg = (
+        f"[gauto] Hot-reloaded bridge.py in {ctx.container_name} (Chromium session untouched)."
+        if reloaded
+        else f"[gauto] Warning: reload wait timed out for {ctx.container_name}."
+    )
     print(msg)
-    cmd_status(argparse.Namespace(json=False))
+    _render_single_status(ctx, as_json=False)
 
 
-def cmd_stop(args):
-    info = container_info()
-    if not info or info["status"] not in ("running", "paused"):
-        print("[gauto] Already stopped.")
+def cmd_reload(args) -> None:
+    _check_batch_flags(args, "reload")
+    if args.all:
+        _run_batch("reload", _reload_account)
         return
-    if args.kill:
-        _graceful_remove_container(info)
-        print("[gauto] Fully stopped and removed gemini-auto container (RAM released).")
+    _reload_account(_resolve_target(args))
+
+
+def _stop_account(ctx: account_ctx.AccountContext, kill: bool) -> None:
+    info = gauto_ops.container_info(ctx.container_name, runner=run_cmd)
+    if not info or info["status"] not in ("running", "paused"):
+        print(f"[gauto] Account '{ctx.name}' is already stopped.")
+        return
+    if kill:
+        gauto_ops.graceful_remove_container(ctx.container_name, info, runner=run_cmd)
+        print(f"[gauto] Fully stopped and removed {ctx.container_name} (RAM released).")
         return
     if info["status"] == "paused":
-        print("[gauto] Already paused (0% CPU, 0 network, login preserved).")
+        print(f"[gauto] Account '{ctx.name}' is already paused (0% CPU, 0 network, login preserved).")
         return
-    toggle_vnc(False)
-    run_cmd(["docker", "pause", CONTAINER_NAME], check=True, capture=True)
-    print("[gauto] Paused gemini-auto sandbox (0% CPU, 0 network, instant resume with zero re-login).")
+    gauto_ops.toggle_vnc(ctx.container_name, False, runner=run_cmd)
+    run_cmd(["docker", "pause", ctx.container_name], check=True, capture=True)
+    print(f"[gauto] Paused {ctx.container_name} (0% CPU, 0 network, instant resume with zero re-login).")
 
 
-def norm_url(url: str) -> str:
-    return (url or "").split("?")[0].rstrip("/")
-
-
-def _apply_tab_event(per_url: dict, ev: dict):
-    kind = ev.get("kind")
-    if kind not in ("auto_approved", "dead_stream_refreshed", "remote_stall_refreshed"):
+def cmd_stop(args) -> None:
+    _check_batch_flags(args, "stop")
+    if args.all:
+        _run_batch("stop", lambda ctx: _stop_account(ctx, kill=bool(args.kill)))
         return
-    key = norm_url(ev.get("url", "")) or (ev.get("title") or "unknown")
-    rec = per_url.setdefault(key, {
-        "url": key, "title": ev.get("title") or key, "clicks": 0, "refreshes": 0,
-        "last_ts": "", "last_button": "", "last_mode": "", "last_latency_ms": None, "last_snippet": "",
-    })
-    rec["title"] = ev.get("title") or rec["title"]
-    if kind == "auto_approved":
-        rec["clicks"] += 1
-        rec["last_ts"] = ev.get("ts", "")
-        rec["last_button"] = ev.get("button", "")
-        rec["last_mode"] = ev.get("mode", "")
-        rec["last_latency_ms"] = ev.get("latency_ms")
-        rec["last_snippet"] = (ev.get("snippet") or "")[:60]
-    else:
-        rec["refreshes"] += 1
-        rec["last_ts"] = rec["last_ts"] or ev.get("ts", "")
+    _stop_account(_resolve_target(args), kill=bool(args.kill))
 
 
-def aggregate_tab_events():
-    per_url = {}
-    if not EVENTS_FILE.exists():
-        return per_url
-    for line in EVENTS_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            _apply_tab_event(per_url, json.loads(line))
-        except Exception:
-            continue
-    return per_url
-
-
-def _read_status_file() -> dict:
-    if not STATUS_FILE.exists():
-        return {}
-    try:
-        return json.loads(STATUS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def _print_timers_line(st: dict, running: bool):
-    if st.get("mode") == "standby" or (not running and st.get("stop_reason")):
-        reason = st.get("stop_reason") or "standby"
-        print(f"Standby   : {reason} (at {st.get('updated_at', '-')}; run ./gauto start to wake)")
+def _render_status_overview(as_json: bool) -> None:
+    accounts = account_ctx.list_accounts()
+    default_name = account_ctx.load_config().get("default_account")
+    rows = [gauto_ops.account_row(ctx, default_name, runner=run_cmd) for ctx in accounts]
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
         return
-    if not running:
+    if not rows:
+        print("[gauto] No account sandboxes registered. Run: gauto account add <name>")
         return
-    now = time.time()
-    started_at = float(st.get("started_at") or now)
-    last_act = float(st.get("last_activity_ts") or started_at)
-    ttl_sec = int(st.get("ttl_sec") or 0)
-    ttl_left = max(0, int(ttl_sec - (now - started_at))) if ttl_sec > 0 else None
-    print(
-        f"Timers    : uptime={fmt_sec(now - started_at)} | "
-        f"ttl_left={fmt_sec(ttl_left)} | "
-        f"idle={fmt_sec(now - last_act)}/{fmt_sec(st.get('idle_limit_sec'))}"
-    )
+    for r in rows:
+        print(gauto_ops.format_account_row(r))
 
 
-def _hub_diag_suffix(t: dict, mode: str) -> str:
-    if t.get("role") != "HUB" and not t.get("is_hub"):
-        return ""
-    age = t.get("sample_age_s")
-    total = t.get("sidebar_total")
-    hot = len(t.get("sidebar_hot") or [])
-    if age is None and total is None:
-        return " | [HUB-DIAG-MISSING]" if mode == "guard" else ""
-    parts = [f"sample={age}s"]
-    if t.get("last_delta_s") is not None:
-        parts.append(f"delta={int(t['last_delta_s'])}s")
-    if t.get("hub_refresh_s") is not None:
-        parts.append(f"refresh={int(t['hub_refresh_s'])}s")
-    parts.append(f"sidebar={total}(hot={hot})")
-    stale = " [STALE]" if (mode == "guard" and (age is None or int(age) > 30)) else ""
-    return f" | {' '.join(parts)}{stale}"
-
-
-def _print_status_tabs(tabs: list, agg: dict, mode: str = ""):
-    passive = [t for t in tabs if t.get("role") != "LEASED"]
-    leased = [t for t in tabs if t.get("role") == "LEASED"]
-    print(f"Tabs ({len(passive)} passive/hub, {len(leased)} leased):")
-    for i, t in enumerate(passive, 1):
-        title = (t.get("title") or t.get("url") or "untitled")[:44]
-        rec = agg.get(norm_url(t.get("url", "")), {})
-        hub_info = _hub_diag_suffix(t, mode)
-        print(f"  [{i}] {t.get('state', '-'):32s} | clicks={rec.get('clicks', 0):<2d} ref={rec.get('refreshes', 0):<2d} | {title}{hub_info}")
-    for i, t in enumerate(leased, 1):
-        title = (t.get("title") or t.get("url") or "untitled")[:44]
-        rec = agg.get(norm_url(t.get("url", "")), {})
-        lid = t.get("lease_id") or "-"
-        print(f"  [L{i}] {t.get('state', '-'):31s} | clicks={rec.get('clicks', 0):<2d} ref={rec.get('refreshes', 0):<2d} | {lid} | {title}")
-
-
-def _format_image_health_line(health: dict, running: bool) -> str:
-    bs = health.get("browser_signin_policy")
-    bs_txt = str(bs) if bs is not None else ("missing" if running else "-")
-    if health.get("image_stale"):
-        cur = health.get("container_sha") or health.get("image_sha") or "unlabeled"
-        want = health.get("dockerfile_sha") or "?"
-        return f"Image     : STALE (current={cur} vs Dockerfile={want}, run ./gauto build) | BrowserSignin={bs_txt}"
-    return f"Image     : OK ({health.get('dockerfile_sha') or '-'}) | BrowserSignin={bs_txt}"
-
-
-def cmd_status(args):
-    cinfo = container_info()
+def _render_single_status(ctx: account_ctx.AccountContext, as_json: bool) -> None:
+    cinfo = gauto_ops.container_info(ctx.container_name, runner=run_cmd)
     running = bool(cinfo and cinfo["status"] == "running")
-    st = _read_status_file()
-    health = read_image_health(cinfo)
-    anomalies = recent_anomalies(STATE_DIR, limit=3)
-    if args.json:
-        print(json.dumps({"container": cinfo, "image_health": health, "supervisor": st, "recent_anomalies": anomalies}, ensure_ascii=False, indent=2))
+    st = account_ctx.read_account_status(ctx)
+    health = read_image_health(ctx, cinfo)
+    anomalies = recent_anomalies(ctx.state_dir, limit=3)
+    if as_json:
+        print(json.dumps({
+            "account": {"name": ctx.name, "container_name": ctx.container_name, "vnc_port": ctx.vnc_port},
+            "container": cinfo,
+            "image_health": health,
+            "supervisor": st,
+            "recent_anomalies": anomalies,
+        }, ensure_ascii=False, indent=2))
         return
+    print(f"Account   : {ctx.name} | container={ctx.container_name} | port={ctx.vnc_port}")
     print(f"Container : {cinfo['status'].upper() if cinfo else 'STOPPED'}")
-    print(_format_image_health_line(health, running))
+    print(gauto_ops.format_image_health_line(health, running))
     if st:
-        print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')}")
-        _print_timers_line(st, running)
-        agg = aggregate_tab_events()
+        signed = st.get("signed_in_account") or "-"
+        print(f"Mode      : {st.get('mode', '-')} | Auth: {st.get('auth_state', '-')} | SignedIn: {signed}")
+        gauto_ops.print_timers_line(st, running)
+        agg = gauto_ops.aggregate_tab_events(ctx)
         tot_clicks = sum(r["clicks"] for r in agg.values())
         tot_refs = sum(r["refreshes"] for r in agg.values())
         print(f"Counters  : auto_approved={tot_clicks} | dead_stream_refreshes={tot_refs}")
-        _print_status_tabs(st.get("tabs") or [], agg, str(st.get("mode") or ""))
+        gauto_ops.print_status_tabs(st.get("tabs") or [], agg, str(st.get("mode") or ""))
     if anomalies:
         print("Recent Anomalies (last 24h):")
         for rec in anomalies:
@@ -518,18 +290,26 @@ def cmd_status(args):
         print("Recent Anomalies: none (24h)")
 
 
-def cmd_stats(args):
-    agg = aggregate_tab_events()
+def cmd_status(args) -> None:
+    if getattr(args, "account", None):
+        _render_single_status(_resolve_target(args), as_json=bool(args.json))
+        return
+    _render_status_overview(as_json=bool(args.json))
+
+
+def cmd_stats(args) -> None:
+    ctx = _resolve_target(args)
+    agg = gauto_ops.aggregate_tab_events(ctx)
     if args.json:
         print(json.dumps(list(agg.values()), ensure_ascii=False, indent=2))
         return
     if not agg:
-        print("[gauto] 暂无任何标签页的自动点击或假死刷新记录。")
+        print(f"[gauto] No auto-approval or refresh events recorded for '{ctx.name}'.")
         return
     rows = sorted(agg.values(), key=lambda x: (x["clicks"], x["refreshes"], x["last_ts"]), reverse=True)
     total_c = sum(r["clicks"] for r in rows)
     total_r = sum(r["refreshes"] for r in rows)
-    print(f"Total: auto_approved={total_c} | refreshes={total_r} | tabs_touched={len(rows)}")
+    print(f"Account: {ctx.name} | Total: auto_approved={total_c} | refreshes={total_r} | tabs_touched={len(rows)}")
     print("-" * 88)
     for i, r in enumerate(rows, 1):
         title = (r["title"] or r["url"])[:40]
@@ -541,9 +321,10 @@ def cmd_stats(args):
             print(f"      └─ {r['last_snippet']}")
 
 
-def cmd_logs(args):
+def cmd_logs(args) -> None:
+    ctx = _resolve_target(args)
     q = LogQuery(chat=args.chat or "", errors_only=bool(args.errors), since_sec=int(args.since or 0), limit=int(args.lines))
-    rows = query_logs(STATE_DIR, q)
+    rows = query_logs(ctx.state_dir, q)
     if args.json:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
         return
@@ -562,12 +343,13 @@ def _emit_shot_error(as_json: bool, message: str) -> None:
     raise SystemExit(1)
 
 
-def cmd_shot(args):
-    cinfo = container_info()
+def cmd_shot(args) -> None:
+    ctx = _resolve_target(args)
+    cinfo = gauto_ops.container_info(ctx.container_name, runner=run_cmd)
     if not cinfo or cinfo.get("status") != "running":
-        _emit_shot_error(bool(args.json), "container gemini-auto is not running")
+        _emit_shot_error(bool(args.json), f"container {ctx.container_name} is not running")
     proc = subprocess.run(
-        ["docker", "exec", CONTAINER_NAME, "python3", "/opt/gauto/x11_shot.py"],
+        ["docker", "exec", ctx.container_name, "python3", "/opt/gauto/x11_shot.py"],
         capture_output=True,
     )
     png = proc.stdout or b""
@@ -575,7 +357,7 @@ def cmd_shot(args):
         err = (proc.stderr or b"").decode("utf-8", "replace").strip() or "invalid PNG capture"
         _emit_shot_error(bool(args.json), f"X11 capture failed: {err}")
     width, height = struct.unpack(">II", png[16:24])
-    out_path = pathlib.Path(args.out).expanduser() if args.out else (STATE_DIR / "latest_screen.png")
+    out_path = pathlib.Path(args.out).expanduser() if args.out else (ctx.state_dir / "latest_screen.png")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = None
     try:
@@ -589,37 +371,10 @@ def cmd_shot(args):
         raise
     if args.json:
         print(json.dumps({
-            "ok": True, "path": str(out_path), "width": width, "height": height, "bytes": len(png)
+            "ok": True, "path": str(out_path), "width": width, "height": height, "bytes": len(png),
         }, ensure_ascii=False))
         return
     print(f"[gauto] Saved {width}x{height} X11 screenshot ({len(png)} bytes) -> {out_path}")
-
-
-
-def _inspect_container_status(container_name: str) -> str:
-    res = run_cmd(
-        ["docker", "inspect", "-f", "{{.State.Status}}", container_name],
-        check=False, capture=True,
-    )
-    return res.stdout.strip().lower() if res.returncode == 0 else ""
-
-
-def _account_row(ctx, default_name) -> dict:
-    raw_st = _inspect_container_status(ctx.container_name)
-    st = account_ctx.read_account_status(ctx)
-    signed = st.get("signed_in_account")
-    return {
-        "name": ctx.name,
-        "default": ctx.name == default_name,
-        "container_name": ctx.container_name,
-        "container_state": raw_st if raw_st in ("running", "paused") else "stopped",
-        "mode": str(st.get("mode") or "-"),
-        "auth_state": str(st.get("auth_state") or "-"),
-        "active_leases": account_ctx.count_active_leases(st),
-        "vnc_port": ctx.vnc_port,
-        "signed_in_account": str(signed) if isinstance(signed, str) and signed.strip() else None,
-        "note": ctx.note,
-    }
 
 
 def _cmd_account_add(args) -> None:
@@ -628,26 +383,11 @@ def _cmd_account_add(args) -> None:
     mark = " (default)" if is_def else ""
     print(f"[gauto] Added account '{ctx.name}'{mark} | container={ctx.container_name} | port={ctx.vnc_port}")
     if not args.no_login:
-        cmd_login(argparse.Namespace(port=ctx.vnc_port))
+        _login_account(ctx, requested_port=ctx.vnc_port)
 
 
 def _cmd_account_ls(args) -> None:
-    accounts = account_ctx.list_accounts()
-    default_name = account_ctx.load_config().get("default_account")
-    rows = [_account_row(ctx, default_name) for ctx in accounts]
-    if args.json:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
-        return
-    if not rows:
-        print("[gauto] No account sandboxes registered. Run: gauto account add <name>")
-        return
-    for r in rows:
-        mark = "*" if r["default"] else " "
-        signed = r["signed_in_account"] or "-"
-        print(
-            f"{mark} {r['name']:<16s} | {r['container_state']:<7s} | mode={r['mode']:<7s} "
-            f"| auth={r['auth_state']:<13s} | leases={r['active_leases']} | port={r['vnc_port']} | {signed}"
-        )
+    _render_status_overview(as_json=bool(args.json))
 
 
 def _cmd_account_use(args) -> None:
@@ -657,7 +397,7 @@ def _cmd_account_use(args) -> None:
 
 def _cmd_account_rm(args) -> None:
     ctx = account_ctx.load_account(args.name)
-    raw_st = _inspect_container_status(ctx.container_name)
+    raw_st = gauto_ops.inspect_container_status(ctx.container_name, runner=run_cmd)
     account_ctx.check_remove_allowed(ctx, yes=bool(args.yes), container_status=raw_st)
     if raw_st:
         run_cmd(["docker", "rm", "-f", ctx.container_name], check=False, capture=True)
@@ -675,38 +415,51 @@ def cmd_account(args) -> None:
     try:
         handlers[args.account_cmd](args)
     except account_ctx.AccountError as exc:
-        print(f"[gauto] ERROR: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        _fail(str(exc))
+
+
+def _add_account_flag(parser) -> None:
+    parser.add_argument("-a", "--account", default=None, help="Target Account Sandbox name")
 
 
 def build_parser():
     p = argparse.ArgumentParser(prog="gauto", description="Containerized Gemini Auto-Approve & Dead-Stream Guard")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("build", help="Build sandbox Docker image")
+    sub.add_parser("build", help="Build sandbox Docker image and hot-swap running Account Sandboxes")
 
     p_login = sub.add_parser("login", help="Enable temporary noVNC desktop for Google sign-in")
-    p_login.add_argument("--port", type=int, default=6080, help="Host port for noVNC web UI (default: 6080)")
+    _add_account_flag(p_login)
+    p_login.add_argument("--port", type=int, default=None, help="Host port for noVNC web UI (default: account vnc_port)")
 
     p_start = sub.add_parser("start", help="Switch to or start background auto-approve guard")
+    _add_account_flag(p_start)
+    p_start.add_argument("--all", action="store_true", help="Start all registered Account Sandboxes")
     p_start.add_argument("--ttl", type=parse_duration, default=parse_duration("2h"), help="Max runtime before auto-stop (default: 2h, 0=unlimited)")
     p_start.add_argument("--idle", type=parse_duration, default=parse_duration("45m"), help="Auto-stop after inactivity (default: 45m, 0=unlimited)")
     p_start.add_argument("--max-tabs", type=int, default=6, help="Max concurrent Gemini tabs (default: 6)")
     p_start.add_argument("--vnc", action="store_true", help="Keep noVNC enabled for live visual observation")
-    p_start.add_argument("--port", type=int, default=6080, help="noVNC port (default: 6080)")
+    p_start.add_argument("--port", type=int, default=None, help="Host port for noVNC web UI (default: account vnc_port)")
 
-    sub.add_parser("reload", help="Hot-reload supervisor.py without restarting Chromium")
+    p_reload = sub.add_parser("reload", help="Hot-reload bridge.py without restarting Chromium")
+    _add_account_flag(p_reload)
+    p_reload.add_argument("--all", action="store_true", help="Reload all registered Account Sandboxes")
 
     p_stop = sub.add_parser("stop", help="Freeze sandbox (0% CPU, 0 network, preserves login); use --kill to fully stop")
+    _add_account_flag(p_stop)
+    p_stop.add_argument("--all", action="store_true", help="Stop all registered Account Sandboxes")
     p_stop.add_argument("--kill", action="store_true", help="Fully terminate container and release RAM")
 
-    p_status = sub.add_parser("status", help="Show live status, tab states, and counters")
+    p_status = sub.add_parser("status", help="Show multi-sandbox overview, or detailed view with -a <name>")
+    _add_account_flag(p_status)
     p_status.add_argument("--json", action="store_true", help="Output raw JSON")
 
     p_stats = sub.add_parser("stats", help="Show per-tab cumulative auto-click and refresh counts")
+    _add_account_flag(p_stats)
     p_stats.add_argument("--json", action="store_true", help="Output raw JSON")
 
     p_logs = sub.add_parser("logs", help="Show merged guard events and diagnostic traces")
+    _add_account_flag(p_logs)
     p_logs.add_argument("-n", "--lines", type=int, default=25, help="Number of recent events")
     p_logs.add_argument("--chat", default="", help="Filter by chat title keyword, URL, or chat_id")
     p_logs.add_argument("--errors", action="store_true", help="Show only anomalies, misses, failures, and standby events")
@@ -714,6 +467,7 @@ def build_parser():
     p_logs.add_argument("--json", action="store_true", help="Output raw JSON array")
 
     p_shot = sub.add_parser("shot", help="Capture headless :99 X11 screen to PNG")
+    _add_account_flag(p_shot)
     p_shot.add_argument("--out", default="", help="Output PNG path (default: state/latest_screen.png)")
     p_shot.add_argument("--json", action="store_true", help="Output raw JSON metadata")
 
