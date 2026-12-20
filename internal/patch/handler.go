@@ -13,12 +13,19 @@ const maxPatchRequestBytes = 4 << 20
 
 // Handler serves POST /v1/patch and GET /v1/read endpoints.
 type Handler struct {
-	guard *pathguard.Guard
+	guard    *pathguard.Guard
+	spillDir string
 }
 
 // NewHandler creates a Handler protected by guard.
 func NewHandler(guard *pathguard.Guard) *Handler {
 	return &Handler{guard: guard}
+}
+
+// NewHandlerWithSpillDir creates a Handler that allows read-only GET /v1/read
+// access to devd-managed spill files inside spillDir.
+func NewHandlerWithSpillDir(guard *pathguard.Guard, spillDir string) *Handler {
+	return &Handler{guard: guard, spillDir: spillDir}
 }
 
 type patchRequest struct {
@@ -51,7 +58,7 @@ func (h *Handler) HandleRead(w http.ResponseWriter, r *http.Request) {
 	end, _ := strconv.Atoi(q.Get("end"))
 	numbered := q.Get("numbered") != "0"
 
-	res, err := ReadSlice(h.guard, ReadOptions{CWD: cwd, Path: rawPath, Start: start, End: end, Numbered: numbered})
+	res, err := ReadSlice(h.guard, ReadOptions{CWD: cwd, Path: rawPath, Start: start, End: end, Numbered: numbered, SpillDir: h.spillDir})
 	if err != nil {
 		writeApplyError(w, err)
 		return

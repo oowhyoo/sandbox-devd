@@ -19,13 +19,14 @@ import (
 var errMissingTask = errors.New("task requires '-- <prog> [args...]', '-f <script>', or shell command")
 
 type taskSpec struct {
-	Argv       []string          `json:"argv,omitempty"`
-	Shell      string            `json:"shell,omitempty"`
-	CWD        string            `json:"cwd,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-	StdinB64   string            `json:"stdin_b64,omitempty"`
-	TimeoutSec int               `json:"timeout_sec,omitempty"`
-	Label      string            `json:"label,omitempty"`
+	Argv           []string          `json:"argv,omitempty"`
+	Shell          string            `json:"shell,omitempty"`
+	CWD            string            `json:"cwd,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	StdinB64       string            `json:"stdin_b64,omitempty"`
+	TimeoutSec     int               `json:"timeout_sec,omitempty"`
+	Label          string            `json:"label,omitempty"`
+	MaxOutputBytes *int              `json:"max_output_bytes,omitempty"`
 }
 
 func cmdStatus() int {
@@ -114,7 +115,7 @@ func applyScriptFileOpt(spec *taskSpec, path string) error {
 
 func isKnownTaskOpt(key string, allowShell bool) bool {
 	switch key {
-	case "-C", "--cwd", "--label", "--stdin", "--timeout", "--env":
+	case "-C", "--cwd", "--label", "--stdin", "--timeout", "--env", "--max-output":
 		return true
 	case "--shell", "-f", "--file":
 		return allowShell
@@ -147,6 +148,12 @@ func applyTaskOpt(spec *taskSpec, key, val string, allowShell bool) error {
 			return fmt.Errorf("invalid --timeout %q", val)
 		}
 		spec.TimeoutSec = n
+	case "--max-output":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid --max-output %q", val)
+		}
+		spec.MaxOutputBytes = &n
 	case "--env":
 		return applyEnvOpt(spec, val)
 	default:
@@ -186,6 +193,11 @@ func applyEnvOpt(spec *taskSpec, val string) error {
 
 func consumeTaskOption(spec *taskSpec, args []string, idx int, allowShell bool) (int, error) {
 	tok := args[idx]
+	if tok == "--no-trunc" {
+		zero := 0
+		spec.MaxOutputBytes = &zero
+		return idx + 1, nil
+	}
 	key := tok
 	if eq := strings.IndexByte(tok, '='); eq >= 0 {
 		key = tok[:eq]
@@ -251,11 +263,26 @@ func assignTrailing(spec *taskSpec, rest []string, asShell bool) {
 		spec.Argv = append(spec.Argv, normalizeArgv(rest)...)
 		return
 	}
-	if asShell {
+	if asShell && !isMetacharFreeArgv(rest) {
 		spec.Shell = joinShellRest(rest)
 		return
 	}
 	spec.Argv = normalizeArgv(rest)
+}
+
+func isMetacharFreeArgv(rest []string) bool {
+	if len(rest) == 0 {
+		return false
+	}
+	if len(rest) == 1 && strings.ContainsAny(rest[0], " \t\r\n'\"") {
+		return false
+	}
+	for _, tok := range rest {
+		if strings.ContainsAny(tok, "|;><$`~*?\n") || strings.Contains(tok, "&&") {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeArgv(tokens []string) []string {

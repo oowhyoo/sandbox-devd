@@ -67,6 +67,20 @@ func (g *Guard) HomeDir() string {
 	return g.homeDir
 }
 
+// AddNoWritePrefix blocks ResolveWrite for dir and any path beneath it.
+func (g *Guard) AddNoWritePrefix(dir string) error {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return nil
+	}
+	canon, err := resolveCanonical(expandHome(trimmed, g.homeDir))
+	if err != nil {
+		return err
+	}
+	g.noWriteExact = append(g.noWriteExact, canon)
+	return nil
+}
+
 func (g *Guard) ResolveRead(rawPath string) (string, error) {
 	canon, err := g.resolveInRoots(rawPath)
 	if err != nil {

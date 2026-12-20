@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"devd/internal/pathguard"
@@ -26,6 +28,7 @@ type ReadOptions struct {
 	Start    int
 	End      int
 	Numbered bool
+	SpillDir string
 }
 
 // ReadResult is the bounded line-slice response returned by ReadSlice.
@@ -40,7 +43,7 @@ type ReadResult struct {
 
 // ReadSlice reads a bounded line range from a remote text file guarded by guard.
 func ReadSlice(guard *pathguard.Guard, opts ReadOptions) (*ReadResult, error) {
-	raw, err := readGuardedTextFile(guard, opts.CWD, opts.Path)
+	raw, err := readGuardedTextFile(guard, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -63,27 +66,23 @@ func ReadSlice(guard *pathguard.Guard, opts ReadOptions) (*ReadResult, error) {
 	}, nil
 }
 
-func readGuardedTextFile(guard *pathguard.Guard, cwd, rawPath string) ([]byte, error) {
-	if strings.TrimSpace(rawPath) == "" {
+func readGuardedTextFile(guard *pathguard.Guard, opts ReadOptions) ([]byte, error) {
+	if strings.TrimSpace(opts.Path) == "" {
 		return nil, &ApplyError{Kind: ErrKindParse, Err: errors.New("path is required")}
 	}
-	baseCWD, err := resolveBaseCWD(guard, cwd)
-	if err != nil {
-		return nil, err
-	}
-	canon, err := resolveReadPath(guard, baseCWD, rawPath)
+	canon, err := resolveReadPathWithSpill(guard, opts.CWD, opts.Path, opts.SpillDir)
 	if err != nil {
 		return nil, err
 	}
 	info, err := os.Stat(canon)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, &ApplyError{Kind: ErrKindNotFound, Err: fmt.Errorf("file not found: %s", rawPath)}
+		return nil, &ApplyError{Kind: ErrKindNotFound, Err: fmt.Errorf("file not found: %s", opts.Path)}
 	}
 	if err != nil {
 		return nil, &ApplyError{Kind: ErrKindIO, Err: err}
 	}
 	if info.IsDir() {
-		return nil, &ApplyError{Kind: ErrKindParse, Err: fmt.Errorf("path is a directory: %s", rawPath)}
+		return nil, &ApplyError{Kind: ErrKindParse, Err: fmt.Errorf("path is a directory: %s", opts.Path)}
 	}
 	raw, err := os.ReadFile(canon)
 	if err != nil {
@@ -145,4 +144,42 @@ func formatSliceLines(lines []string, start, end int, numbered bool) (string, in
 		actualEnd = i
 	}
 	return b.String(), actualEnd, false
+}
+func resolveReadPathWithSpill(guard *pathguard.Guard, cwd, rawPath, spillDir string) (string, error) {
+	if spillCanon, ok := matchSpillReadPath(rawPath, spillDir); ok {
+		return spillCanon, nil
+	}
+	baseCWD, err := resolveBaseCWD(guard, cwd)
+	if err != nil {
+		return "", err
+	}
+	return resolveReadPath(guard, baseCWD, rawPath)
+}
+
+func matchSpillReadPath(rawPath, spillDir string) (string, bool) {
+	if spillDir == "" || !filepath.IsAbs(rawPath) {
+		return "", false
+	}
+	dirCanon, err := filepath.EvalSymlinks(spillDir)
+	if err != nil {
+		return "", false
+	}
+	fileCanon, err := filepath.EvalSymlinks(rawPath)
+	if err != nil {
+		return "", false
+	}
+	dirCanon = filepath.Clean(dirCanon)
+	fileCanon = filepath.Clean(fileCanon)
+	if runtime.GOOS == "windows" {
+		d := strings.ToLower(dirCanon)
+		f := strings.ToLower(fileCanon)
+		if f == d || !strings.HasPrefix(f, strings.TrimRight(d, `\/`)+string(filepath.Separator)) {
+			return "", false
+		}
+		return fileCanon, true
+	}
+	if fileCanon == dirCanon || !strings.HasPrefix(fileCanon, dirCanon+string(filepath.Separator)) {
+		return "", false
+	}
+	return fileCanon, true
 }

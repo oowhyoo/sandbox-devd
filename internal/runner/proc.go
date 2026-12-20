@@ -23,13 +23,14 @@ var (
 )
 
 type Spec struct {
-	Argv       []string          `json:"argv"`
-	Shell      string            `json:"shell"`
-	CWD        string            `json:"cwd"`
-	Env        map[string]string `json:"env"`
-	StdinB64   string            `json:"stdin_b64"`
-	TimeoutSec int               `json:"timeout_sec"`
-	Label      string            `json:"label,omitempty"`
+	Argv           []string          `json:"argv"`
+	Shell          string            `json:"shell"`
+	CWD            string            `json:"cwd"`
+	Env            map[string]string `json:"env"`
+	StdinB64       string            `json:"stdin_b64"`
+	TimeoutSec     int               `json:"timeout_sec"`
+	Label          string            `json:"label,omitempty"`
+	MaxOutputBytes *int              `json:"max_output_bytes,omitempty"`
 }
 
 type Prepared struct {
