@@ -12,12 +12,13 @@ const topHelpText = `Usage:
   devctl [-C DIR] [-w] << 'EOF' ... EOF
 
 Subcommands:
-  status   Verify connectivity, host OS/arch, and active endpoint
-  push     Upload file/dir:   devctl [-C DIR] push [--include-all] <local> <remote> [--mode OCTAL]
-  pull     Download file/dir: devctl [-C DIR] pull [--include-all] <remote>... <local>
-  job      Background jobs:   devctl job <start|list|logs|wait|cancel> [options]
-  patch    Apply Codex patch: devctl [-C DIR] patch [-f FILE] [--dry-run]
-  read     Read file slice:   devctl [-C DIR] read <remote_path> [--lines START:END] [-N]
+  status      Verify connectivity, host OS/arch, and active endpoint
+  read_file   Read file slice:   devctl [-C DIR] read_file <remote_path> [--start-line N] [--end-line M] [--offset BYTES] [-N]
+  write_file  Write/append file: devctl [-C DIR] write_file <remote_path> [--overwrite | --append] [--content STR | --stdin | -f FILE]
+  edit_file   Edit single file:  devctl [-C DIR] edit_file <remote_path> (--target S --replacement R | -f FILE | stdin) [--all] [--dry-run]
+  push        Upload file/dir:   devctl [-C DIR] push [--include-all] <local> <remote> [--mode OCTAL]
+  pull        Download file/dir: devctl [-C DIR] pull [--include-all] <remote>... <local>
+  job         Background jobs:   devctl job <start|list|logs|wait|cancel> [options]
 
 Run 'devctl <subcommand> --help' for subcommand flags.`
 
@@ -34,13 +35,27 @@ var subHelpText = map[string]string{
 }
 
 var likelySubcommandTypos = map[string]string{
-	"jobs":   "job list",
-	"stat":   "status",
-	"stats":  "status",
-	"logs":   "job logs",
-	"cancel": "job cancel",
-	"put":    "push",
-	"get":    "pull",
+	"jobs":                 "job list",
+	"stat":                 "status",
+	"stats":                "status",
+	"logs":                 "job logs",
+	"cancel":               "job cancel",
+	"put":                  "push",
+	"get":                  "pull",
+	"view_file":            "read_file",
+	"write_to_file":        "write_file",
+	"replace_file_content": "edit_file",
+	"edit":                 "edit_file",
+	"write":                "write_file",
+}
+
+var multiArgTypos = map[string]bool{
+	"put":                  true,
+	"view_file":            true,
+	"write_to_file":        true,
+	"replace_file_content": true,
+	"edit":                 true,
+	"write":                true,
 }
 
 func stdinIsTTY() bool {
@@ -174,7 +189,7 @@ func unwrapLegacyExec(argv []string) ([]string, bool) {
 func dispatchTopLevelTask(argv []string) int {
 	argv, legacyExec := unwrapLegacyExec(argv)
 	cleanArgs, wait := extractJobStartWait(argv)
-	if len(cleanArgs) >= 1 && !strings.HasPrefix(cleanArgs[0], "-") && (len(cleanArgs) == 1 || cleanArgs[0] == "put") {
+	if len(cleanArgs) >= 1 && !strings.HasPrefix(cleanArgs[0], "-") && (len(cleanArgs) == 1 || multiArgTypos[cleanArgs[0]]) {
 		if hint, isTypo := likelySubcommandTypos[cleanArgs[0]]; isTypo {
 			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", cleanArgs[0], hint)
 			return 2
