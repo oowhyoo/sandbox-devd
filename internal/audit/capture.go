@@ -188,3 +188,37 @@ func inspectPatchRequest(r *http.Request, ev *Event) {
 		ev.CmdHead = truncateRunes(RedactText(summary), maxCmdHeadRunes)
 	}
 }
+
+func inspectWriteRequest(r *http.Request, ev *Event) {
+	if r.Body == nil || r.ContentLength > maxPeekBody {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPeekBody+1))
+	if err != nil {
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	ev.ReqBytes = int64(len(raw))
+	if len(raw) > maxPeekBody {
+		return
+	}
+	var spec struct {
+		CWD       string `json:"cwd"`
+		Path      string `json:"path"`
+		Content   string `json:"content"`
+		Overwrite bool   `json:"overwrite"`
+		Append    bool   `json:"append"`
+	}
+	if json.Unmarshal(raw, &spec) != nil {
+		return
+	}
+	ev.CWD = spec.CWD
+	mode := "create"
+	if spec.Append {
+		mode = "append"
+	} else if spec.Overwrite {
+		mode = "overwrite"
+	}
+	summary := fmt.Sprintf("%s %s (%dB)", mode, spec.Path, len(spec.Content))
+	ev.CmdHead = truncateRunes(RedactText(summary), maxCmdHeadRunes)
+}

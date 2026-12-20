@@ -211,6 +211,8 @@ func inferOp(method, p string) string {
 		return "job-cancel"
 	case method == http.MethodPost && p == "/v1/patch":
 		return "patch"
+	case method == http.MethodPost && p == "/v1/write":
+		return "write_file"
 	case method == http.MethodGet && p == "/v1/read":
 		return "read"
 	default:
@@ -290,6 +292,10 @@ func inspectRequest(r *http.Request, ev *Event) {
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/v1/patch" {
 		inspectPatchRequest(r, ev)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/write" {
+		inspectWriteRequest(r, ev)
 		return
 	}
 	if r.Method != http.MethodPost || (r.URL.Path != "/v1/runs" && r.URL.Path != "/v1/jobs") {

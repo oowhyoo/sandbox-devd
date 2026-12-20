@@ -11,14 +11,15 @@ import (
 
 const maxPatchRequestBytes = 4 << 20
 
-// Handler serves POST /v1/patch and GET /v1/read endpoints.
+// Handler serves POST /v1/patch, POST /v1/write, and GET /v1/read endpoints.
 type Handler struct {
-	guard *pathguard.Guard
+	guard  *pathguard.Guard
+	locker *PerPathLocker
 }
 
-// NewHandler creates a Handler protected by guard.
+// NewHandler creates a Handler protected by guard with per-path write locking.
 func NewHandler(guard *pathguard.Guard) *Handler {
-	return &Handler{guard: guard}
+	return &Handler{guard: guard, locker: NewPerPathLocker()}
 }
 
 type patchRequest struct {
@@ -43,15 +44,47 @@ func (h *Handler) HandlePatch(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(res)
 }
 
+func (h *Handler) HandleWrite(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxPatchRequestBytes)
+	var req WriteOptions
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	res, err := WriteFile(h.guard, h.locker, req)
+	if err != nil {
+		writeApplyError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
 func (h *Handler) HandleRead(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	rawPath := q.Get("path")
 	cwd := q.Get("cwd")
 	start, _ := strconv.Atoi(q.Get("start"))
 	end, _ := strconv.Atoi(q.Get("end"))
+	var offset int64
+	if rawOffset := q.Get("offset"); rawOffset != "" {
+		parsed, err := strconv.ParseInt(rawOffset, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid offset query parameter")
+			return
+		}
+		offset = parsed
+	}
 	numbered := q.Get("numbered") != "0"
 
-	res, err := ReadSlice(h.guard, ReadOptions{CWD: cwd, Path: rawPath, Start: start, End: end, Numbered: numbered})
+	res, err := ReadSlice(h.guard, ReadOptions{
+		CWD:      cwd,
+		Path:     rawPath,
+		Start:    start,
+		End:      end,
+		Offset:   offset,
+		Numbered: numbered,
+	})
 	if err != nil {
 		writeApplyError(w, err)
 		return
@@ -73,6 +106,8 @@ func writeApplyError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, ae.Error())
 	case ErrKindParse:
 		writeJSONError(w, http.StatusBadRequest, ae.Error())
+	case ErrKindConflict:
+		writeJSONError(w, http.StatusConflict, ae.Error())
 	case ErrKindMatch:
 		if errors.Is(ae.Err, ErrBinaryFile) {
 			writeJSONError(w, http.StatusUnsupportedMediaType, ae.Error())
