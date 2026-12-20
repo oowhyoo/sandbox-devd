@@ -628,7 +628,7 @@ def _cmd_account_add(args) -> None:
     mark = " (default)" if is_def else ""
     print(f"[gauto] Added account '{ctx.name}'{mark} | container={ctx.container_name} | port={ctx.vnc_port}")
     if not args.no_login:
-        cmd_login(argparse.Namespace(port=ctx.vnc_port, authuser=None))
+        cmd_login(argparse.Namespace(port=ctx.vnc_port))
 
 
 def _cmd_account_ls(args) -> None:
