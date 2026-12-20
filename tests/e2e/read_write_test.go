@@ -69,7 +69,7 @@ func TestReadFileAndWriteFileE2E(t *testing.T) {
 	if strings.Contains(strings.ToLower(text), "sha256") {
 		t.Fatalf("read_file must not include sha256: %s", text)
 	}
-	if !strings.Contains(text, "[sub/note.txt lines 2-3/4]") || !strings.Contains(text, "--start-line 4") || !strings.Contains(text, "2: b\n3: c\n") {
+	if !strings.Contains(text, "[sub/note.txt lines 2-3/4 [truncated; next: --start-line 4]]") || !strings.Contains(text, "2: b\n3: c\n") {
 		t.Fatalf("unexpected read_file output:\n%s", text)
 	}
 

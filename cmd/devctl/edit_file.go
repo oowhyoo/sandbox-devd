@@ -265,7 +265,7 @@ func printEditResult(status int, body []byte, dryRun bool) int {
 	var resp cliEditResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		fmt.Fprintf(os.Stderr, "devctl edit_file: HTTP %d: %s\n", status, strings.TrimSpace(string(body)))
-		return 1
+		return httpErrorExitCode(status)
 	}
 	if status != http.StatusOK {
 		msg := resp.Error
@@ -276,7 +276,7 @@ func printEditResult(status int, body []byte, dryRun bool) int {
 		if resp.NearestSnippet != "" {
 			fmt.Fprintf(os.Stderr, "%s\n", resp.NearestSnippet)
 		}
-		return 1
+		return httpErrorExitCode(status)
 	}
 	if dryRun {
 		fmt.Printf("[dry-run] %s (%d edit(s))\n", resp.Path, resp.Applied)

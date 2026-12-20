@@ -153,17 +153,25 @@ func parseErrorField(raw []byte) string {
 	return msg
 }
 
-func inspectPatchRequest(r *http.Request, ev *Event) {
+func peekRequestBody(r *http.Request, ev *Event) ([]byte, bool) {
 	if r.Body == nil || r.ContentLength > maxPeekBody {
-		return
+		return nil, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPeekBody+1))
 	if err != nil {
-		return
+		return nil, false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	ev.ReqBytes = int64(len(raw))
 	if len(raw) > maxPeekBody {
+		return nil, false
+	}
+	return raw, true
+}
+
+func inspectPatchRequest(r *http.Request, ev *Event) {
+	raw, ok := peekRequestBody(r, ev)
+	if !ok {
 		return
 	}
 	var spec struct {
@@ -190,16 +198,8 @@ func inspectPatchRequest(r *http.Request, ev *Event) {
 }
 
 func inspectWriteRequest(r *http.Request, ev *Event) {
-	if r.Body == nil || r.ContentLength > maxPeekBody {
-		return
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPeekBody+1))
-	if err != nil {
-		return
-	}
-	r.Body = io.NopCloser(bytes.NewReader(raw))
-	ev.ReqBytes = int64(len(raw))
-	if len(raw) > maxPeekBody {
+	raw, ok := peekRequestBody(r, ev)
+	if !ok {
 		return
 	}
 	var spec struct {
@@ -224,16 +224,8 @@ func inspectWriteRequest(r *http.Request, ev *Event) {
 }
 
 func inspectEditRequest(r *http.Request, ev *Event) {
-	if r.Body == nil || r.ContentLength > maxPeekBody {
-		return
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPeekBody+1))
-	if err != nil {
-		return
-	}
-	r.Body = io.NopCloser(bytes.NewReader(raw))
-	ev.ReqBytes = int64(len(raw))
-	if len(raw) > maxPeekBody {
+	raw, ok := peekRequestBody(r, ev)
+	if !ok {
 		return
 	}
 	var spec struct {

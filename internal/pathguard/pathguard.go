@@ -19,10 +19,11 @@ func outsideRootErr(rawPath string) error {
 }
 
 type Guard struct {
-	homeDir        string
-	allowedRoots   []string
-	noReadPrefixes []string
-	noWriteExact   []string
+	homeDir          string
+	allowedRoots     []string
+	noReadPrefixes   []string
+	noWriteExact     []string
+	readOnlyPrefixes []string
 }
 
 func New(homeDir string, allowedRoots []string) (*Guard, error) {
@@ -81,10 +82,29 @@ func (g *Guard) AddNoWritePrefix(dir string) error {
 	return nil
 }
 
+// AddReadOnlyPrefix allows ResolveRead for dir and any path beneath it even when
+// outside allowedRoots, while ResolveWrite still rejects it via noWriteExact.
+func (g *Guard) AddReadOnlyPrefix(dir string) error {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return nil
+	}
+	canon, err := resolveCanonical(expandHome(trimmed, g.homeDir))
+	if err != nil {
+		return err
+	}
+	g.readOnlyPrefixes = append(g.readOnlyPrefixes, canon)
+	return nil
+}
+
 func (g *Guard) ResolveRead(rawPath string) (string, error) {
 	canon, err := g.resolveInRoots(rawPath)
 	if err != nil {
-		return "", err
+		roCanon, ok := g.matchReadOnlyPrefix(rawPath)
+		if !ok {
+			return "", err
+		}
+		canon = roCanon
 	}
 	for _, p := range g.noReadPrefixes {
 		if hasPathPrefix(canon, p) {
@@ -92,6 +112,30 @@ func (g *Guard) ResolveRead(rawPath string) (string, error) {
 		}
 	}
 	return canon, nil
+}
+
+func (g *Guard) matchReadOnlyPrefix(rawPath string) (string, bool) {
+	if len(g.readOnlyPrefixes) == 0 {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", false
+	}
+	expanded := expandHome(trimmed, g.homeDir)
+	if !filepath.IsAbs(expanded) {
+		return "", false
+	}
+	canon, err := resolveCanonical(expanded)
+	if err != nil {
+		return "", false
+	}
+	for _, p := range g.readOnlyPrefixes {
+		if hasPathPrefix(canon, p) {
+			return canon, true
+		}
+	}
+	return "", false
 }
 
 func (g *Guard) ResolveWrite(rawPath string) (string, error) {

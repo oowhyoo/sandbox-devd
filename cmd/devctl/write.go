@@ -158,11 +158,18 @@ func readWriteContent(opts writeCLIOpts) (string, error) {
 	return string(raw), nil
 }
 
+func httpErrorExitCode(status int) int {
+	if status == http.StatusBadRequest {
+		return 2
+	}
+	return 1
+}
+
 func printWriteResult(status int, body []byte) int {
 	var resp cliWriteResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		fmt.Fprintf(os.Stderr, "devctl write_file: HTTP %d: %s\n", status, strings.TrimSpace(string(body)))
-		return 1
+		return httpErrorExitCode(status)
 	}
 	if status != http.StatusOK {
 		msg := resp.Error
@@ -170,7 +177,7 @@ func printWriteResult(status int, body []byte) int {
 			msg = strings.TrimSpace(string(body))
 		}
 		fmt.Fprintf(os.Stderr, "devctl write_file: %s\n", msg)
-		return 1
+		return httpErrorExitCode(status)
 	}
 	fmt.Printf("%s %s (%d bytes, %d lines)\n", resp.Mode, resp.Path, resp.Bytes, resp.Lines)
 	return 0

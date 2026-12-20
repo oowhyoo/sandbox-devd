@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 
 	"devd/internal/pathguard"
@@ -87,17 +85,17 @@ func readFromByteOffset(raw []byte, totalLines int, opts ReadOptions) *ReadResul
 		return &ReadResult{Path: opts.Path, TotalLines: totalLines, Offset: opts.Offset}
 	}
 	startLine := 1 + bytes.Count(raw[:opts.Offset], []byte{'\n'})
-	lines := parseSourceFile(string(raw[opts.Offset:])).lineTexts()
-	if len(lines) == 0 {
+	sf := parseSourceFile(string(raw[opts.Offset:]))
+	if len(sf.lines) == 0 {
 		return &ReadResult{Path: opts.Path, TotalLines: totalLines, Offset: opts.Offset}
 	}
-	limit := len(lines)
+	limit := len(sf.lines)
 	lineTrunc := false
 	if limit > maxReadLines {
 		limit = maxReadLines
 		lineTrunc = true
 	}
-	content, relEnd, consumed, byteTrunc := formatSliceFromOffset(lines, startLine, limit, opts.Numbered)
+	content, relEnd, consumed, byteTrunc := formatSliceFromOffset(sf.lines, startLine, limit, opts.Numbered)
 	res := &ReadResult{
 		Path:       opts.Path,
 		Start:      startLine,
@@ -119,7 +117,11 @@ func readGuardedTextFile(guard *pathguard.Guard, opts ReadOptions) ([]byte, erro
 	if strings.TrimSpace(opts.Path) == "" {
 		return nil, &ApplyError{Kind: ErrKindParse, Err: errors.New("path is required")}
 	}
-	canon, err := resolveReadPathWithSpill(guard, opts.CWD, opts.Path, opts.SpillDir)
+	baseCWD, err := resolveBaseCWD(guard, opts.CWD)
+	if err != nil {
+		return nil, err
+	}
+	canon, err := resolveReadPath(guard, baseCWD, opts.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -194,59 +196,21 @@ func formatSliceLines(lines []string, start, end int, numbered bool) (string, in
 	}
 	return b.String(), actualEnd, false
 }
-func resolveReadPathWithSpill(guard *pathguard.Guard, cwd, rawPath, spillDir string) (string, error) {
-	if spillCanon, ok := matchSpillReadPath(rawPath, spillDir); ok {
-		return spillCanon, nil
-	}
-	baseCWD, err := resolveBaseCWD(guard, cwd)
-	if err != nil {
-		return "", err
-	}
-	return resolveReadPath(guard, baseCWD, rawPath)
-}
 
-func matchSpillReadPath(rawPath, spillDir string) (string, bool) {
-	if spillDir == "" || !filepath.IsAbs(rawPath) {
-		return "", false
-	}
-	dirCanon, err := filepath.EvalSymlinks(spillDir)
-	if err != nil {
-		return "", false
-	}
-	fileCanon, err := filepath.EvalSymlinks(rawPath)
-	if err != nil {
-		return "", false
-	}
-	dirCanon = filepath.Clean(dirCanon)
-	fileCanon = filepath.Clean(fileCanon)
-	if runtime.GOOS == "windows" {
-		d := strings.ToLower(dirCanon)
-		f := strings.ToLower(fileCanon)
-		if f == d || !strings.HasPrefix(f, strings.TrimRight(d, `\/`)+string(filepath.Separator)) {
-			return "", false
-		}
-		return fileCanon, true
-	}
-	if fileCanon == dirCanon || !strings.HasPrefix(fileCanon, dirCanon+string(filepath.Separator)) {
-		return "", false
-	}
-	return fileCanon, true
-}
-
-func formatSliceFromOffset(lines []string, startLine, limit int, numbered bool) (string, int, int, bool) {
+func formatSliceFromOffset(lines []sourceLine, startLine, limit int, numbered bool) (string, int, int, bool) {
 	var b strings.Builder
 	consumed := 0
 	for i := 0; i < limit; i++ {
 		lineNum := startLine + i
-		row := lines[i] + "\n"
+		row := lines[i].text + "\n"
 		if numbered {
-			row = fmt.Sprintf("%d: %s\n", lineNum, lines[i])
+			row = fmt.Sprintf("%d: %s\n", lineNum, lines[i].text)
 		}
 		if b.Len()+len(row) > maxReadBytes {
 			return b.String(), i, consumed, true
 		}
 		b.WriteString(row)
-		consumed += len(lines[i]) + 1
+		consumed += len(lines[i].text) + len(lines[i].ending.str())
 	}
 	return b.String(), limit, consumed, false
 }

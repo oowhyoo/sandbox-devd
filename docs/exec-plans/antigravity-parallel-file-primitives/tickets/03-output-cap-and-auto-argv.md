@@ -4,12 +4,12 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance Criteria
 
-- [ ] Remote commands with stdout `<= 16 KiB` stream identically to current behavior with zero spill files created.
-- [ ] Remote commands with stdout `> 16 KiB` without `--no-trunc` preserve the remote exit code verbatim, emit head (`8 KiB`) + tail (`4 KiB`) excerpts with a `devctl read_file <spill_path>` hint, and return full stdout when `--no-trunc` is passed (AC-7).
-- [ ] `devctl read_file <spill_path>` can read `devd`-managed spill files even when `allowed_roots` excludes `/tmp`, while writes to the spill directory remain blocked and stale spill files (`> 24h` or beyond latest 50) are lazily pruned (AC-7b).
-- [ ] Bare `devctl <prog> <args...>` invocations without `--` and without shell metacharacters (`|`, `&&`, `||`, `;`, `>`, `<`, `$`, `` ` ``, `~`, `*`, `?`, `\n`) dispatch via `run-argv` instead of `run-shell`, while commands containing metacharacters continue using `run-shell` (AC-8).
-- [ ] Covered by `tests/e2e/` black-box tests verifying Output Cap spill + `read_file` readback, `--no-trunc`, exit-code preservation, and auto-argv dispatch under `go test -race ./...` and `GOOS=windows GOARCH=amd64 go vet ./...`.
+- [x] Remote commands with stdout `<= 16 KiB` stream identically to current behavior with zero spill files created.
+- [x] Remote commands with stdout `> 16 KiB` without `--no-trunc` preserve the remote exit code verbatim, emit head (`8 KiB`) + tail (`4 KiB`) excerpts with a `devctl read_file <spill_path>` hint, and return full stdout when `--no-trunc` is passed (AC-7).
+- [x] `devctl read_file <spill_path>` can read `devd`-managed spill files even when `allowed_roots` excludes `/tmp`, while writes to the spill directory remain blocked and stale spill files (`> 24h` or beyond latest 50) are lazily pruned (AC-7b).
+- [x] Bare `devctl <prog> <args...>` invocations without `--` and without shell metacharacters (`|`, `&&`, `||`, `;`, `>`, `<`, `$`, `` ` ``, `~`, `*`, `?`, `\n`) dispatch via `run-argv` instead of `run-shell`, while commands containing metacharacters continue using `run-shell` (AC-8).
+- [x] Covered by `tests/e2e/` black-box tests verifying Output Cap spill + `read_file` readback, `--no-trunc`, exit-code preservation, and auto-argv dispatch under `go test -race ./...` and `GOOS=windows GOARCH=amd64 go vet ./...`.

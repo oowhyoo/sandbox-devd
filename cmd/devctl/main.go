@@ -34,28 +34,24 @@ var subHelpText = map[string]string{
 	"job":        "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | cmd | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f] [--timeout <sec>]\n  devctl job wait <job_id> [--timeout <sec>] [--tail <lines>]\n  devctl job cancel <job_id>",
 }
 
-var likelySubcommandTypos = map[string]string{
-	"jobs":                 "job list",
-	"stat":                 "status",
-	"stats":                "status",
-	"logs":                 "job logs",
-	"cancel":               "job cancel",
-	"put":                  "push",
-	"get":                  "pull",
-	"view_file":            "read_file",
-	"write_to_file":        "write_file",
-	"replace_file_content": "edit_file",
-	"edit":                 "edit_file",
-	"write":                "write_file",
+type typoHint struct {
+	msg      string
+	multiArg bool
 }
 
-var multiArgTypos = map[string]bool{
-	"put":                  true,
-	"view_file":            true,
-	"write_to_file":        true,
-	"replace_file_content": true,
-	"edit":                 true,
-	"write":                true,
+var likelySubcommandTypos = map[string]typoHint{
+	"jobs":                 {msg: "job list"},
+	"stat":                 {msg: "status"},
+	"stats":                {msg: "status"},
+	"logs":                 {msg: "job logs"},
+	"cancel":               {msg: "job cancel"},
+	"put":                  {msg: "push", multiArg: true},
+	"get":                  {msg: "pull"},
+	"view_file":            {msg: "read_file", multiArg: true},
+	"write_to_file":        {msg: "write_file", multiArg: true},
+	"replace_file_content": {msg: "edit_file", multiArg: true},
+	"edit":                 {msg: "edit_file", multiArg: true},
+	"write":                {msg: "write_file", multiArg: true},
 }
 
 func stdinIsTTY() bool {
@@ -189,9 +185,9 @@ func unwrapLegacyExec(argv []string) ([]string, bool) {
 func dispatchTopLevelTask(argv []string) int {
 	argv, legacyExec := unwrapLegacyExec(argv)
 	cleanArgs, wait := extractJobStartWait(argv)
-	if len(cleanArgs) >= 1 && !strings.HasPrefix(cleanArgs[0], "-") && (len(cleanArgs) == 1 || multiArgTypos[cleanArgs[0]]) {
-		if hint, isTypo := likelySubcommandTypos[cleanArgs[0]]; isTypo {
-			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", cleanArgs[0], hint)
+	if len(cleanArgs) >= 1 && !strings.HasPrefix(cleanArgs[0], "-") {
+		if hint, isTypo := likelySubcommandTypos[cleanArgs[0]]; isTypo && (len(cleanArgs) == 1 || hint.multiArg) {
+			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", cleanArgs[0], hint.msg)
 			return 2
 		}
 	}

@@ -149,6 +149,9 @@ func buildReadQuery(opts readCLIOpts) (url.Values, error) {
 	}
 	start, end := opts.startLine, opts.endLine
 	if opts.linesSpec != "" {
+		if opts.startLine > 0 || opts.endLine > 0 {
+			return nil, fmt.Errorf("cannot combine --lines with --start-line or --end-line")
+		}
 		s, e, err := parseLineRangeSpec(opts.linesSpec)
 		if err != nil {
 			return nil, err
@@ -187,22 +190,23 @@ func printReadResult(status int, body []byte, opName string, legacyHeader bool) 
 		fmt.Print(resp.Content)
 		return 0
 	}
-	fmt.Printf("[%s lines %d-%d/%d]\n", resp.Path, resp.Start, resp.End, resp.TotalLines)
-	fmt.Print(resp.Content)
+	truncHint := ""
 	if resp.Truncated {
-		printTruncationHint(resp)
+		truncHint = formatTruncationHint(resp)
 	}
+	fmt.Printf("[%s lines %d-%d/%d%s]\n", resp.Path, resp.Start, resp.End, resp.TotalLines, truncHint)
+	fmt.Print(resp.Content)
 	return 0
 }
 
-func printTruncationHint(resp cliReadResponse) {
+func formatTruncationHint(resp cliReadResponse) string {
 	if resp.NextOffset > 0 {
-		fmt.Printf("[truncated; next: --offset %d]\n", resp.NextOffset)
-	} else if resp.NextLine > 0 {
-		fmt.Printf("[truncated; next: --start-line %d]\n", resp.NextLine)
-	} else {
-		fmt.Println("[truncated]")
+		return fmt.Sprintf(" [truncated; next: --offset %d]", resp.NextOffset)
 	}
+	if resp.NextLine > 0 {
+		return fmt.Sprintf(" [truncated; next: --start-line %d]", resp.NextLine)
+	}
+	return " [truncated]"
 }
 
 func parseLineRangeSpec(spec string) (int, int, error) {

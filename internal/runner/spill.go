@@ -23,8 +23,11 @@ const (
 	SpillMaxFiles = 50
 )
 
-// DefaultSpillDir returns the devd-managed spill directory under os.TempDir().
+// DefaultSpillDir returns the UID-scoped devd-managed spill directory under os.TempDir().
 func DefaultSpillDir() string {
+	if uid := os.Getuid(); uid >= 0 {
+		return filepath.Join(os.TempDir(), fmt.Sprintf("devd-spill-%d", uid))
+	}
 	return filepath.Join(os.TempDir(), "devd-spill")
 }
 
@@ -146,21 +149,40 @@ func (w *outputCapWriter) openAndWriteSpillLocked(p []byte) {
 	}
 	f, path, err := createSpillFile(w.spillDir)
 	if err == nil {
-		w.spillFile = f
-		w.spillPath = path
-		_, _ = f.Write(w.headCopy)
-		_, _ = f.Write(w.midBuf)
-		_, _ = f.Write(p)
+		if writeErr := writeAllChunks(f, w.headCopy, w.midBuf, p); writeErr != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+		} else {
+			w.spillFile = f
+			w.spillPath = path
+		}
 	}
 	// Release head/mid buffers once spilled so memory stays bounded.
 	w.headCopy = nil
 	w.midBuf = nil
 }
 
+func writeAllChunks(f *os.File, chunks ...[]byte) error {
+	for _, c := range chunks {
+		if len(c) == 0 {
+			continue
+		}
+		if _, err := f.Write(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *outputCapWriter) appendSpilledLocked(p []byte) {
 	w.total += int64(len(p))
 	if w.spillFile != nil {
-		_, _ = w.spillFile.Write(p)
+		if _, err := w.spillFile.Write(p); err != nil {
+			_ = w.spillFile.Close()
+			_ = os.Remove(w.spillPath)
+			w.spillFile = nil
+			w.spillPath = ""
+		}
 	}
 	w.updateTailLocked(p)
 }
@@ -179,6 +201,16 @@ func (w *outputCapWriter) updateTailLocked(p []byte) {
 		w.tailBuf = w.tailBuf[:len(w.tailBuf)-overflow]
 	}
 	w.tailBuf = append(w.tailBuf, p...)
+}
+
+// Close idempotently releases any open spill file descriptor.
+func (w *outputCapWriter) Close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.spillFile != nil {
+		_ = w.spillFile.Close()
+		w.spillFile = nil
+	}
 }
 
 func (w *outputCapWriter) Finish() {
@@ -227,7 +259,12 @@ func createSpillFile(dir string) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	_ = f.Chmod(0o600)
+	if err := f.Chmod(0o600); err != nil {
+		name := f.Name()
+		_ = f.Close()
+		_ = os.Remove(name)
+		return nil, "", err
+	}
 	return f, f.Name(), nil
 }
 

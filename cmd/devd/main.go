@@ -203,7 +203,11 @@ func runServe(args []string) error {
 	}
 	fmt.Printf("LISTENING %s\n", ln.Addr().String())
 	rec := audit.NewRecorder(audit.DefaultLogPath(), clientembed.ServerVersion)
-	handler := stripDevdPrefix(auth.Middleware(verifier, rec.Middleware(buildMux(guard, jobMgr))))
+	mux, err := buildMux(guard, jobMgr)
+	if err != nil {
+		return err
+	}
+	handler := stripDevdPrefix(auth.Middleware(verifier, rec.Middleware(mux)))
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -212,11 +216,16 @@ func runServe(args []string) error {
 	return srv.Serve(ln)
 }
 
-func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) http.Handler {
+func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) (http.Handler, error) {
 	mux := http.NewServeMux()
 	art := artifacts.NewHandler(guard)
 	spillDir := runner.DefaultSpillDir()
-	_ = guard.AddNoWritePrefix(spillDir)
+	if err := guard.AddNoWritePrefix(spillDir); err != nil {
+		return nil, fmt.Errorf("protect spill dir %s: %w", spillDir, err)
+	}
+	if err := guard.AddReadOnlyPrefix(spillDir); err != nil {
+		return nil, fmt.Errorf("allow read-only spill dir %s: %w", spillDir, err)
+	}
 	runs := runner.NewHandlerWithSpillDir(guard, spillDir)
 	jb := jobs.NewHandler(jobMgr)
 	pt := patch.NewHandlerWithSpillDir(guard, spillDir)
@@ -236,7 +245,7 @@ func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		auth.WriteError(w, http.StatusNotFound, "ERR_NOT_FOUND", "route not found")
 	})
-	return mux
+	return mux, nil
 }
 
 func stripDevdPrefix(next http.Handler) http.Handler {

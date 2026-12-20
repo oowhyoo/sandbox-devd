@@ -199,6 +199,49 @@ func TestReadSliceByteOffsetAnd46KiBCap(t *testing.T) {
 	}
 }
 
+func TestReadSliceCRLFByteOffsetContinuation(t *testing.T) {
+	guard, dir := newTestGuard(t)
+	var b strings.Builder
+	for i := 1; i <= 2500; i++ {
+		fmt.Fprintf(&b, "crlf-%04d %s\r\n", i, strings.Repeat("y", 45))
+	}
+	full := b.String()
+	if err := os.WriteFile(filepath.Join(dir, "big_crlf.txt"), []byte(full), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res1, err := ReadSlice(guard, ReadOptions{CWD: dir, Path: "big_crlf.txt", Start: 1, End: 800, Numbered: true})
+	if err != nil {
+		t.Fatalf("first CRLF read failed: %v", err)
+	}
+	if !res1.Truncated || res1.NextOffset <= 0 {
+		t.Fatalf("expected truncated CRLF read1 with NextOffset, got %+v", res1)
+	}
+
+	res2, err := ReadSlice(guard, ReadOptions{CWD: dir, Path: "big_crlf.txt", Offset: res1.NextOffset, Numbered: true})
+	if err != nil {
+		t.Fatalf("second CRLF read failed: %v", err)
+	}
+	if res2.Start != res1.End+1 || !res2.Truncated || res2.NextOffset <= res1.NextOffset {
+		t.Fatalf("unexpected CRLF read2: start=%d want=%d trunc=%v nextOffset=%d prev=%d",
+			res2.Start, res1.End+1, res2.Truncated, res2.NextOffset, res1.NextOffset)
+	}
+
+	// Third read from res2.NextOffset must land cleanly on the next line (not drift backward into CRLF \n).
+	res3, err := ReadSlice(guard, ReadOptions{CWD: dir, Path: "big_crlf.txt", Offset: res2.NextOffset, Numbered: true})
+	if err != nil {
+		t.Fatalf("third CRLF read failed: %v", err)
+	}
+	if res3.Start != res2.End+1 {
+		t.Fatalf("CRLF offset drifted: read3 start=%d, want %d (read2.NextOffset=%d, byte=%q)",
+			res3.Start, res2.End+1, res2.NextOffset, full[res2.NextOffset])
+	}
+	wantPrefix := fmt.Sprintf("%d: crlf-%04d ", res3.Start, res3.Start)
+	if !strings.HasPrefix(res3.Content, wantPrefix) {
+		t.Fatalf("read3 content prefix mismatch: got %q, want prefix %q", res3.Content[:min(len(res3.Content), 32)], wantPrefix)
+	}
+}
+
 func errorsAsApply(err error, target **ApplyError) bool {
 	ae, ok := err.(*ApplyError)
 	if !ok {

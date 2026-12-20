@@ -4,12 +4,12 @@
 
 **Blocked by:** 01 (`read_file` and `write_file`), 02 (`edit_file`), 03 (`Output Cap` and Auto-Argv)
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance Criteria
 
-- [ ] `devctl --help` lists `read_file`, `write_file`, `edit_file`, `status`, `push`, `pull`, `job` and omits `read` and `patch`, while legacy `devctl read` and `devctl patch` still execute cleanly (AC-9).
-- [ ] Invoking `view_file`, `write_to_file`, `replace_file_content`, `edit`, or `write` prints a 1-line `likelySubcommandTypos` correction instead of executing a remote shell command (AC-9b).
-- [ ] `skill/SKILL.md` is updated to `<!-- skill-rev: v0.5.0 -->` within the `<= 45` line cap with zero private IPs/hostnames, teaching `read_file`, `write_file`, `edit_file`, parallel invocation, and transparent `devctl -C <dir> -- <cmd>` (replacing `devctl cat AGENTS.md` with `devctl read_file AGENTS.md`).
-- [ ] `ARCHITECTURE.md` and `docs/references/devctl-usage.md` accurately reflect the `v0.5.0` CLI surface and `internal/patch/` responsibilities.
-- [ ] Full release verification passes cleanly: `./ops/verify-harness.sh`, `go test ./ops/harnesscheck`, `GOOS=windows GOARCH=amd64 go vet ./...`, and `go test -race ./...` (AC-10).
+- [x] `devctl --help` lists `read_file`, `write_file`, `edit_file`, `status`, `push`, `pull`, `job` and omits `read` and `patch`, while legacy `devctl read` and `devctl patch` still execute cleanly (AC-9).
+- [x] Invoking `view_file`, `write_to_file`, `replace_file_content`, `edit`, or `write` prints a 1-line `likelySubcommandTypos` correction instead of executing a remote shell command (AC-9b).
+- [x] `skill/SKILL.md` is updated to `<!-- skill-rev: v0.5.0 -->` within the `<= 45` line cap with zero private IPs/hostnames, teaching `read_file`, `write_file`, `edit_file`, parallel invocation, and transparent `devctl -C <dir> -- <cmd>` (replacing `devctl cat AGENTS.md` with `devctl read_file AGENTS.md`).
+- [x] `ARCHITECTURE.md` and `docs/references/devctl-usage.md` accurately reflect the `v0.5.0` CLI surface and `internal/patch/` responsibilities.
+- [x] Full release verification passes cleanly: `./ops/verify-harness.sh`, `go test ./ops/harnesscheck`, `GOOS=windows GOARCH=amd64 go vet ./...`, and `go test -race ./...` (AC-10).

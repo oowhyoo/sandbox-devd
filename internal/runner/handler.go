@@ -54,6 +54,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	capBytes, _, _ := resolveOutputCap(spec.MaxOutputBytes)
 	outW := newOutputCapWriter(emitOut, capBytes, h.spillDir)
+	defer outW.Close()
 	errW := chunkWriterFunc(func(p []byte) {
 		nw.write(map[string]any{"event": "stderr", "data_b64": base64.StdEncoding.EncodeToString(p)}, true)
 	})
