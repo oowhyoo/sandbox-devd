@@ -519,5 +519,92 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertEqual(len(stub.leases), 0)
 
 
+
+
+class GswarmAccountResolutionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="gswarm-acct-"))
+        self.root = self.tmp / "gauto_root"
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(self.repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "dev@example.test"], cwd=str(self.repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Dev"], cwd=str(self.repo), check=True, capture_output=True)
+        (self.repo / "a.txt").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "add", "a.txt"], cwd=str(self.repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(self.repo), check=True, capture_output=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_raw(self, *args: str, env_extra=None):
+        env = dict(os.environ)
+        for k in ("GAUTO_ACCOUNT", "GSWARM_STATE_DIR", "GSWARM_SOCK"):
+            env.pop(k, None)
+        env["GAUTO_ROOT"] = str(self.root)
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.run(["python3", str(GSWARM_BIN), *args], capture_output=True, text=True, env=env)
+        raw = proc.stdout.strip() if proc.returncode == 0 else proc.stderr.strip()
+        return proc.returncode, json.loads(raw)
+
+    def test_account_resolution_precedence_cli_and_overrides(self):
+        import sys
+        if str(REPO_DIR) not in sys.path:
+            sys.path.insert(0, str(REPO_DIR))
+        import account_ctx
+
+        alpha = account_ctx.add_account("alpha", root=self.root)
+        beta = account_ctx.add_account("beta", root=self.root)
+
+        # default_account -> alpha
+        rc, doc = self._run_raw("init", "--repo", str(self.repo), "--run-id", "r_def")
+        self.assertEqual(rc, 0)
+        self.assertTrue((alpha.swarms_dir / "r_def" / "manifest.json").is_file())
+
+        # GAUTO_ACCOUNT=beta -> beta
+        rc, doc = self._run_raw("init", "--repo", str(self.repo), "--run-id", "r_env", env_extra={"GAUTO_ACCOUNT": "beta"})
+        self.assertEqual(rc, 0)
+        self.assertTrue((beta.swarms_dir / "r_env" / "manifest.json").is_file())
+
+        # -a alpha overrides GAUTO_ACCOUNT=beta
+        rc, doc = self._run_raw("init", "-a", "alpha", "--repo", str(self.repo), "--run-id", "r_flag", env_extra={"GAUTO_ACCOUNT": "beta"})
+        self.assertEqual(rc, 0)
+        self.assertTrue((alpha.swarms_dir / "r_flag" / "manifest.json").is_file())
+
+        # Orchestrator env overrides take precedence over default_account
+        from swarm.orchestrator import SwarmOrchestrator
+        custom_state = self.tmp / "custom_state"
+        custom_sock = self.tmp / "custom.sock"
+        saved = {k: os.environ.get(k) for k in ("GAUTO_ROOT", "GAUTO_ACCOUNT", "GSWARM_STATE_DIR", "GSWARM_SOCK")}
+        try:
+            os.environ["GAUTO_ROOT"] = str(self.root)
+            os.environ["GSWARM_STATE_DIR"] = str(custom_state)
+            os.environ["GSWARM_SOCK"] = str(custom_sock)
+            orch = SwarmOrchestrator()
+            self.assertEqual(orch.state_root, custom_state.resolve())
+            self.assertEqual(orch.sock_path, custom_sock.resolve())
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_no_account_returns_err_no_account_and_explicit_overrides_work(self):
+        rc, err = self._run_raw("init", "--repo", str(self.repo), "--run-id", "r_none")
+        self.assertEqual(rc, 2)
+        self.assertEqual(err["error"]["code"], "ERR_NO_ACCOUNT")
+
+        custom_state = self.tmp / "override_state"
+        custom_sock = self.tmp / "override.sock"
+        rc_ok, _ = self._run_raw(
+            "init", "--repo", str(self.repo), "--run-id", "r_ovr",
+            "--state-dir", str(custom_state), "--sock", str(custom_sock),
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue((custom_state / "swarms" / "r_ovr" / "manifest.json").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -284,5 +284,90 @@ class HistoryCliContractTests(unittest.TestCase):
         self.assertEqual(store.load_index()["records"]["chat_del_ok1"]["status"], "deleted")
 
 
+
+
+class HistoryAccountResolutionTests(unittest.TestCase):
+    def setUp(self):
+        import os
+        self._os = os
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ghistory-acct-"))
+        self.root = self.tmp / "gauto_root"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_raw(self, *args, env_extra=None):
+        env = dict(self._os.environ)
+        env.pop("GAUTO_ACCOUNT", None)
+        env["GAUTO_ROOT"] = str(self.root)
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.run(
+            [sys.executable, str(REPO_DIR / "ghistory"), *args],
+            capture_output=True, text=True, timeout=20, env=env,
+        )
+        doc = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else None
+        return proc.returncode, doc, proc.stdout, proc.stderr
+
+    def _seed_index(self, history_dir: pathlib.Path, chat_id: str):
+        store = HistoryStore(history_dir)
+        store.merge_listed_items([
+            {"chat_id": chat_id, "url": f"https://gemini.google.com/app/{chat_id}", "title": chat_id, "pinned": False, "sidebar_index": 0}
+        ])
+
+    def test_account_resolution_precedence_and_sock_target(self):
+        import account_ctx
+        alpha = account_ctx.add_account("alpha", root=self.root)
+        beta = account_ctx.add_account("beta", root=self.root)
+        self._seed_index(alpha.history_dir, "chat_alpha")
+        self._seed_index(beta.history_dir, "chat_beta")
+
+        # default_account -> alpha
+        rc, doc, _, _ = self._run_raw("plan", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual([t["chat_id"] for t in doc["targets"]], ["chat_alpha"])
+
+        # GAUTO_ACCOUNT=beta -> beta
+        rc, doc, _, _ = self._run_raw("plan", "--json", env_extra={"GAUTO_ACCOUNT": "beta"})
+        self.assertEqual(rc, 0)
+        self.assertEqual([t["chat_id"] for t in doc["targets"]], ["chat_beta"])
+
+        # -a alpha overrides GAUTO_ACCOUNT=beta
+        rc, doc, _, _ = self._run_raw("-a", "alpha", "plan", "--json", env_extra={"GAUTO_ACCOUNT": "beta"})
+        self.assertEqual(rc, 0)
+        self.assertEqual([t["chat_id"] for t in doc["targets"]], ["chat_alpha"])
+
+        # sock defaults to <account>/state/supervisor.sock
+        rc_b, doc_b, _, _ = self._run_raw("list", "--json", env_extra={"GAUTO_ACCOUNT": "beta"})
+        self.assertNotEqual(rc_b, 0)
+        self.assertIn(str(beta.sock_path), doc_b["error"]["message"])
+
+        # explicit --sock overrides AccountContext sock path
+        custom_sock = self.tmp / "custom.sock"
+        rc_o, doc_o, _, _ = self._run_raw("-a", "beta", "--sock", str(custom_sock), "list", "--json")
+        self.assertNotEqual(rc_o, 0)
+        self.assertIn(str(custom_sock), doc_o["error"]["message"])
+        self.assertNotIn(str(beta.sock_path), doc_o["error"]["message"])
+
+    def test_no_account_returns_err_no_account_and_overrides_bypass(self):
+        rc_p, doc_p, _, _ = self._run_raw("plan", "--json")
+        self.assertEqual(rc_p, 2)
+        self.assertEqual(doc_p["error"]["code"], "ERR_NO_ACCOUNT")
+
+        rc_l, doc_l, _, _ = self._run_raw("list", "--json")
+        self.assertEqual(rc_l, 2)
+        self.assertEqual(doc_l["error"]["code"], "ERR_NO_ACCOUNT")
+
+        # Explicit --data-dir and --sock work with zero registered accounts
+        custom_data = self.tmp / "custom_hist"
+        custom_sock = self.tmp / "custom.sock"
+        rc_ok, doc_ok, _, _ = self._run_raw(
+            "--data-dir", str(custom_data), "--sock", str(custom_sock), "plan", "--json",
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(doc_ok["targets"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

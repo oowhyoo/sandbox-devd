@@ -7,13 +7,11 @@ import sys
 REPO_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_DIR))
 
+from account_ctx import AccountError, resolve_account
 from history.client import HistoryClient, HistoryError
 from history.planner import build_deletion_plan
 from history.runner import run_delete, run_export, run_list
 from history.store import HistoryStore
-
-DEFAULT_STATE_DIR = pathlib.Path.home() / ".local" / "share" / "gemini-auto" / "state"
-DEFAULT_DATA_DIR = pathlib.Path.home() / ".local" / "share" / "gemini-auto" / "history"
 
 
 def _emit(doc: dict, as_json: bool, summary: str) -> None:
@@ -85,8 +83,9 @@ def _cmd_delete(args, client: HistoryClient, store: HistoryStore) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ghistory", description="Manage Gemini Web conversation history via gemini-auto")
-    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR), help="Host history archive directory")
-    parser.add_argument("--sock", default=str(DEFAULT_STATE_DIR / "supervisor.sock"), help="Path to supervisor.sock")
+    parser.add_argument("-a", "--account", default="", help="Account sandbox name (overrides GAUTO_ACCOUNT and default_account)")
+    parser.add_argument("--data-dir", default="", help="Override host history archive directory")
+    parser.add_argument("--sock", default="", help="Override path to supervisor.sock")
     parser.add_argument("--status-file", default="", help="Optional path to status.json for Active Session Guard")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -125,12 +124,28 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_paths(args) -> tuple:
+    data_dir = pathlib.Path(args.data_dir).expanduser() if args.data_dir else None
+    sock_path = pathlib.Path(args.sock).expanduser() if args.sock else None
+    if data_dir is None or sock_path is None:
+        ctx = resolve_account(explicit=args.account or None)
+        data_dir = data_dir or ctx.history_dir
+        sock_path = sock_path or ctx.sock_path
+    return data_dir, sock_path
+
+
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    store = HistoryStore(pathlib.Path(args.data_dir))
+    try:
+        data_dir, sock_path = _resolve_paths(args)
+    except AccountError as exc:
+        err_doc = {"ok": False, "error": {"code": exc.code, "message": str(exc)}}
+        _emit(err_doc, getattr(args, "json", False), f"[ghistory] ERROR ({exc.code}): {exc}")
+        return 2
+    store = HistoryStore(data_dir)
     status_file = pathlib.Path(args.status_file) if args.status_file else None
-    client = HistoryClient(pathlib.Path(args.sock), status_file=status_file)
+    client = HistoryClient(sock_path, status_file=status_file)
     handlers = {"list": _cmd_list, "export": _cmd_export, "plan": _cmd_plan, "delete": _cmd_delete}
     try:
         return handlers[args.cmd](args, client, store)
