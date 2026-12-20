@@ -16,6 +16,9 @@ type cliReadResponse struct {
 	End        int    `json:"end"`
 	TotalLines int    `json:"total_lines"`
 	Truncated  bool   `json:"truncated"`
+	Offset     int64  `json:"offset"`
+	NextOffset int64  `json:"next_offset"`
+	NextLine   int    `json:"next_line"`
 	Content    string `json:"content"`
 	Error      string `json:"error"`
 }
@@ -24,26 +27,38 @@ type readCLIOpts struct {
 	cwd        string
 	targetPath string
 	linesSpec  string
+	startLine  int
+	endLine    int
+	offset     int64
+	hasOffset  bool
 	numbered   bool
 }
 
 func cmdRead(args []string) int {
+	return runReadCommand(args, "read", true)
+}
+
+func cmdReadFile(args []string) int {
+	return runReadCommand(args, "read_file", false)
+}
+
+func runReadCommand(args []string, opName string, legacyHeader bool) int {
 	opts, err := parseReadArgs(args)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl read: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devctl %s: %v\n", opName, err)
 		return 2
 	}
 	q, err := buildReadQuery(opts)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl read: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devctl %s: %v\n", opName, err)
 		return 2
 	}
-	status, body, _, err := poolJSONRequestWithOp(http.MethodGet, "/v1/read?"+q.Encode(), nil, "read")
+	status, body, _, err := poolJSONRequestWithOp(http.MethodGet, "/v1/read?"+q.Encode(), nil, opName)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl read: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devctl %s: %v\n", opName, err)
 		return 1
 	}
-	return printReadResult(status, body)
+	return printReadResult(status, body, opName, legacyHeader)
 }
 
 func parseReadArgs(args []string) (readCLIOpts, error) {
@@ -65,17 +80,15 @@ func applyReadArg(opts *readCLIOpts, args []string, i int) (int, error) {
 	a := args[i]
 	switch a {
 	case "-C", "--cwd":
-		if i+1 >= len(args) {
-			return i, fmt.Errorf("-C requires a directory")
-		}
-		opts.cwd = normalizeRemotePath(args[i+1])
-		return i + 1, nil
+		return takeReadVal(args, i, "-C", func(v string) error { opts.cwd = normalizeRemotePath(v); return nil })
 	case "--lines", "-L":
-		if i+1 >= len(args) {
-			return i, fmt.Errorf("--lines requires START:END")
-		}
-		opts.linesSpec = args[i+1]
-		return i + 1, nil
+		return takeReadVal(args, i, "--lines", func(v string) error { opts.linesSpec = v; return nil })
+	case "--start-line":
+		return takeReadVal(args, i, "--start-line", func(v string) error { return parsePosInt(v, &opts.startLine, "--start-line") })
+	case "--end-line":
+		return takeReadVal(args, i, "--end-line", func(v string) error { return parsePosInt(v, &opts.endLine, "--end-line") })
+	case "--offset":
+		return takeReadVal(args, i, "--offset", func(v string) error { return parseOffset(v, opts) })
 	case "-n", "--numbered":
 		opts.numbered = true
 		return i, nil
@@ -93,6 +106,35 @@ func applyReadArg(opts *readCLIOpts, args []string, i int) (int, error) {
 	return i, nil
 }
 
+func takeReadVal(args []string, i int, name string, set func(string) error) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("%s requires a value", name)
+	}
+	if err := set(args[i+1]); err != nil {
+		return i, err
+	}
+	return i + 1, nil
+}
+
+func parsePosInt(raw string, dst *int, flagName string) error {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return fmt.Errorf("invalid %s %q (expected positive integer)", flagName, raw)
+	}
+	*dst = n
+	return nil
+}
+
+func parseOffset(raw string, opts *readCLIOpts) error {
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || n < 0 {
+		return fmt.Errorf("invalid --offset %q (expected non-negative byte offset)", raw)
+	}
+	opts.offset = n
+	opts.hasOffset = true
+	return nil
+}
+
 func buildReadQuery(opts readCLIOpts) (url.Values, error) {
 	q := url.Values{}
 	q.Set("path", opts.targetPath)
@@ -102,25 +144,33 @@ func buildReadQuery(opts readCLIOpts) (url.Values, error) {
 	if !opts.numbered {
 		q.Set("numbered", "0")
 	}
+	if opts.hasOffset {
+		q.Set("offset", strconv.FormatInt(opts.offset, 10))
+	}
+	start, end := opts.startLine, opts.endLine
 	if opts.linesSpec != "" {
-		start, end, err := parseLineRangeSpec(opts.linesSpec)
+		if opts.startLine > 0 || opts.endLine > 0 {
+			return nil, fmt.Errorf("cannot combine --lines with --start-line or --end-line")
+		}
+		s, e, err := parseLineRangeSpec(opts.linesSpec)
 		if err != nil {
 			return nil, err
 		}
-		if start > 0 {
-			q.Set("start", strconv.Itoa(start))
-		}
-		if end > 0 {
-			q.Set("end", strconv.Itoa(end))
-		}
+		start, end = s, e
+	}
+	if start > 0 {
+		q.Set("start", strconv.Itoa(start))
+	}
+	if end > 0 {
+		q.Set("end", strconv.Itoa(end))
 	}
 	return q, nil
 }
 
-func printReadResult(status int, body []byte) int {
+func printReadResult(status int, body []byte, opName string, legacyHeader bool) int {
 	var resp cliReadResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
-		fmt.Fprintf(os.Stderr, "devctl read: HTTP %d: %s\n", status, strings.TrimSpace(string(body)))
+		fmt.Fprintf(os.Stderr, "devctl %s: HTTP %d: %s\n", opName, status, strings.TrimSpace(string(body)))
 		return 1
 	}
 	if status != http.StatusOK {
@@ -128,16 +178,35 @@ func printReadResult(status int, body []byte) int {
 		if msg == "" {
 			msg = strings.TrimSpace(string(body))
 		}
-		fmt.Fprintf(os.Stderr, "devctl read: %s\n", msg)
+		fmt.Fprintf(os.Stderr, "devctl %s: %s\n", opName, msg)
 		return 1
 	}
-	truncMark := ""
-	if resp.Truncated {
-		truncMark = " [truncated]"
+	if legacyHeader {
+		truncMark := ""
+		if resp.Truncated {
+			truncMark = " [truncated]"
+		}
+		fmt.Printf("[%s lines %d-%d/%d%s]\n", resp.Path, resp.Start, resp.End, resp.TotalLines, truncMark)
+		fmt.Print(resp.Content)
+		return 0
 	}
-	fmt.Printf("[%s lines %d-%d/%d%s]\n", resp.Path, resp.Start, resp.End, resp.TotalLines, truncMark)
+	truncHint := ""
+	if resp.Truncated {
+		truncHint = formatTruncationHint(resp)
+	}
+	fmt.Printf("[%s lines %d-%d/%d%s]\n", resp.Path, resp.Start, resp.End, resp.TotalLines, truncHint)
 	fmt.Print(resp.Content)
 	return 0
+}
+
+func formatTruncationHint(resp cliReadResponse) string {
+	if resp.NextOffset > 0 {
+		return fmt.Sprintf(" [truncated; next: --offset %d]", resp.NextOffset)
+	}
+	if resp.NextLine > 0 {
+		return fmt.Sprintf(" [truncated; next: --start-line %d]", resp.NextLine)
+	}
+	return " [truncated]"
 }
 
 func parseLineRangeSpec(spec string) (int, int, error) {

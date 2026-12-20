@@ -20,6 +20,7 @@ const (
 	ErrKindMatch
 	ErrKindForbidden
 	ErrKindNotFound
+	ErrKindConflict
 	ErrKindIO
 )
 

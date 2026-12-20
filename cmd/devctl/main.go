@@ -12,32 +12,46 @@ const topHelpText = `Usage:
   devctl [-C DIR] [-w] << 'EOF' ... EOF
 
 Subcommands:
-  status   Verify connectivity, host OS/arch, and active endpoint
-  push     Upload file/dir:   devctl [-C DIR] push [--include-all] <local> <remote> [--mode OCTAL]
-  pull     Download file/dir: devctl [-C DIR] pull [--include-all] <remote>... <local>
-  job      Background jobs:   devctl job <start|list|logs|wait|cancel> [options]
-  patch    Apply Codex patch: devctl [-C DIR] patch [-f FILE] [--dry-run]
-  read     Read file slice:   devctl [-C DIR] read <remote_path> [--lines START:END] [-N]
+  status      Verify connectivity, host OS/arch, and active endpoint
+  read_file   Read file slice:   devctl [-C DIR] read_file <remote_path> [--start-line N] [--end-line M] [--offset BYTES] [-N]
+  write_file  Write/append file: devctl [-C DIR] write_file <remote_path> [--overwrite | --append] [--content STR | --stdin | -f FILE]
+  edit_file   Edit single file:  devctl [-C DIR] edit_file <remote_path> (--target S --replacement R | -f FILE | stdin) [--all] [--dry-run]
+  push        Upload file/dir:   devctl [-C DIR] push [--include-all] <local> <remote> [--mode OCTAL]
+  pull        Download file/dir: devctl [-C DIR] pull [--include-all] <remote>... <local>
+  job         Background jobs:   devctl job <start|list|logs|wait|cancel> [options]
 
 Run 'devctl <subcommand> --help' for subcommand flags.`
 
 var subHelpText = map[string]string{
-	"status": "Usage: devctl status",
-	"push":   "Usage: devctl [-C DIR] push [--include-all] <local_path> <remote_path> [--mode OCTAL]\n(Directory pushes exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
-	"pull":   "Usage: devctl [-C DIR] pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
-	"patch":  "Usage: devctl [-C DIR] patch [-f LOCAL_PATCH_FILE] [--dry-run]\n(Reads Codex *** Begin Patch envelope from -f or stdin; all-or-nothing atomic apply)",
-	"read":   "Usage: devctl [-C DIR] read <remote_path> [--lines START:END] [-N|--no-numbers]",
-	"job":    "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | cmd | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f] [--timeout <sec>]\n  devctl job wait <job_id> [--timeout <sec>] [--tail <lines>]\n  devctl job cancel <job_id>",
+	"status":     "Usage: devctl status",
+	"push":       "Usage: devctl [-C DIR] push [--include-all] <local_path> <remote_path> [--mode OCTAL]\n(Directory pushes exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
+	"pull":       "Usage: devctl [-C DIR] pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
+	"patch":      "Usage: devctl [-C DIR] patch [-f LOCAL_PATCH_FILE] [--dry-run]\n(Reads Codex *** Begin Patch envelope from -f or stdin; all-or-nothing atomic apply)",
+	"read":       "Usage: devctl [-C DIR] read <remote_path> [--lines START:END] [-N|--no-numbers]",
+	"read_file":  "Usage: devctl [-C DIR] read_file <remote_path> [--start-line N] [--end-line M] [--lines A:B] [--offset BYTES] [-N|--no-numbers]",
+	"write_file": "Usage: devctl [-C DIR] write_file <remote_path> [--overwrite | --append] [--content STR | --stdin | -f FILE]",
+	"edit_file":  "Usage: devctl [-C DIR] edit_file <remote_path> (--target STR --replacement STR | -f FILE | stdin SEARCH/REPLACE) [--all] [--dry-run]",
+	"job":        "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | cmd | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f] [--timeout <sec>]\n  devctl job wait <job_id> [--timeout <sec>] [--tail <lines>]\n  devctl job cancel <job_id>",
 }
 
-var likelySubcommandTypos = map[string]string{
-	"jobs":   "job list",
-	"stat":   "status",
-	"stats":  "status",
-	"logs":   "job logs",
-	"cancel": "job cancel",
-	"put":    "push",
-	"get":    "pull",
+type typoHint struct {
+	msg      string
+	multiArg bool
+}
+
+var likelySubcommandTypos = map[string]typoHint{
+	"jobs":                 {msg: "job list"},
+	"stat":                 {msg: "status"},
+	"stats":                {msg: "status"},
+	"logs":                 {msg: "job logs"},
+	"cancel":               {msg: "job cancel"},
+	"put":                  {msg: "push", multiArg: true},
+	"get":                  {msg: "pull"},
+	"view_file":            {msg: "read_file", multiArg: true},
+	"write_to_file":        {msg: "write_file", multiArg: true},
+	"replace_file_content": {msg: "edit_file", multiArg: true},
+	"edit":                 {msg: "edit_file", multiArg: true},
+	"write":                {msg: "write_file", multiArg: true},
 }
 
 func stdinIsTTY() bool {
@@ -125,7 +139,7 @@ func rewriteLeadingCWDSubcommand(argv []string) (string, []string, bool) {
 	}
 	dir, sub, tail := argv[1], argv[2], argv[3:]
 	switch sub {
-	case "patch", "read", "push", "pull":
+	case "patch", "read", "read_file", "write_file", "edit_file", "push", "pull":
 		return sub, append([]string{"-C", dir}, tail...), true
 	case "job":
 		if len(tail) > 0 && tail[0] == "start" {
@@ -138,12 +152,15 @@ func rewriteLeadingCWDSubcommand(argv []string) (string, []string, bool) {
 }
 
 var namedDispatchers = map[string]func([]string) int{
-	"status": func(_ []string) int { return cmdStatus() },
-	"push":   cmdPush,
-	"pull":   cmdPull,
-	"job":    cmdJob,
-	"patch":  cmdPatch,
-	"read":   cmdRead,
+	"status":     func(_ []string) int { return cmdStatus() },
+	"push":       cmdPush,
+	"pull":       cmdPull,
+	"job":        cmdJob,
+	"patch":      cmdPatch,
+	"read":       cmdRead,
+	"read_file":  cmdReadFile,
+	"write_file": cmdWriteFile,
+	"edit_file":  cmdEditFile,
 }
 
 func dispatchNamedSubcommand(sub string, rest []string) (int, bool) {
@@ -168,9 +185,9 @@ func unwrapLegacyExec(argv []string) ([]string, bool) {
 func dispatchTopLevelTask(argv []string) int {
 	argv, legacyExec := unwrapLegacyExec(argv)
 	cleanArgs, wait := extractJobStartWait(argv)
-	if len(cleanArgs) >= 1 && !strings.HasPrefix(cleanArgs[0], "-") && (len(cleanArgs) == 1 || cleanArgs[0] == "put") {
-		if hint, isTypo := likelySubcommandTypos[cleanArgs[0]]; isTypo {
-			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", cleanArgs[0], hint)
+	if len(cleanArgs) >= 1 && !strings.HasPrefix(cleanArgs[0], "-") {
+		if hint, isTypo := likelySubcommandTypos[cleanArgs[0]]; isTypo && (len(cleanArgs) == 1 || hint.multiArg) {
+			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", cleanArgs[0], hint.msg)
 			return 2
 		}
 	}

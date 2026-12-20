@@ -22,11 +22,19 @@ const (
 )
 
 type Handler struct {
-	guard *pathguard.Guard
+	guard    *pathguard.Guard
+	spillDir string
 }
 
 func NewHandler(guard *pathguard.Guard) *Handler {
-	return &Handler{guard: guard}
+	return NewHandlerWithSpillDir(guard, DefaultSpillDir())
+}
+
+func NewHandlerWithSpillDir(guard *pathguard.Guard, spillDir string) *Handler {
+	if spillDir == "" {
+		spillDir = DefaultSpillDir()
+	}
+	return &Handler{guard: guard, spillDir: spillDir}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,9 +49,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nw := newNDJSONWriter(w)
-	outW := chunkWriterFunc(func(p []byte) {
+	emitOut := func(p []byte) {
 		nw.write(map[string]any{"event": "stdout", "data_b64": base64.StdEncoding.EncodeToString(p)}, true)
-	})
+	}
+	capBytes, _, _ := resolveOutputCap(spec.MaxOutputBytes)
+	outW := newOutputCapWriter(emitOut, capBytes, h.spillDir)
+	defer outW.Close()
 	errW := chunkWriterFunc(func(p []byte) {
 		nw.write(map[string]any{"event": "stderr", "data_b64": base64.StdEncoding.EncodeToString(p)}, true)
 	})
@@ -66,6 +77,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if clientGone {
 		return
 	}
+	outW.Finish()
 	code := proc.ExitCode(timedOut)
 	nw.write(map[string]any{
 		"event":       "exited",

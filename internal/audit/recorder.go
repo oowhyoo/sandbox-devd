@@ -211,6 +211,10 @@ func inferOp(method, p string) string {
 		return "job-cancel"
 	case method == http.MethodPost && p == "/v1/patch":
 		return "patch"
+	case method == http.MethodPost && p == "/v1/write":
+		return "write_file"
+	case method == http.MethodPost && p == "/v1/edit":
+		return "edit_file"
 	case method == http.MethodGet && p == "/v1/read":
 		return "read"
 	default:
@@ -280,6 +284,12 @@ func truncateRunes(s string, maxLen int) string {
 	return string(r[:maxLen])
 }
 
+var postBodyInspectors = map[string]func(*http.Request, *Event){
+	"/v1/patch": inspectPatchRequest,
+	"/v1/write": inspectWriteRequest,
+	"/v1/edit":  inspectEditRequest,
+}
+
 func inspectRequest(r *http.Request, ev *Event) {
 	if r.ContentLength > 0 {
 		ev.ReqBytes = r.ContentLength
@@ -288,13 +298,20 @@ func inspectRequest(r *http.Request, ev *Event) {
 		ev.CmdHead = truncateRunes(RedactText(r.URL.Query().Get("path")), maxCmdHeadRunes)
 		return
 	}
-	if r.Method == http.MethodPost && r.URL.Path == "/v1/patch" {
-		inspectPatchRequest(r, ev)
+	if r.Method != http.MethodPost {
 		return
 	}
-	if r.Method != http.MethodPost || (r.URL.Path != "/v1/runs" && r.URL.Path != "/v1/jobs") {
+	if fn, ok := postBodyInspectors[r.URL.Path]; ok {
+		fn(r, ev)
 		return
 	}
+	if r.URL.Path != "/v1/runs" && r.URL.Path != "/v1/jobs" {
+		return
+	}
+	inspectTaskBody(r, ev)
+}
+
+func inspectTaskBody(r *http.Request, ev *Event) {
 	if r.Body == nil || r.ContentLength > maxPeekBody {
 		return
 	}

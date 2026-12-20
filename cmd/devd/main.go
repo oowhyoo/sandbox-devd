@@ -203,7 +203,11 @@ func runServe(args []string) error {
 	}
 	fmt.Printf("LISTENING %s\n", ln.Addr().String())
 	rec := audit.NewRecorder(audit.DefaultLogPath(), clientembed.ServerVersion)
-	handler := stripDevdPrefix(auth.Middleware(verifier, rec.Middleware(buildMux(guard, jobMgr))))
+	mux, err := buildMux(guard, jobMgr)
+	if err != nil {
+		return err
+	}
+	handler := stripDevdPrefix(auth.Middleware(verifier, rec.Middleware(mux)))
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -212,12 +216,19 @@ func runServe(args []string) error {
 	return srv.Serve(ln)
 }
 
-func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) http.Handler {
+func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) (http.Handler, error) {
 	mux := http.NewServeMux()
 	art := artifacts.NewHandler(guard)
-	runs := runner.NewHandler(guard)
+	spillDir := runner.DefaultSpillDir()
+	if err := guard.AddNoWritePrefix(spillDir); err != nil {
+		return nil, fmt.Errorf("protect spill dir %s: %w", spillDir, err)
+	}
+	if err := guard.AddReadOnlyPrefix(spillDir); err != nil {
+		return nil, fmt.Errorf("allow read-only spill dir %s: %w", spillDir, err)
+	}
+	runs := runner.NewHandlerWithSpillDir(guard, spillDir)
 	jb := jobs.NewHandler(jobMgr)
-	pt := patch.NewHandler(guard)
+	pt := patch.NewHandlerWithSpillDir(guard, spillDir)
 	mux.HandleFunc("GET /v1/health", clientembed.HandleHealth)
 	mux.HandleFunc("GET /v1/client", clientembed.HandleClient)
 	mux.HandleFunc("PUT /v1/artifacts", art.HandlePut)
@@ -228,11 +239,13 @@ func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) http.Handler {
 	mux.HandleFunc("GET /v1/jobs/{job_id}", jb.HandleGet)
 	mux.HandleFunc("DELETE /v1/jobs/{job_id}", jb.HandleCancel)
 	mux.HandleFunc("POST /v1/patch", pt.HandlePatch)
+	mux.HandleFunc("POST /v1/write", pt.HandleWrite)
+	mux.HandleFunc("POST /v1/edit", pt.HandleEdit)
 	mux.HandleFunc("GET /v1/read", pt.HandleRead)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		auth.WriteError(w, http.StatusNotFound, "ERR_NOT_FOUND", "route not found")
 	})
-	return mux
+	return mux, nil
 }
 
 func stripDevdPrefix(next http.Handler) http.Handler {

@@ -153,17 +153,25 @@ func parseErrorField(raw []byte) string {
 	return msg
 }
 
-func inspectPatchRequest(r *http.Request, ev *Event) {
+func peekRequestBody(r *http.Request, ev *Event) ([]byte, bool) {
 	if r.Body == nil || r.ContentLength > maxPeekBody {
-		return
+		return nil, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPeekBody+1))
 	if err != nil {
-		return
+		return nil, false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	ev.ReqBytes = int64(len(raw))
 	if len(raw) > maxPeekBody {
+		return nil, false
+	}
+	return raw, true
+}
+
+func inspectPatchRequest(r *http.Request, ev *Event) {
+	raw, ok := peekRequestBody(r, ev)
+	if !ok {
 		return
 	}
 	var spec struct {
@@ -187,4 +195,48 @@ func inspectPatchRequest(r *http.Request, ev *Event) {
 		summary := fmt.Sprintf("%d file(s): %s", len(files), strings.Join(files, ", "))
 		ev.CmdHead = truncateRunes(RedactText(summary), maxCmdHeadRunes)
 	}
+}
+
+func inspectWriteRequest(r *http.Request, ev *Event) {
+	raw, ok := peekRequestBody(r, ev)
+	if !ok {
+		return
+	}
+	var spec struct {
+		CWD       string `json:"cwd"`
+		Path      string `json:"path"`
+		Content   string `json:"content"`
+		Overwrite bool   `json:"overwrite"`
+		Append    bool   `json:"append"`
+	}
+	if json.Unmarshal(raw, &spec) != nil {
+		return
+	}
+	ev.CWD = spec.CWD
+	mode := "create"
+	if spec.Append {
+		mode = "append"
+	} else if spec.Overwrite {
+		mode = "overwrite"
+	}
+	summary := fmt.Sprintf("%s %s (%dB)", mode, spec.Path, len(spec.Content))
+	ev.CmdHead = truncateRunes(RedactText(summary), maxCmdHeadRunes)
+}
+
+func inspectEditRequest(r *http.Request, ev *Event) {
+	raw, ok := peekRequestBody(r, ev)
+	if !ok {
+		return
+	}
+	var spec struct {
+		CWD   string            `json:"cwd"`
+		Path  string            `json:"path"`
+		Edits []json.RawMessage `json:"edits"`
+	}
+	if json.Unmarshal(raw, &spec) != nil {
+		return
+	}
+	ev.CWD = spec.CWD
+	summary := fmt.Sprintf("%s (%d edit(s))", spec.Path, len(spec.Edits))
+	ev.CmdHead = truncateRunes(RedactText(summary), maxCmdHeadRunes)
 }

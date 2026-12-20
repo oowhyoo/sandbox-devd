@@ -6,6 +6,8 @@
 - Cross-OS static check: `GOOS=windows GOARCH=amd64 go vet ./...`
 - Harness & AST gate: `go test ./ops/harnesscheck`
 - Full race suite: `go test -race ./...`
+- Audit logs (`~/.local/share/devd/audit.jsonl` + `.1~.4`): `devd audit [--since 24h] [--join-gauto <events.jsonl>] [--json]`
+- Local deploy/release (always use to keep `devd`, `devctl`, `devctl-linux-amd64`, and recovery bundle in sync): `ops/deploy-local.sh`
 
 ## Core Invariants & Red Lines
 
