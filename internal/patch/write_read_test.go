@@ -242,6 +242,32 @@ func TestReadSliceCRLFByteOffsetContinuation(t *testing.T) {
 	}
 }
 
+func TestReadSliceOversizedSingleLineAdvances(t *testing.T) {
+	guard, dir := newTestGuard(t)
+	huge := strings.Repeat("a", maxReadBytes+1024)
+	full := huge + "\nsecond-line\n"
+	if err := os.WriteFile(filepath.Join(dir, "huge_line.txt"), []byte(full), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res1, err := ReadSlice(guard, ReadOptions{CWD: dir, Path: "huge_line.txt", Start: 1, End: 10, Numbered: true})
+	if err != nil {
+		t.Fatalf("first read failed: %v", err)
+	}
+	if res1.End != 1 || res1.NextOffset <= 0 || !strings.Contains(res1.Content, "1: ") {
+		t.Fatalf("expected oversized first line to advance cleanly, got end=%d nextOffset=%d len=%d",
+			res1.End, res1.NextOffset, len(res1.Content))
+	}
+
+	res2, err := ReadSlice(guard, ReadOptions{CWD: dir, Path: "huge_line.txt", Offset: res1.NextOffset, Numbered: true})
+	if err != nil {
+		t.Fatalf("second read failed: %v", err)
+	}
+	if res2.Start != 2 || !strings.Contains(res2.Content, "2: second-line") {
+		t.Fatalf("expected line 2 after oversized line, got start=%d content=%q", res2.Start, res2.Content)
+	}
+}
+
 func errorsAsApply(err error, target **ApplyError) bool {
 	ae, ok := err.(*ApplyError)
 	if !ok {

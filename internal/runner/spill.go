@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -67,6 +68,7 @@ type outputCapWriter struct {
 	spilled   bool
 	spillFile *os.File
 	spillPath string
+	spillErr  string
 	finished  bool
 }
 
@@ -149,13 +151,16 @@ func (w *outputCapWriter) openAndWriteSpillLocked(p []byte) {
 	}
 	f, path, err := createSpillFile(w.spillDir)
 	if err == nil {
-		if writeErr := writeAllChunks(f, w.headCopy, w.midBuf, p); writeErr != nil {
+		if err = writeAllChunks(f, w.headCopy, w.midBuf, p); err != nil {
 			_ = f.Close()
 			_ = os.Remove(path)
 		} else {
 			w.spillFile = f
 			w.spillPath = path
 		}
+	}
+	if err != nil {
+		w.spillErr = err.Error()
 	}
 	// Release head/mid buffers once spilled so memory stays bounded.
 	w.headCopy = nil
@@ -240,6 +245,8 @@ func (w *outputCapWriter) Finish() {
 	if w.spillPath != "" {
 		marker = fmt.Sprintf("\n... [truncated %d bytes; full output saved to %s — inspect with: devctl read_file %s] ...\n",
 			truncBytes, w.spillPath, w.spillPath)
+	} else if w.spillErr != "" {
+		marker = fmt.Sprintf("\n... [truncated %d bytes; spill unavailable: %s] ...\n", truncBytes, w.spillErr)
 	} else {
 		marker = fmt.Sprintf("\n... [truncated %d bytes] ...\n", truncBytes)
 	}
@@ -251,7 +258,7 @@ func (w *outputCapWriter) Finish() {
 }
 
 func createSpillFile(dir string) (*os.File, string, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensureSpillDir(dir); err != nil {
 		return nil, "", err
 	}
 	PruneSpillDir(dir, SpillMaxAge, SpillMaxFiles-1)
@@ -266,6 +273,33 @@ func createSpillFile(dir string) (*os.File, string, error) {
 		return nil, "", err
 	}
 	return f, f.Name(), nil
+}
+
+func ensureSpillDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("spill dir is not a regular directory: %s", dir)
+	}
+	if runtime.GOOS == "windows" || info.Mode().Perm() == 0o700 {
+		return nil
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("chmod spill dir 0700: %w", err)
+	}
+	info, err = os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("spill dir mode %04o != 0700", info.Mode().Perm())
+	}
+	return nil
 }
 
 type spillEntry struct {

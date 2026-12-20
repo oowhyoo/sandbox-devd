@@ -136,3 +136,49 @@ func TestPruneSpillDirAgeAndCount(t *testing.T) {
 		t.Fatalf("expected newest file stdout-54.log to remain: %v", err)
 	}
 }
+
+func TestEnsureSpillDirTightensModeAndRejectsSymlink(t *testing.T) {
+	base := t.TempDir()
+	loose := filepath.Join(base, "loose-spill")
+	if err := os.Mkdir(loose, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureSpillDir(loose); err != nil {
+		t.Fatalf("ensureSpillDir loose failed: %v", err)
+	}
+	info, err := os.Lstat(loose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected mode 0700, got %04o", info.Mode().Perm())
+	}
+
+	target := filepath.Join(base, "real")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "sym-spill")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureSpillDir(link); err == nil {
+		t.Fatalf("expected symlink spill dir to be rejected")
+	}
+}
+
+func TestOutputCapWriterSpillFailureMarker(t *testing.T) {
+	var emitted strings.Builder
+	badDir := filepath.Join(t.TempDir(), "file-not-dir")
+	if err := os.WriteFile(badDir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := newOutputCapWriter(func(b []byte) { emitted.Write(b) }, 64, badDir)
+	_, _ = w.Write([]byte(strings.Repeat("Z", 128)))
+	w.Finish()
+	w.Close()
+	out := emitted.String()
+	if !strings.Contains(out, "spill unavailable:") {
+		t.Fatalf("expected explicit spill unavailable marker, got %q", out)
+	}
+}

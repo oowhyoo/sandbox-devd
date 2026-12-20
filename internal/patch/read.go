@@ -188,7 +188,7 @@ func formatSliceLines(lines []string, start, end int, numbered bool) (string, in
 		if numbered {
 			row = fmt.Sprintf("%d: %s\n", i, lines[i-1])
 		}
-		if b.Len()+len(row) > maxReadBytes {
+		if b.Len() > 0 && b.Len()+len(row) > maxReadBytes {
 			return b.String(), actualEnd, true
 		}
 		b.WriteString(row)
@@ -206,7 +206,7 @@ func formatSliceFromOffset(lines []sourceLine, startLine, limit int, numbered bo
 		if numbered {
 			row = fmt.Sprintf("%d: %s\n", lineNum, lines[i].text)
 		}
-		if b.Len()+len(row) > maxReadBytes {
+		if i > 0 && b.Len()+len(row) > maxReadBytes {
 			return b.String(), i, consumed, true
 		}
 		b.WriteString(row)
