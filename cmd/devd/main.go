@@ -231,6 +231,7 @@ func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) http.Handler {
 	mux.HandleFunc("DELETE /v1/jobs/{job_id}", jb.HandleCancel)
 	mux.HandleFunc("POST /v1/patch", pt.HandlePatch)
 	mux.HandleFunc("POST /v1/write", pt.HandleWrite)
+	mux.HandleFunc("POST /v1/edit", pt.HandleEdit)
 	mux.HandleFunc("GET /v1/read", pt.HandleRead)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		auth.WriteError(w, http.StatusNotFound, "ERR_NOT_FOUND", "route not found")

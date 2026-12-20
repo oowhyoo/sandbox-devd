@@ -11,7 +11,7 @@ import (
 
 const maxPatchRequestBytes = 4 << 20
 
-// Handler serves POST /v1/patch, POST /v1/write, and GET /v1/read endpoints.
+// Handler serves POST /v1/patch, POST /v1/write, POST /v1/edit, and GET /v1/read endpoints.
 type Handler struct {
 	guard    *pathguard.Guard
 	locker   *PerPathLocker
@@ -59,6 +59,22 @@ func (h *Handler) HandleWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := WriteFile(h.guard, h.locker, req)
+	if err != nil {
+		writeApplyError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+func (h *Handler) HandleEdit(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxPatchRequestBytes)
+	var req EditOptions
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	res, err := EditFile(h.guard, h.locker, req)
 	if err != nil {
 		writeApplyError(w, err)
 		return
@@ -117,14 +133,29 @@ func writeApplyError(w http.ResponseWriter, err error) {
 	case ErrKindConflict:
 		writeJSONError(w, http.StatusConflict, ae.Error())
 	case ErrKindMatch:
-		if errors.Is(ae.Err, ErrBinaryFile) {
-			writeJSONError(w, http.StatusUnsupportedMediaType, ae.Error())
-			return
-		}
-		writeJSONError(w, http.StatusUnprocessableEntity, ae.Error())
+		writeMatchError(w, ae.Err)
 	default:
 		writeJSONError(w, http.StatusInternalServerError, ae.Error())
 	}
+}
+
+func writeMatchError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrBinaryFile) {
+		writeJSONError(w, http.StatusUnsupportedMediaType, err.Error())
+		return
+	}
+	var mm *EditMismatchError
+	if errors.As(err, &mm) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":              mm.Msg,
+			"nearest_start_line": mm.NearestStartLine,
+			"nearest_snippet":    mm.NearestSnippet,
+		})
+		return
+	}
+	writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
 }
 
 func writeJSONError(w http.ResponseWriter, code int, msg string) {

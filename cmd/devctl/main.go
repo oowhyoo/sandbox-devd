@@ -29,6 +29,7 @@ var subHelpText = map[string]string{
 	"read":       "Usage: devctl [-C DIR] read <remote_path> [--lines START:END] [-N|--no-numbers]",
 	"read_file":  "Usage: devctl [-C DIR] read_file <remote_path> [--start-line N] [--end-line M] [--lines A:B] [--offset BYTES] [-N|--no-numbers]",
 	"write_file": "Usage: devctl [-C DIR] write_file <remote_path> [--overwrite | --append] [--content STR | --stdin | -f FILE]",
+	"edit_file":  "Usage: devctl [-C DIR] edit_file <remote_path> (--target STR --replacement STR | -f FILE | stdin SEARCH/REPLACE) [--all] [--dry-run]",
 	"job":        "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | cmd | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f] [--timeout <sec>]\n  devctl job wait <job_id> [--timeout <sec>] [--tail <lines>]\n  devctl job cancel <job_id>",
 }
 
@@ -127,7 +128,7 @@ func rewriteLeadingCWDSubcommand(argv []string) (string, []string, bool) {
 	}
 	dir, sub, tail := argv[1], argv[2], argv[3:]
 	switch sub {
-	case "patch", "read", "read_file", "write_file", "push", "pull":
+	case "patch", "read", "read_file", "write_file", "edit_file", "push", "pull":
 		return sub, append([]string{"-C", dir}, tail...), true
 	case "job":
 		if len(tail) > 0 && tail[0] == "start" {
@@ -148,6 +149,7 @@ var namedDispatchers = map[string]func([]string) int{
 	"read":       cmdRead,
 	"read_file":  cmdReadFile,
 	"write_file": cmdWriteFile,
+	"edit_file":  cmdEditFile,
 }
 
 func dispatchNamedSubcommand(sub string, rest []string) (int, bool) {
