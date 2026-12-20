@@ -84,6 +84,20 @@ func TestRewriteLeadingCWDSubcommand(t *testing.T) {
 			wantRest: []string{"-C", "projects/app", "main.go"},
 			wantOK:   true,
 		},
+		{
+			name:     "read_file-eq-short",
+			argv:     []string{"-C=projects/app", "read_file", "main.go"},
+			wantSub:  "read_file",
+			wantRest: []string{"-C", "projects/app", "main.go"},
+			wantOK:   true,
+		},
+		{
+			name:     "edit_file-eq-long",
+			argv:     []string{"--cwd=projects/app", "edit_file", "main.go"},
+			wantSub:  "edit_file",
+			wantRest: []string{"-C", "projects/app", "main.go"},
+			wantOK:   true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -214,7 +228,7 @@ func TestTopHelpCutoverAndHiddenAliases(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("--help exit = %d, want 0 (stderr=%q)", code, stderr)
 	}
-	for _, want := range []string{"read_file", "write_file", "edit_file", "status", "push", "pull", "job"} {
+	for _, want := range []string{"read_file", "write_file", "edit_file", "status", "push", "pull", "job", "--no-trunc"} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("--help missing %q:\n%s", want, stdout)
 		}
@@ -252,6 +266,8 @@ func TestLikelySubcommandTypoHints(t *testing.T) {
 		{argv: []string{"edit", "foo.go"}, wantHint: "devctl edit_file"},
 		{argv: []string{"write"}, wantHint: "devctl write_file"},
 		{argv: []string{"write", "foo.go"}, wantHint: "devctl write_file"},
+		{argv: []string{"-C", "projects/app", "view_file", "foo.go"}, wantHint: "devctl read_file"},
+		{argv: []string{"-C=projects/app", "edit", "foo.go"}, wantHint: "devctl edit_file"},
 	}
 	for _, tc := range cases {
 		t.Run(strings.Join(tc.argv, "_"), func(t *testing.T) {
@@ -267,5 +283,18 @@ func TestLikelySubcommandTypoHints(t *testing.T) {
 				t.Fatalf("stderr = %q, want substring %q", trimmed, tc.wantHint)
 			}
 		})
+	}
+}
+
+func TestBuildReadQueryRejectsOffsetLineConflict(t *testing.T) {
+	cases := []readCLIOpts{
+		{targetPath: "a.go", hasOffset: true, offset: 10, linesSpec: "1:5"},
+		{targetPath: "a.go", hasOffset: true, offset: 10, startLine: 2},
+		{targetPath: "a.go", hasOffset: true, offset: 10, endLine: 20},
+	}
+	for _, tc := range cases {
+		if _, err := buildReadQuery(tc); err == nil {
+			t.Fatalf("expected conflict error for %+v", tc)
+		}
 	}
 }

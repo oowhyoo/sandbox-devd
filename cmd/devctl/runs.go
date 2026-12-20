@@ -277,8 +277,30 @@ func isMetacharFreeArgv(rest []string) bool {
 	if len(rest) == 1 && strings.ContainsAny(rest[0], " \t\r\n'\"") {
 		return false
 	}
+	if isEnvAssignment(rest[0]) {
+		return false
+	}
 	for _, tok := range rest {
-		if strings.ContainsAny(tok, "|;><$`~*?\n") || strings.Contains(tok, "&&") {
+		if strings.ContainsAny(tok, "|;><$`~*?\n{}!#\\") || strings.Contains(tok, "&&") {
+			return false
+		}
+	}
+	return true
+}
+
+func isEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
 			return false
 		}
 	}

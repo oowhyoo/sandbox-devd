@@ -10,6 +10,7 @@ import (
 const topHelpText = `Usage:
   devctl [-C DIR] [-w] [-f SCRIPT] [--env K=V] [--stdin FILE|-] [--timeout SEC] [cmd | -- prog args...]
   devctl [-C DIR] [-w] << 'EOF' ... EOF
+  (stdout defaults to a 16 KiB Output Cap with spill-to-file; pass --no-trunc or --max-output N to override)
 
 Subcommands:
   status      Verify connectivity, host OS/arch, and active endpoint
@@ -134,10 +135,11 @@ func dispatchMain(argv []string) int {
 }
 
 func rewriteLeadingCWDSubcommand(argv []string) (string, []string, bool) {
-	if len(argv) < 3 || (argv[0] != "-C" && argv[0] != "--cwd") {
+	dir, rest, ok := peelLeadingCWD(argv)
+	if !ok || len(rest) == 0 {
 		return "", nil, false
 	}
-	dir, sub, tail := argv[1], argv[2], argv[3:]
+	sub, tail := rest[0], rest[1:]
 	switch sub {
 	case "patch", "read", "read_file", "write_file", "edit_file", "push", "pull":
 		return sub, append([]string{"-C", dir}, tail...), true
@@ -149,6 +151,22 @@ func rewriteLeadingCWDSubcommand(argv []string) (string, []string, bool) {
 	default:
 		return "", nil, false
 	}
+}
+
+func peelLeadingCWD(argv []string) (string, []string, bool) {
+	if len(argv) == 0 {
+		return "", nil, false
+	}
+	if (argv[0] == "-C" || argv[0] == "--cwd") && len(argv) >= 2 {
+		return argv[1], argv[2:], true
+	}
+	if rest, ok := strings.CutPrefix(argv[0], "-C="); ok && rest != "" {
+		return rest, argv[1:], true
+	}
+	if rest, ok := strings.CutPrefix(argv[0], "--cwd="); ok && rest != "" {
+		return rest, argv[1:], true
+	}
+	return "", nil, false
 }
 
 var namedDispatchers = map[string]func([]string) int{
@@ -185,9 +203,17 @@ func unwrapLegacyExec(argv []string) ([]string, bool) {
 func dispatchTopLevelTask(argv []string) int {
 	argv, legacyExec := unwrapLegacyExec(argv)
 	cleanArgs, wait := extractJobStartWait(argv)
-	if len(cleanArgs) >= 1 && !strings.HasPrefix(cleanArgs[0], "-") {
-		if hint, isTypo := likelySubcommandTypos[cleanArgs[0]]; isTypo && (len(cleanArgs) == 1 || hint.multiArg) {
-			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", cleanArgs[0], hint.msg)
+	checkArgs := cleanArgs
+	for {
+		_, rest, ok := peelLeadingCWD(checkArgs)
+		if !ok {
+			break
+		}
+		checkArgs = rest
+	}
+	if len(checkArgs) >= 1 && !strings.HasPrefix(checkArgs[0], "-") {
+		if hint, isTypo := likelySubcommandTypos[checkArgs[0]]; isTypo && (len(checkArgs) == 1 || hint.multiArg) {
+			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", checkArgs[0], hint.msg)
 			return 2
 		}
 	}

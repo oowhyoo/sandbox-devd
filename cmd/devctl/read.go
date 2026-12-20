@@ -145,6 +145,9 @@ func buildReadQuery(opts readCLIOpts) (url.Values, error) {
 		q.Set("numbered", "0")
 	}
 	if opts.hasOffset {
+		if opts.linesSpec != "" || opts.startLine > 0 || opts.endLine > 0 {
+			return nil, fmt.Errorf("cannot combine --offset with --lines, --start-line, or --end-line")
+		}
 		q.Set("offset", strconv.FormatInt(opts.offset, 10))
 	}
 	start, end := opts.startLine, opts.endLine

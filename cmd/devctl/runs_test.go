@@ -72,6 +72,9 @@ func TestAutoArgvDispatchClassification(t *testing.T) {
 		{"glob-star", []string{"ls", "*.go"}},
 		{"glob-qmark", []string{"ls", "?.go"}},
 		{"newline", []string{"echo", "a\nb"}},
+		{"env-assign", []string{"FOO=bar", "env"}},
+		{"brace-expand", []string{"echo", "{a,b}"}},
+		{"comment", []string{"echo", "hi", "#note"}},
 	}
 	for _, tc := range shellCases {
 		t.Run("shell/"+tc.name, func(t *testing.T) {
