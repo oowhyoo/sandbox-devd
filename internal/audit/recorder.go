@@ -100,6 +100,8 @@ type Recorder struct {
 	maxBytes  int64
 	mu        sync.Mutex
 	lastWarn  time.Time
+	seenIDs   map[string]struct{}
+	seenOrder []string
 }
 
 func DefaultLogPath() string {
@@ -140,6 +142,7 @@ func (rec *Recorder) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		acceptedAt := time.Now()
+		rec.ingestTelemetryHeader(r.Header.Get(HeaderTelemetry), meta, acceptedAt)
 		ev := Event{
 			TS:           acceptedAt.UTC().Format(time.RFC3339Nano),
 			SID:          meta.SID,

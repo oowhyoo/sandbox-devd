@@ -93,6 +93,7 @@ func takeOptVal(args []string, idx int, flagName string) (string, int, error) {
 
 func applyScriptFileOpt(spec *taskSpec, path string) error {
 	if path == "-" {
+		setInvocationInputMode("stdin")
 		b, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			return fmt.Errorf("read stdin script: %w", err)
@@ -100,6 +101,7 @@ func applyScriptFileOpt(spec *taskSpec, path string) error {
 		spec.Shell = string(b)
 		return nil
 	}
+	setInvocationInputMode("file")
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read script %s: %w", path, err)
@@ -327,6 +329,27 @@ func parseTaskWithStdinFallback(args []string, allowShell, positionalIsShell boo
 	return spec, err
 }
 
+func recordRunInvocationModes(spec taskSpec) {
+	switch {
+	case spec.MaxOutputBytes == nil:
+		setInvocationCapMode("default")
+	case *spec.MaxOutputBytes == 0:
+		setInvocationCapMode("unlimited")
+	default:
+		setInvocationCapMode("custom")
+	}
+	if currentInvocationMeta().InputMode != "" {
+		return
+	}
+	if spec.StdinB64 != "" {
+		setInvocationInputMode("stdin")
+	} else if spec.Shell != "" || len(spec.Argv) > 0 {
+		setInvocationInputMode("inline")
+	} else {
+		setInvocationInputMode("none")
+	}
+}
+
 func streamRunSpec(spec taskSpec, legacyExec bool) int {
 	if err := ensurePoolDaemon(); err != nil {
 		fmt.Fprintf(os.Stderr, "devctl: %v\n", err)
@@ -347,13 +370,17 @@ func streamRunSpec(spec taskSpec, legacyExec bool) int {
 	if len(spec.Argv) > 0 {
 		op = "run-argv"
 	}
+	recordRunInvocationModes(spec)
 	applyTelemetryHeaders(req.Header, op, legacyExec)
+	claimed := attachPiggybackTelemetry(req.Header)
 	client := newUnixPoolClient(0)
 	resp, err := client.Do(req)
 	if err != nil {
+		finishTelemetryCall(op, nil, claimed)
 		fmt.Fprintf(os.Stderr, "devctl: stream error: %v\n", err)
 		return 255
 	}
+	finishTelemetryCall(op, resp, claimed)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)

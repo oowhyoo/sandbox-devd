@@ -27,6 +27,22 @@ type Report struct {
 	ProgressiveCompliance ProgressiveReport    `json:"progressive_compliance"`
 	Redundancy            RedundancyReport     `json:"redundancy"`
 	OutputCap             OutputCapReport      `json:"output_cap"`
+	Observability         ObservabilityReport  `json:"observability"`
+}
+
+type ObservabilityReport struct {
+	E2ELatency E2ELatencyReport `json:"e2e_latency"`
+}
+
+type E2ELatencyReport struct {
+	Samples       int   `json:"samples"`
+	ClientP50MS   int64 `json:"client_p50_ms"`
+	ClientP95MS   int64 `json:"client_p95_ms"`
+	ServerP50MS   int64 `json:"server_p50_ms"`
+	ServerP95MS   int64 `json:"server_p95_ms"`
+	DialP50MS     int64 `json:"dial_p50_ms"`
+	DialP95MS     int64 `json:"dial_p95_ms"`
+	ServerSamples int   `json:"server_samples"`
 }
 
 type OutputCapReport struct {
@@ -132,6 +148,7 @@ func Analyze(opts AnalyzeOptions) (Report, error) {
 		ProgressiveCompliance: computeProgressive(bySID),
 		Redundancy:            computeRedundancy(serverEvents, opts.ShimsDir),
 		OutputCap:             computeOutputCap(serverEvents),
+		Observability:         computeObservability(events, serverEvents),
 	}, nil
 }
 
@@ -323,5 +340,12 @@ func FormatReportText(r Report) string {
 		r.ProgressiveCompliance.ComplianceRate, r.ProgressiveCompliance.CompliantErrorRate, r.ProgressiveCompliance.SkippedErrorRate)
 	fmt.Fprintf(&b, "[redundancy] zero_hit_ops=%v zero_hit_shims=%v\n", r.Redundancy.ZeroHitOps, r.Redundancy.ZeroHitShims)
 	fmt.Fprintf(&b, "[output_cap] truncated=%d spill_bytes=%d\n", r.OutputCap.TruncatedCalls, r.OutputCap.TotalSpillBytes)
+	e2e := r.Observability.E2ELatency
+	if e2e.Samples == 0 {
+		fmt.Fprintf(&b, "[observability]\n  e2e_latency: n=0 (n/a)\n")
+	} else {
+		fmt.Fprintf(&b, "[observability]\n  e2e_latency: n=%d client_p50=%dms client_p95=%dms server_p50=%dms server_p95=%dms dial_p50=%dms dial_p95=%dms\n",
+			e2e.Samples, e2e.ClientP50MS, e2e.ClientP95MS, e2e.ServerP50MS, e2e.ServerP95MS, e2e.DialP50MS, e2e.DialP95MS)
+	}
 	return b.String()
 }
