@@ -27,6 +27,7 @@ type Report struct {
 	ProgressiveCompliance ProgressiveReport    `json:"progressive_compliance"`
 	Redundancy            RedundancyReport     `json:"redundancy"`
 	OutputCap             OutputCapReport      `json:"output_cap"`
+	Observability         ObservabilityReport  `json:"observability"`
 }
 
 type OutputCapReport struct {
@@ -132,6 +133,7 @@ func Analyze(opts AnalyzeOptions) (Report, error) {
 		ProgressiveCompliance: computeProgressive(bySID),
 		Redundancy:            computeRedundancy(serverEvents, opts.ShimsDir),
 		OutputCap:             computeOutputCap(serverEvents),
+		Observability:         computeObservability(events),
 	}, nil
 }
 
@@ -323,5 +325,6 @@ func FormatReportText(r Report) string {
 		r.ProgressiveCompliance.ComplianceRate, r.ProgressiveCompliance.CompliantErrorRate, r.ProgressiveCompliance.SkippedErrorRate)
 	fmt.Fprintf(&b, "[redundancy] zero_hit_ops=%v zero_hit_shims=%v\n", r.Redundancy.ZeroHitOps, r.Redundancy.ZeroHitShims)
 	fmt.Fprintf(&b, "[output_cap] truncated=%d spill_bytes=%d\n", r.OutputCap.TruncatedCalls, r.OutputCap.TotalSpillBytes)
+	b.WriteString(formatObservabilityText(r.Observability))
 	return b.String()
 }

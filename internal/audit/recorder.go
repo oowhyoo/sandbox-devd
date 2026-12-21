@@ -65,6 +65,8 @@ type Event struct {
 	DialMS         int64    `json:"dial_ms,omitempty"`
 	ErrCat         string   `json:"err_cat,omitempty"`
 	AuthReason     string   `json:"auth_reason,omitempty"`
+	PathClass      string   `json:"path_class,omitempty"`
+	ClientIP       string   `json:"client_ip,omitempty"`
 	PoolReused     bool     `json:"pool_reused,omitempty"`
 	AutoTilde      bool     `json:"auto_tilde,omitempty"`
 	CapMode        string   `json:"cap_mode,omitempty"`

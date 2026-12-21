@@ -173,18 +173,31 @@ func (v *DynamicVerifier) currentSecrets() (string, string, error) {
 	return cfg.HMACSecretHex, cfg.StaticTokenSHA256, nil
 }
 
+type DenialEvent struct {
+	Status    int
+	Reason    string
+	PathClass string
+	ClientIP  string
+}
+
+type DenialHandler func(DenialEvent)
+
 func Middleware(v *DynamicVerifier, next http.Handler) http.Handler {
+	return MiddlewareWithAudit(v, nil, next)
+}
+
+func MiddlewareWithAudit(v *DynamicVerifier, onDenial DenialHandler, next http.Handler) http.Handler {
 	var lastLogNs atomic.Int64
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hmacHex, staticHex, err := v.currentSecrets()
 		if err != nil {
-			logUnauthorizedRateLimited(&lastLogNs, r, "invalid server auth state")
+			handleUnauthorizedRateLimited(&lastLogNs, onDenial, r, "invalid server auth state")
 			WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "invalid server auth state")
 			return
 		}
 		claims, err := VerifyBearerHeader(r.Header.Get("Authorization"), hmacHex, staticHex, time.Now())
 		if err != nil {
-			logUnauthorizedRateLimited(&lastLogNs, r, err.Error())
+			handleUnauthorizedRateLimited(&lastLogNs, onDenial, r, err.Error())
 			WriteError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", err.Error())
 			return
 		}
@@ -193,18 +206,61 @@ func Middleware(v *DynamicVerifier, next http.Handler) http.Handler {
 	})
 }
 
-func logUnauthorizedRateLimited(lastNs *atomic.Int64, r *http.Request, reason string) {
+func handleUnauthorizedRateLimited(lastNs *atomic.Int64, onDenial DenialHandler, r *http.Request, reason string) {
 	now := time.Now().UnixNano()
 	prev := lastNs.Load()
 	if prev != 0 && now-prev < unauthLogIntervalNs {
 		return
 	}
-	if lastNs.CompareAndSwap(prev, now) {
-		if clientIP := forwardedClientIP(r); clientIP != "" {
-			fmt.Fprintf(os.Stderr, "devd: unauthorized request remote=%s client_ip=%s path=%s reason=%s\n", r.RemoteAddr, clientIP, r.URL.Path, reason)
-			return
-		}
+	if !lastNs.CompareAndSwap(prev, now) {
+		return
+	}
+	clientIP := forwardedClientIP(r)
+	if clientIP != "" {
+		fmt.Fprintf(os.Stderr, "devd: unauthorized request remote=%s client_ip=%s path=%s reason=%s\n", r.RemoteAddr, clientIP, r.URL.Path, reason)
+	} else {
 		fmt.Fprintf(os.Stderr, "devd: unauthorized request remote=%s path=%s reason=%s\n", r.RemoteAddr, r.URL.Path, reason)
+	}
+	if onDenial != nil {
+		onDenial(DenialEvent{
+			Status:    http.StatusUnauthorized,
+			Reason:    classifyAuthReason(reason),
+			PathClass: classifyPath(r.URL.Path),
+			ClientIP:  clientIP,
+		})
+	}
+}
+
+func classifyAuthReason(errMsg string) string {
+	switch errMsg {
+	case "invalid server auth state", "invalid server secret":
+		return "server_auth_state"
+	case "missing Bearer token":
+		return "missing_bearer"
+	case "empty Bearer token":
+		return "empty_bearer"
+	case "malformed dvt1 token", "invalid dvt1 token fields", "invalid signature hex":
+		return "malformed_token"
+	case "token signature mismatch":
+		return "bad_signature"
+	case "token expired":
+		return "expired_token"
+	case "unauthorized token", "invalid static token hash", "static token mismatch":
+		return "invalid_static"
+	default:
+		return "unknown"
+	}
+}
+
+func classifyPath(p string) string {
+	switch {
+	case p == "/v1/health", p == "/v1/client", p == "/v1/artifacts",
+		p == "/v1/runs", p == "/v1/write", p == "/v1/edit", p == "/v1/read":
+		return p
+	case p == "/v1/jobs" || strings.HasPrefix(p, "/v1/jobs/"):
+		return "/v1/jobs"
+	default:
+		return "other"
 	}
 }
 
@@ -225,7 +281,7 @@ func forwardedClientIP(r *http.Request) string {
 		}
 		raw = strings.TrimSpace(xff)
 	}
-	if raw == "" || strings.ContainsAny(raw, "\r\n\t ") {
+	if raw == "" || strings.ContainsAny(raw, "\r\n\t ") || net.ParseIP(raw) == nil {
 		return ""
 	}
 	return raw
