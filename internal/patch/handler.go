@@ -11,7 +11,7 @@ import (
 
 const maxPatchRequestBytes = 4 << 20
 
-// Handler serves POST /v1/patch, POST /v1/write, POST /v1/edit, and GET /v1/read endpoints.
+// Handler serves POST /v1/write, POST /v1/edit, and GET /v1/read endpoints.
 type Handler struct {
 	guard    *pathguard.Guard
 	locker   *PerPathLocker
@@ -27,28 +27,6 @@ func NewHandler(guard *pathguard.Guard) *Handler {
 // access to devd-managed spill files inside spillDir.
 func NewHandlerWithSpillDir(guard *pathguard.Guard, spillDir string) *Handler {
 	return &Handler{guard: guard, locker: NewPerPathLocker(), spillDir: spillDir}
-}
-
-type patchRequest struct {
-	CWD    string `json:"cwd"`
-	Patch  string `json:"patch"`
-	DryRun bool   `json:"dry_run"`
-}
-
-func (h *Handler) HandlePatch(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxPatchRequestBytes)
-	var req patchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
-		return
-	}
-	res, err := Apply(h.guard, req.CWD, req.Patch, req.DryRun)
-	if err != nil {
-		writeApplyError(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
 }
 
 func (h *Handler) HandleWrite(w http.ResponseWriter, r *http.Request) {

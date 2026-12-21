@@ -208,6 +208,13 @@ func (w *outputCapWriter) updateTailLocked(p []byte) {
 	w.tailBuf = append(w.tailBuf, p...)
 }
 
+// SpillStats reports whether stdout exceeded the output cap and the total stdout byte count.
+func (w *outputCapWriter) SpillStats() (bool, int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.spilled, w.total
+}
+
 // Close idempotently releases any open spill file descriptor.
 func (w *outputCapWriter) Close() {
 	w.mu.Lock()

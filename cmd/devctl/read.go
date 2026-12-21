@@ -34,31 +34,23 @@ type readCLIOpts struct {
 	numbered   bool
 }
 
-func cmdRead(args []string) int {
-	return runReadCommand(args, "read", true)
-}
-
 func cmdReadFile(args []string) int {
-	return runReadCommand(args, "read_file", false)
-}
-
-func runReadCommand(args []string, opName string, legacyHeader bool) int {
 	opts, err := parseReadArgs(args)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl %s: %v\n", opName, err)
+		fmt.Fprintf(os.Stderr, "devctl read_file: %v\n", err)
 		return 2
 	}
 	q, err := buildReadQuery(opts)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl %s: %v\n", opName, err)
+		fmt.Fprintf(os.Stderr, "devctl read_file: %v\n", err)
 		return 2
 	}
-	status, body, _, err := poolJSONRequestWithOp(http.MethodGet, "/v1/read?"+q.Encode(), nil, opName)
+	status, body, _, err := poolJSONRequestWithOp(http.MethodGet, "/v1/read?"+q.Encode(), nil, "read_file")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl %s: %v\n", opName, err)
+		fmt.Fprintf(os.Stderr, "devctl read_file: %v\n", err)
 		return 1
 	}
-	return printReadResult(status, body, opName, legacyHeader)
+	return printReadResult(status, body, "read_file", false)
 }
 
 func parseReadArgs(args []string) (readCLIOpts, error) {

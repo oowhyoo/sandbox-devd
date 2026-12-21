@@ -10,11 +10,16 @@ import (
 var (
 	knownOps = []string{
 		"run-shell", "run-argv", "status", "push", "pull",
+		"read_file", "write_file", "edit_file",
 		"job-start", "job-list", "job-logs", "job-wait", "job-cancel",
 	}
 	crossNodeTools = map[string]bool{
 		"ssh": true, "scp": true, "win-ps": true, "win-browser": true,
 		"owrt-apply": true, "adb": true, "fastboot": true,
+	}
+	readOnlyProbeHeads = map[string]bool{
+		"cat": true, "ls": true, "rg": true, "grep": true,
+		"head": true, "tail": true, "curl": true, "find": true, "stat": true,
 	}
 )
 
@@ -108,6 +113,14 @@ func frictionRetryGap(prev, cur parsedEvent) (float64, bool) {
 	if gap < 0 || gap > 45 {
 		return 0, false
 	}
+	// If cur started before prev finished (or within 500ms), they were issued concurrently, not as a retry.
+	prevDone := prev.at.Add(time.Duration(max(0, prev.DurMS)) * time.Millisecond)
+	if cur.at.Sub(prevDone) < 500*time.Millisecond {
+		return 0, false
+	}
+	if isDistinctReadOnlyProbe(prev, cur, gap) {
+		return 0, false
+	}
 	if prev.HTTPStatus >= 400 && (prev.CWD == cur.CWD || prev.Op == cur.Op) {
 		return gap, true
 	}
@@ -115,6 +128,28 @@ func frictionRetryGap(prev, cur parsedEvent) (float64, bool) {
 		return gap, true
 	}
 	return 0, false
+}
+
+func isDistinctReadOnlyProbe(prev, cur parsedEvent, gapSec float64) bool {
+	if gapSec >= 2.0 || prev.CmdHead == cur.CmdHead {
+		return false
+	}
+	if prev.Op == "read_file" || prev.Op == "read" {
+		return cur.Op == prev.Op
+	}
+	fa := strings.Fields(prev.CmdHead)
+	return len(fa) > 0 && readOnlyProbeHeads[fa[0]]
+}
+
+func computeOutputCap(events []parsedEvent) OutputCapReport {
+	var rep OutputCapReport
+	for _, ev := range events {
+		if ev.Truncated {
+			rep.TruncatedCalls++
+			rep.TotalSpillBytes += ev.SpillBytes
+		}
+	}
+	return rep
 }
 
 func sameRetryHead(a, b string) bool {

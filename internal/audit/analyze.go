@@ -26,6 +26,12 @@ type Report struct {
 	AntiPatterns          []AntiPatternSummary `json:"anti_patterns"`
 	ProgressiveCompliance ProgressiveReport    `json:"progressive_compliance"`
 	Redundancy            RedundancyReport     `json:"redundancy"`
+	OutputCap             OutputCapReport      `json:"output_cap"`
+}
+
+type OutputCapReport struct {
+	TruncatedCalls  int   `json:"truncated_calls"`
+	TotalSpillBytes int64 `json:"total_spill_bytes"`
 }
 
 type VersionMetrics struct {
@@ -124,6 +130,7 @@ func Analyze(opts AnalyzeOptions) (Report, error) {
 		AntiPatterns:          computeAntiPatterns(events),
 		ProgressiveCompliance: computeProgressive(bySID),
 		Redundancy:            computeRedundancy(events, opts.ShimsDir),
+		OutputCap:             computeOutputCap(events),
 	}, nil
 }
 
@@ -304,5 +311,6 @@ func FormatReportText(r Report) string {
 		r.ProgressiveCompliance.CrossNodeSessions, r.ProgressiveCompliance.CompliantSessions,
 		r.ProgressiveCompliance.ComplianceRate, r.ProgressiveCompliance.CompliantErrorRate, r.ProgressiveCompliance.SkippedErrorRate)
 	fmt.Fprintf(&b, "[redundancy] zero_hit_ops=%v zero_hit_shims=%v\n", r.Redundancy.ZeroHitOps, r.Redundancy.ZeroHitShims)
+	fmt.Fprintf(&b, "[output_cap] truncated=%d spill_bytes=%d\n", r.OutputCap.TruncatedCalls, r.OutputCap.TotalSpillBytes)
 	return b.String()
 }

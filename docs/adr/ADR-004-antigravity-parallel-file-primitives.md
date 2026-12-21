@@ -12,7 +12,7 @@ Analysis of 10,888 production audit records revealed a 14.6% failure rate on Cod
 
 ## Rules
 
-- MUST: Expose `read_file`, `write_file`, and `edit_file` as the primary `devctl` File Primitives, retiring `patch` and `read` from `--help` and `skill/SKILL.md` (keeping hidden compatibility aliases for one release cycle).
+- MUST: Expose `read_file`, `write_file`, and `edit_file` as the primary `devctl` File Primitives, retiring `patch`, `read`, and `POST /v1/patch` (with CLI typo hints directing callers to `edit_file` / `read_file`).
 - MUST: Enforce single-file scope on `edit_file` with atomic intra-file multi-block replacement, 4-pass safe whitespace/punctuation matching (`seek.go`), strict unique-match enforcement at every tier (unless `--all` is explicitly passed), and nearest-match ±10-line numbered diagnostics on mismatch.
 - MUST: Default `write_file` to non-destructive create (requiring `--overwrite` or `--append` for existing files) and reserve `push`/`pull` strictly for directory and binary Artifact Transfers.
 - MUST: Support single-step parallel invocation (`--target`/`--replacement` inline flags and stdin `<<'EOF'` for multi-line payloads) backed by server-side per-path locking and atomic rename, without requiring intermediate temp files.

@@ -49,6 +49,8 @@ type Event struct {
 	ReqBytes     int64    `json:"req_bytes"`
 	OutBytes     int64    `json:"out_bytes"`
 	ErrBytes     int64    `json:"err_bytes"`
+	Truncated    bool     `json:"truncated,omitempty"`
+	SpillBytes   int64    `json:"spill_bytes,omitempty"`
 	Err          string   `json:"err,omitempty"`
 }
 
@@ -108,9 +110,9 @@ func (rec *Recorder) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		start := time.Now()
+		acceptedAt := time.Now()
 		ev := Event{
-			TS:         start.UTC().Format(time.RFC3339Nano),
+			TS:         acceptedAt.UTC().Format(time.RFC3339Nano),
 			SID:        meta.SID,
 			Seq:        meta.Seq,
 			CVer:       meta.CVer,
@@ -122,10 +124,11 @@ func (rec *Recorder) Middleware(next http.Handler) http.Handler {
 			LegacyExec: meta.LegacyExec,
 		}
 		inspectRequest(r, &ev)
+		execStart := time.Now()
 		capW := newCaptureWriter(w, r.URL.Path == "/v1/runs")
 		next.ServeHTTP(capW, r)
 		capW.finalize(&ev)
-		ev.DurMS = time.Since(start).Milliseconds()
+		ev.DurMS = time.Since(execStart).Milliseconds()
 		if shouldSkipPostAudit(r, ev) {
 			return
 		}
@@ -209,14 +212,12 @@ func inferOp(method, p string) string {
 		return "job-logs"
 	case method == http.MethodDelete && strings.HasPrefix(p, "/v1/jobs/"):
 		return "job-cancel"
-	case method == http.MethodPost && p == "/v1/patch":
-		return "patch"
 	case method == http.MethodPost && p == "/v1/write":
 		return "write_file"
 	case method == http.MethodPost && p == "/v1/edit":
 		return "edit_file"
 	case method == http.MethodGet && p == "/v1/read":
-		return "read"
+		return "read_file"
 	default:
 		return ""
 	}
@@ -285,7 +286,6 @@ func truncateRunes(s string, maxLen int) string {
 }
 
 var postBodyInspectors = map[string]func(*http.Request, *Event){
-	"/v1/patch": inspectPatchRequest,
 	"/v1/write": inspectWriteRequest,
 	"/v1/edit":  inspectEditRequest,
 }

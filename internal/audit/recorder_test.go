@@ -346,3 +346,44 @@ func TestAnalyzeJoinsGautoKindURLEpoch(t *testing.T) {
 		t.Fatalf("version gauto stats = (auto=%d, stall=%d), want (2, 1)", got.AutoApproved, got.RemoteStallRefreshed)
 	}
 }
+
+func TestAnalyzeSkipsConcurrentReadOnlyProbesAndAggregatesOutputCap(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.jsonl")
+	base := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	events := []Event{
+		// Concurrent distinct read-only probes (0.1s apart, prev dur=200ms) -> NOT a retry
+		{TS: base.Format(time.RFC3339Nano), SID: "s1", Seq: 1, CWD: "app", Op: "run-argv", CmdHead: "cat a.txt", HTTPStatus: 200, ExitCode: 1, DurMS: 200},
+		{TS: base.Add(100 * time.Millisecond).Format(time.RFC3339Nano), SID: "s1", Seq: 2, CWD: "app", Op: "run-argv", CmdHead: "cat b.txt", HTTPStatus: 200, ExitCode: 0, DurMS: 50},
+		// Fast sequential distinct read-only probe (<2s apart) -> NOT a retry
+		{TS: base.Add(5 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 3, CWD: "app", Op: "run-argv", CmdHead: "curl https://a.example", HTTPStatus: 200, ExitCode: 7, DurMS: 100},
+		{TS: base.Add(6 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 4, CWD: "app", Op: "run-argv", CmdHead: "curl https://b.example", HTTPStatus: 200, ExitCode: 0, DurMS: 100},
+		// Genuine retry 5s after previous finished -> counts as 1
+		{TS: base.Add(20 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 5, CWD: "app", Op: "run-argv", CmdHead: "go test ./...", HTTPStatus: 200, ExitCode: 1, DurMS: 500},
+		{TS: base.Add(26 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 6, CWD: "app", Op: "run-argv", CmdHead: "go test ./...", HTTPStatus: 200, ExitCode: 0, DurMS: 400, Truncated: true, SpillBytes: 32768},
+	}
+	var buf strings.Builder
+	for _, ev := range events {
+		raw, _ := json.Marshal(ev)
+		buf.Write(raw)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(logPath, []byte(buf.String()), 0o600); err != nil {
+		t.Fatalf("write audit log: %v", err)
+	}
+
+	rep, err := Analyze(AnalyzeOptions{LogPath: logPath, Now: base.Add(time.Hour)})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if rep.FrictionRetries.Count != 1 {
+		t.Fatalf("FrictionRetries.Count = %d, want 1 (clusters=%+v)", rep.FrictionRetries.Count, rep.FrictionRetries.Clusters)
+	}
+	if rep.OutputCap.TruncatedCalls != 1 || rep.OutputCap.TotalSpillBytes != 32768 {
+		t.Fatalf("OutputCap = %+v, want {TruncatedCalls:1 TotalSpillBytes:32768}", rep.OutputCap)
+	}
+	if !strings.Contains(FormatReportText(rep), "[output_cap] truncated=1 spill_bytes=32768") {
+		t.Fatalf("FormatReportText missing output_cap line:\n%s", FormatReportText(rep))
+	}
+}

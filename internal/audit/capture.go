@@ -12,14 +12,16 @@ import (
 )
 
 type captureWriter struct {
-	w        http.ResponseWriter
-	status   int
-	isNDJSON bool
-	outBytes int64
-	errBytes int64
-	exitCode *int
-	lineBuf  bytes.Buffer
-	errBuf   bytes.Buffer
+	w          http.ResponseWriter
+	status     int
+	isNDJSON   bool
+	outBytes   int64
+	errBytes   int64
+	truncated  bool
+	spillBytes int64
+	exitCode   *int
+	lineBuf    bytes.Buffer
+	errBuf     bytes.Buffer
 }
 
 func newCaptureWriter(w http.ResponseWriter, isNDJSON bool) *captureWriter {
@@ -76,9 +78,11 @@ func (c *captureWriter) consumeNDJSON(chunk []byte) {
 
 func (c *captureWriter) parseFrame(line []byte) {
 	var ev struct {
-		Event    string `json:"event"`
-		DataB64  string `json:"data_b64"`
-		ExitCode *int   `json:"exit_code"`
+		Event      string `json:"event"`
+		DataB64    string `json:"data_b64"`
+		ExitCode   *int   `json:"exit_code"`
+		Truncated  bool   `json:"truncated"`
+		SpillBytes int64  `json:"spill_bytes"`
 	}
 	if json.Unmarshal(line, &ev) != nil {
 		return
@@ -93,6 +97,10 @@ func (c *captureWriter) parseFrame(line []byte) {
 			code := *ev.ExitCode
 			c.exitCode = &code
 		}
+		if ev.Truncated {
+			c.truncated = true
+			c.spillBytes = ev.SpillBytes
+		}
 	}
 }
 
@@ -100,6 +108,8 @@ func (c *captureWriter) finalize(ev *Event) {
 	ev.HTTPStatus = c.status
 	ev.OutBytes = c.outBytes
 	ev.ErrBytes = c.errBytes
+	ev.Truncated = c.truncated
+	ev.SpillBytes = c.spillBytes
 	if c.status >= http.StatusBadRequest {
 		ev.Err = extractErrorSummary(c.errBuf.Bytes())
 	}
@@ -167,34 +177,6 @@ func peekRequestBody(r *http.Request, ev *Event) ([]byte, bool) {
 		return nil, false
 	}
 	return raw, true
-}
-
-func inspectPatchRequest(r *http.Request, ev *Event) {
-	raw, ok := peekRequestBody(r, ev)
-	if !ok {
-		return
-	}
-	var spec struct {
-		CWD   string `json:"cwd"`
-		Patch string `json:"patch"`
-	}
-	if json.Unmarshal(raw, &spec) != nil {
-		return
-	}
-	ev.CWD = spec.CWD
-	var files []string
-	for _, line := range strings.Split(spec.Patch, "\n") {
-		t := strings.TrimSpace(line)
-		for _, prefix := range []string{"*** Add File: ", "*** Update File: ", "*** Delete File: "} {
-			if rest, ok := strings.CutPrefix(t, prefix); ok {
-				files = append(files, strings.TrimSpace(rest))
-			}
-		}
-	}
-	if len(files) > 0 {
-		summary := fmt.Sprintf("%d file(s): %s", len(files), strings.Join(files, ", "))
-		ev.CmdHead = truncateRunes(RedactText(summary), maxCmdHeadRunes)
-	}
 }
 
 func inspectWriteRequest(r *http.Request, ev *Event) {

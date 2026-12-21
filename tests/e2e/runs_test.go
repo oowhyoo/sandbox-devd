@@ -49,7 +49,7 @@ func setupRunEnv(t *testing.T) *runEnv {
 	}
 
 	srvCmd := exec.Command(bin, "serve", "--config", cfgPath, "--listen", "127.0.0.1:0")
-	srvCmd.Env = append(os.Environ(), "HOME="+homeDir, "DEVD_SECRET_CANARY=super-secret-value")
+	srvCmd.Env = append(os.Environ(), "HOME="+homeDir, "DEVD_AUDIT_LOG=", "DEVD_SECRET_CANARY=super-secret-value")
 	stdoutPipe, err := srvCmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("stdout pipe: %v", err)

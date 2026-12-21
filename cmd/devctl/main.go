@@ -27,8 +27,6 @@ var subHelpText = map[string]string{
 	"status":     "Usage: devctl status",
 	"push":       "Usage: devctl [-C DIR] push [--include-all] <local_path> <remote_path> [--mode OCTAL]\n(Directory pushes exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
 	"pull":       "Usage: devctl [-C DIR] pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
-	"patch":      "Usage: devctl [-C DIR] patch [-f LOCAL_PATCH_FILE] [--dry-run]\n(Reads Codex *** Begin Patch envelope from -f or stdin; all-or-nothing atomic apply)",
-	"read":       "Usage: devctl [-C DIR] read <remote_path> [--lines START:END] [-N|--no-numbers]",
 	"read_file":  "Usage: devctl [-C DIR] read_file <remote_path> [--start-line N] [--end-line M] [--lines A:B] [--offset BYTES] [-N|--no-numbers]",
 	"write_file": "Usage: devctl [-C DIR] write_file <remote_path> [--overwrite | --append] [--content STR | --stdin | -f FILE]",
 	"edit_file":  "Usage: devctl [-C DIR] edit_file <remote_path> (--target STR --replacement STR | -f FILE | stdin SEARCH/REPLACE) [--all] [--dry-run]",
@@ -53,6 +51,8 @@ var likelySubcommandTypos = map[string]typoHint{
 	"replace_file_content": {msg: "edit_file", multiArg: true},
 	"edit":                 {msg: "edit_file", multiArg: true},
 	"write":                {msg: "write_file", multiArg: true},
+	"patch":                {msg: "edit_file", multiArg: true},
+	"read":                 {msg: "read_file", multiArg: true},
 }
 
 func stdinIsTTY() bool {
@@ -141,7 +141,7 @@ func rewriteLeadingCWDSubcommand(argv []string) (string, []string, bool) {
 	}
 	sub, tail := rest[0], rest[1:]
 	switch sub {
-	case "patch", "read", "read_file", "write_file", "edit_file", "push", "pull":
+	case "read_file", "write_file", "edit_file", "push", "pull":
 		return sub, append([]string{"-C", dir}, tail...), true
 	case "job":
 		if len(tail) > 0 && tail[0] == "start" {
@@ -174,8 +174,6 @@ var namedDispatchers = map[string]func([]string) int{
 	"push":       cmdPush,
 	"pull":       cmdPull,
 	"job":        cmdJob,
-	"patch":      cmdPatch,
-	"read":       cmdRead,
 	"read_file":  cmdReadFile,
 	"write_file": cmdWriteFile,
 	"edit_file":  cmdEditFile,

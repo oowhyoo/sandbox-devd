@@ -17,20 +17,6 @@ func TestRewriteLeadingCWDSubcommand(t *testing.T) {
 		wantOK   bool
 	}{
 		{
-			name:     "patch",
-			argv:     []string{"-C", "projects/app", "patch", "-f", "/tmp/a.patch"},
-			wantSub:  "patch",
-			wantRest: []string{"-C", "projects/app", "-f", "/tmp/a.patch"},
-			wantOK:   true,
-		},
-		{
-			name:     "read",
-			argv:     []string{"--cwd", "projects/app", "read", "README.md"},
-			wantSub:  "read",
-			wantRest: []string{"-C", "projects/app", "README.md"},
-			wantOK:   true,
-		},
-		{
 			name:     "push",
 			argv:     []string{"-C", "projects/app", "push", "/tmp/a.txt", "sub/a.txt"},
 			wantSub:  "push",
@@ -171,17 +157,6 @@ func TestNormalizeLocalHomeAcrossSubcommands(t *testing.T) {
 	t.Setenv("DEVCTL_AUTO_TILDE", "1")
 	saveRemoteHome("/home/remote_user")
 
-	pOpts, err := parsePatchArgs([]string{"-C", localHome + "/projects/app", "-f", localHome + "/local.patch"})
-	if err != nil {
-		t.Fatalf("parsePatchArgs: %v", err)
-	}
-	if pOpts.cwd != "~/projects/app" {
-		t.Fatalf("patch cwd = %q, want %q", pOpts.cwd, "~/projects/app")
-	}
-	if pOpts.filePath != localHome+"/local.patch" {
-		t.Fatalf("patch local filePath was unexpectedly rewritten: %q", pOpts.filePath)
-	}
-
 	rOpts, err := parseReadArgs([]string{"-C", localHome + "/projects/app", localHome + "/projects/app/main.go"})
 	if err != nil {
 		t.Fatalf("parseReadArgs: %v", err)
@@ -240,13 +215,9 @@ func TestTopHelpCutoverAndHiddenAliases(t *testing.T) {
 		}
 	}
 
-	for _, alias := range []string{"read", "patch"} {
-		if _, ok := namedDispatchers[alias]; !ok {
-			t.Fatalf("hidden alias %q missing from namedDispatchers", alias)
-		}
-		aCode, aOut, aErr := captureDispatchOutput(t, []string{alias, "--help"})
-		if aCode != 0 || !strings.Contains(aOut, "Usage:") {
-			t.Fatalf("%s --help got code=%d out=%q err=%q", alias, aCode, aOut, aErr)
+	for _, retired := range []string{"read", "patch"} {
+		if _, ok := namedDispatchers[retired]; ok {
+			t.Fatalf("retired subcommand %q should not be in namedDispatchers", retired)
 		}
 	}
 }
@@ -258,6 +229,8 @@ func TestLikelySubcommandTypoHints(t *testing.T) {
 	}{
 		{argv: []string{"view_file"}, wantHint: "devctl read_file"},
 		{argv: []string{"view_file", "foo.go"}, wantHint: "devctl read_file"},
+		{argv: []string{"read", "foo.go"}, wantHint: "devctl read_file"},
+		{argv: []string{"patch", "-f", "a.patch"}, wantHint: "devctl edit_file"},
 		{argv: []string{"write_to_file"}, wantHint: "devctl write_file"},
 		{argv: []string{"write_to_file", "foo.go"}, wantHint: "devctl write_file"},
 		{argv: []string{"replace_file_content"}, wantHint: "devctl edit_file"},

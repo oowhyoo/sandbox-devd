@@ -52,6 +52,10 @@ func WriteFile(guard *pathguard.Guard, locker *PerPathLocker, opts WriteOptions)
 		return nil, err
 	}
 	if err := atomicWriteFile(canon, data, fileMode); err != nil {
+		var ae *ApplyError
+		if errors.As(err, &ae) {
+			return nil, err
+		}
 		return nil, &ApplyError{Kind: ErrKindIO, Err: err}
 	}
 	return &WriteResult{

@@ -41,17 +41,25 @@ func TestOutputCapSpillReadbackAndNoTrunc(t *testing.T) {
 		t.Fatalf("expected capped output much smaller than full output, got %d bytes", len(capOut))
 	}
 
-	// Read back spill file through devctl read (same GET /v1/read handler).
-	readOut, readErr, readCode := env.runDevctl(nil, "read", spillPath, "--lines", "1:5")
+	// Read back spill file through devctl read_file (GET /v1/read handler).
+	readOut, readErr, readCode := env.runDevctl(nil, "read_file", spillPath, "--start-line", "1", "--end-line", "5")
 	if readCode != 0 || !strings.Contains(string(readOut), "row-00000-") {
-		t.Fatalf("read spill failed: code=%d out=%q err=%q", readCode, string(readOut), string(readErr))
+		t.Fatalf("read_file spill failed: code=%d out=%q err=%q", readCode, string(readOut), string(readErr))
+	}
+
+	// Audit log must record truncated=true and spill_bytes for the capped run.
+	auditRaw, err := os.ReadFile(filepath.Join(env.homeDir, ".local", "share", "devd", "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	if !strings.Contains(string(auditRaw), `"truncated":true`) || !strings.Contains(string(auditRaw), `"spill_bytes":`) {
+		t.Fatalf("expected truncated/spill_bytes in audit.jsonl:\n%s", string(auditRaw))
 	}
 
 	// Writes to spill dir must remain blocked (403).
-	badPatch := "*** Begin Patch\n*** Add File: " + spillPath + ".evil\n+nope\n*** End Patch\n"
-	_, patchErr, patchCode := env.runDevctl([]byte(badPatch), "patch")
-	if patchCode == 0 || (!strings.Contains(string(patchErr), "outside allowed workspace roots") && !strings.Contains(string(patchErr), "protected") && !strings.Contains(string(patchErr), "403")) {
-		t.Fatalf("expected blocked write to spill dir, got code=%d err=%q", patchCode, string(patchErr))
+	_, writeErr, writeCode := env.runDevctl(nil, "write_file", spillPath+".evil", "--content", "nope")
+	if writeCode == 0 || (!strings.Contains(string(writeErr), "outside allowed workspace roots") && !strings.Contains(string(writeErr), "protected") && !strings.Contains(string(writeErr), "403")) {
+		t.Fatalf("expected blocked write to spill dir, got code=%d err=%q", writeCode, string(writeErr))
 	}
 
 	// 3. --no-trunc returns full stdout verbatim.

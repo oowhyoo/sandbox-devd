@@ -79,12 +79,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	outW.Finish()
 	code := proc.ExitCode(timedOut)
-	nw.write(map[string]any{
+	exitEvent := map[string]any{
 		"event":       "exited",
 		"exit_code":   code,
 		"timed_out":   timedOut,
 		"duration_ms": time.Since(startedAt).Milliseconds(),
-	}, true)
+	}
+	if truncated, spillBytes := outW.SpillStats(); truncated {
+		exitEvent["truncated"] = true
+		exitEvent["spill_bytes"] = spillBytes
+	}
+	nw.write(exitEvent, true)
 }
 
 func waitWithHeartbeatAndTimeout(ctx context.Context, proc *Process, timeout time.Duration, nw *ndjsonWriter) (bool, bool) {

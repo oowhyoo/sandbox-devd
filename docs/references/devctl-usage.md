@@ -23,7 +23,7 @@ devctl pull [--include-all] <remote>... <dst>             # Download file(s) or 
 - Independent `read_file`, `write_file`, and `edit_file` calls can be issued in parallel in one turn; `-C DIR` works both before and after these subcommands.
 - Remote command stdout is capped at `16 KiB` by default with a spill path readable via `devctl read_file <spill_path>` (pass `--no-trunc` or `--max-output 0` to opt out).
 - Metacharacter-free bare commands (no `|`, `&&`, `||`, `;`, `>`, `<`, `$`, `` ` ``, `~`, `*`, `?`, `\n`) automatically dispatch via `run-argv`.
-- Legacy `devctl read` and `devctl patch` remain available as hidden compatibility aliases during the `v0.5.0` transition cycle.
+- Legacy `devctl read` and `devctl patch` have been retired; invoking them prints a migration hint pointing to `read_file` / `edit_file`.
 - Directory `push`/`pull` exclude `.git`, `node_modules`, `__pycache__`, `.venv`, and `target` unless `--include-all` is set.
 - Protected host paths (`~/.config/devd`, `~/.local/bin/devd`, `~/.config/systemd/user/devd.service`) reject remote HTTP writes; update via the host repo installer.
 

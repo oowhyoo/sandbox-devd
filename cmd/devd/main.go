@@ -238,7 +238,6 @@ func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) (http.Handler, error
 	mux.HandleFunc("GET /v1/jobs", jb.HandleList)
 	mux.HandleFunc("GET /v1/jobs/{job_id}", jb.HandleGet)
 	mux.HandleFunc("DELETE /v1/jobs/{job_id}", jb.HandleCancel)
-	mux.HandleFunc("POST /v1/patch", pt.HandlePatch)
 	mux.HandleFunc("POST /v1/write", pt.HandleWrite)
 	mux.HandleFunc("POST /v1/edit", pt.HandleEdit)
 	mux.HandleFunc("GET /v1/read", pt.HandleRead)

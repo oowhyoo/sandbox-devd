@@ -76,6 +76,10 @@ func EditFile(guard *pathguard.Guard, locker *PerPathLocker, opts EditOptions) (
 	if !opts.DryRun {
 		sf.applyReplacements(reps)
 		if err := atomicWriteFile(canon, []byte(sf.intoContents()), perm); err != nil {
+			var ae *ApplyError
+			if errors.As(err, &ae) {
+				return nil, err
+			}
 			return nil, &ApplyError{Kind: ErrKindIO, Err: err}
 		}
 	}

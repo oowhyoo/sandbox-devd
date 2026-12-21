@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -199,8 +200,35 @@ func logUnauthorizedRateLimited(lastNs *atomic.Int64, r *http.Request, reason st
 		return
 	}
 	if lastNs.CompareAndSwap(prev, now) {
+		if clientIP := forwardedClientIP(r); clientIP != "" {
+			fmt.Fprintf(os.Stderr, "devd: unauthorized request remote=%s client_ip=%s path=%s reason=%s\n", r.RemoteAddr, clientIP, r.URL.Path, reason)
+			return
+		}
 		fmt.Fprintf(os.Stderr, "devd: unauthorized request remote=%s path=%s reason=%s\n", r.RemoteAddr, r.URL.Path, reason)
 	}
+}
+
+func forwardedClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil || !ip.IsLoopback() {
+		return ""
+	}
+	raw := strings.TrimSpace(r.Header.Get("CF-Connecting-IP"))
+	if raw == "" {
+		xff := r.Header.Get("X-Forwarded-For")
+		if idx := strings.IndexByte(xff, ','); idx >= 0 {
+			xff = xff[:idx]
+		}
+		raw = strings.TrimSpace(xff)
+	}
+	if raw == "" || strings.ContainsAny(raw, "\r\n\t ") {
+		return ""
+	}
+	return raw
 }
 
 func WriteError(w http.ResponseWriter, status int, code, message string) {

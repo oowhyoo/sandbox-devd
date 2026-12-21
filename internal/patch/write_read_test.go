@@ -4,11 +4,50 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"devd/internal/pathguard"
 )
+
+func newTestGuard(t *testing.T) (*pathguard.Guard, string) {
+	t.Helper()
+	dir := t.TempDir()
+	guard, err := pathguard.New(dir, []string{dir})
+	if err != nil {
+		t.Fatalf("pathguard.New: %v", err)
+	}
+	return guard, dir
+}
+
+func TestWriteFilePermissionDeniedReturnsForbidden(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires non-root Unix permission semantics")
+	}
+	guard, dir := newTestGuard(t)
+	locker := NewPerPathLocker()
+	roDir := filepath.Join(dir, "ro")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+
+	_, err := WriteFile(guard, locker, WriteOptions{
+		CWD:     dir,
+		Path:    "ro/blocked.txt",
+		Content: "hello\n",
+	})
+	var ae *ApplyError
+	if err == nil || !errorsAsApply(err, &ae) || ae.Kind != ErrKindForbidden {
+		t.Fatalf("expected ErrKindForbidden for permission denied, got %v", err)
+	}
+}
 
 func TestWriteFileCreateOverwriteAppendAndConflicts(t *testing.T) {
 	guard, dir := newTestGuard(t)
