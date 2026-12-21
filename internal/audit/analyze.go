@@ -119,19 +119,30 @@ func Analyze(opts AnalyzeOptions) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
+	serverEvents := filterServerEvents(events)
 	gautoBySID, gSkipped := loadGautoEvents(opts.GautoPath, cutoff)
-	bySID := groupBySID(events)
+	bySID := groupBySID(serverEvents)
 	return Report{
-		TotalEvents:           len(events),
+		TotalEvents:           len(serverEvents),
 		SkippedLines:          skipped + gSkipped,
-		Versions:              computeVersions(events, gautoBySID),
+		Versions:              computeVersions(serverEvents, gautoBySID),
 		FrictionRetries:       computeRetries(bySID),
 		FrictionFragmentation: computeFragmentation(bySID),
-		AntiPatterns:          computeAntiPatterns(events),
+		AntiPatterns:          computeAntiPatterns(serverEvents),
 		ProgressiveCompliance: computeProgressive(bySID),
-		Redundancy:            computeRedundancy(events, opts.ShimsDir),
-		OutputCap:             computeOutputCap(events),
+		Redundancy:            computeRedundancy(serverEvents, opts.ShimsDir),
+		OutputCap:             computeOutputCap(serverEvents),
 	}, nil
+}
+
+func filterServerEvents(events []parsedEvent) []parsedEvent {
+	out := make([]parsedEvent, 0, len(events))
+	for _, ev := range events {
+		if ev.RecordKind == "" {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 func loadAuditEvents(path string, cutoff time.Time) ([]parsedEvent, int, error) {

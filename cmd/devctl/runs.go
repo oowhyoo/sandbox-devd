@@ -347,7 +347,7 @@ func streamRunSpec(spec taskSpec, legacyExec bool) int {
 	if len(spec.Argv) > 0 {
 		op = "run-argv"
 	}
-	req.Header.Set(hdrTelemetryMeta, buildTelemetryMeta(op, legacyExec))
+	applyTelemetryHeaders(req.Header, op, legacyExec)
 	client := newUnixPoolClient(0)
 	resp, err := client.Do(req)
 	if err != nil {

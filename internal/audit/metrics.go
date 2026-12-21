@@ -32,6 +32,9 @@ func computeVersions(events []parsedEvent, gauto map[string]gautoStats) []Versio
 	}
 	acc := map[vKey]*vAcc{}
 	for _, ev := range events {
+		if ev.RecordKind != "" {
+			continue
+		}
 		k := vKey{ev.CVer, ev.SVer, ev.Tag}
 		a := acc[k]
 		if a == nil {
@@ -113,9 +116,7 @@ func frictionRetryGap(prev, cur parsedEvent) (float64, bool) {
 	if gap < 0 || gap > 45 {
 		return 0, false
 	}
-	// If cur started before prev finished (or within 500ms), they were issued concurrently, not as a retry.
-	prevDone := prev.at.Add(time.Duration(max(0, prev.DurMS)) * time.Millisecond)
-	if cur.at.Sub(prevDone) < 500*time.Millisecond {
+	if isConcurrentCall(prev, cur) {
 		return 0, false
 	}
 	if isDistinctReadOnlyProbe(prev, cur, gap) {
@@ -128,6 +129,17 @@ func frictionRetryGap(prev, cur parsedEvent) (float64, bool) {
 		return gap, true
 	}
 	return 0, false
+}
+
+func isConcurrentCall(prev, cur parsedEvent) bool {
+	if prev.BatchID != "" && cur.BatchID != "" && prev.BatchID == cur.BatchID {
+		return true
+	}
+	prevDone := prev.at.Add(time.Duration(max(0, prev.DurMS)) * time.Millisecond)
+	if prev.ClientSentMS > 0 && cur.ClientSentMS > 0 {
+		return time.UnixMilli(cur.ClientSentMS).Sub(prevDone) < 500*time.Millisecond
+	}
+	return cur.at.Sub(prevDone) < 500*time.Millisecond
 }
 
 func isDistinctReadOnlyProbe(prev, cur parsedEvent, gapSec float64) bool {
