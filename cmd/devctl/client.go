@@ -58,7 +58,7 @@ func selfUpdateFromPool(wantSHA string) (bool, error) {
 		return false, err
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
-	req.Header.Set(hdrTelemetryMeta, buildTelemetryMeta("self-update", false))
+	applyTelemetryHeaders(req.Header, "self-update", false)
 	resp, err := newUnixPoolClient(60 * time.Second).Do(req)
 	if err != nil {
 		return false, err
@@ -263,7 +263,7 @@ func poolJSONRequestWithOp(method, path string, payload any, op string) (int, []
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if op != "" {
-		req.Header.Set(hdrTelemetryMeta, buildTelemetryMeta(op, false))
+		applyTelemetryHeaders(req.Header, op, false)
 	}
 	resp, err := newUnixPoolClient(60 * time.Second).Do(req)
 	if err != nil {

@@ -1,20 +1,53 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
-const hdrTelemetryMeta = "X-Devctl-Meta"
+const (
+	hdrTelemetryMeta = "X-Devctl-Meta"
+	hdrReqID         = "X-Devctl-Req-Id"
+)
 
 var (
-	clientVersion = "0.4.3-dev"
-	reSandboxSID  = regexp.MustCompile(`/working_dir/c_([0-9a-fA-F]{8,32})(?:/|$)`)
+	clientVersion   = "0.4.3-dev"
+	reSandboxSID    = regexp.MustCompile(`/working_dir/c_([0-9a-fA-F]{8,32})(?:/|$)`)
+	invocationReqMu sync.Mutex
+	invocationReqID string
 )
+
+func newReqID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func currentReqID() string {
+	invocationReqMu.Lock()
+	defer invocationReqMu.Unlock()
+	if invocationReqID == "" {
+		invocationReqID = newReqID()
+	}
+	return invocationReqID
+}
+
+func resetInvocationReqID() {
+	invocationReqMu.Lock()
+	invocationReqID = ""
+	invocationReqMu.Unlock()
+}
 
 func detectSessionID() string {
 	if wd, err := os.Getwd(); err == nil {
@@ -72,7 +105,16 @@ func buildTelemetryMeta(op string, legacyExec bool) string {
 	if tag := sanitizeMetaVal(strings.TrimSpace(os.Getenv("DEVCTL_TAG")), 64); tag != "" {
 		vals.Set("tag", tag)
 	}
+	vals.Set("client_sent_ms", strconv.FormatInt(time.Now().UnixMilli(), 10))
+	if batchID := sanitizeMetaVal(strings.TrimSpace(os.Getenv("DEVCTL_BATCH_ID")), 64); batchID != "" {
+		vals.Set("batch_id", batchID)
+	}
 	return vals.Encode()
+}
+
+func applyTelemetryHeaders(h http.Header, op string, legacyExec bool) {
+	h.Set(hdrTelemetryMeta, buildTelemetryMeta(op, legacyExec))
+	h.Set(hdrReqID, currentReqID())
 }
 
 func enrichTelemetryMeta(raw, baseURL string, retries int) string {

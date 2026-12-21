@@ -18,51 +18,80 @@ import (
 )
 
 const (
-	HeaderMeta         = "X-Devctl-Meta"
-	defaultMaxBytes    = 10 * 1024 * 1024
-	maxBackups         = 4
-	maxCmdHeadRunes    = 160
-	maxErrSummaryRunes = 200
-	maxErrCaptureBytes = 4096
-	maxPeekBody        = 256 * 1024
+	HeaderMeta              = "X-Devctl-Meta"
+	HeaderReqID             = "X-Devctl-Req-Id"
+	RecordKindClientTiming  = "client_timing"
+	RecordKindClientFailure = "client_failure"
+	RecordKindAuthDenied    = "auth_denied"
+	defaultMaxBytes         = 10 * 1024 * 1024
+	maxBackups              = 4
+	maxCmdHeadRunes         = 160
+	maxErrSummaryRunes      = 200
+	maxErrCaptureBytes      = 4096
+	maxPeekBody             = 256 * 1024
+	maxIDTokenLen           = 64
 )
 
 type Event struct {
-	TS           string   `json:"ts"`
-	SID          string   `json:"sid"`
-	Seq          int      `json:"seq"`
-	CVer         string   `json:"cver"`
-	SVer         string   `json:"sver"`
-	Tag          string   `json:"tag,omitempty"`
-	EP           string   `json:"ep,omitempty"`
-	Retries      int      `json:"retries"`
-	Op           string   `json:"op"`
-	LegacyExec   bool     `json:"legacy_exec,omitempty"`
-	CWD          string   `json:"cwd,omitempty"`
-	CmdHead      string   `json:"cmd_head,omitempty"`
-	Tools        []string `json:"tools,omitempty"`
-	ContextDocs  []string `json:"context_docs,omitempty"`
-	AntiPatterns []string `json:"anti_patterns,omitempty"`
-	HTTPStatus   int      `json:"http_status"`
-	ExitCode     int      `json:"exit_code"`
-	DurMS        int64    `json:"dur_ms"`
-	ReqBytes     int64    `json:"req_bytes"`
-	OutBytes     int64    `json:"out_bytes"`
-	ErrBytes     int64    `json:"err_bytes"`
-	Truncated    bool     `json:"truncated,omitempty"`
-	SpillBytes   int64    `json:"spill_bytes,omitempty"`
-	Err          string   `json:"err,omitempty"`
+	TS             string   `json:"ts"`
+	SID            string   `json:"sid"`
+	Seq            int      `json:"seq"`
+	CVer           string   `json:"cver"`
+	SVer           string   `json:"sver"`
+	Tag            string   `json:"tag,omitempty"`
+	EP             string   `json:"ep,omitempty"`
+	Retries        int      `json:"retries"`
+	Op             string   `json:"op"`
+	LegacyExec     bool     `json:"legacy_exec,omitempty"`
+	CWD            string   `json:"cwd,omitempty"`
+	CmdHead        string   `json:"cmd_head,omitempty"`
+	Tools          []string `json:"tools,omitempty"`
+	ContextDocs    []string `json:"context_docs,omitempty"`
+	AntiPatterns   []string `json:"anti_patterns,omitempty"`
+	HTTPStatus     int      `json:"http_status"`
+	ExitCode       int      `json:"exit_code"`
+	DurMS          int64    `json:"dur_ms"`
+	ReqBytes       int64    `json:"req_bytes"`
+	OutBytes       int64    `json:"out_bytes"`
+	ErrBytes       int64    `json:"err_bytes"`
+	Truncated      bool     `json:"truncated,omitempty"`
+	SpillBytes     int64    `json:"spill_bytes,omitempty"`
+	Err            string   `json:"err,omitempty"`
+	ReqID          string   `json:"req_id,omitempty"`
+	RecordKind     string   `json:"record_kind,omitempty"`
+	ClientSentMS   int64    `json:"client_sent_ms,omitempty"`
+	BatchID        string   `json:"batch_id,omitempty"`
+	ClientDurMS    int64    `json:"client_dur_ms,omitempty"`
+	DialMS         int64    `json:"dial_ms,omitempty"`
+	ErrCat         string   `json:"err_cat,omitempty"`
+	AuthReason     string   `json:"auth_reason,omitempty"`
+	PoolReused     bool     `json:"pool_reused,omitempty"`
+	AutoTilde      bool     `json:"auto_tilde,omitempty"`
+	CapMode        string   `json:"cap_mode,omitempty"`
+	InputMode      string   `json:"input_mode,omitempty"`
+	MatchTier      int      `json:"match_tier,omitempty"`
+	FileErr        string   `json:"file_err,omitempty"`
+	ReadLines      int      `json:"read_lines,omitempty"`
+	ReadBytes      int64    `json:"read_bytes,omitempty"`
+	SliceTruncated bool     `json:"slice_truncated,omitempty"`
+	ContinueMode   string   `json:"continue_mode,omitempty"`
+	SpillReadback  bool     `json:"spill_readback,omitempty"`
+	SpillID        string   `json:"spill_id,omitempty"`
+	TermReason     string   `json:"term_reason,omitempty"`
+	ExitSig        int      `json:"exit_sig,omitempty"`
 }
 
 type metaInfo struct {
-	SID        string
-	Seq        int
-	CVer       string
-	Op         string
-	Tag        string
-	EP         string
-	Retries    int
-	LegacyExec bool
+	SID          string
+	Seq          int
+	CVer         string
+	Op           string
+	Tag          string
+	EP           string
+	Retries      int
+	LegacyExec   bool
+	ClientSentMS int64
+	BatchID      string
 }
 
 type Recorder struct {
@@ -112,16 +141,19 @@ func (rec *Recorder) Middleware(next http.Handler) http.Handler {
 		}
 		acceptedAt := time.Now()
 		ev := Event{
-			TS:         acceptedAt.UTC().Format(time.RFC3339Nano),
-			SID:        meta.SID,
-			Seq:        meta.Seq,
-			CVer:       meta.CVer,
-			SVer:       rec.serverVer,
-			Tag:        meta.Tag,
-			EP:         meta.EP,
-			Retries:    meta.Retries,
-			Op:         meta.Op,
-			LegacyExec: meta.LegacyExec,
+			TS:           acceptedAt.UTC().Format(time.RFC3339Nano),
+			SID:          meta.SID,
+			Seq:          meta.Seq,
+			CVer:         meta.CVer,
+			SVer:         rec.serverVer,
+			Tag:          meta.Tag,
+			EP:           meta.EP,
+			Retries:      meta.Retries,
+			Op:           meta.Op,
+			LegacyExec:   meta.LegacyExec,
+			ReqID:        sanitizeIDToken(r.Header.Get(HeaderReqID), maxIDTokenLen),
+			ClientSentMS: meta.ClientSentMS,
+			BatchID:      meta.BatchID,
 		}
 		inspectRequest(r, &ev)
 		execStart := time.Now()
@@ -194,6 +226,24 @@ func applyMetaValues(m *metaInfo, vals url.Values) {
 	if n, err := strconv.Atoi(vals.Get("retries")); err == nil {
 		m.Retries = n
 	}
+	if n, err := strconv.ParseInt(vals.Get("client_sent_ms"), 10, 64); err == nil && n > 0 {
+		m.ClientSentMS = n
+	}
+	m.BatchID = sanitizeIDToken(vals.Get("batch_id"), maxIDTokenLen)
+}
+
+func sanitizeIDToken(raw string, maxLen int) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if isAlnum || r == '-' || r == '_' || r == '.' || r == ':' {
+			b.WriteRune(r)
+			if b.Len() >= maxLen {
+				break
+			}
+		}
+	}
+	return b.String()
 }
 
 func inferOp(method, p string) string {
