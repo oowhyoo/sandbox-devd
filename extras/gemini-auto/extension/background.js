@@ -651,6 +651,9 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
         const res = allowed
           ? await ui.performTrustedSidenavExpand(tid, () => serverRole && serverMode === 'guard')
           : { ok: false, reason: 'not_hub_or_history_tab' };
+        if (!res?.ok) {
+          ctx.emitDiag('sidenav_expand_failed', 'warn', { url: tab?.url || '', reason: res?.reason || 'unknown' });
+        }
         sendResponse(res);
         return;
       }

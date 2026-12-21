@@ -165,9 +165,11 @@
   function findSidenavMenuBtn() {
     return (
       document.querySelector('button[data-test-id="side-nav-menu-button"]') ||
+      document.querySelector('button[data-test-id="side-nav-sparkle-button"]') ||
       document.querySelector('button[data-test-id="bard-sidenav-menu-button"]') ||
       document.querySelector('[data-test-id="bard-sidenav-menu-button"] button') ||
       document.querySelector('[data-test-id="side-nav-menu-button"]') ||
+      document.querySelector('[data-test-id="side-nav-sparkle-button"]') ||
       document.querySelector('[data-test-id="bard-sidenav-menu-button"]')
     );
   }
