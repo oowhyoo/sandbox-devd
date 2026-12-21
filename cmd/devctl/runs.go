@@ -376,12 +376,17 @@ func streamRunSpec(spec taskSpec, legacyExec bool) int {
 	client := newUnixPoolClient(0)
 	resp, err := client.Do(req)
 	if err != nil {
-		finishTelemetryCall(op, nil, claimed)
+		settleTelemetryBatch(op, nil, claimed)
 		fmt.Fprintf(os.Stderr, "devctl: stream error: %v\n", err)
 		return 255
 	}
-	finishTelemetryCall(op, resp, claimed)
-	defer resp.Body.Close()
+	dialMS, recordTiming := settleTelemetryBatch(op, resp, claimed)
+	defer func() {
+		_ = resp.Body.Close()
+		if recordTiming {
+			recordCompletedTiming(op, dialMS)
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		fmt.Fprintf(os.Stderr, "devctl: HTTP %d: %s\n", resp.StatusCode, string(body))

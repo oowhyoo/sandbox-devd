@@ -91,12 +91,17 @@ func pullOneArtifact(remotePath, localPath string, includeAll bool) int {
 	claimed := attachPiggybackTelemetry(req.Header)
 	resp, err := newUnixPoolClient(240 * time.Second).Do(req)
 	if err != nil {
-		finishTelemetryCall("pull", nil, claimed)
+		settleTelemetryBatch("pull", nil, claimed)
 		fmt.Fprintf(os.Stderr, "devctl pull: %v\n", err)
 		return 1
 	}
-	finishTelemetryCall("pull", resp, claimed)
-	defer resp.Body.Close()
+	dialMS, recordTiming := settleTelemetryBatch("pull", resp, claimed)
+	defer func() {
+		_ = resp.Body.Close()
+		if recordTiming {
+			recordCompletedTiming("pull", dialMS)
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(resp.Body)
 		fmt.Fprintf(os.Stderr, "devctl pull: HTTP %d: %s\n", resp.StatusCode, string(errBody))

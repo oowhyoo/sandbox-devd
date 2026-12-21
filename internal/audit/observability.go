@@ -132,10 +132,7 @@ func hasObservabilitySignal(obs ObservabilityReport) bool {
 		obs.AuthDenied > 0 ||
 		obs.SpillReadback.UniqueSpilledRuns > 0 ||
 		obs.SpillReadback.SpillReadbackCalls > 0 ||
-		obs.EditQuality.N > 0 ||
-		len(obs.EditQuality.WriteFileErrCounts) > 0 ||
-		obs.ReadPagination.N > 0 ||
-		obs.RunTermination.N > 0
+		obs.EditQuality.N > 0
 }
 
 func formatObservabilityText(obs ObservabilityReport) string {

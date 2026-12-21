@@ -251,3 +251,51 @@ func TestAnalyzeComputesE2ELatencyAndFormatsObservabilitySection(t *testing.T) {
 		t.Fatalf("expected [observability] e2e_latency in text output, got:\n%s", text)
 	}
 }
+
+func TestComputeE2ELatencyPairsServerDurationsByReqID(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
+	evs := []Event{
+		// Unrelated historical server event with huge latency that must be excluded when req_id matches exist.
+		{TS: base.Format(time.RFC3339Nano), SID: "s0", Seq: 1, CVer: "0.4.0", SVer: "0.4.0", Op: "run-shell", ReqID: "old-unmatched", HTTPStatus: 200, DurMS: 9999},
+		{TS: base.Add(time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 1, CVer: "0.5.0", SVer: "0.5.0", Op: "run-shell", ReqID: "req-a", HTTPStatus: 200, DurMS: 30},
+		{TS: base.Add(2 * time.Second).Format(time.RFC3339Nano), SID: "s1", Seq: 2, CVer: "0.5.0", SVer: "0.5.0", Op: "run-shell", ReqID: "req-b", HTTPStatus: 200, DurMS: 70},
+		{TS: base.Add(3 * time.Second).Format(time.RFC3339Nano), SID: "s1", CVer: "0.5.0", SVer: "0.5.0", RecordKind: RecordKindClientTiming, Op: "run-shell", ReqID: "req-a", ClientDurMS: 90, DialMS: 0},
+		{TS: base.Add(4 * time.Second).Format(time.RFC3339Nano), SID: "s1", CVer: "0.5.0", SVer: "0.5.0", RecordKind: RecordKindClientTiming, Op: "run-shell", ReqID: "req-b", ClientDurMS: 180, DialMS: 20},
+	}
+	var b strings.Builder
+	for _, ev := range evs {
+		raw, _ := json.Marshal(ev)
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	logPath := filepath.Join(dir, "audit.jsonl")
+	if err := os.WriteFile(logPath, []byte(b.String()), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+	rep, err := Analyze(AnalyzeOptions{LogPath: logPath, Now: base.Add(time.Hour)})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	e2e := rep.Observability.E2ELatency
+	if e2e.Samples != 2 || e2e.ServerSamples != 2 {
+		t.Fatalf("expected 2 paired server samples, got %+v", e2e)
+	}
+	if e2e.ServerP50MS != 30 || e2e.ServerP95MS != 70 {
+		t.Fatalf("expected paired server p50=30 p95=70 (excluding 9999), got %+v", e2e)
+	}
+}
+
+func TestValidateTelemetryOpsExcludesJobAndAcceptsRun(t *testing.T) {
+	now := time.Now()
+	for _, op := range []string{"job-start", "job-list", "job-logs", "job-wait", "job-cancel", "jobs", "logs", "cancel"} {
+		_, _, ok := validateTelemetryItem(telemetryItem{ID: "j1", K: "timing", Op: op, ClientDurMS: 10, AtMS: now.UnixMilli()}, now)
+		if ok {
+			t.Fatalf("expected excluded op %q to be rejected", op)
+		}
+	}
+	_, kind, ok := validateTelemetryItem(telemetryItem{ID: "r1", K: "timing", Op: "run", ClientDurMS: 10, AtMS: now.UnixMilli()}, now)
+	if !ok || kind != RecordKindClientTiming {
+		t.Fatalf("expected op \"run\" to be accepted as %q, got ok=%v kind=%q", RecordKindClientTiming, ok, kind)
+	}
+}

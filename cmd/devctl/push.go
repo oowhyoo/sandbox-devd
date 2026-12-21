@@ -43,12 +43,15 @@ func putLocalFileViaPool(localPath, queryStr, digest string, gzipBody bool, time
 	}
 	resp, err := newUnixPoolClient(timeout).Do(req)
 	if err != nil {
-		finishTelemetryCall("push", nil, claimed)
+		settleTelemetryBatch("push", nil, claimed)
 		return nil, nil, err
 	}
-	finishTelemetryCall("push", resp, claimed)
+	dialMS, recordTiming := settleTelemetryBatch("push", resp, claimed)
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if recordTiming {
+		recordCompletedTiming("push", dialMS)
+	}
 	return resp, body, nil
 }
 

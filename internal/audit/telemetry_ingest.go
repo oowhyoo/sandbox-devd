@@ -53,12 +53,11 @@ var (
 		"proxy": true, "timeout": true, "network": true, "unknown": true,
 	}
 	validTelemetryOps = map[string]bool{
-		"run-shell": true, "run-argv": true, "status": true, "push": true, "pull": true,
+		"run": true, "run-shell": true, "run-argv": true, "status": true, "push": true, "pull": true,
 		"read_file": true, "write_file": true, "edit_file": true,
-		"job-start": true, "job-list": true, "job-logs": true, "job-wait": true, "job-cancel": true,
 		"patch": true, "read": true, "edit": true, "write": true,
 		"view_file": true, "write_to_file": true, "replace_file_content": true,
-		"jobs": true, "stat": true, "stats": true, "logs": true, "cancel": true,
+		"stat": true, "stats": true,
 		"put": true, "get": true, "unknown": true,
 	}
 )
@@ -199,15 +198,31 @@ func (rec *Recorder) appendBoundedTelemetryEvent(ev Event) {
 }
 
 func computeE2ELatency(events, serverEvents []parsedEvent) E2ELatencyReport {
-	var clientDurs, dialDurs, serverDurs []int64
-	for _, ev := range events {
-		if ev.RecordKind == RecordKindClientTiming {
-			clientDurs = append(clientDurs, ev.ClientDurMS)
-			dialDurs = append(dialDurs, ev.DialMS)
+	serverByReqID := make(map[string][]int64, len(serverEvents))
+	for _, ev := range serverEvents {
+		if ev.ReqID != "" {
+			serverByReqID[ev.ReqID] = append(serverByReqID[ev.ReqID], ev.DurMS)
 		}
 	}
-	for _, ev := range serverEvents {
-		serverDurs = append(serverDurs, ev.DurMS)
+	var clientDurs, dialDurs, matchedServerDurs []int64
+	seenReqID := map[string]bool{}
+	for _, ev := range events {
+		if ev.RecordKind != RecordKindClientTiming {
+			continue
+		}
+		clientDurs = append(clientDurs, ev.ClientDurMS)
+		dialDurs = append(dialDurs, ev.DialMS)
+		if ev.ReqID != "" && !seenReqID[ev.ReqID] {
+			seenReqID[ev.ReqID] = true
+			matchedServerDurs = append(matchedServerDurs, serverByReqID[ev.ReqID]...)
+		}
+	}
+	serverDurs := matchedServerDurs
+	if len(serverDurs) == 0 {
+		serverDurs = make([]int64, 0, len(serverEvents))
+		for _, ev := range serverEvents {
+			serverDurs = append(serverDurs, ev.DurMS)
+		}
 	}
 	return E2ELatencyReport{
 		Samples:       len(clientDurs),

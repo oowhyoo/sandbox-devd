@@ -227,3 +227,46 @@ func TestNormalizeRemotePathTracksAutoTilde(t *testing.T) {
 		t.Fatalf("expected AutoTilde=true after rewrite")
 	}
 }
+
+func TestRecordCompletedTimingIncludesStreamingBodyDuration(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	resetInvocationState()
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{hdrDialMS: []string{"12"}},
+	}
+	dialMS, ok := settleTelemetryBatch("run-shell", resp, nil)
+	if !ok || dialMS != 12 {
+		t.Fatalf("settleTelemetryBatch = (%d, %v), want (12, true)", dialMS, ok)
+	}
+	// Simulate streaming response body read after headers arrived.
+	time.Sleep(35 * time.Millisecond)
+	recordCompletedTiming("run-shell", dialMS)
+
+	hdr, claimed := claimTelemetryHeader()
+	if hdr == "" || len(claimed) != 1 {
+		t.Fatalf("expected 1 timing item, got %d", len(claimed))
+	}
+	if claimed[0].ClientDurMS < 30 {
+		t.Fatalf("client_dur_ms = %d, want >= 30 (must include post-header body duration)", claimed[0].ClientDurMS)
+	}
+	if claimed[0].DialMS != 12 || claimed[0].Op != "run-shell" {
+		t.Fatalf("unexpected timing item: %+v", claimed[0])
+	}
+}
+
+func TestExcludedTelemetryOpsSkipReqIDAndTiming(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	resetInvocationState()
+	for _, op := range []string{"job-start", "job-list", "job-logs", "job-wait", "job-cancel", "logs", "cancel"} {
+		h := http.Header{}
+		applyTelemetryHeaders(h, op, false)
+		if got := h.Get(hdrReqID); got != "" {
+			t.Fatalf("op=%s should omit %s, got %q", op, hdrReqID, got)
+		}
+		recordCompletedTiming(op, 5)
+	}
+	if hdr, claimed := claimTelemetryHeader(); hdr != "" || len(claimed) != 0 {
+		t.Fatalf("excluded ops must not buffer timing, got %d items", len(claimed))
+	}
+}

@@ -4,12 +4,12 @@
 
 **Blocked by:** 01: Audit Event Schema, req_id Correlation & Metric Isolation
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance Criteria
 
-- [ ] `cmd/devctl` atomically claims up to `<= 8 KiB` of buffered items into `X-Devctl-Telemetry` (base64url compact JSON), commits deletion only after receiving a `devd` HTTP response, restores items on transport failure, and retains remaining items within the `<= 50` / `<= 16 KiB` cap (dropping oldest on overflow).
-- [ ] Local buffer operations reject symlinks (`Lstat` / `O_NOFOLLOW`), handle concurrent `devctl` processes safely under `-race`, and fail open silently on unwritable/read-only cache directories with zero stdout/stderr warnings.
-- [ ] `devd` parses `X-Devctl-Telemetry` only after auth succeeds, enforces closed enums, array/duration/timestamp bounds, single-line size below `DEVD_AUDIT_MAX_BYTES`, and item-ID deduplication across pool retries; malformed or oversized headers are silently ignored without affecting the primary request.
-- [ ] `devd audit` `[observability]` displays `e2e_latency` (client E2E p50/p95 vs. server p50/p95, `dial` p50/p95, and sample size `n`) using only populated `client_timing` events as the denominator, with full breakdown in `--json`.
-- [ ] Zero trailing flush HTTP requests are emitted on `devctl` exit; `go test -race ./cmd/devctl/... ./internal/audit/...` and `go test ./ops/harnesscheck` pass.
+- [x] `cmd/devctl` atomically claims up to `<= 8 KiB` of buffered items into `X-Devctl-Telemetry` (base64url compact JSON), commits deletion only after receiving a `devd` HTTP response, restores items on transport failure, and retains remaining items within the `<= 50` / `<= 16 KiB` cap (dropping oldest on overflow).
+- [x] Local buffer operations reject symlinks (`Lstat` / `O_NOFOLLOW`), handle concurrent `devctl` processes safely under `-race`, and fail open silently on unwritable/read-only cache directories with zero stdout/stderr warnings.
+- [x] `devd` parses `X-Devctl-Telemetry` only after auth succeeds, enforces closed enums, array/duration/timestamp bounds, single-line size below `DEVD_AUDIT_MAX_BYTES`, and item-ID deduplication across pool retries; malformed or oversized headers are silently ignored without affecting the primary request.
+- [x] `devd audit` `[observability]` displays `e2e_latency` (client E2E p50/p95 vs. server p50/p95, `dial` p50/p95, and sample size `n`) using only populated `client_timing` events as the denominator, with full breakdown in `--json`.
+- [x] Zero trailing flush HTTP requests are emitted on `devctl` exit; `go test -race ./cmd/devctl/... ./internal/audit/...` and `go test ./ops/harnesscheck` pass.

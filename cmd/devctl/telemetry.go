@@ -112,9 +112,15 @@ func buildTelemetryMeta(op string, legacyExec bool) string {
 	return vals.Encode()
 }
 
+func isExcludedTelemetryOp(op string) bool {
+	return strings.HasPrefix(op, "job") || op == "logs" || op == "cancel"
+}
+
 func applyTelemetryHeaders(h http.Header, op string, legacyExec bool) {
 	h.Set(hdrTelemetryMeta, buildTelemetryMeta(op, legacyExec))
-	h.Set(hdrReqID, currentReqID())
+	if !isExcludedTelemetryOp(op) {
+		h.Set(hdrReqID, currentReqID())
+	}
 }
 
 func enrichTelemetryMeta(raw, baseURL string, retries int) string {

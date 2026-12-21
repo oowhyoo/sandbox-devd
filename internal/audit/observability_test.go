@@ -91,3 +91,52 @@ func TestRecordAuthDeniedAndReportIsolation(t *testing.T) {
 		t.Fatalf("audit log missing expected sanitized auth_denied fields:\n%s", content)
 	}
 }
+
+func TestFormatReportTextOmitsBareObservabilityHeaderForReadAndNonSpilledRun(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	rec := audit.NewRecorder(logPath, "0.5.0+test")
+	rec.Append(audit.Event{
+		TS:           "2026-12-22T01:00:00Z",
+		SID:          "sess2222",
+		Seq:          1,
+		CVer:         "0.5.0+test",
+		SVer:         "0.5.0+test",
+		Op:           "read_file",
+		HTTPStatus:   200,
+		DurMS:        15,
+		ReadLines:    20,
+		ReadBytes:    512,
+		ContinueMode: "none",
+	})
+	rec.Append(audit.Event{
+		TS:         "2026-12-22T01:00:01Z",
+		SID:        "sess2222",
+		Seq:        2,
+		CVer:       "0.5.0+test",
+		SVer:       "0.5.0+test",
+		Op:         "run-shell",
+		HTTPStatus: 200,
+		ExitCode:   0,
+		DurMS:      40,
+		TermReason: "exit",
+	})
+	rec.Append(audit.Event{
+		TS:         "2026-12-22T01:00:02Z",
+		SID:        "sess2222",
+		Seq:        3,
+		CVer:       "0.5.0+test",
+		SVer:       "0.5.0+test",
+		Op:         "write_file",
+		HTTPStatus: 200,
+		DurMS:      10,
+		FileErr:    "none",
+	})
+
+	rep, err := audit.Analyze(audit.AnalyzeOptions{LogPath: logPath, Now: time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC)})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if txt := audit.FormatReportText(rep); strings.Contains(txt, "[observability]") {
+		t.Fatalf("expected no bare [observability] header for read_file/non-spilled run/write_file, got:\n%s", txt)
+	}
+}

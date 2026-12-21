@@ -4,13 +4,13 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Acceptance Criteria
 
-- [ ] `cmd/devctl` generates a short opaque `req_id` per CLI invocation, sends it via `X-Devctl-Req-Id` (reused across pool cross-endpoint retries), and attaches `client_sent_ms` (and `batch_id` when applicable).
-- [ ] `internal/audit.Event` adds optional (`omitempty`) fields for `req_id`, `record_kind` (`"" | "client_timing" | "client_failure" | "auth_denied"`), `client_sent_ms`, `batch_id`, and `audit.Recorder` persists `req_id` on authenticated server events.
-- [ ] `internal/audit` (`Analyze` and `computeVersions`) strictly filters `TotalEvents`, overall/per-version server error rates, and server p50/p95 to `record_kind == ""` events, leaving metrics identical on logs with injected `client_timing`, `client_failure`, or `auth_denied` rows.
-- [ ] `devd audit` parses historical `audit.jsonl` files lacking any new fields without error, and reports `n=0` / `n/a` cleanly for unpopulated optional metrics.
-- [ ] Concurrency-aware retry attribution in `internal/audit/metrics.go` uses `client_sent_ms` / `batch_id` when present so parallel tool calls are not miscounted as friction retries.
-- [ ] `go test -race ./internal/audit/... ./cmd/devctl/...` and `go test ./ops/harnesscheck` pass with zero complexity/nesting/param violations.
+- [x] `cmd/devctl` generates a short opaque `req_id` per CLI invocation, sends it via `X-Devctl-Req-Id` (reused across pool cross-endpoint retries), and attaches `client_sent_ms` (and `batch_id` when applicable).
+- [x] `internal/audit.Event` adds optional (`omitempty`) fields for `req_id`, `record_kind` (`"" | "client_timing" | "client_failure" | "auth_denied"`), `client_sent_ms`, `batch_id`, and `audit.Recorder` persists `req_id` on authenticated server events.
+- [x] `internal/audit` (`Analyze` and `computeVersions`) strictly filters `TotalEvents`, overall/per-version server error rates, and server p50/p95 to `record_kind == ""` events, leaving metrics identical on logs with injected `client_timing`, `client_failure`, or `auth_denied` rows.
+- [x] `devd audit` parses historical `audit.jsonl` files lacking any new fields without error, and reports `n=0` / `n/a` cleanly for unpopulated optional metrics.
+- [x] Concurrency-aware retry attribution in `internal/audit/metrics.go` uses `client_sent_ms` / `batch_id` when present so parallel tool calls are not miscounted as friction retries.
+- [x] `go test -race ./internal/audit/... ./cmd/devctl/...` and `go test ./ops/harnesscheck` pass with zero complexity/nesting/param violations.

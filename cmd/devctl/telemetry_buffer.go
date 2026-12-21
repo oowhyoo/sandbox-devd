@@ -343,20 +343,27 @@ func attachPiggybackTelemetry(h http.Header) []telemetryItem {
 	return claimed
 }
 
-func finishTelemetryCall(op string, resp *http.Response, claimed []telemetryItem) {
+func settleTelemetryBatch(op string, resp *http.Response, claimed []telemetryItem) (int64, bool) {
 	if resp == nil || (resp.StatusCode == http.StatusBadGateway && resp.Header.Get("X-Devctl-Endpoint") == "") {
 		restoreTelemetryItems(claimed)
 		recordClientFailure(op, errCatFromResponse(resp))
-		return
+		return 0, false
 	}
-	if op == "" {
-		return
+	if op == "" || isExcludedTelemetryOp(op) {
+		return 0, false
 	}
 	dialMS := int64(0)
 	if v := strings.TrimSpace(resp.Header.Get(hdrDialMS)); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
 			dialMS = n
 		}
+	}
+	return dialMS, true
+}
+
+func recordCompletedTiming(op string, dialMS int64) {
+	if op == "" || isExcludedTelemetryOp(op) {
+		return
 	}
 	meta := currentInvocationMeta()
 	durMS := max(int64(0), time.Since(meta.StartedAt).Milliseconds())

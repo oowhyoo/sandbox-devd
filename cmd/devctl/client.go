@@ -270,21 +270,29 @@ func poolJSONRequestWithOp(method, path string, payload any, op string) (int, []
 		req.Header.Set("Content-Type", "application/json")
 	}
 	var claimed []telemetryItem
+	trackTelemetry := op != "" && !isExcludedTelemetryOp(op)
 	if op != "" {
 		applyTelemetryHeaders(req.Header, op, false)
-		claimed = attachPiggybackTelemetry(req.Header)
+		if trackTelemetry {
+			claimed = attachPiggybackTelemetry(req.Header)
+		}
 	}
 	resp, err := newUnixPoolClient(60 * time.Second).Do(req)
 	if err != nil {
-		if op != "" {
-			finishTelemetryCall(op, nil, claimed)
+		if trackTelemetry {
+			settleTelemetryBatch(op, nil, claimed)
 		}
 		return 0, nil, "", err
 	}
-	if op != "" {
-		finishTelemetryCall(op, resp, claimed)
+	var dialMS int64
+	var recordTiming bool
+	if trackTelemetry {
+		dialMS, recordTiming = settleTelemetryBatch(op, resp, claimed)
 	}
 	defer resp.Body.Close()
 	respBytes, err := io.ReadAll(resp.Body)
+	if recordTiming {
+		recordCompletedTiming(op, dialMS)
+	}
 	return resp.StatusCode, respBytes, resp.Header.Get("X-Devctl-Endpoint"), err
 }
