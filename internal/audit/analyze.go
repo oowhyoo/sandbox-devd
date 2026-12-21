@@ -30,6 +30,17 @@ type Report struct {
 	Observability         ObservabilityReport  `json:"observability"`
 }
 
+type E2ELatencyReport struct {
+	Samples       int   `json:"samples"`
+	ClientP50MS   int64 `json:"client_p50_ms"`
+	ClientP95MS   int64 `json:"client_p95_ms"`
+	ServerP50MS   int64 `json:"server_p50_ms"`
+	ServerP95MS   int64 `json:"server_p95_ms"`
+	DialP50MS     int64 `json:"dial_p50_ms"`
+	DialP95MS     int64 `json:"dial_p95_ms"`
+	ServerSamples int   `json:"server_samples"`
+}
+
 type OutputCapReport struct {
 	TruncatedCalls  int   `json:"truncated_calls"`
 	TotalSpillBytes int64 `json:"total_spill_bytes"`
@@ -133,7 +144,7 @@ func Analyze(opts AnalyzeOptions) (Report, error) {
 		ProgressiveCompliance: computeProgressive(bySID),
 		Redundancy:            computeRedundancy(serverEvents, opts.ShimsDir),
 		OutputCap:             computeOutputCap(serverEvents),
-		Observability:         computeObservability(serverEvents),
+		Observability:         computeObservability(events, serverEvents),
 	}, nil
 }
 

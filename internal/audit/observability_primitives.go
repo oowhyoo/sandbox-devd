@@ -7,8 +7,9 @@ import (
 	"strings"
 )
 
-// ObservabilityReport holds primitive quality and spill readback decision metrics.
+// ObservabilityReport holds E2E latency, primitive quality, and spill readback metrics.
 type ObservabilityReport struct {
+	E2ELatency     E2ELatencyReport     `json:"e2e_latency"`
 	SpillReadback  SpillReadbackReport  `json:"spill_readback"`
 	EditQuality    EditQualityReport    `json:"edit_quality"`
 	ReadPagination ReadPaginationReport `json:"read_pagination"`
@@ -47,13 +48,11 @@ type RunTerminationReport struct {
 	ExitSigs    map[string]int `json:"exit_sigs,omitempty"`
 }
 
-func computeObservability(events []parsedEvent) ObservabilityReport {
-	return ObservabilityReport{
-		SpillReadback:  computeSpillReadback(events),
-		EditQuality:    computeEditQuality(events),
-		ReadPagination: computeReadPagination(events),
-		RunTermination: computeRunTermination(events),
-	}
+func populatePrimitiveObservability(rep *ObservabilityReport, events []parsedEvent) {
+	rep.SpillReadback = computeSpillReadback(events)
+	rep.EditQuality = computeEditQuality(events)
+	rep.ReadPagination = computeReadPagination(events)
+	rep.RunTermination = computeRunTermination(events)
 }
 
 func computeSpillReadback(events []parsedEvent) SpillReadbackReport {
@@ -163,6 +162,13 @@ func computeRunTermination(events []parsedEvent) RunTerminationReport {
 func formatObservabilityText(obs ObservabilityReport) string {
 	var b strings.Builder
 	b.WriteString("[observability]\n")
+	e2e := obs.E2ELatency
+	if e2e.Samples == 0 {
+		b.WriteString("  e2e_latency: n=0 (n/a)\n")
+	} else {
+		fmt.Fprintf(&b, "  e2e_latency: n=%d client_p50=%dms client_p95=%dms server_p50=%dms server_p95=%dms dial_p50=%dms dial_p95=%dms\n",
+			e2e.Samples, e2e.ClientP50MS, e2e.ClientP95MS, e2e.ServerP50MS, e2e.ServerP95MS, e2e.DialP50MS, e2e.DialP95MS)
+	}
 	sr := obs.SpillReadback
 	if sr.UniqueSpilledRuns == 0 {
 		fmt.Fprintf(&b, "  spill_readback=n/a (0/0, n=0) calls=%d\n", sr.SpillReadbackCalls)

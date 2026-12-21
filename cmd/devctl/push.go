@@ -37,13 +37,16 @@ func putLocalFileViaPool(localPath, queryStr, digest string, gzipBody bool, time
 	req.Header.Set("X-Content-Sha256", digest)
 	req.Header.Set(hdrLocalBodyFile, absPath)
 	applyTelemetryHeaders(req.Header, "push", false)
+	claimed := attachPiggybackTelemetry(req.Header)
 	if gzipBody {
 		req.Header.Set(hdrBodyGzip, "1")
 	}
 	resp, err := newUnixPoolClient(timeout).Do(req)
 	if err != nil {
+		finishTelemetryCall("push", nil, claimed)
 		return nil, nil, err
 	}
+	finishTelemetryCall("push", resp, claimed)
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	return resp, body, nil

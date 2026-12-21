@@ -88,11 +88,14 @@ func pullOneArtifact(remotePath, localPath string, includeAll bool) int {
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
 	applyTelemetryHeaders(req.Header, "pull", false)
+	claimed := attachPiggybackTelemetry(req.Header)
 	resp, err := newUnixPoolClient(240 * time.Second).Do(req)
 	if err != nil {
+		finishTelemetryCall("pull", nil, claimed)
 		fmt.Fprintf(os.Stderr, "devctl pull: %v\n", err)
 		return 1
 	}
+	finishTelemetryCall("pull", resp, claimed)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(resp.Body)
