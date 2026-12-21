@@ -13,6 +13,7 @@ import (
 )
 
 func TestAuthDenialAuditedWithoutTelemetryParsing(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	env := setupRunEnv(t)
 	auditPath := filepath.Join(env.homeDir, ".local", "share", "devd", "audit.jsonl")
 
