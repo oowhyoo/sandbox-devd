@@ -156,10 +156,13 @@ func (rec *Recorder) Middleware(next http.Handler) http.Handler {
 			BatchID:      meta.BatchID,
 		}
 		inspectRequest(r, &ev)
+		metaBox := &callMetaBox{}
+		r = r.WithContext(withCallMetaBox(r.Context(), metaBox))
 		execStart := time.Now()
 		capW := newCaptureWriter(w, r.URL.Path == "/v1/runs")
 		next.ServeHTTP(capW, r)
 		capW.finalize(&ev)
+		metaBox.applyTo(&ev)
 		ev.DurMS = time.Since(execStart).Milliseconds()
 		if shouldSkipPostAudit(r, ev) {
 			return

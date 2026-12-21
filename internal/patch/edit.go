@@ -30,9 +30,10 @@ type EditOptions struct {
 
 // EditResult is the structured JSON response returned by EditFile.
 type EditResult struct {
-	Path    string `json:"path"`
-	Applied int    `json:"applied"`
-	Diff    string `json:"diff"`
+	Path      string `json:"path"`
+	Applied   int    `json:"applied"`
+	Diff      string `json:"diff"`
+	MatchTier int    `json:"match_tier,omitempty"`
 }
 
 // EditMismatchError carries nearest ±10-line diagnostic context for HTTP 422.
@@ -68,7 +69,7 @@ func EditFile(guard *pathguard.Guard, locker *PerPathLocker, opts EditOptions) (
 	}
 	sf := parseSourceFile(string(raw))
 	origLines := sf.lineTexts()
-	reps, err := planEditReplacements(origLines, opts.Path, opts.Edits)
+	reps, matchTier, err := planEditReplacements(origLines, opts.Path, opts.Edits)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +84,7 @@ func EditFile(guard *pathguard.Guard, locker *PerPathLocker, opts EditOptions) (
 			return nil, &ApplyError{Kind: ErrKindIO, Err: err}
 		}
 	}
-	return &EditResult{Path: opts.Path, Applied: len(reps), Diff: diff}, nil
+	return &EditResult{Path: opts.Path, Applied: len(reps), Diff: diff, MatchTier: matchTier}, nil
 }
 
 func validateEditOptions(opts EditOptions) error {
@@ -125,12 +126,16 @@ func readEditableFile(canon, displayPath string) ([]byte, os.FileMode, error) {
 	return raw, info.Mode().Perm(), nil
 }
 
-func planEditReplacements(origLines []string, displayPath string, edits []EditBlock) ([]replacement, error) {
+func planEditReplacements(origLines []string, displayPath string, edits []EditBlock) ([]replacement, int, error) {
 	var reps []replacement
+	maxTier := 0
 	for i, blk := range edits {
-		blockReps, err := matchEditBlock(origLines, displayPath, i+1, blk)
+		blockReps, tier, err := matchEditBlock(origLines, displayPath, i+1, blk)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		if tier > maxTier {
+			maxTier = tier
 		}
 		reps = append(reps, blockReps...)
 	}
@@ -139,22 +144,22 @@ func planEditReplacements(origLines []string, displayPath string, edits []EditBl
 	})
 	for i := 1; i < len(reps); i++ {
 		if reps[i].startIdx < reps[i-1].startIdx+reps[i-1].oldLen {
-			return nil, &ApplyError{
+			return nil, 0, &ApplyError{
 				Kind: ErrKindConflict,
 				Err:  fmt.Errorf("edit_file: overlapping edit blocks in %s", displayPath),
 			}
 		}
 	}
-	return reps, nil
+	return reps, maxTier, nil
 }
 
-func matchEditBlock(origLines []string, displayPath string, blockNum int, blk EditBlock) ([]replacement, error) {
+func matchEditBlock(origLines []string, displayPath string, blockNum int, blk EditBlock) ([]replacement, int, error) {
 	patLines := splitEditLines(blk.Target)
 	repLines := splitEditLines(blk.Replacement)
-	matches, ok := seekAllSequence(origLines, patLines, 0)
+	matches, tier, ok := seekAllSequenceTier(origLines, patLines, 0)
 	if !ok {
 		startLine, snippet := findNearestWindow(origLines, patLines, mismatchContextRadius)
-		return nil, &ApplyError{
+		return nil, 0, &ApplyError{
 			Kind: ErrKindMatch,
 			Err: &EditMismatchError{
 				Msg:              fmt.Sprintf("edit_file: block %d target not found in %s", blockNum, displayPath),
@@ -164,7 +169,7 @@ func matchEditBlock(origLines []string, displayPath string, blockNum int, blk Ed
 		}
 	}
 	if len(matches) > 1 && !blk.AllowAll {
-		return nil, &ApplyError{
+		return nil, 0, &ApplyError{
 			Kind: ErrKindConflict,
 			Err: fmt.Errorf(
 				"edit_file: block %d target matched %d locations in %s (lines %s); expand context or pass --all",
@@ -172,7 +177,7 @@ func matchEditBlock(origLines []string, displayPath string, blockNum int, blk Ed
 			),
 		}
 	}
-	return buildNonOverlappingReps(matches, len(patLines), repLines), nil
+	return buildNonOverlappingReps(matches, len(patLines), repLines), tier, nil
 }
 
 func buildNonOverlappingReps(matches []int, oldLen int, repLines []string) []replacement {

@@ -14,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"devd/internal/audit"
 	"golang.org/x/sys/windows"
 )
 
@@ -241,17 +242,22 @@ func matchWithExts(base string, exts []string, skipZeroByteStub bool) (string, b
 }
 
 func platformExitCode(waitErr error, timedOut bool) int {
+	code, _, _ := platformExitInfo(waitErr, timedOut)
+	return code
+}
+
+func platformExitInfo(waitErr error, timedOut bool) (int, string, int) {
 	if timedOut {
-		return 124
+		return 124, audit.TermTimeout, 0
 	}
 	if waitErr == nil {
-		return 0
+		return 0, audit.TermExit, 0
 	}
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {
 		if code := exitErr.ExitCode(); code >= 0 {
-			return code
+			return code, audit.TermExit, 0
 		}
 	}
-	return 1
+	return 1, audit.TermExit, 0
 }
