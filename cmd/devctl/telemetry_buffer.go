@@ -346,6 +346,7 @@ func attachPiggybackTelemetry(h http.Header) []telemetryItem {
 func finishTelemetryCall(op string, resp *http.Response, claimed []telemetryItem) {
 	if resp == nil || (resp.StatusCode == http.StatusBadGateway && resp.Header.Get("X-Devctl-Endpoint") == "") {
 		restoreTelemetryItems(claimed)
+		recordClientFailure(op, errCatFromResponse(resp))
 		return
 	}
 	if op == "" {

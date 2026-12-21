@@ -11,6 +11,7 @@ import (
 )
 
 type auditEvent struct {
+	RecordKind   string   `json:"record_kind"`
 	SID          string   `json:"sid"`
 	Seq          int      `json:"seq"`
 	CVer         string   `json:"cver"`
@@ -52,6 +53,7 @@ func TestTransparentTelemetryRedactionLegacyExecAndRotation(t *testing.T) {
 	auditPath := filepath.Join(env.homeDir, ".local", "share", "devd", "audit.jsonl")
 
 	// Create synthetic sandbox working directory /working_dir/c_deadbeefcafe1234
+	cacheDir := t.TempDir()
 	workDir := filepath.Join(t.TempDir(), "working_dir", "c_deadbeefcafe1234")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		t.Fatalf("mkdir workDir: %v", err)
@@ -60,7 +62,7 @@ func TestTransparentTelemetryRedactionLegacyExecAndRotation(t *testing.T) {
 	runInWorkDir := func(extraEnv []string, args ...string) (string, string, int) {
 		cmd := exec.Command(env.devctl, args...)
 		cmd.Dir = workDir
-		cmd.Env = append(append([]string{}, env.clientEnv...), extraEnv...)
+		cmd.Env = append(append([]string{}, env.clientEnv...), append([]string{"XDG_CACHE_HOME=" + cacheDir}, extraEnv...)...)
 		var outBuf, errBuf bytes.Buffer
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf
@@ -94,9 +96,15 @@ func TestTransparentTelemetryRedactionLegacyExecAndRotation(t *testing.T) {
 		t.Fatalf("legacy exec failed: code=%d out=%q err=%q", legCode, legOut, legErr)
 	}
 
-	events := readAuditEvents(t, auditPath)
+	allEvents := readAuditEvents(t, auditPath)
+	var events []auditEvent
+	for _, ev := range allEvents {
+		if ev.RecordKind == "" {
+			events = append(events, ev)
+		}
+	}
 	if len(events) != 3 {
-		t.Fatalf("expected exactly 3 audit events (keepalives suppressed), got %d: %+v", len(events), events)
+		t.Fatalf("expected exactly 3 server audit events (keepalives suppressed), got %d (total=%d): %+v", len(events), len(allEvents), events)
 	}
 	if events[0].Op != "status" || events[0].SID != "deadbeefcafe1234" || events[0].Tag != "v03-test" || events[0].EP == "" {
 		t.Fatalf("unexpected status audit event: %+v", events[0])
