@@ -273,6 +273,7 @@ func (d *poolDaemon) proxyUpstream(w http.ResponseWriter, r *http.Request) {
 	msg := "connection failed across configured endpoints"
 	if lastErr != nil {
 		msg = lastErr.Error()
+		w.Header().Set(hdrErrCat, classifyFailureErr(lastErr))
 	}
 	http.Error(w, msg, http.StatusBadGateway)
 }

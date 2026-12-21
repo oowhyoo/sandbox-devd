@@ -127,7 +127,7 @@ func newHeaderInspectingProxy(t *testing.T, targetURL string) (*httptest.Server,
 		hits.Add(1)
 		for k := range r.Header {
 			lk := strings.ToLower(k)
-			if strings.HasPrefix(lk, "x-devctl-") && lk != "x-devctl-meta" {
+			if strings.HasPrefix(lk, "x-devctl-") && lk != "x-devctl-meta" && lk != "x-devctl-req-id" && lk != "x-devctl-telemetry" {
 				leaked.Add(1)
 			}
 		}

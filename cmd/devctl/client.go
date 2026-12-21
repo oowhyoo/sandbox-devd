@@ -198,6 +198,7 @@ func pingPoolDaemon(timeout time.Duration) bool {
 
 func ensurePoolDaemon() error {
 	if _, err := loadConfig(); err != nil {
+		recordClientFailure("unknown", errCatConfig)
 		return err
 	}
 	if pingPoolDaemon(1500 * time.Millisecond) {
@@ -206,17 +207,20 @@ func ensurePoolDaemon() error {
 	}
 	setInvocationPoolReused(false)
 	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
+		recordClientFailure("unknown", errCatDaemonStart)
 		return err
 	}
 	_ = os.Chmod(stateDir(), 0o700)
 	exe, err := os.Executable()
 	if err != nil {
+		recordClientFailure("unknown", errCatDaemonStart)
 		return err
 	}
 	_ = os.Remove(exe + ".old")
 	cmd := exec.Command(exe, "--pool-daemon")
 	setDetachedDaemonAttrs(cmd)
 	if err := cmd.Start(); err != nil {
+		recordClientFailure("unknown", errCatDaemonStart)
 		return fmt.Errorf("spawn pool daemon: %w", err)
 	}
 	_ = cmd.Process.Release()
@@ -227,6 +231,7 @@ func ensurePoolDaemon() error {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	recordClientFailure("unknown", errCatDaemonStart)
 	return fmt.Errorf("failed to start devctl connection pool daemon")
 }
 

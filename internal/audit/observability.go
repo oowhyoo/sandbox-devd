@@ -3,18 +3,26 @@ package audit
 import (
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 	"time"
 )
 
-// ObservabilityReport unifies E2E latency, auth denial, primitive quality, and spill readback metrics.
+// UnreachableFailuresReport tracks sampled client-side pre-response failures.
+type UnreachableFailuresReport struct {
+	Total     int            `json:"total"`
+	ErrCounts map[string]int `json:"err_counts,omitempty"`
+}
+
+// ObservabilityReport unifies E2E latency, unreachable failure, auth denial, primitive quality, and spill readback metrics.
 type ObservabilityReport struct {
-	E2ELatency     E2ELatencyReport     `json:"e2e_latency"`
-	AuthDenied     int                  `json:"auth_denied"`
-	SpillReadback  SpillReadbackReport  `json:"spill_readback"`
-	EditQuality    EditQualityReport    `json:"edit_quality"`
-	ReadPagination ReadPaginationReport `json:"read_pagination"`
-	RunTermination RunTerminationReport `json:"run_termination"`
+	E2ELatency          E2ELatencyReport          `json:"e2e_latency"`
+	UnreachableFailures UnreachableFailuresReport `json:"unreachable_failures"`
+	AuthDenied          int                       `json:"auth_denied"`
+	SpillReadback       SpillReadbackReport       `json:"spill_readback"`
+	EditQuality         EditQualityReport         `json:"edit_quality"`
+	ReadPagination      ReadPaginationReport      `json:"read_pagination"`
+	RunTermination      RunTerminationReport      `json:"run_termination"`
 }
 
 func (rec *Recorder) RecordAuthDenied(status int, reason, pathClass, clientIP string) {
@@ -59,7 +67,8 @@ func sanitizeClientIP(raw string) string {
 
 func computeObservability(events, serverEvents []parsedEvent) ObservabilityReport {
 	rep := ObservabilityReport{
-		E2ELatency: computeE2ELatency(events, serverEvents),
+		E2ELatency:          computeE2ELatency(events, serverEvents),
+		UnreachableFailures: computeUnreachableFailures(events),
 	}
 	for _, ev := range events {
 		if ev.RecordKind == RecordKindAuthDenied {
@@ -70,8 +79,56 @@ func computeObservability(events, serverEvents []parsedEvent) ObservabilityRepor
 	return rep
 }
 
+func computeUnreachableFailures(events []parsedEvent) UnreachableFailuresReport {
+	var rep UnreachableFailuresReport
+	for _, ev := range events {
+		if ev.RecordKind != RecordKindClientFailure {
+			continue
+		}
+		if rep.ErrCounts == nil {
+			rep.ErrCounts = map[string]int{}
+		}
+		cat := ev.ErrCat
+		if cat == "" {
+			cat = "unknown"
+		}
+		rep.Total++
+		rep.ErrCounts[cat]++
+	}
+	return rep
+}
+
+func formatTopCounts(m map[string]int, limit int) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	type kv struct {
+		k string
+		v int
+	}
+	items := make([]kv, 0, len(m))
+	for k, v := range m {
+		items = append(items, kv{k: k, v: v})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].v != items[j].v {
+			return items[i].v > items[j].v
+		}
+		return items[i].k < items[j].k
+	})
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		parts = append(parts, fmt.Sprintf("%s:%d", it.k, it.v))
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
 func hasObservabilitySignal(obs ObservabilityReport) bool {
 	return obs.E2ELatency.Samples > 0 ||
+		obs.UnreachableFailures.Total > 0 ||
 		obs.AuthDenied > 0 ||
 		obs.SpillReadback.UniqueSpilledRuns > 0 ||
 		obs.SpillReadback.SpillReadbackCalls > 0 ||
@@ -93,6 +150,10 @@ func formatObservabilityText(obs ObservabilityReport) string {
 	} else {
 		fmt.Fprintf(&b, "  e2e_latency: n=%d client_p50=%dms client_p95=%dms server_p50=%dms server_p95=%dms dial_p50=%dms dial_p95=%dms\n",
 			e2e.Samples, e2e.ClientP50MS, e2e.ClientP95MS, e2e.ServerP50MS, e2e.ServerP95MS, e2e.DialP50MS, e2e.DialP95MS)
+	}
+	if obs.UnreachableFailures.Total > 0 {
+		fmt.Fprintf(&b, "  unreachable_failures (sampled lower bound)=%d top=%s\n",
+			obs.UnreachableFailures.Total, formatTopCounts(obs.UnreachableFailures.ErrCounts, 3))
 	}
 	if obs.AuthDenied > 0 {
 		fmt.Fprintf(&b, "  auth_denied=%d\n", obs.AuthDenied)

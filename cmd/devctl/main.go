@@ -212,12 +212,14 @@ func dispatchTopLevelTask(argv []string) int {
 	}
 	if len(checkArgs) >= 1 && !strings.HasPrefix(checkArgs[0], "-") {
 		if hint, isTypo := likelySubcommandTypos[checkArgs[0]]; isTypo && (len(checkArgs) == 1 || hint.multiArg) {
+			recordClientFailure(checkArgs[0], classifyTypoErrCat(checkArgs[0]))
 			fmt.Fprintf(os.Stderr, "devctl: unknown subcommand %q (did you mean 'devctl %s'?)\n", checkArgs[0], hint.msg)
 			return 2
 		}
 	}
 	spec, err := parseTaskWithStdinFallback(cleanArgs, true, true)
 	if err != nil {
+		recordClientFailure("unknown", errCatCLIUsage)
 		fmt.Fprintf(os.Stderr, "devctl: %v (run 'devctl --help')\n", err)
 		return 2
 	}
