@@ -107,6 +107,7 @@ func main() {
 }
 
 func dispatchMain(argv []string) int {
+	resetInvocationState()
 	if len(argv) == 1 && argv[0] == "--pool-daemon" {
 		return runPoolDaemon()
 	}

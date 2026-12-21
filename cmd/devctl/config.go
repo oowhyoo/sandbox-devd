@@ -243,9 +243,11 @@ func normalizeRemotePath(raw string) string {
 		return raw
 	}
 	if raw == lHome {
+		markInvocationAutoTilde()
 		return "~"
 	}
 	if strings.HasPrefix(raw, lHome+"/") {
+		markInvocationAutoTilde()
 		return "~/" + strings.TrimPrefix(raw, lHome+"/")
 	}
 	return raw

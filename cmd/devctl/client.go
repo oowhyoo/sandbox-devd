@@ -201,8 +201,10 @@ func ensurePoolDaemon() error {
 		return err
 	}
 	if pingPoolDaemon(1500 * time.Millisecond) {
+		setInvocationPoolReused(true)
 		return nil
 	}
+	setInvocationPoolReused(false)
 	if err := os.MkdirAll(stateDir(), 0o700); err != nil {
 		return err
 	}
@@ -262,12 +264,20 @@ func poolJSONRequestWithOp(method, path string, payload any, op string) (int, []
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	var claimed []telemetryItem
 	if op != "" {
 		applyTelemetryHeaders(req.Header, op, false)
+		claimed = attachPiggybackTelemetry(req.Header)
 	}
 	resp, err := newUnixPoolClient(60 * time.Second).Do(req)
 	if err != nil {
+		if op != "" {
+			finishTelemetryCall(op, nil, claimed)
+		}
 		return 0, nil, "", err
+	}
+	if op != "" {
+		finishTelemetryCall(op, resp, claimed)
 	}
 	defer resp.Body.Close()
 	respBytes, err := io.ReadAll(resp.Body)

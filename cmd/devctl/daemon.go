@@ -9,8 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -302,11 +304,46 @@ func buildUpstreamRequest(r *http.Request, baseURL, token string, body replayBod
 	return upReq, nil
 }
 
+func attachDialTrace(req *http.Request) (*http.Request, func() int64) {
+	var mu sync.Mutex
+	var start time.Time
+	var dialMS int64
+	reused := false
+	trace := &httptrace.ClientTrace{
+		ConnectStart: func(_, _ string) {
+			mu.Lock()
+			start = time.Now()
+			mu.Unlock()
+		},
+		ConnectDone: func(_, _ string, err error) {
+			mu.Lock()
+			if err == nil && !start.IsZero() {
+				dialMS = max(int64(0), time.Since(start).Milliseconds())
+			}
+			mu.Unlock()
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			mu.Lock()
+			reused = info.Reused
+			mu.Unlock()
+		},
+	}
+	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), func() int64 {
+		mu.Lock()
+		defer mu.Unlock()
+		if reused {
+			return 0
+		}
+		return dialMS
+	}
+}
+
 func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot attemptSlot, body replayBody, retries int) (bool, error) {
 	upReq, err := buildUpstreamRequest(r, slot.baseURL, d.currentConfig().Token, body, retries)
 	if err != nil {
 		return false, err
 	}
+	upReq, getDialMS := attachDialTrace(upReq)
 	resp, err := d.clientFor(slot.baseURL).Do(upReq)
 	if err != nil {
 		if errors.Is(r.Context().Err(), context.Canceled) {
@@ -329,6 +366,7 @@ func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot
 	} else {
 		recordActiveEndpoint(d.currentConfig(), slot.baseURL)
 	}
+	w.Header().Set(hdrDialMS, strconv.FormatInt(getDialMS(), 10))
 	d.streamResponseBack(w, resp, slot.baseURL)
 	d.maybeScheduleUpdateCheck(r.URL.Path, resp.StatusCode, slot.baseURL)
 	return true, nil
