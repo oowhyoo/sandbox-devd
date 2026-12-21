@@ -198,7 +198,7 @@ func (rec *Recorder) appendBoundedTelemetryEvent(ev Event) {
 	_ = rec.writeLocked(line)
 }
 
-func computeObservability(events, serverEvents []parsedEvent) ObservabilityReport {
+func computeE2ELatency(events, serverEvents []parsedEvent) E2ELatencyReport {
 	var clientDurs, dialDurs, serverDurs []int64
 	for _, ev := range events {
 		if ev.RecordKind == RecordKindClientTiming {
@@ -209,16 +209,14 @@ func computeObservability(events, serverEvents []parsedEvent) ObservabilityRepor
 	for _, ev := range serverEvents {
 		serverDurs = append(serverDurs, ev.DurMS)
 	}
-	return ObservabilityReport{
-		E2ELatency: E2ELatencyReport{
-			Samples:       len(clientDurs),
-			ClientP50MS:   percentileInt64(clientDurs, 50),
-			ClientP95MS:   percentileInt64(clientDurs, 95),
-			ServerP50MS:   percentileInt64(serverDurs, 50),
-			ServerP95MS:   percentileInt64(serverDurs, 95),
-			DialP50MS:     percentileInt64(dialDurs, 50),
-			DialP95MS:     percentileInt64(dialDurs, 95),
-			ServerSamples: len(serverDurs),
-		},
+	return E2ELatencyReport{
+		Samples:       len(clientDurs),
+		ClientP50MS:   percentileInt64(clientDurs, 50),
+		ClientP95MS:   percentileInt64(clientDurs, 95),
+		ServerP50MS:   percentileInt64(serverDurs, 50),
+		ServerP95MS:   percentileInt64(serverDurs, 95),
+		DialP50MS:     percentileInt64(dialDurs, 50),
+		DialP95MS:     percentileInt64(dialDurs, 95),
+		ServerSamples: len(serverDurs),
 	}
 }

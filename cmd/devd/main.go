@@ -207,7 +207,10 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	handler := stripDevdPrefix(auth.Middleware(verifier, rec.Middleware(mux)))
+	onDenial := func(d auth.DenialEvent) {
+		rec.RecordAuthDenied(d.Status, d.Reason, d.PathClass, d.ClientIP)
+	}
+	handler := stripDevdPrefix(auth.MiddlewareWithAudit(verifier, onDenial, rec.Middleware(mux)))
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
