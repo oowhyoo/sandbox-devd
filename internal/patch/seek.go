@@ -42,19 +42,26 @@ func seekSequence(lines, pattern []string, start int, eof bool) (int, bool) {
 // seekAllSequence returns all matching start indices for pattern within lines
 // at or after start at the first matching tier in seekMatchers.
 func seekAllSequence(lines, pattern []string, start int) ([]int, bool) {
+	matches, _, ok := seekAllSequenceTier(lines, pattern, start)
+	return matches, ok
+}
+
+// seekAllSequenceTier returns matching start indices and the 1-based match tier
+// (1=exact, 2=trim end, 3=trim both, 4=Unicode punctuation).
+func seekAllSequenceTier(lines, pattern []string, start int) ([]int, int, bool) {
 	if len(pattern) == 0 || len(pattern) > len(lines) {
-		return nil, false
+		return nil, 0, false
 	}
 	limit := len(lines) - len(pattern)
 	if start > limit {
-		return nil, false
+		return nil, 0, false
 	}
-	for _, eq := range seekMatchers {
+	for i, eq := range seekMatchers {
 		if matches := findAllWithMatcher(lines, pattern, start, limit, eq); len(matches) > 0 {
-			return matches, true
+			return matches, i + 1, true
 		}
 	}
-	return nil, false
+	return nil, 0, false
 }
 
 func findWithMatcher(lines, pattern []string, start, limit int, eq func(a, b string) bool) (int, bool) {

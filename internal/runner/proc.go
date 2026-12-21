@@ -348,6 +348,12 @@ func (p *Process) Terminate(grace time.Duration) {
 }
 
 func (p *Process) ExitCode(timedOut bool) int {
+	code, _, _ := p.ExitInfo(timedOut)
+	return code
+}
+
+// ExitInfo waits for process completion and returns (exitCode, termReason, exitSig).
+func (p *Process) ExitInfo(timedOut bool) (int, string, int) {
 	<-p.doneCh
-	return platformExitCode(p.waitErr, timedOut)
+	return platformExitInfo(p.waitErr, timedOut)
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"devd/internal/audit"
 	"devd/internal/auth"
 	"devd/internal/pathguard"
 )
@@ -75,19 +76,33 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	timedOut, clientGone := waitWithHeartbeatAndTimeout(r.Context(), proc, prep.Timeout, nw)
 	if clientGone {
+		spillID := outW.SpillID()
+		audit.UpdateCallMeta(r.Context(), func(m *audit.CallMeta) {
+			m.TermReason = audit.TermCanceled
+			if spillID != "" {
+				m.SpillID = spillID
+			}
+		})
 		return
 	}
 	outW.Finish()
-	code := proc.ExitCode(timedOut)
+	code, termReason, exitSig := proc.ExitInfo(timedOut)
 	exitEvent := map[string]any{
 		"event":       "exited",
 		"exit_code":   code,
 		"timed_out":   timedOut,
+		"term_reason": termReason,
 		"duration_ms": time.Since(startedAt).Milliseconds(),
+	}
+	if termReason == audit.TermSignal && exitSig > 0 {
+		exitEvent["exit_sig"] = exitSig
 	}
 	if truncated, spillBytes := outW.SpillStats(); truncated {
 		exitEvent["truncated"] = true
 		exitEvent["spill_bytes"] = spillBytes
+		if spillID := outW.SpillID(); spillID != "" {
+			exitEvent["spill_id"] = spillID
+		}
 	}
 	nw.write(exitEvent, true)
 }

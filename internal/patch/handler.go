@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
 
+	"devd/internal/audit"
 	"devd/internal/pathguard"
 )
 
@@ -33,14 +36,17 @@ func (h *Handler) HandleWrite(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxPatchRequestBytes)
 	var req WriteOptions
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		recordFileErr(r, audit.FileErrParse)
 		writeJSONError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
 		return
 	}
 	res, err := WriteFile(h.guard, h.locker, req)
 	if err != nil {
+		recordFileErr(r, applyErrToFileErr(err))
 		writeApplyError(w, err)
 		return
 	}
+	recordFileErr(r, audit.FileErrNone)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
 }
@@ -49,14 +55,20 @@ func (h *Handler) HandleEdit(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxPatchRequestBytes)
 	var req EditOptions
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		recordFileErr(r, audit.FileErrParse)
 		writeJSONError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
 		return
 	}
 	res, err := EditFile(h.guard, h.locker, req)
 	if err != nil {
+		recordFileErr(r, applyErrToFileErr(err))
 		writeApplyError(w, err)
 		return
 	}
+	audit.UpdateCallMeta(r.Context(), func(m *audit.CallMeta) {
+		m.FileErr = audit.FileErrNone
+		m.MatchTier = res.MatchTier
+	})
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
 }
@@ -71,6 +83,7 @@ func (h *Handler) HandleRead(w http.ResponseWriter, r *http.Request) {
 	if rawOffset := q.Get("offset"); rawOffset != "" {
 		parsed, err := strconv.ParseInt(rawOffset, 10, 64)
 		if err != nil || parsed < 0 {
+			recordFileErr(r, audit.FileErrInvalid)
 			writeJSONError(w, http.StatusBadRequest, "invalid offset query parameter")
 			return
 		}
@@ -88,11 +101,88 @@ func (h *Handler) HandleRead(w http.ResponseWriter, r *http.Request) {
 		SpillDir: h.spillDir,
 	})
 	if err != nil {
+		recordFileErr(r, applyErrToFileErr(err))
 		writeApplyError(w, err)
 		return
 	}
+	h.recordReadMeta(r, cwd, rawPath, res)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
+}
+
+func recordFileErr(r *http.Request, fileErr string) {
+	audit.UpdateCallMeta(r.Context(), func(m *audit.CallMeta) {
+		m.FileErr = fileErr
+	})
+}
+
+func (h *Handler) recordReadMeta(r *http.Request, cwd, rawPath string, res *ReadResult) {
+	readLines := 0
+	if res.Content != "" && res.End >= res.Start {
+		readLines = res.End - res.Start + 1
+	}
+	continueMode := audit.ContinueNone
+	if res.NextOffset > 0 {
+		continueMode = audit.ContinueNextOffset
+	} else if res.NextLine > 0 {
+		continueMode = audit.ContinueNextLine
+	}
+	spillID := detectSpillID(h.guard, h.spillDir, cwd, rawPath)
+	audit.UpdateCallMeta(r.Context(), func(m *audit.CallMeta) {
+		m.FileErr = audit.FileErrNone
+		m.ReadLines = readLines
+		m.ReadBytes = int64(len(res.Content))
+		m.SliceTruncated = res.Truncated
+		m.ContinueMode = continueMode
+		if spillID != "" {
+			m.SpillReadback = true
+			m.SpillID = spillID
+		}
+	})
+}
+
+func detectSpillID(guard *pathguard.Guard, spillDir, cwd, rawPath string) string {
+	if spillDir == "" || strings.TrimSpace(rawPath) == "" {
+		return ""
+	}
+	baseCWD, err := resolveBaseCWD(guard, cwd)
+	if err != nil {
+		return ""
+	}
+	canon, err := resolveReadPath(guard, baseCWD, rawPath)
+	if err != nil {
+		return ""
+	}
+	spillCanon := spillDir
+	if resolved, err := filepath.EvalSymlinks(spillDir); err == nil {
+		spillCanon = resolved
+	}
+	rel, err := filepath.Rel(spillCanon, canon)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return ""
+	}
+	return audit.SpillIDFromPath(canon)
+}
+
+func applyErrToFileErr(err error) string {
+	var ae *ApplyError
+	if !errors.As(err, &ae) {
+		return audit.FileErrIO
+	}
+	switch ae.Kind {
+	case ErrKindForbidden:
+		return audit.FileErrForbidden
+	case ErrKindNotFound:
+		return audit.FileErrInvalid
+	case ErrKindParse:
+		return audit.FileErrParse
+	case ErrKindConflict:
+		return audit.FileErrConflict
+	case ErrKindMatch:
+		return audit.FileErrMatch
+	default:
+		return audit.FileErrIO
+	}
 }
 
 func writeApplyError(w http.ResponseWriter, err error) {

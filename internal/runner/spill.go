@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"devd/internal/audit"
 )
 
 const (
@@ -213,6 +215,13 @@ func (w *outputCapWriter) SpillStats() (bool, int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.spilled, w.total
+}
+
+// SpillID returns the stable short identifier derived from the spill file basename.
+func (w *outputCapWriter) SpillID() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return audit.SpillIDFromPath(w.spillPath)
 }
 
 // Close idempotently releases any open spill file descriptor.

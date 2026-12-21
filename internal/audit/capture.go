@@ -19,6 +19,9 @@ type captureWriter struct {
 	errBytes   int64
 	truncated  bool
 	spillBytes int64
+	spillID    string
+	termReason string
+	exitSig    int
 	exitCode   *int
 	lineBuf    bytes.Buffer
 	errBuf     bytes.Buffer
@@ -83,6 +86,9 @@ func (c *captureWriter) parseFrame(line []byte) {
 		ExitCode   *int   `json:"exit_code"`
 		Truncated  bool   `json:"truncated"`
 		SpillBytes int64  `json:"spill_bytes"`
+		SpillID    string `json:"spill_id"`
+		TermReason string `json:"term_reason"`
+		ExitSig    int    `json:"exit_sig"`
 	}
 	if json.Unmarshal(line, &ev) != nil {
 		return
@@ -101,6 +107,15 @@ func (c *captureWriter) parseFrame(line []byte) {
 			c.truncated = true
 			c.spillBytes = ev.SpillBytes
 		}
+		if id := sanitizeIDToken(ev.SpillID, maxIDTokenLen); id != "" {
+			c.spillID = id
+		}
+		if validTermReasons[ev.TermReason] {
+			c.termReason = ev.TermReason
+		}
+		if ev.ExitSig > 0 && ev.TermReason == TermSignal {
+			c.exitSig = ev.ExitSig
+		}
 	}
 }
 
@@ -110,6 +125,15 @@ func (c *captureWriter) finalize(ev *Event) {
 	ev.ErrBytes = c.errBytes
 	ev.Truncated = c.truncated
 	ev.SpillBytes = c.spillBytes
+	if c.spillID != "" {
+		ev.SpillID = c.spillID
+	}
+	if c.termReason != "" {
+		ev.TermReason = c.termReason
+	}
+	if c.exitSig > 0 {
+		ev.ExitSig = c.exitSig
+	}
 	if c.status >= http.StatusBadRequest {
 		ev.Err = extractErrorSummary(c.errBuf.Bytes())
 	}
