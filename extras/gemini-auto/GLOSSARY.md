@@ -19,8 +19,16 @@ A monitored Gemini Web tab held in the browser's LRU pool to auto-approve confir
 _Avoid_: background tab, watcher tab
 
 **Worker Lease**:
-A time-bounded, eviction-exempt Gemini Task-mode tab allocated to a host orchestrator (`gswarm`) for isolated delegated work.
+A time-bounded, eviction-exempt Gemini Task-mode tab allocated to a host controller (`gtask` or `gswarm`) for isolated delegated work or attached conversation control.
 _Avoid_: worker tab, job slot
+
+**Task Session**:
+A host-tracked handle binding a short task ID to a target **Account Sandbox**, its active **Worker Lease**, and its cloud **Chat Record**, created either by spawning a fresh Gemini Task or attaching an existing **Chat Record**.
+_Avoid_: job, thread handle, proxy session
+
+**Supervisor Session**:
+A short-lived, independent **Task Session** triggered by a host script to inspect or steer another **Task Session** without self-attachment, then released once the check completes.
+_Avoid_: monitor loop, self-watcher, watchdog tab
 
 **History Worker Tab**:
 A dedicated, single-concurrency background Gemini Web tab managed by the extension to execute structural DOM sidebar pagination, conversation export, and cloud deletion without disrupting the **Pinned `/app` Hub**, **Passive Guard Tab** pool, or active **Worker Lease** slots.
