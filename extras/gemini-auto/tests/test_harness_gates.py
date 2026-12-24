@@ -13,9 +13,10 @@ class HarnessGatesTest(unittest.TestCase):
             ROOT / "gauto",
             ROOT / "gswarm",
             ROOT / "ghistory",
+            ROOT / "gtask",
             ROOT / "ops" / "harnesscheck.py",
         ]
-        for sub in ("app", "swarm", "history", "tests"):
+        for sub in ("app", "swarm", "history", "task", "tests"):
             py_files.extend(sorted((ROOT / sub).glob("*.py")))
         for path in py_files:
             with self.subTest(file=str(path.relative_to(ROOT))):
