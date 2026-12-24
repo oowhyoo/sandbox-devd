@@ -15,11 +15,12 @@ _DURATION_MULT = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
 class TaskError(Exception):
-    def __init__(self, code: str, message: str, exit_code: int = 1):
+    def __init__(self, code: str, message: str, exit_code: int = 1, extra: Optional[dict] = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.exit_code = exit_code
+        self.extra = dict(extra) if isinstance(extra, dict) else {}
 
 
 def utc_now_iso() -> str:
