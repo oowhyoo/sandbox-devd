@@ -52,6 +52,14 @@ class UnixLeaseClient:
             payload["request_id"] = request_id
         return self._request("POST", "/v1/leases", payload)
 
+    def attach_lease(self, chat_url: str, idle_timeout_sec: Optional[int] = None, request_id: str = "") -> tuple:
+        payload = {"chat_url": chat_url}
+        if idle_timeout_sec is not None:
+            payload["idle_timeout_sec"] = int(idle_timeout_sec)
+        if request_id:
+            payload["request_id"] = request_id
+        return self._request("POST", "/v1/leases/attach", payload)
+
     def send_turn(self, lease_id: str, prompt: str, difficulty: Optional[str] = None, interrupt: bool = False, title: str = "") -> tuple:
         payload = {"prompt": prompt, "interrupt": bool(interrupt)}
         if difficulty:

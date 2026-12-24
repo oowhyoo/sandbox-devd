@@ -13,6 +13,7 @@ from task.service import (
     DEFAULT_MAX_STEERS,
     DEFAULT_WAIT_TIMEOUT,
     cmd_accounts,
+    cmd_attach,
     cmd_ls,
     cmd_new,
     cmd_read,
@@ -79,6 +80,25 @@ def _handle_new(args) -> int:
     msg = (
         f"[gtask] Created {res['task_id']} on {res['account']} "
         f"(lease={res['lease_id']} status={res['status']}) {res['chat_url']}"
+    )
+    _emit(res, args.json, msg)
+    return 0
+
+
+def _handle_attach(args) -> int:
+    store = TaskStore()
+    opts = {
+        "account": args.account,
+        "chat_url": args.target,
+        "max_steers": args.max_steers,
+        "idle": args.idle,
+    }
+    res = cmd_attach(store, opts)
+    preview = str(res.get("latest_response") or "").replace("\n", " ").strip()[:200]
+    suffix = f" | latest={preview}" if preview else ""
+    msg = (
+        f"[gtask] Attached {res['task_id']} on {res['account']} "
+        f"(lease={res['lease_id']} status={res['status']}) {res['chat_url']}{suffix}"
     )
     _emit(res, args.json, msg)
     return 0
@@ -177,6 +197,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_new.add_argument("prompt", help="Initial prompt for the task session")
 
+    p_att = sub.add_parser("attach", help="Attach an existing canonical /app/<id> chat record")
+    p_att.add_argument("-a", "--account", default="", help="Target account sandbox name")
+    p_att.add_argument("--max-steers", type=int, default=DEFAULT_MAX_STEERS, help="Max follow-up steers")
+    p_att.add_argument("--idle", default=DEFAULT_IDLE_SPEC, help="Idle timeout duration (e.g. 90m, 2h)")
+    p_att.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_att.add_argument("target", help="Canonical https://gemini.google.com/app/<id> URL or bare chat_id")
+
     p_ls = sub.add_parser("ls", help="List task sessions reconciled against live leases")
     p_ls.add_argument("-a", "--account", default="", help="Filter by account sandbox name")
     p_ls.add_argument("--all", dest="show_all", action="store_true", help="Include RELEASED and HALTED sessions")
@@ -218,6 +245,7 @@ def main(argv=None) -> int:
     handlers = {
         "accounts": _handle_accounts,
         "new": _handle_new,
+        "attach": _handle_attach,
         "ls": _handle_ls,
         "read": _handle_read,
         "send": _handle_send,

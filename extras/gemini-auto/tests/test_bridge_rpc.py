@@ -85,6 +85,25 @@ class FakeExtensionPeer:
             }
             self.leases[lid] = rec
             self.send_json({"reply_to": rid, "ok": True, "http_status": 201, "data": {"ok": True, **rec}})
+        elif action == "attach_lease":
+            url = str(p.get("chat_url") or "")
+            if not url.startswith("https://gemini.google.com/app/"):
+                self.send_json({"reply_to": rid, "ok": False, "http_status": 400, "error": {"code": "ERR_INVALID_CHAT_URL", "message": "invalid url"}})
+                return
+            for existing_lid, rec in self.leases.items():
+                if rec.get("chat_url") == url:
+                    self.send_json({"reply_to": rid, "ok": False, "http_status": 409, "error": {"code": "ERR_ALREADY_LEASED", "message": "already leased", "existing_lease_id": existing_lid}})
+                    return
+            lid = f"ls_{len(self.leases) + 1}"
+            rec = {
+                "lease_id": lid, "target_id": f"tab_{lid}", "chat_url": url,
+                "title": "Attached", "difficulty": "standard", "status": "TURN_COMPLETED",
+                "page_phase": "COMPLETED", "turn_seq": 0, "approvals": 0,
+                "active_streams": 0, "is_generating": False, "has_pending_card": False,
+                "latest_response": "Existing answer.",
+            }
+            self.leases[lid] = rec
+            self.send_json({"reply_to": rid, "ok": True, "http_status": 201, "data": {"ok": True, "lease_id": lid, "target_id": rec["target_id"], "chat_url": url, "title": "Attached", "status": "TURN_COMPLETED", "latest_response": "Existing answer."}})
         elif action == "list_leases":
             self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "leases": list(self.leases.values())}})
         elif action == "get_lease":
@@ -435,7 +454,42 @@ class BridgeRPCTests(unittest.TestCase):
                     hits.append(f"{path.relative_to(root)}:{idx}: {line.strip()}")
         self.assertEqual(hits, [], msg="Unexpected authuser / /u/N references:\n" + "\n".join(hits))
         manifest = json.loads((root / "extension" / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "4.0.7")
+        self.assertEqual(manifest["version"], "4.0.8")
+
+    def test_attach_lease_wakes_coalesces_and_forwards_errors(self):
+        _td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
+        peer = FakeExtensionPeer(bridge.ws_port_bound)
+        self.addCleanup(peer.close)
+        bridge.mode = "standby"
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "active_leases": 0}})
+        time.sleep(0.05)
+
+        url = "https://gemini.google.com/app/existing_abc"
+        st1, d1 = self._unix_req(cfg.sock_path, "POST", "/v1/leases/attach", json_body={"chat_url": url, "request_id": "att-req-1"})
+        self.assertEqual(st1, 201)
+        self.assertTrue(d1["ok"])
+        self.assertEqual(d1["chat_url"], url)
+        self.assertEqual(d1["latest_response"], "Existing answer.")
+        self.assertEqual(bridge.mode, "guard", "POST /v1/leases/attach must wake supervisor from standby")
+
+        # Duplicate request_id coalesces without sending a second RPC
+        st2, d2 = self._unix_req(cfg.sock_path, "POST", "/v1/leases/attach", json_body={"chat_url": url, "request_id": "att-req-1"})
+        self.assertEqual(st2, 201)
+        self.assertEqual(d2["lease_id"], d1["lease_id"])
+        attach_rpcs = [m for m in peer.received if m.get("type") == "RPC" and m.get("action") == "attach_lease"]
+        self.assertEqual(len(attach_rpcs), 1)
+
+        # New request_id for already-leased URL returns 409 ERR_ALREADY_LEASED with existing_lease_id
+        st3, d3 = self._unix_req(cfg.sock_path, "POST", "/v1/leases/attach", json_body={"chat_url": url, "request_id": "att-req-2"})
+        self.assertEqual(st3, 409)
+        self.assertFalse(d3["ok"])
+        self.assertEqual(d3["error"]["code"], "ERR_ALREADY_LEASED")
+        self.assertEqual(d3["error"]["existing_lease_id"], d1["lease_id"])
+
+        # Invalid URL returns 400 ERR_INVALID_CHAT_URL
+        st4, d4 = self._unix_req(cfg.sock_path, "POST", "/v1/leases/attach", json_body={"chat_url": "https://evil.com/app/abc"})
+        self.assertEqual(st4, 400)
+        self.assertEqual(d4["error"]["code"], "ERR_INVALID_CHAT_URL")
 
 
 if __name__ == "__main__":

@@ -55,6 +55,41 @@ class _FakeBridgeHandler(http.server.BaseHTTPRequestHandler):
                 st, code, msg = srv.wake_error
                 return self._send_json(st, {"ok": False, "error": {"code": code, "message": msg}})
             return self._send_json(200, dict(srv.health_doc, woke=True))
+        if self.path == "/v1/leases/attach":
+            chat_url = str(body.get("chat_url") or "")
+            if not chat_url.startswith("https://gemini.google.com/app/"):
+                return self._send_json(400, {"ok": False, "error": {"code": "ERR_INVALID_CHAT_URL", "message": "invalid chat url"}})
+            rid = body.get("request_id") or ""
+            if rid and rid in srv.idem:
+                return self._send_json(201, srv.idem[rid])
+            for existing_lid, rec in srv.leases.items():
+                if rec.get("chat_url") == chat_url:
+                    return self._send_json(409, {"ok": False, "error": {"code": "ERR_ALREADY_LEASED", "message": "already leased", "existing_lease_id": existing_lid}})
+            srv.seq += 1
+            lid = f"ls_{srv.seq:03d}"
+            lease = {
+                "lease_id": lid,
+                "target_id": f"tab_{srv.seq}",
+                "chat_url": chat_url,
+                "title": "Attached Chat",
+                "difficulty": "standard",
+                "status": "TURN_COMPLETED",
+                "turn_seq": 0,
+                "latest_response": "Existing answer preview text.",
+            }
+            srv.leases[lid] = lease
+            resp = {
+                "ok": True,
+                "lease_id": lid,
+                "target_id": lease["target_id"],
+                "chat_url": chat_url,
+                "title": lease["title"],
+                "status": lease["status"],
+                "latest_response": lease["latest_response"],
+            }
+            if rid:
+                srv.idem[rid] = resp
+            return self._send_json(201, resp)
         if self.path.endswith("/send") and self.path.startswith("/v1/leases/"):
             lid = self.path.split("/")[3]
             if lid not in srv.leases:
@@ -182,6 +217,18 @@ class LeaseClientExtensionTests(unittest.TestCase):
         self.assertTrue(listed["ok"])
         self.assertEqual(len(listed["leases"]), 1)
         self.assertEqual(listed["leases"][0]["lease_id"], doc["lease_id"])
+
+    def test_attach_lease_passes_url_idle_and_request_id(self):
+        client = UnixLeaseClient(self.sock_path)
+        st, doc = client.attach_lease("https://gemini.google.com/app/chat_x", idle_timeout_sec=1800, request_id="att-123")
+        self.assertEqual(st, 201)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(self.srv.requests[-1][1], "/v1/leases/attach")
+        self.assertEqual(self.srv.requests[-1][2], {
+            "chat_url": "https://gemini.google.com/app/chat_x",
+            "idle_timeout_sec": 1800,
+            "request_id": "att-123",
+        })
 
 
 import subprocess
@@ -416,6 +463,45 @@ class GtaskLifecycleTests(GtaskCliBase):
 
         self.assertEqual(len(set(ids)), 24)
         self.assertEqual(len(store.list_tasks()), 24)
+
+    def test_attach_normalizes_id_and_url_and_persists_task(self):
+        self._add_sandbox("pro01", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        proc = self._run_gtask("attach", "-a", "pro01", "--max-steers", "8", "--idle", "90m", "abc_123-XYZ", "--json")
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr} stdout={proc.stdout}")
+        res = json.loads(proc.stdout)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["account"], "pro01")
+        self.assertEqual(res["chat_url"], "https://gemini.google.com/app/abc_123-XYZ")
+        self.assertEqual(res["status"], "ACTIVE")
+        self.assertEqual(res["max_steers"], 8)
+        self.assertEqual(res["idle_timeout_sec"], 5400)
+        self.assertEqual(res["latest_response"], "Existing answer preview text.")
+        stored = TaskStore(root=self.root).get_task(res["task_id"])
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["lease_id"], res["lease_id"])
+
+    def test_attach_rejects_invalid_urls_with_exit_2(self):
+        self._add_sandbox("pro01", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        for bad in ("https://gemini.google.com/u/1/app/abc", "https://evil.com/app/abc", "https://gemini.google.com/app"):
+            proc = self._run_gtask("attach", "-a", "pro01", bad, "--json")
+            self.assertEqual(proc.returncode, 2, msg=f"bad={bad} stdout={proc.stdout} stderr={proc.stderr}")
+            err = json.loads(proc.stdout)
+            self.assertEqual(err["error"]["code"], "ERR_INVALID_CHAT_URL")
+        self.assertEqual(self.servers["pro01"].requests, [])
+        self.assertEqual(TaskStore(root=self.root).list_tasks(), [])
+
+    def test_attach_duplicate_409_relinks_existing_task_without_duplicate_tab(self):
+        self._add_sandbox("pro01", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        url = "https://gemini.google.com/app/dup_chat_99"
+        first = json.loads(self._run_gtask("attach", "-a", "pro01", url, "--json").stdout)
+        # Second attach hits 409 ERR_ALREADY_LEASED and returns existing Task Session
+        proc2 = self._run_gtask("attach", "-a", "pro01", url, "--json")
+        self.assertEqual(proc2.returncode, 0, msg=f"stderr={proc2.stderr} stdout={proc2.stdout}")
+        second = json.loads(proc2.stdout)
+        self.assertEqual(second["task_id"], first["task_id"])
+        self.assertEqual(second["lease_id"], first["lease_id"])
+        self.assertEqual(len(self.servers["pro01"].leases), 1)
+        self.assertEqual(len(TaskStore(root=self.root).list_tasks()), 1)
 
 
 class GtaskSupervisionTests(GtaskCliBase):

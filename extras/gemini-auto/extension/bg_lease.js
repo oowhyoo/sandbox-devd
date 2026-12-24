@@ -156,6 +156,33 @@
       return val;
     }
 
+    function normalizeChatUrl(raw) {
+      let parsed;
+      try {
+        parsed = new URL(String(raw || '').trim());
+      } catch (_) {
+        throw makeRpcError(400, 'ERR_INVALID_CHAT_URL', `invalid chat_url: ${raw}`);
+      }
+      const origin = ctx.getAppOrigin();
+      if (parsed.origin !== origin) {
+        throw makeRpcError(400, 'ERR_INVALID_CHAT_URL', `chat_url origin must be ${origin}`);
+      }
+      const m = /^\/app\/([A-Za-z0-9_-]+)\/?$/.exec(parsed.pathname);
+      if (!m) {
+        throw makeRpcError(400, 'ERR_INVALID_CHAT_URL', `chat_url path must be /app/<id>: ${parsed.pathname}`);
+      }
+      return `${origin}/app/${m[1]}`;
+    }
+
+    function findLeaseByChatUrl(normUrl) {
+      for (const [lid, rec] of leases.entries()) {
+        try {
+          if (normalizeChatUrl(rec.chatUrl) === normUrl) return lid;
+        } catch (_) {}
+      }
+      return '';
+    }
+
     function onLeaseReport(tabId, rec) {
       const lid = tabToLease.get(tabId);
       if (!lid) return;
@@ -277,6 +304,79 @@
       }
     }
 
+    async function findPassiveTabByUrl(normUrl) {
+      const allTabs = await chrome.tabs.query({}).catch(() => []);
+      for (const t of allTabs) {
+        if (!t?.id || t.pinned || tabToLease.has(t.id)) continue;
+        try {
+          if (normalizeChatUrl(t.url) === normUrl) return t;
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    async function attachLease(payload, opts = {}) {
+      const chatUrl = normalizeChatUrl(payload.chat_url);
+      const deadlineMs = Number(opts.deadlineMs) || 0;
+      if (ctx.isCaptchaHalt()) throw makeRpcError(503, 'ERR_CAPTCHA_HALT', 'captcha challenge active');
+      if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(503, 'ERR_AUTH_REQUIRED', 'Google session signed out');
+      const existingLid = findLeaseByChatUrl(chatUrl);
+      if (existingLid) {
+        const dup = makeRpcError(409, 'ERR_ALREADY_LEASED', `chat_url already leased by ${existingLid}`);
+        dup.existingLeaseId = existingLid;
+        throw dup;
+      }
+      if ((leases.size + pendingCreates.size) >= MAX_WORKER_LEASES) {
+        throw makeRpcError(429, 'ERR_LEASE_CAPACITY', 'max 5 concurrent worker leases reached');
+      }
+      const leaseId = randomLeaseId();
+      pendingCreates.add(leaseId);
+      let tab = null;
+      let createdTab = false;
+      try {
+        tab = await findPassiveTabByUrl(chatUrl);
+        if (!tab) {
+          tab = await chrome.tabs.create({ url: chatUrl, active: false, pinned: false });
+          createdTab = true;
+        }
+        const now = Date.now();
+        const rec = {
+          leaseId, tabId: tab.id, chatUrl, title: String(tab.title || ''), desiredTitle: '',
+          difficulty: 'standard', turnSeq: 0, pendingTurnSeq: 0, baselineRespCount: 0,
+          sawTurnActivity: true, dispatching: false, approvals: 0,
+          createdAt: now, turnStartedAt: now, lastActivityAt: now,
+          idleTimeoutSec: Number(payload.idle_timeout_sec) || 7200
+        };
+        leases.set(leaseId, rec); tabToLease.set(tab.id, leaseId); pendingCreates.delete(leaseId);
+        await persistLeases();
+
+        const ready = await sendTabMsg(tab.id, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: false, timeoutMs: 12000 }, 13000);
+        if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');
+        checkDeadline(deadlineMs);
+
+        const view = await serializeLease(rec, true);
+        rec.lastActivityAt = Date.now();
+        await persistLeases();
+        ctx.markDirty();
+        return {
+          httpStatus: 201,
+          data: {
+            ok: true, lease_id: leaseId, target_id: String(tab.id), chat_url: view.chat_url || chatUrl,
+            title: view.title, status: view.status, latest_response: view.latest_response
+          }
+        };
+      } catch (err) {
+        pendingCreates.delete(leaseId); leases.delete(leaseId);
+        if (tab?.id) {
+          tabToLease.delete(tab.id);
+          if (createdTab) await chrome.tabs.remove(tab.id).catch(() => {});
+        }
+        await persistLeases();
+        if (err.httpStatus) throw err;
+        throw makeRpcError(502, 'ERR_ATTACH_FAILED', String(err?.message || err));
+      }
+    }
+
     function sendTurn(payload, opts = {}) {
       const leaseId = String(payload.lease_id || '');
       const prompt = requirePrompt(payload.prompt);
@@ -349,6 +449,7 @@
       const p = payload || {};
       const rid = String(p.request_id || '');
       if (action === 'create_lease') return runIdempotent(rid ? `create:${rid}` : '', () => createLease(p, opts));
+      if (action === 'attach_lease') return runIdempotent(rid ? `attach:${rid}` : '', () => attachLease(p, opts));
       if (action === 'send_turn') return runIdempotent(rid ? `turn:${p.lease_id || ''}:${rid}` : '', () => sendTurn(p, opts));
       if (action === 'stop_turn') return stopTurn(payload || {});
       if (action === 'release_lease') return releaseLease(payload || {});

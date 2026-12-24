@@ -42,7 +42,7 @@ function createLeaseHarness() {
           report: {
             url: t ? t.url : '',
             title: t ? t.title : '',
-            turnSeq: rec.turnSeq || 1,
+            turnSeq: rec.turnSeq !== undefined ? rec.turnSeq : 1,
             phase: rec.phase || 'IDLE',
             respCount: rec.respCount || 0,
             isGenerating: Boolean(rec.isGenerating),
@@ -222,9 +222,111 @@ async function testRehydrateRecoversPendingTurnAndPrunesDeadTabs() {
   assert.strictEqual(listed.data.leases[0].turn_seq, 2, 'pendingTurnSeq confirmed by snapshot must commit on rehydrate');
 }
 
+async function testAttachValidationCapacityAndHaltGuards() {
+  const h = createLeaseHarness();
+  const tabsBefore = h.tabs.length;
+  for (const bad of ['https://gemini.google.com/u/1/app/abc123', 'https://evil.com/app/abc123', 'https://gemini.google.com/app', 'not-a-url']) {
+    let err = null;
+    try {
+      await h.leaseCtl.handleRpc('attach_lease', { chat_url: bad });
+    } catch (e) {
+      err = e;
+    }
+    assert(err && err.httpStatus === 400 && err.code === 'ERR_INVALID_CHAT_URL', `Expected 400 ERR_INVALID_CHAT_URL for ${bad}, got ${err}`);
+  }
+  assert.strictEqual(h.tabs.length, tabsBefore, 'Invalid attach URLs must open zero tabs');
+
+  h.setAuthState('AUTH_REQUIRED');
+  let authErr = null;
+  try {
+    await h.leaseCtl.handleRpc('attach_lease', { chat_url: 'https://gemini.google.com/app/chat_auth' });
+  } catch (e) {
+    authErr = e;
+  }
+  assert(authErr && authErr.httpStatus === 503 && authErr.code === 'ERR_AUTH_REQUIRED', `Expected 503 ERR_AUTH_REQUIRED, got ${authErr}`);
+  h.setAuthState('OK');
+
+  h.setCaptchaHalt(true);
+  let capHaltErr = null;
+  try {
+    await h.leaseCtl.handleRpc('attach_lease', { chat_url: 'https://gemini.google.com/app/chat_cap' });
+  } catch (e) {
+    capHaltErr = e;
+  }
+  assert(capHaltErr && capHaltErr.httpStatus === 503 && capHaltErr.code === 'ERR_CAPTCHA_HALT', `Expected 503 ERR_CAPTCHA_HALT, got ${capHaltErr}`);
+  h.setCaptchaHalt(false);
+
+  for (let i = 1; i <= 5; i++) {
+    await h.leaseCtl.handleRpc('attach_lease', { chat_url: `https://gemini.google.com/app/cap_${i}` });
+  }
+  let capErr = null;
+  try {
+    await h.leaseCtl.handleRpc('attach_lease', { chat_url: 'https://gemini.google.com/app/cap_6' });
+  } catch (e) {
+    capErr = e;
+  }
+  assert(capErr && capErr.httpStatus === 429 && capErr.code === 'ERR_LEASE_CAPACITY', `Expected 429 ERR_LEASE_CAPACITY, got ${capErr}`);
+}
+
+async function testAttachPromotesPassiveTabOpensNewAndGuardsDuplicate() {
+  const h = createLeaseHarness();
+  h.tabs.push({ id: 300, url: 'https://gemini.google.com/app/chat_existing', title: 'Existing Chat', pinned: false, active: false });
+  h.poolRecs.set(300, {
+    url: 'https://gemini.google.com/app/chat_existing',
+    title: 'Existing Chat',
+    awaitingNewDocFrom: '',
+    turnSeq: 0,
+    phase: 'COMPLETED',
+    respCount: 2,
+    isGenerating: false,
+    anyPendingCard: false,
+    activeStreams: new Set(),
+    lastClickTs: 0,
+    latestResponse: 'Prior answer ready.'
+  });
+  const tabsAfterSeed = h.tabs.length;
+
+  const [a1, a2] = await Promise.all([
+    h.leaseCtl.handleRpc('attach_lease', { chat_url: 'https://gemini.google.com/app/chat_existing', request_id: 'att-1' }),
+    h.leaseCtl.handleRpc('attach_lease', { chat_url: 'https://gemini.google.com/app/chat_existing', request_id: 'att-1' })
+  ]);
+  assert.strictEqual(a1.httpStatus, 201);
+  assert.strictEqual(a1.data.lease_id, a2.data.lease_id, 'Concurrent attach_lease with same request_id must coalesce');
+  assert.strictEqual(a1.data.target_id, '300', 'Must promote existing passive guard tab');
+  assert.strictEqual(a1.data.chat_url, 'https://gemini.google.com/app/chat_existing');
+  assert.strictEqual(a1.data.status, 'TURN_COMPLETED');
+  assert.strictEqual(a1.data.latest_response, 'Prior answer ready.');
+  assert.strictEqual(h.tabs.length, tabsAfterSeed, 'Promoting passive tab must open zero new tabs');
+
+  const waitMsgs = h.sentTabMessages.filter((m) => m.tabId === 300 && m.payload.type === 'LEASE_WAIT_COMPOSER');
+  assert.strictEqual(waitMsgs.length, 1);
+  assert.strictEqual(waitMsgs[0].payload.requireTaskToggle, false, 'Attach must not toggle Task mode');
+
+  const got = await h.leaseCtl.handleRpc('get_lease', { lease_id: a1.data.lease_id });
+  assert.strictEqual(got.data.lease.turn_seq, 0);
+  assert.strictEqual(got.data.lease.latest_response, 'Prior answer ready.');
+
+  let dupErr = null;
+  try {
+    await h.leaseCtl.handleRpc('attach_lease', { chat_url: 'https://gemini.google.com/app/chat_existing' });
+  } catch (e) {
+    dupErr = e;
+  }
+  assert(dupErr && dupErr.httpStatus === 409 && dupErr.code === 'ERR_ALREADY_LEASED', `Expected 409 ERR_ALREADY_LEASED, got ${dupErr}`);
+  assert.strictEqual(dupErr.existingLeaseId, a1.data.lease_id);
+
+  // Open new tab when no passive tab exists on that URL
+  const b = await h.leaseCtl.handleRpc('attach_lease', { chat_url: 'https://gemini.google.com/app/chat_new' });
+  assert.strictEqual(b.httpStatus, 201);
+  assert.strictEqual(b.data.chat_url, 'https://gemini.google.com/app/chat_new');
+  assert.strictEqual(h.tabs.length, tabsAfterSeed + 1, 'New tab must be opened when URL not already open');
+}
+
 runHarnessTests([
   ['capacity_and_idempotency', testCapacityAndIdempotency],
   ['hub_mode_restored_even_on_actuation_failure', testHubModeRestoredEvenOnActuationFailure],
   ['turn_completion_post_click_quiet_guard_and_release', testTurnCompletionPostClickQuietGuardAndRelease],
-  ['rehydrate_recovers_pending_turn_and_prunes_dead_tabs', testRehydrateRecoversPendingTurnAndPrunesDeadTabs]
+  ['rehydrate_recovers_pending_turn_and_prunes_dead_tabs', testRehydrateRecoversPendingTurnAndPrunesDeadTabs],
+  ['attach_validation_capacity_and_halt_guards', testAttachValidationCapacityAndHaltGuards],
+  ['attach_promotes_passive_tab_opens_new_and_guards_duplicate', testAttachPromotesPassiveTabOpensNewAndGuardsDuplicate]
 ]);
