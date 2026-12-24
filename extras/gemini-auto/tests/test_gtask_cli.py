@@ -55,6 +55,33 @@ class _FakeBridgeHandler(http.server.BaseHTTPRequestHandler):
                 st, code, msg = srv.wake_error
                 return self._send_json(st, {"ok": False, "error": {"code": code, "message": msg}})
             return self._send_json(200, dict(srv.health_doc, woke=True))
+        if self.path.endswith("/send") and self.path.startswith("/v1/leases/"):
+            lid = self.path.split("/")[3]
+            if lid not in srv.leases:
+                return self._send_json(404, {"ok": False, "error": {"code": "ERR_LEASE_NOT_FOUND", "message": "not found"}})
+            if srv.send_error:
+                st, code, msg = srv.send_error
+                return self._send_json(st, {"ok": False, "error": {"code": code, "message": msg}})
+            lease = srv.leases[lid]
+            lease["turn_seq"] = int(lease.get("turn_seq") or 0) + 1
+            if body.get("difficulty"):
+                lease["difficulty"] = body["difficulty"]
+            if body.get("title"):
+                lease["title"] = body["title"]
+            lease["status"] = "RUNNING"
+            return self._send_json(200, {
+                "ok": True,
+                "lease_id": lid,
+                "turn_seq": lease["turn_seq"],
+                "difficulty": lease["difficulty"],
+                "desired_title": lease.get("title") or "",
+            })
+        if self.path.endswith("/stop") and self.path.startswith("/v1/leases/"):
+            lid = self.path.split("/")[3]
+            if lid not in srv.leases:
+                return self._send_json(404, {"ok": False, "error": {"code": "ERR_LEASE_NOT_FOUND", "message": "not found"}})
+            srv.leases[lid]["status"] = "TURN_COMPLETED"
+            return self._send_json(200, {"ok": True, "lease_id": lid, "stopped": True})
         if self.path == "/v1/leases":
             if srv.create_error:
                 st, code, msg = srv.create_error
@@ -114,6 +141,7 @@ class _UnixHTTPServer(socketserver.ThreadingUnixStreamServer):
         self.requests = []
         self.wake_error = None
         self.create_error = None
+        self.send_error = None
         self.health_doc = {
             "ok": True,
             "mode": "guard",
@@ -388,6 +416,195 @@ class GtaskLifecycleTests(GtaskCliBase):
 
         self.assertEqual(len(set(ids)), 24)
         self.assertEqual(len(store.list_tasks()), 24)
+
+
+class GtaskSupervisionTests(GtaskCliBase):
+    def test_read_fetches_live_lease_bounds_preview_and_supports_full(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        created = json.loads(self._run_gtask("new", "Summarize", "--json").stdout)
+        lid = created["lease_id"]
+        long_text = "A" * 1200
+        self.servers["main"].leases[lid].update(
+            {
+                "status": "TURN_COMPLETED",
+                "turn_seq": 2,
+                "approvals": 3,
+                "title": "Updated Title",
+                "latest_response": long_text,
+            }
+        )
+
+        proc = self._run_gtask("read", created["task_id"], "--json")
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr} stdout={proc.stdout}")
+        res = json.loads(proc.stdout)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["task_id"], created["task_id"])
+        self.assertEqual(res["status"], "TURN_COMPLETED")
+        self.assertEqual(res["turn_seq"], 2)
+        self.assertEqual(res["approvals"], 3)
+        self.assertEqual(res["chat_url"], created["chat_url"])
+        self.assertLess(len(res["latest_response"]), len(long_text))
+        self.assertTrue(res["truncated"])
+
+        saved = json.loads((self.root / "tasks.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["tasks"][created["task_id"]]["title"], "Updated Title")
+
+        full_proc = self._run_gtask("read", created["task_id"], "--full", "--json")
+        self.assertEqual(full_proc.returncode, 0, msg=f"stderr={full_proc.stderr} stdout={full_proc.stdout}")
+        full_res = json.loads(full_proc.stdout)
+        self.assertEqual(full_res["latest_response"], long_text)
+        self.assertFalse(full_res["truncated"])
+
+    def test_send_updates_metadata_and_enforces_steer_budget(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        created = json.loads(self._run_gtask("new", "--max-steers", "2", "Initial", "--json").stdout)
+        tid = created["task_id"]
+
+        p1 = self._run_gtask("send", tid, "-d", "hard", "--interrupt", "-t", "Escalated", "Refine 1", "--json")
+        self.assertEqual(p1.returncode, 0, msg=f"stderr={p1.stderr} stdout={p1.stdout}")
+        r1 = json.loads(p1.stdout)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["steer_count"], 1)
+        self.assertEqual(r1["max_steers"], 2)
+        self.assertEqual(r1["difficulty"], "hard")
+        self.assertEqual(r1["title"], "Escalated")
+
+        p2 = self._run_gtask("send", tid, "Refine 2", "--json")
+        self.assertEqual(p2.returncode, 0, msg=f"stderr={p2.stderr} stdout={p2.stdout}")
+        self.assertEqual(json.loads(p2.stdout)["steer_count"], 2)
+
+        send_reqs_before = [r for r in self.servers["main"].requests if r[1].endswith("/send")]
+        self.assertEqual(len(send_reqs_before), 2)
+        self.assertTrue(send_reqs_before[0][2]["interrupt"])
+        self.assertEqual(send_reqs_before[0][2]["difficulty"], "hard")
+
+        # 3rd send exceeds max_steers=2 -> exit code 3, no /send request emitted
+        p3 = self._run_gtask("send", tid, "Refine 3", "--json")
+        self.assertEqual(p3.returncode, 3, msg=f"stderr={p3.stderr} stdout={p3.stdout}")
+        err = json.loads(p3.stdout)
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error"]["code"], "ERR_STEER_BUDGET_EXCEEDED")
+        self.assertEqual(err["error"]["steer_count"], 2)
+        self.assertEqual(err["error"]["max_steers"], 2)
+        self.assertEqual(err["error"]["chat_url"], created["chat_url"])
+        send_reqs_after = [r for r in self.servers["main"].requests if r[1].endswith("/send")]
+        self.assertEqual(len(send_reqs_after), 2)
+
+        saved = json.loads((self.root / "tasks.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["tasks"][tid]["steer_count"], 2)
+        self.assertEqual(saved["tasks"][tid]["difficulty"], "hard")
+        self.assertEqual(saved["tasks"][tid]["title"], "Escalated")
+
+    def test_send_fails_fast_on_auth_or_captcha_halt(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        created = json.loads(self._run_gtask("new", "Initial", "--json").stdout)
+        tid = created["task_id"]
+        self.servers["main"].send_error = (503, "ERR_AUTH_REQUIRED", "sign in required")
+        proc = self._run_gtask("send", tid, "Follow up", "--json")
+        self.assertNotEqual(proc.returncode, 0)
+        err = json.loads(proc.stdout)
+        self.assertEqual(err["error"]["code"], "ERR_AUTH_REQUIRED")
+        self.assertEqual(err["error"]["chat_url"], created["chat_url"])
+        self.assertEqual(err["error"]["vnc_port"], self.accounts["main"].vnc_port)
+
+    def test_stop_halts_generation_and_keeps_lease_open(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        created = json.loads(self._run_gtask("new", "Long job", "--json").stdout)
+        tid = created["task_id"]
+        lid = created["lease_id"]
+        proc = self._run_gtask("stop", tid, "--json")
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr} stdout={proc.stdout}")
+        res = json.loads(proc.stdout)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["stopped"])
+        self.assertIn(lid, self.servers["main"].leases)
+        saved = json.loads((self.root / "tasks.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["tasks"][tid]["status"], "ACTIVE")
+
+    def test_read_halts_on_status_or_matching_card_skipped_anomaly(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        t_other = json.loads(self._run_gtask("new", "Other task", "--json").stdout)
+        t_card = json.loads(self._run_gtask("new", "Card task", "--json").stdout)
+        t_auth = json.loads(self._run_gtask("new", "Auth task", "--json").stdout)
+        t_cap = json.loads(self._run_gtask("new", "Captcha task", "--json").stdout)
+        t_tab = json.loads(self._run_gtask("new", "Tab task", "--json").stdout)
+
+        card_cid = t_card["chat_url"].rsplit("/", 1)[-1]
+        diag_path = self.accounts["main"].state_dir / "diagnostics.jsonl"
+        diag_path.write_text(
+            json.dumps({
+                "kind": "card_skipped",
+                "reason": "button_disabled",
+                "chat_id": card_cid,
+                "ts": "2026-12-25T00:00:00Z",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        # Non-matching task stays RUNNING
+        self.servers["main"].leases[t_other["lease_id"]]["status"] = "RUNNING"
+        other_res = json.loads(self._run_gtask("read", t_other["task_id"], "--json").stdout)
+        self.assertEqual(other_res["status"], "RUNNING")
+        self.assertIsNone(other_res["anomaly"])
+
+        # Matching card_skipped -> HALTED
+        self.servers["main"].leases[t_card["lease_id"]]["status"] = "RUNNING"
+        card_res = json.loads(self._run_gtask("read", t_card["task_id"], "--json").stdout)
+        self.assertEqual(card_res["status"], "HALTED")
+        self.assertIn("card_skipped", card_res["halt_reason"])
+        self.assertIn("button_disabled", card_res["halt_reason"])
+        self.assertEqual(card_res["chat_url"], t_card["chat_url"])
+        self.assertEqual(card_res["vnc_port"], self.accounts["main"].vnc_port)
+
+        for created, halt_status in (
+            (t_auth, "AUTH_REQUIRED"),
+            (t_cap, "CAPTCHA_HALT"),
+            (t_tab, "TAB_CLOSED"),
+        ):
+            with self.subTest(halt_status=halt_status):
+                self.servers["main"].leases[created["lease_id"]]["status"] = halt_status
+                r = json.loads(self._run_gtask("read", created["task_id"], "--json").stdout)
+                self.assertEqual(r["status"], "HALTED")
+                self.assertEqual(r["halt_reason"], halt_status)
+                self.assertEqual(r["vnc_port"], self.accounts["main"].vnc_port)
+                saved = json.loads((self.root / "tasks.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["tasks"][created["task_id"]]["status"], "HALTED")
+
+    def test_wait_all_any_halt_and_timeout(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        t1 = json.loads(self._run_gtask("new", "Job 1", "--json").stdout)
+        t2 = json.loads(self._run_gtask("new", "Job 2", "--json").stdout)
+        self.servers["main"].leases[t1["lease_id"]]["status"] = "TURN_COMPLETED"
+        self.servers["main"].leases[t2["lease_id"]]["status"] = "RUNNING"
+
+        # --any succeeds immediately when t1 is TURN_COMPLETED
+        p_any = self._run_gtask("wait", t1["task_id"], t2["task_id"], "--any", "--timeout", "2s", "--json")
+        self.assertEqual(p_any.returncode, 0, msg=f"stderr={p_any.stderr} stdout={p_any.stdout}")
+        r_any = json.loads(p_any.stdout)
+        self.assertTrue(r_any["ok"])
+        self.assertEqual(r_any["outcome"], "COMPLETED")
+
+        # wait all times out when t2 stays RUNNING
+        p_to = self._run_gtask("wait", t1["task_id"], t2["task_id"], "--timeout", "1s", "--json")
+        self.assertNotEqual(p_to.returncode, 0)
+        r_to = json.loads(p_to.stdout)
+        self.assertEqual(r_to["error"]["code"], "ERR_WAIT_TIMEOUT")
+
+        # wait returns exit 0 when all complete
+        self.servers["main"].leases[t2["lease_id"]]["status"] = "TURN_COMPLETED"
+        p_ok = self._run_gtask("wait", t1["task_id"], t2["task_id"], "--timeout", "2s", "--json")
+        self.assertEqual(p_ok.returncode, 0, msg=f"stderr={p_ok.stderr} stdout={p_ok.stdout}")
+        self.assertEqual(json.loads(p_ok.stdout)["outcome"], "COMPLETED")
+
+        # wait returns non-zero when a session is HALTED
+        self.servers["main"].leases[t2["lease_id"]]["status"] = "CAPTCHA_HALT"
+        p_halt = self._run_gtask("wait", t1["task_id"], t2["task_id"], "--timeout", "2s", "--json")
+        self.assertNotEqual(p_halt.returncode, 0)
+        r_halt = json.loads(p_halt.stdout)
+        self.assertEqual(r_halt["error"]["code"], "ERR_TASK_HALTED")
+        halted = [s for s in r_halt["error"]["sessions"] if s["status"] == "HALTED"]
+        self.assertEqual(len(halted), 1)
+        self.assertEqual(halted[0]["halt_reason"], "CAPTCHA_HALT")
+        self.assertEqual(halted[0]["vnc_port"], self.accounts["main"].vnc_port)
 
 
 if __name__ == "__main__":
