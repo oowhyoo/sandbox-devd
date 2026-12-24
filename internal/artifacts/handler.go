@@ -154,6 +154,8 @@ func stageAndAtomicReplace(body io.Reader, opts putOptions, perm os.FileMode) (i
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return 0, http.StatusNotFound, "ERR_NOT_FOUND", "parent directory does not exist"
+	case errors.Is(err, os.ErrPermission):
+		return 0, http.StatusForbidden, "ERR_PERMISSION_DENIED", err.Error()
 	case errors.Is(err, archiveio.ErrStreamInterrupted):
 		return 0, http.StatusUnprocessableEntity, "ERR_CHECKSUM_MISMATCH", "upload stream interrupted"
 	case errors.Is(err, archiveio.ErrTooLarge):
@@ -181,6 +183,10 @@ func (h *Handler) HandleGet(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			auth.WriteError(w, http.StatusNotFound, "ERR_NOT_FOUND", "artifact not found")
+			return
+		}
+		if errors.Is(err, os.ErrPermission) {
+			auth.WriteError(w, http.StatusForbidden, "ERR_PERMISSION_DENIED", err.Error())
 			return
 		}
 		auth.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
@@ -215,6 +221,10 @@ func shouldGzipResponse(r *http.Request, path string, size int64) bool {
 func serveRawFile(w http.ResponseWriter, r *http.Request, canon string, info os.FileInfo) {
 	f, err := os.Open(canon)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			auth.WriteError(w, http.StatusForbidden, "ERR_PERMISSION_DENIED", err.Error())
+			return
+		}
 		auth.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
 		return
 	}
@@ -274,6 +284,10 @@ func writeGuardError(w http.ResponseWriter, err error) {
 }
 
 func writeMkdirError(w http.ResponseWriter, err error) {
+	if errors.Is(err, os.ErrPermission) {
+		auth.WriteError(w, http.StatusForbidden, "ERR_PERMISSION_DENIED", err.Error())
+		return
+	}
 	if errors.Is(err, syscall.ENOTDIR) {
 		auth.WriteError(w, http.StatusConflict, "ERR_CONFLICT", err.Error())
 		return

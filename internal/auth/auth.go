@@ -18,13 +18,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"devd/internal/config"
 )
 
 const (
-	MaxTokenTTL         = 7 * 24 * time.Hour
-	unauthLogIntervalNs = int64(5 * time.Second)
+	MaxTokenTTL           = 7 * 24 * time.Hour
+	unauthLogIntervalNs   = int64(5 * time.Second)
+	maxUnauthLogPathRunes = 128
 )
 
 type Claims struct {
@@ -216,10 +218,11 @@ func handleUnauthorizedRateLimited(lastNs *atomic.Int64, onDenial DenialHandler,
 		return
 	}
 	clientIP := forwardedClientIP(r)
+	safePath := sanitizeLogPath(r.URL.Path)
 	if clientIP != "" {
-		fmt.Fprintf(os.Stderr, "devd: unauthorized request remote=%s client_ip=%s path=%s reason=%s\n", r.RemoteAddr, clientIP, r.URL.Path, reason)
+		fmt.Fprintf(os.Stderr, "devd: unauthorized request remote=%s client_ip=%s path=%s reason=%s\n", r.RemoteAddr, clientIP, safePath, reason)
 	} else {
-		fmt.Fprintf(os.Stderr, "devd: unauthorized request remote=%s path=%s reason=%s\n", r.RemoteAddr, r.URL.Path, reason)
+		fmt.Fprintf(os.Stderr, "devd: unauthorized request remote=%s path=%s reason=%s\n", r.RemoteAddr, safePath, reason)
 	}
 	if onDenial != nil {
 		onDenial(DenialEvent{
@@ -229,6 +232,25 @@ func handleUnauthorizedRateLimited(lastNs *atomic.Int64, onDenial DenialHandler,
 			ClientIP:  clientIP,
 		})
 	}
+}
+
+func sanitizeLogPath(raw string) string {
+	var b strings.Builder
+	b.Grow(min(len(raw), maxUnauthLogPathRunes+3))
+	count := 0
+	for _, r := range raw {
+		if count >= maxUnauthLogPathRunes {
+			b.WriteString("...")
+			break
+		}
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.IsSpace(r) {
+			fmt.Fprintf(&b, "\\u%04x", r)
+		} else {
+			b.WriteRune(r)
+		}
+		count++
+	}
+	return b.String()
 }
 
 func classifyAuthReason(errMsg string) string {

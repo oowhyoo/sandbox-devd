@@ -233,6 +233,43 @@ class TestDiagStoreAndCli(unittest.TestCase):
             self.assertEqual(custom_out.read_bytes(), fake_png)
             self.assertIn("1280x800", buf_txt.getvalue())
 
+    @staticmethod
+    def _fail_on_build(call_order, cmd, check=True, capture=False):
+        call_order.append(list(cmd))
+        if cmd[:2] == ["docker", "inspect"] and "gemini-auto-alpha" in cmd:
+            return mock.Mock(returncode=0, stdout="running|2026-12-15T00:00:00Z\n", stderr="")
+        if cmd[:2] == ["docker", "image"]:
+            return mock.Mock(returncode=0, stdout="sha256:old111\n", stderr="")
+        if cmd[:2] == ["docker", "build"]:
+            raise subprocess.CalledProcessError(1, cmd)
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    @staticmethod
+    def _succeed_hotswap(gauto, call_order, inspect_ids, state_alpha, cmd, check=True, capture=False):
+        call_order.append(list(cmd))
+        if cmd[:4] == ["docker", "image", "inspect", "-f"]:
+            return mock.Mock(returncode=0, stdout=next(inspect_ids), stderr="")
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return mock.Mock(returncode=0, stdout="ok\n", stderr="")
+        if cmd[:2] == ["docker", "inspect"] and "gauto.dockerfile_sha" in cmd[3]:
+            return mock.Mock(returncode=0, stdout=f"{gauto.dockerfile_sha()}\n", stderr="")
+        if cmd[:2] == ["docker", "inspect"] and "gemini-auto-alpha" in cmd:
+            if state_alpha["removed"]:
+                return mock.Mock(returncode=1, stdout="", stderr="No such object")
+            return mock.Mock(returncode=0, stdout="running|2026-12-15T00:00:00Z\n", stderr="")
+        if cmd[:2] == ["docker", "rm"]:
+            state_alpha["removed"] = True
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    @staticmethod
+    def _succeed_stopped(call_order, inspect_ids, cmd, check=True, capture=False):
+        call_order.append(list(cmd))
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return mock.Mock(returncode=0, stdout=next(inspect_ids), stderr="")
+        if cmd[:2] == ["docker", "inspect"]:
+            return mock.Mock(returncode=1, stdout="", stderr="No such object")
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
     def test_gauto_build_online_first_hotswap_and_old_image_gc(self):
         gauto = _load_gauto_module()
         ctrl_file = self.ctx.control_file
@@ -241,18 +278,7 @@ class TestDiagStoreAndCli(unittest.TestCase):
             encoding="utf-8",
         )
         call_order = []
-
-        def fail_on_build(cmd, check=True, capture=False):
-            call_order.append(list(cmd))
-            if cmd[:2] == ["docker", "inspect"] and "gemini-auto-alpha" in cmd:
-                return mock.Mock(returncode=0, stdout="running|2026-12-15T00:00:00Z\n", stderr="")
-            if cmd[:2] == ["docker", "image"]:
-                return mock.Mock(returncode=0, stdout="sha256:old111\n", stderr="")
-            if cmd[:2] == ["docker", "build"]:
-                raise subprocess.CalledProcessError(1, cmd)
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
-        with mock.patch.object(gauto, "run_cmd", side_effect=fail_on_build):
+        with mock.patch.object(gauto, "run_cmd", side_effect=lambda *a, **kw: self._fail_on_build(call_order, *a, **kw)):
             with self.assertRaises(subprocess.CalledProcessError):
                 gauto.cmd_build(None)
         self.assertFalse(any(c[:2] in (["docker", "stop"], ["docker", "rm"]) for c in call_order))
@@ -260,28 +286,10 @@ class TestDiagStoreAndCli(unittest.TestCase):
         call_order.clear()
         inspect_ids = iter(["sha256:old111\n", "sha256:new222\n"])
         state_alpha = {"removed": False}
-
-        def succeed_hotswap(cmd, check=True, capture=False):
-            call_order.append(list(cmd))
-            if cmd[:4] == ["docker", "image", "inspect", "-f"]:
-                return mock.Mock(returncode=0, stdout=next(inspect_ids), stderr="")
-            if cmd[:3] == ["docker", "image", "inspect"]:
-                return mock.Mock(returncode=0, stdout="ok\n", stderr="")
-            if cmd[:2] == ["docker", "inspect"] and "gemini-auto-alpha" in cmd:
-                if "gauto.dockerfile_sha" in cmd[3]:
-                    return mock.Mock(returncode=0, stdout=f"{gauto.dockerfile_sha()}\n", stderr="")
-                if state_alpha["removed"]:
-                    return mock.Mock(returncode=1, stdout="", stderr="No such object")
-                return mock.Mock(returncode=0, stdout="running|2026-12-15T00:00:00Z\n", stderr="")
-            if cmd[:2] == ["docker", "inspect"] and "gauto.dockerfile_sha" in cmd[3]:
-                return mock.Mock(returncode=0, stdout=f"{gauto.dockerfile_sha()}\n", stderr="")
-            if cmd[:2] == ["docker", "rm"]:
-                state_alpha["removed"] = True
-                return mock.Mock(returncode=0, stdout="", stderr="")
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
         self.ctx.sock_path.write_text("", encoding="utf-8")
-        with mock.patch.object(gauto, "run_cmd", side_effect=succeed_hotswap):
+        with mock.patch.object(
+            gauto, "run_cmd", side_effect=lambda *a, **kw: self._succeed_hotswap(gauto, call_order, inspect_ids, state_alpha, *a, **kw)
+        ):
             gauto.cmd_build(None)
         saved_ctrl = json.loads(ctrl_file.read_text(encoding="utf-8"))
         self.assertEqual(saved_ctrl["started_at"], 100.0, "Hot-swap must preserve original started_at TTL anchor")
@@ -298,16 +306,7 @@ class TestDiagStoreAndCli(unittest.TestCase):
 
         call_order.clear()
         inspect_ids_stopped = iter(["sha256:old222\n", "sha256:new333\n"])
-
-        def succeed_stopped(cmd, check=True, capture=False):
-            call_order.append(list(cmd))
-            if cmd[:3] == ["docker", "image", "inspect"]:
-                return mock.Mock(returncode=0, stdout=next(inspect_ids_stopped), stderr="")
-            if cmd[:2] == ["docker", "inspect"]:
-                return mock.Mock(returncode=1, stdout="", stderr="No such object")
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
-        with mock.patch.object(gauto, "run_cmd", side_effect=succeed_stopped):
+        with mock.patch.object(gauto, "run_cmd", side_effect=lambda *a, **kw: self._succeed_stopped(call_order, inspect_ids_stopped, *a, **kw)):
             gauto.cmd_build(None)
         self.assertFalse(any(c[:2] == ["docker", "run"] for c in call_order))
         self.assertIn(["docker", "rmi", "sha256:old222"], call_order)

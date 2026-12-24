@@ -126,3 +126,39 @@ func TestMiddlewareLogsForwardedClientIPOnlyFromLoopback(t *testing.T) {
 		})
 	}
 }
+
+func TestMiddlewareSanitizesAndTruncatesUnauthorizedPath(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if _, err := config.Init(cfgPath); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	verifier, err := auth.NewDynamicVerifier(cfgPath, false)
+	if err != nil {
+		t.Fatalf("verifier: %v", err)
+	}
+	h := auth.Middleware(verifier, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	origStderr := os.Stderr
+	rPipe, wPipe, _ := os.Pipe()
+	os.Stderr = wPipe
+	t.Cleanup(func() { os.Stderr = origStderr })
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19443/probe", nil)
+	req.URL.Path = "/probe\nline2\u2028" + strings.Repeat("x", 200)
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	_ = wPipe.Close()
+	os.Stderr = origStderr
+	loggedBytes, _ := io.ReadAll(rPipe)
+	_ = rPipe.Close()
+	logged := strings.TrimSuffix(string(loggedBytes), "\n")
+	if strings.ContainsAny(logged, "\r\n\u2028\u2029") {
+		t.Fatalf("log should be single-line without separators: %q", logged)
+	}
+	if !strings.Contains(logged, `\u000a`) || !strings.Contains(logged, `\u2028`) || !strings.Contains(logged, "... reason=") {
+		t.Fatalf("expected escaped separators and truncation: %q", logged)
+	}
+}

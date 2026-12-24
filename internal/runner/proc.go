@@ -22,6 +22,15 @@ var (
 	ErrNotFound    = errors.New("target directory or executable not found")
 )
 
+func notFoundExecError(prog string) error {
+	switch prog {
+	case "read_file", "write_file", "edit_file", "push", "pull", "status", "job":
+		return fmt.Errorf("%w: executable %s in PATH (hint: '%s' is a devctl subcommand; omit '--')", ErrNotFound, prog, prog)
+	default:
+		return fmt.Errorf("%w: executable %s in PATH", ErrNotFound, prog)
+	}
+}
+
 type Spec struct {
 	Argv           []string          `json:"argv"`
 	Shell          string            `json:"shell"`

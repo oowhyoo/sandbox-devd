@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -165,6 +166,9 @@ func detectSpillID(guard *pathguard.Guard, spillDir, cwd, rawPath string) string
 }
 
 func applyErrToFileErr(err error) string {
+	if errors.Is(err, os.ErrPermission) {
+		return audit.FileErrForbidden
+	}
 	var ae *ApplyError
 	if !errors.As(err, &ae) {
 		return audit.FileErrIO
@@ -186,6 +190,10 @@ func applyErrToFileErr(err error) string {
 }
 
 func writeApplyError(w http.ResponseWriter, err error) {
+	if errors.Is(err, os.ErrPermission) {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	var ae *ApplyError
 	if !errors.As(err, &ae) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

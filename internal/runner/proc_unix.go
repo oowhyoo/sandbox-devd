@@ -100,7 +100,7 @@ func resolveExecutable(prog string, args []string, cwd, pathVal string) (string,
 			return cand, args, nil
 		}
 	}
-	return "", nil, fmt.Errorf("%w: executable %s in PATH", ErrNotFound, prog)
+	return "", nil, notFoundExecError(prog)
 }
 
 func isUnixExec(path string) bool {

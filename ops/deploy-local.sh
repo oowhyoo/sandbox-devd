@@ -5,7 +5,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 
-BASE_VER="${DEVD_BASE_VER:-0.4.3}"
+BASE_VER="${DEVD_BASE_VER:-0.5.0}"
 SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 DIRTY="$(git status --porcelain 2>/dev/null | head -n 1 || true)"
 VER="${BASE_VER}+${SHA}${DIRTY:+-dirty}"

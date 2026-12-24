@@ -95,6 +95,10 @@ func writeArchiveError(w http.ResponseWriter, err error) {
 		auth.WriteError(w, http.StatusBadRequest, "ERR_INVALID_SPEC", err.Error())
 		return
 	}
+	if errors.Is(err, os.ErrPermission) {
+		auth.WriteError(w, http.StatusForbidden, "ERR_PERMISSION_DENIED", err.Error())
+		return
+	}
 	auth.WriteError(w, http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
 }
 

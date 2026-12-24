@@ -195,6 +195,24 @@ class TestGautoMultiSandbox(unittest.TestCase):
         self.assertIn(f"{beta.account_dir}:/data", run_cmds[1])
         self.assertIn("6081:6080", run_cmds[1])
 
+    @staticmethod
+    def _fake_multi_build(gauto, calls, img_ids, removed, cmd, check=True, capture=False):
+        calls.append(list(cmd))
+        if cmd[:4] == ["docker", "image", "inspect", "-f"]:
+            return mock.Mock(returncode=0, stdout=next(img_ids), stderr="")
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return mock.Mock(returncode=0, stdout="ok\n", stderr="")
+        if cmd[:2] == ["docker", "inspect"]:
+            target = cmd[-1]
+            if "gauto.dockerfile_sha" in cmd[3]:
+                return mock.Mock(returncode=0, stdout=f"{gauto.dockerfile_sha()}\n", stderr="")
+            if target in ("gemini-auto-alpha", "gemini-auto-beta") and target not in removed:
+                return mock.Mock(returncode=0, stdout="running|t\n", stderr="")
+            return mock.Mock(returncode=1, stdout="", stderr="No such object")
+        if cmd[:2] == ["docker", "rm"]:
+            removed.add(cmd[-1])
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
     def test_ac5_build_hotswaps_multiple_running_sandboxes_preserving_mode(self):
         import account_ctx
 
@@ -210,25 +228,7 @@ class TestGautoMultiSandbox(unittest.TestCase):
         removed = set()
         calls = []
         img_ids = iter(["sha256:oldA\n", "sha256:newB\n"])
-
-        def fake_build(cmd, check=True, capture=False):
-            calls.append(list(cmd))
-            if cmd[:4] == ["docker", "image", "inspect", "-f"]:
-                return mock.Mock(returncode=0, stdout=next(img_ids), stderr="")
-            if cmd[:3] == ["docker", "image", "inspect"]:
-                return mock.Mock(returncode=0, stdout="ok\n", stderr="")
-            if cmd[:2] == ["docker", "inspect"]:
-                target = cmd[-1]
-                if "gauto.dockerfile_sha" in cmd[3]:
-                    return mock.Mock(returncode=0, stdout=f"{gauto.dockerfile_sha()}\n", stderr="")
-                if target in ("gemini-auto-alpha", "gemini-auto-beta") and target not in removed:
-                    return mock.Mock(returncode=0, stdout="running|t\n", stderr="")
-                return mock.Mock(returncode=1, stdout="", stderr="No such object")
-            if cmd[:2] == ["docker", "rm"]:
-                removed.add(cmd[-1])
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
-        with mock.patch.object(gauto, "run_cmd", side_effect=fake_build):
+        with mock.patch.object(gauto, "run_cmd", side_effect=lambda *a, **kw: self._fake_multi_build(gauto, calls, img_ids, removed, *a, **kw)):
             with redirect_stdout(io.StringIO()):
                 gauto.cmd_build(None)
 

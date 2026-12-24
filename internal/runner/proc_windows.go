@@ -191,7 +191,7 @@ func resolveExecutable(prog string, args []string, cwd, pathVal string) (string,
 			return found, args, nil
 		}
 	}
-	return "", nil, fmt.Errorf("%w: executable %s in PATH", ErrNotFound, prog)
+	return "", nil, notFoundExecError(prog)
 }
 
 func findRealWindowsPython(pathVal string) (string, bool) {
