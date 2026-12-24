@@ -11,10 +11,15 @@ from account_ctx import AccountError
 from task.service import (
     DEFAULT_IDLE_SPEC,
     DEFAULT_MAX_STEERS,
+    DEFAULT_WAIT_TIMEOUT,
     cmd_accounts,
     cmd_ls,
     cmd_new,
+    cmd_read,
     cmd_rm,
+    cmd_send,
+    cmd_stop,
+    cmd_wait,
 )
 from task.store import TaskError, TaskStore
 
@@ -79,6 +84,67 @@ def _handle_new(args) -> int:
     return 0
 
 
+def _format_read(res: dict) -> str:
+    header = (
+        f"[gtask] {res['task_id']} | {res['account']} | {res['status']} | "
+        f"turn={res['turn_seq']} approvals={res['approvals']} | {res['chat_url']}"
+    )
+    lines = [header]
+    if res.get("halt_reason"):
+        lines.append(f"HALT: {res['halt_reason']} (vnc_port={res.get('vnc_port', '')})")
+    if res.get("latest_response"):
+        suffix = "\n...[truncated; use --full]" if res.get("truncated") else ""
+        lines.append(f"{res['latest_response']}{suffix}")
+    return "\n".join(lines)
+
+
+def _handle_read(args) -> int:
+    store = TaskStore()
+    res = cmd_read(store, args.task_id, full=args.full)
+    _emit(res, args.json, _format_read(res))
+    return 0
+
+
+def _handle_send(args) -> int:
+    store = TaskStore()
+    opts = {
+        "difficulty": args.difficulty,
+        "interrupt": args.interrupt,
+        "title": args.title,
+        "message": args.message,
+    }
+    res = cmd_send(store, args.task_id, opts)
+    msg = (
+        f"[gtask] Sent turn={res['turn_seq']} to {res['task_id']} "
+        f"(steers={res['steer_count']}/{res['max_steers']} diff={res['difficulty']})"
+    )
+    _emit(res, args.json, msg)
+    return 0
+
+
+def _handle_stop(args) -> int:
+    store = TaskStore()
+    res = cmd_stop(store, args.task_id)
+    msg = f"[gtask] Stopped {res['task_id']} (lease={res['lease_id']} kept open)"
+    _emit(res, args.json, msg)
+    return 0
+
+
+def _format_wait(res: dict) -> str:
+    lines = [f"[gtask] Wait {res['outcome']}:"]
+    for s in res.get("sessions") or []:
+        halt = f" halt={s['halt_reason']} vnc_port={s['vnc_port']}" if s.get("halt_reason") else ""
+        lines.append(f"  - {s['task_id']} | {s['account']} | {s['status']} | turn={s['turn_seq']}{halt}")
+    return "\n".join(lines)
+
+
+def _handle_wait(args) -> int:
+    store = TaskStore()
+    res = cmd_wait(store, args.task_ids, timeout_spec=args.timeout, wait_any=args.any_done)
+    _emit(res, args.json, _format_wait(res))
+    return 0
+
+
 def _handle_ls(args) -> int:
     store = TaskStore()
     res = cmd_ls(store, account=args.account, show_all=args.show_all)
@@ -116,6 +182,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--all", dest="show_all", action="store_true", help="Include RELEASED and HALTED sessions")
     p_ls.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
+    p_read = sub.add_parser("read", help="Read live state and latest response for a task session")
+    p_read.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
+    p_read.add_argument("--full", action="store_true", help="Return full latest_response without truncation")
+    p_read.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_send = sub.add_parser("send", help="Send a follow-up turn asynchronously")
+    p_send.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
+    p_send.add_argument("-d", "--difficulty", default="", help="simple | standard | hard")
+    p_send.add_argument("--interrupt", action="store_true", help="Interrupt active generation before sending")
+    p_send.add_argument("-t", "--title", default="", help="Update session title")
+    p_send.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_send.add_argument("message", help="Follow-up prompt message")
+
+    p_stop = sub.add_parser("stop", help="Stop active generation without releasing lease slot")
+    p_stop.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
+    p_stop.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_wait = sub.add_parser("wait", help="Poll task sessions until TURN_COMPLETED, HALTED, or timeout")
+    p_wait.add_argument("task_ids", nargs="+", help="One or more short task IDs")
+    p_wait.add_argument("--timeout", default=DEFAULT_WAIT_TIMEOUT, help="Wait timeout duration (e.g. 30s, 10m)")
+    p_wait.add_argument("--any", dest="any_done", action="store_true", help="Return when any target session finishes")
+    p_wait.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
     p_rm = sub.add_parser("rm", help="Release a task session lease while preserving chat_url")
     p_rm.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
     p_rm.add_argument("--keep-record", action="store_true", help="Keep RELEASED record in tasks.json (default)")
@@ -130,6 +219,10 @@ def main(argv=None) -> int:
         "accounts": _handle_accounts,
         "new": _handle_new,
         "ls": _handle_ls,
+        "read": _handle_read,
+        "send": _handle_send,
+        "stop": _handle_stop,
+        "wait": _handle_wait,
         "rm": _handle_rm,
     }
     try:
@@ -137,7 +230,11 @@ def main(argv=None) -> int:
     except (AccountError, TaskError) as exc:
         code = getattr(exc, "code", "ERR_TASK")
         exit_code = getattr(exc, "exit_code", 2)
-        err_doc = {"ok": False, "error": {"code": code, "message": str(exc)}}
+        err_body = {"code": code, "message": str(exc)}
+        extra = getattr(exc, "extra", None)
+        if isinstance(extra, dict):
+            err_body.update(extra)
+        err_doc = {"ok": False, "error": err_body}
         _emit(err_doc, getattr(args, "json", False), f"[gtask] ERROR ({code}): {exc}")
         return exit_code
 

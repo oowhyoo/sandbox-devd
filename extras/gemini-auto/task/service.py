@@ -4,11 +4,24 @@ from typing import Callable
 from account_ctx import AccountError, load_account
 from swarm.lease_client import UnixLeaseClient
 from task.router import list_account_snapshots, select_target
-from task.store import TaskError, TaskStore, parse_duration
+import json
+import pathlib
+import time
+
+from app.diag_store import DIAG_FILENAME, extract_chat_id
+from task.store import TaskError, TaskStore, parse_duration, utc_now_iso
 
 VALID_DIFFICULTIES = ("simple", "standard", "hard")
 DEFAULT_MAX_STEERS = 5
 DEFAULT_IDLE_SPEC = "2h"
+LATEST_RESPONSE_PREVIEW_CHARS = 500
+_HALT_LEASE_STATUSES = {"AUTH_REQUIRED", "CAPTCHA_HALT", "TAB_CLOSED"}
+_SANDBOX_HALT_KINDS = {
+    "captcha_breaker_halt": "captcha_challenge",
+    "captcha_challenge": "captcha_challenge",
+    "auth_required": "auth_required",
+    "stale_auth_tab_closed": "auth_required",
+}
 
 
 def _extract_error(doc: dict, fallback_code: str) -> tuple:
@@ -107,6 +120,340 @@ def cmd_ls(
     if not show_all:
         tasks = [t for t in tasks if t.get("status") == "ACTIVE"]
     return {"ok": True, "tasks": tasks}
+
+
+def _read_jsonl_tail(path: pathlib.Path, max_lines: int = 200) -> list:
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def _row_matches_chat(row: dict, chat_id: str) -> bool:
+    if not chat_id:
+        return False
+    row_cid = str(row.get("chat_id") or "")
+    if row_cid == chat_id:
+        return True
+    return extract_chat_id(str(row.get("url") or "")) == chat_id
+
+
+def _match_anomaly_row(row: dict, chat_id: str) -> dict:
+    kind = str(row.get("kind") or "").lower()
+    reason = str(row.get("reason") or "").lower()
+    if kind == "card_skipped" and "button_disabled" in reason and _row_matches_chat(row, chat_id):
+        return {
+            "kind": "card_skipped",
+            "reason": "card_skipped (button_disabled)",
+            "chat_id": chat_id,
+            "ts": str(row.get("ts") or ""),
+        }
+    if kind in _SANDBOX_HALT_KINDS:
+        if not chat_id or not (row.get("chat_id") or row.get("url")) or _row_matches_chat(row, chat_id):
+            return {
+                "kind": _SANDBOX_HALT_KINDS[kind],
+                "reason": _SANDBOX_HALT_KINDS[kind],
+                "chat_id": chat_id,
+                "ts": str(row.get("ts") or ""),
+            }
+    return {}
+
+
+def _find_halt_anomaly(ctx, chat_url: str) -> dict:
+    chat_id = extract_chat_id(chat_url)
+    for path in (ctx.state_dir / DIAG_FILENAME, ctx.events_file):
+        for row in reversed(_read_jsonl_tail(path)):
+            hit = _match_anomaly_row(row, chat_id)
+            if hit:
+                return hit
+    return {}
+
+
+def _truncate_response(text: str, full: bool) -> tuple:
+    if full or len(text) <= LATEST_RESPONSE_PREVIEW_CHARS:
+        return text, False
+    return text[:LATEST_RESPONSE_PREVIEW_CHARS], True
+
+
+def _require_task(store: TaskStore, task_id: str) -> tuple:
+    tid = str(task_id or "").strip()
+    record = store.get_task(tid)
+    if not record:
+        raise TaskError("ERR_UNKNOWN_TASK", f"Unknown task {tid!r}", 2)
+    return tid, record
+
+
+def _apply_lease_update(item: dict, lease: dict, status: str, halt_reason: str) -> None:
+    if lease.get("chat_url"):
+        item["chat_url"] = str(lease["chat_url"])
+    if lease.get("title"):
+        item["title"] = str(lease["title"])
+    if lease.get("difficulty"):
+        item["difficulty"] = str(lease["difficulty"])
+    item["last_activity_at"] = utc_now_iso()
+    if status == "HALTED":
+        item["status"] = "HALTED"
+        item["halt_reason"] = halt_reason
+
+
+def _raise_read_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
+    st, doc = resp
+    tid = str(record.get("task_id") or "")
+    if st == 404:
+        updated = store.update_task(tid, lambda item: item.__setitem__("status", "RELEASED")) or record
+        chat_url = updated.get("chat_url", "")
+        raise TaskError(
+            "ERR_LEASE_NOT_FOUND",
+            f"Lease {record['lease_id']} missing; re-attach via gtask attach {chat_url}",
+            1,
+            extra={"task_id": tid, "chat_url": chat_url},
+        )
+    code, msg = _extract_error(doc, "ERR_LEASE_READ_FAILED")
+    raise TaskError(code, msg, 1, extra={"vnc_port": ctx.vnc_port, "chat_url": record.get("chat_url", "")})
+
+
+def _resolve_halt_state(raw_status: str, anomaly: dict) -> tuple:
+    halt_reason = ""
+    if raw_status in _HALT_LEASE_STATUSES:
+        halt_reason = raw_status
+    elif anomaly:
+        halt_reason = anomaly["reason"]
+    return ("HALTED" if halt_reason else raw_status), halt_reason
+
+
+def _build_read_payload(updated: dict, lease: dict, ctx, full: bool, anomaly: dict) -> dict:
+    eff_status, halt_reason = _resolve_halt_state(
+        str(lease.get("status") or updated.get("status") or "ACTIVE"),
+        anomaly,
+    )
+    preview, truncated = _truncate_response(str(lease.get("latest_response") or ""), full)
+    return {
+        "ok": True,
+        "task_id": str(updated.get("task_id") or ""),
+        "account": ctx.name,
+        "lease_id": str(updated.get("lease_id") or ""),
+        "chat_url": str(updated.get("chat_url") or ""),
+        "title": str(updated.get("title") or ""),
+        "difficulty": str(updated.get("difficulty") or ""),
+        "status": eff_status,
+        "turn_seq": int(lease.get("turn_seq") or 0),
+        "approvals": int(lease.get("approvals") or 0),
+        "latest_response": preview,
+        "truncated": truncated,
+        "vnc_port": ctx.vnc_port,
+        "anomaly": anomaly or None,
+        "halt_reason": halt_reason,
+    }
+
+
+def cmd_read(
+    store: TaskStore,
+    task_id: str,
+    full: bool = False,
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
+    tid, record = _require_task(store, task_id)
+    ctx = load_account(record["account"], root=store.root)
+    st, doc = client_factory(ctx.sock_path).get_lease(record["lease_id"])
+    if st >= 400 or not doc.get("ok"):
+        _raise_read_error(store, record, ctx, (st, doc))
+    lease = doc.get("lease") if isinstance(doc.get("lease"), dict) else {}
+    chat_url = str(lease.get("chat_url") or record.get("chat_url") or "")
+    anomaly = _find_halt_anomaly(ctx, chat_url)
+    eff_status, halt_reason = _resolve_halt_state(
+        str(lease.get("status") or record.get("status") or "ACTIVE"),
+        anomaly,
+    )
+    updated = store.update_task(tid, lambda item: _apply_lease_update(item, lease, eff_status, halt_reason)) or record
+    return _build_read_payload(updated, lease, ctx, full, anomaly)
+
+
+def _validate_send_opts(opts: dict) -> tuple:
+    prompt = str(opts.get("message") or opts.get("prompt") or "").strip()
+    if not prompt:
+        raise TaskError("ERR_INVALID_ARGS", "Message must not be empty", 2)
+    raw_diff = str(opts.get("difficulty") or "").strip().lower()
+    if raw_diff and raw_diff not in VALID_DIFFICULTIES:
+        allowed = ", ".join(VALID_DIFFICULTIES)
+        raise TaskError("ERR_INVALID_ARGS", f"Invalid difficulty {raw_diff!r} (expected {allowed})", 2)
+    title = str(opts.get("title") or "").strip()
+    interrupt = bool(opts.get("interrupt"))
+    return prompt, raw_diff, interrupt, title
+
+
+def _check_steer_budget(record: dict) -> tuple:
+    steer_count = int(record.get("steer_count") or 0)
+    max_steers = int(record.get("max_steers") or DEFAULT_MAX_STEERS)
+    if steer_count >= max_steers:
+        chat_url = str(record.get("chat_url") or "")
+        raise TaskError(
+            "ERR_STEER_BUDGET_EXCEEDED",
+            f"Steer budget exceeded ({steer_count}/{max_steers}) for {chat_url}",
+            3,
+            extra={
+                "task_id": str(record.get("task_id") or ""),
+                "steer_count": steer_count,
+                "max_steers": max_steers,
+                "chat_url": chat_url,
+            },
+        )
+    return steer_count, max_steers
+
+
+def _raise_send_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
+    st, doc = resp
+    tid = str(record.get("task_id") or "")
+    code, msg = _extract_error(doc, "ERR_LEASE_SEND_FAILED")
+    if st == 404:
+        store.update_task(tid, lambda item: item.__setitem__("status", "RELEASED"))
+    raise TaskError(
+        code,
+        msg,
+        1,
+        extra={"task_id": tid, "chat_url": str(record.get("chat_url") or ""), "vnc_port": ctx.vnc_port},
+    )
+
+
+def _apply_send_metadata(item: dict, doc: dict, diff: str, title: str) -> None:
+    item["steer_count"] = int(item.get("steer_count") or 0) + 1
+    item["status"] = "ACTIVE"
+    item["last_activity_at"] = utc_now_iso()
+    if diff:
+        item["difficulty"] = str(doc.get("difficulty") or diff)
+    if title:
+        item["title"] = str(doc.get("desired_title") or title)
+
+
+def _build_send_payload(updated: dict, ctx, doc: dict) -> dict:
+    return {
+        "ok": True,
+        "task_id": str(updated.get("task_id") or ""),
+        "account": ctx.name,
+        "lease_id": str(updated.get("lease_id") or ""),
+        "chat_url": str(updated.get("chat_url") or ""),
+        "title": str(updated.get("title") or ""),
+        "difficulty": str(updated.get("difficulty") or ""),
+        "turn_seq": int(doc.get("turn_seq") or 0),
+        "steer_count": int(updated.get("steer_count") or 0),
+        "max_steers": int(updated.get("max_steers") or DEFAULT_MAX_STEERS),
+        "status": str(updated.get("status") or "ACTIVE"),
+    }
+
+
+def cmd_send(
+    store: TaskStore,
+    task_id: str,
+    opts: dict,
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
+    tid, record = _require_task(store, task_id)
+    prompt, diff, interrupt, title = _validate_send_opts(opts)
+    _check_steer_budget(record)
+    ctx = load_account(record["account"], root=store.root)
+    st, doc = client_factory(ctx.sock_path).send_turn(
+        record["lease_id"],
+        prompt,
+        difficulty=diff or None,
+        interrupt=interrupt,
+        title=title,
+    )
+    if st >= 400 or not doc.get("ok"):
+        _raise_send_error(store, record, ctx, (st, doc))
+    updated = store.update_task(tid, lambda item: _apply_send_metadata(item, doc, diff, title)) or record
+    return _build_send_payload(updated, ctx, doc)
+
+
+def cmd_stop(
+    store: TaskStore,
+    task_id: str,
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
+    tid, record = _require_task(store, task_id)
+    ctx = load_account(record["account"], root=store.root)
+    st, doc = client_factory(ctx.sock_path).stop_turn(record["lease_id"])
+    if st >= 400 or not doc.get("ok"):
+        code, msg = _extract_error(doc, "ERR_LEASE_STOP_FAILED")
+        raise TaskError(code, msg, 1, extra={"task_id": tid, "chat_url": str(record.get("chat_url") or "")})
+    store.update_task(tid, lambda item: item.__setitem__("last_activity_at", utc_now_iso()))
+    return {
+        "ok": True,
+        "task_id": tid,
+        "account": ctx.name,
+        "lease_id": str(record["lease_id"]),
+        "chat_url": str(record.get("chat_url") or ""),
+        "stopped": bool(doc.get("stopped", True)),
+        "status": str(record.get("status") or "ACTIVE"),
+    }
+
+
+_TERMINAL_WAIT_STATUSES = {"TURN_COMPLETED", "HALTED"}
+DEFAULT_WAIT_TIMEOUT = "10m"
+DEFAULT_WAIT_POLL_SEC = 0.25
+
+
+def _poll_wait_once(store: TaskStore, task_ids: list, client_factory: Callable) -> list:
+    return [cmd_read(store, tid, full=False, client_factory=client_factory) for tid in task_ids]
+
+
+def _wait_is_done(snapshots: list, wait_any: bool) -> bool:
+    flags = [s.get("status") in _TERMINAL_WAIT_STATUSES for s in snapshots]
+    return any(flags) if wait_any else all(flags)
+
+
+def _format_halt_summary(halted: list) -> str:
+    parts = [
+        f"{s['task_id']}({s['halt_reason']} vnc_port={s['vnc_port']} url={s['chat_url']})"
+        for s in halted
+    ]
+    return "Task session halted: " + ", ".join(parts)
+
+
+def cmd_wait(
+    store: TaskStore,
+    task_ids: list,
+    timeout_spec: str = DEFAULT_WAIT_TIMEOUT,
+    wait_any: bool = False,
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
+    ids = [str(t or "").strip() for t in task_ids if str(t or "").strip()]
+    if not ids:
+        raise TaskError("ERR_INVALID_ARGS", "At least one task_id is required", 2)
+    timeout_sec = parse_duration(timeout_spec or DEFAULT_WAIT_TIMEOUT)
+    deadline = time.monotonic() + timeout_sec
+    snapshots = []
+    while True:
+        snapshots = _poll_wait_once(store, ids, client_factory)
+        if _wait_is_done(snapshots, wait_any):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TaskError(
+                "ERR_WAIT_TIMEOUT",
+                f"Timed out after {timeout_spec} waiting for {', '.join(ids)}",
+                1,
+                extra={"sessions": snapshots},
+            )
+        time.sleep(min(DEFAULT_WAIT_POLL_SEC, remaining))
+    halted = [s for s in snapshots if s.get("status") == "HALTED"]
+    if halted:
+        raise TaskError(
+            "ERR_TASK_HALTED",
+            _format_halt_summary(halted),
+            1,
+            extra={"sessions": snapshots},
+        )
+    return {"ok": True, "outcome": "COMPLETED", "sessions": snapshots}
 
 
 def cmd_rm(
