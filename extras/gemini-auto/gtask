@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import pathlib
+import sys
+
+REPO_DIR = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO_DIR))
+
+from account_ctx import AccountError
+from task.service import (
+    DEFAULT_IDLE_SPEC,
+    DEFAULT_MAX_STEERS,
+    cmd_accounts,
+    cmd_ls,
+    cmd_new,
+    cmd_rm,
+)
+from task.store import TaskError, TaskStore
+
+
+def _emit(doc, as_json: bool, summary: str) -> None:
+    if as_json:
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+    else:
+        print(summary)
+
+
+def _format_accounts(accounts: list) -> str:
+    if not accounts:
+        return "[gtask] No account sandboxes registered."
+    lines = [f"[gtask] {len(accounts)} account sandbox(es):"]
+    for a in accounts:
+        state = "running" if a["running"] else "stopped"
+        halt = f" halt={a['recent_halt_reason']}" if a["recent_halt_reason"] else ""
+        lines.append(
+            f"  - {a['name']} | {state} | auth={a['auth_state']} | "
+            f"leases={a['active_leases']} free={a['free_slots']}{halt}"
+        )
+    return "\n".join(lines)
+
+
+def _format_tasks(tasks: list) -> str:
+    if not tasks:
+        return "[gtask] No task sessions."
+    lines = [f"[gtask] {len(tasks)} task session(s):"]
+    for t in tasks:
+        title = f" | {t['title']}" if t.get("title") else ""
+        lines.append(
+            f"  - {t['task_id']} | {t['account']} | {t['status']} | "
+            f"{t['lease_id']}{title}"
+        )
+    return "\n".join(lines)
+
+
+def _handle_accounts(args) -> int:
+    res = cmd_accounts()
+    _emit(res, args.json, _format_accounts(res["accounts"]))
+    return 0
+
+
+def _handle_new(args) -> int:
+    store = TaskStore()
+    opts = {
+        "account": args.account,
+        "auto": args.auto,
+        "difficulty": args.difficulty,
+        "title": args.title,
+        "max_steers": args.max_steers,
+        "idle": args.idle,
+        "prompt": args.prompt,
+    }
+    res = cmd_new(store, opts)
+    msg = (
+        f"[gtask] Created {res['task_id']} on {res['account']} "
+        f"(lease={res['lease_id']} status={res['status']}) {res['chat_url']}"
+    )
+    _emit(res, args.json, msg)
+    return 0
+
+
+def _handle_ls(args) -> int:
+    store = TaskStore()
+    res = cmd_ls(store, account=args.account, show_all=args.show_all)
+    _emit(res["tasks"], args.json, _format_tasks(res["tasks"]))
+    return 0
+
+
+def _handle_rm(args) -> int:
+    store = TaskStore()
+    res = cmd_rm(store, args.task_id, keep_record=args.keep_record)
+    msg = f"[gtask] Released {res['task_id']} (lease={res['lease_id']}) chat_url={res['chat_url']}"
+    _emit(res, args.json, msg)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="gtask", description="Manage general Gemini Task sessions via gemini-auto")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_acct = sub.add_parser("accounts", help="Show registered account sandboxes and free lease slots")
+    p_acct.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_new = sub.add_parser("new", help="Spawn a new asynchronous task session")
+    p_new.add_argument("-a", "--account", default="", help="Target account sandbox name")
+    p_new.add_argument("--auto", action="store_true", help="Auto-select least-loaded online sandbox")
+    p_new.add_argument("-d", "--difficulty", default="standard", help="simple | standard | hard")
+    p_new.add_argument("-t", "--title", default="", help="Optional session title")
+    p_new.add_argument("--max-steers", type=int, default=DEFAULT_MAX_STEERS, help="Max follow-up steers")
+    p_new.add_argument("--idle", default=DEFAULT_IDLE_SPEC, help="Idle timeout duration (e.g. 90m, 2h)")
+    p_new.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_new.add_argument("prompt", help="Initial prompt for the task session")
+
+    p_ls = sub.add_parser("ls", help="List task sessions reconciled against live leases")
+    p_ls.add_argument("-a", "--account", default="", help="Filter by account sandbox name")
+    p_ls.add_argument("--all", dest="show_all", action="store_true", help="Include RELEASED and HALTED sessions")
+    p_ls.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_rm = sub.add_parser("rm", help="Release a task session lease while preserving chat_url")
+    p_rm.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
+    p_rm.add_argument("--keep-record", action="store_true", help="Keep RELEASED record in tasks.json (default)")
+    p_rm.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handlers = {
+        "accounts": _handle_accounts,
+        "new": _handle_new,
+        "ls": _handle_ls,
+        "rm": _handle_rm,
+    }
+    try:
+        return handlers[args.cmd](args)
+    except (AccountError, TaskError) as exc:
+        code = getattr(exc, "code", "ERR_TASK")
+        exit_code = getattr(exc, "exit_code", 2)
+        err_doc = {"ok": False, "error": {"code": code, "message": str(exc)}}
+        _emit(err_doc, getattr(args, "json", False), f"[gtask] ERROR ({code}): {exc}")
+        return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -30,7 +30,10 @@ def discover_py_targets() -> list:
     history_dir = REPO / "history"
     if history_dir.is_dir():
         targets.extend(sorted(history_dir.glob("*.py")))
-    for cli_name in ("gauto", "gswarm", "ghistory"):
+    task_dir = REPO / "task"
+    if task_dir.is_dir():
+        targets.extend(sorted(task_dir.glob("*.py")))
+    for cli_name in ("gauto", "gswarm", "ghistory", "gtask"):
         cli_path = REPO / cli_name
         if cli_path.is_file():
             targets.append(cli_path)

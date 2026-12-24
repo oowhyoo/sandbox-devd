@@ -44,10 +44,12 @@ class UnixLeaseClient:
     def wake_supervisor(self) -> tuple:
         return self._request("POST", "/v1/wake", {})
 
-    def create_lease(self, difficulty: str, prompt: str, title: str = "") -> tuple:
+    def create_lease(self, difficulty: str, prompt: str, title: str = "", request_id: str = "") -> tuple:
         payload = {"difficulty": difficulty, "prompt": prompt}
         if title:
             payload["title"] = title
+        if request_id:
+            payload["request_id"] = request_id
         return self._request("POST", "/v1/leases", payload)
 
     def send_turn(self, lease_id: str, prompt: str, difficulty: Optional[str] = None, interrupt: bool = False, title: str = "") -> tuple:
@@ -63,6 +65,9 @@ class UnixLeaseClient:
 
     def get_lease(self, lease_id: str) -> tuple:
         return self._request("GET", f"/v1/leases/{lease_id}")
+
+    def list_leases(self) -> tuple:
+        return self._request("GET", "/v1/leases")
 
     def release_lease(self, lease_id: str) -> tuple:
         return self._request("DELETE", f"/v1/leases/{lease_id}")
