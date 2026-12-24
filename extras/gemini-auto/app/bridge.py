@@ -24,9 +24,10 @@ MAX_WS_BYTES = 16 * 1024 * 1024
 
 
 class BridgeHTTPError(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, extra: Optional[dict] = None):
         super().__init__(message)
         self.status, self.code, self.message = status, code, message
+        self.extra = dict(extra or {})
 
 
 @dataclass
@@ -383,7 +384,8 @@ class ExtensionBridge:
         status = int(msg.get("http_status") or (200 if msg.get("ok") else 502))
         if not msg.get("ok"):
             err = msg.get("error") or {}
-            raise BridgeHTTPError(status, str(err.get("code") or "ERR_RPC_FAILED"), str(err.get("message") or action))
+            extra = {k: v for k, v in err.items() if k not in ("code", "message")}
+            raise BridgeHTTPError(status, str(err.get("code") or "ERR_RPC_FAILED"), str(err.get("message") or action), extra=extra)
         return status, dict(msg.get("data") or {"ok": True})
 
     async def _call_idempotent(self, idem_key: str, action: str, payload: dict) -> tuple:
@@ -417,6 +419,10 @@ class ExtensionBridge:
             await self._require_ws_and_env(wake=True)
             rid = str(body.get("request_id") or "")
             return await self._call_idempotent(f"create:{rid}" if rid else "", "create_lease", body)
+        if (method, path) == ("POST", "/v1/leases/attach"):
+            await self._require_ws_and_env(wake=True)
+            rid = str(body.get("request_id") or "")
+            return await self._call_idempotent(f"attach:{rid}" if rid else "", "attach_lease", body)
         if (method, path) == ("POST", "/v1/history/list"):
             await self._require_ws_and_env(wake=False)
             return await self._call_ext_rpc("history_list", body, timeout=90.0)
@@ -475,7 +481,8 @@ class ExtensionBridge:
             method, path, body = await self._read_http_request(reader)
             status, doc = await self._dispatch_http(method, path, body)
         except BridgeHTTPError as err:
-            status, doc = err.status, {"ok": False, "error": {"code": err.code, "message": err.message}}
+            err_doc = {"code": err.code, "message": err.message, **err.extra}
+            status, doc = err.status, {"ok": False, "error": err_doc}
         except Exception as exc:
             status, doc = 500, {"ok": False, "error": {"code": "ERR_INTERNAL", "message": str(exc)}}
         payload = json.dumps(doc, ensure_ascii=False).encode("utf-8")

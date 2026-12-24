@@ -1,3 +1,5 @@
+import re
+import urllib.parse
 import uuid
 from typing import Callable
 
@@ -9,6 +11,9 @@ from task.store import TaskError, TaskStore, parse_duration
 VALID_DIFFICULTIES = ("simple", "standard", "hard")
 DEFAULT_MAX_STEERS = 5
 DEFAULT_IDLE_SPEC = "2h"
+CANONICAL_APP_ORIGIN = "https://gemini.google.com"
+_CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_CHAT_PATH_RE = re.compile(r"^/app/([A-Za-z0-9_-]+)/?$")
 
 
 def _extract_error(doc: dict, fallback_code: str) -> tuple:
@@ -70,6 +75,109 @@ def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseCl
         }
     )
     return dict(record, ok=True)
+
+
+def normalize_chat_url(raw: str) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        raise TaskError("ERR_INVALID_CHAT_URL", "Chat URL or ID must not be empty", 2)
+    if _CHAT_ID_RE.match(val):
+        return f"{CANONICAL_APP_ORIGIN}/app/{val}"
+    parsed = urllib.parse.urlsplit(val)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    match = _CHAT_PATH_RE.match(parsed.path)
+    if origin != CANONICAL_APP_ORIGIN or not match:
+        raise TaskError("ERR_INVALID_CHAT_URL", f"Expected canonical /app/<id> URL or chat_id, got {val!r}", 2)
+    return f"{CANONICAL_APP_ORIGIN}/app/{match.group(1)}"
+
+
+def _validate_attach_opts(opts: dict) -> tuple:
+    chat_url = normalize_chat_url(opts.get("chat_url") or "")
+    max_steers = int(opts.get("max_steers") if opts.get("max_steers") is not None else DEFAULT_MAX_STEERS)
+    if max_steers < 1:
+        raise TaskError("ERR_INVALID_ARGS", "--max-steers must be >= 1", 2)
+    idle_sec = parse_duration(opts.get("idle") or DEFAULT_IDLE_SPEC)
+    return chat_url, max_steers, idle_sec
+
+
+def _find_existing_task(store: TaskStore, account: str, lease_id: str, chat_url: str):
+    for rec in store.list_tasks():
+        if rec.get("account") != account or rec.get("status") != "ACTIVE":
+            continue
+        if rec.get("lease_id") == lease_id or rec.get("chat_url") == chat_url:
+            return rec
+    return None
+
+
+def _relink_existing_lease(store: TaskStore, account: str, existing_lid: str, chat_url: str, client) -> dict:
+    live_st, live_doc = client.get_lease(existing_lid)
+    lease = live_doc.get("lease") if (live_st == 200 and isinstance(live_doc.get("lease"), dict)) else {}
+    latest_response = str(lease.get("latest_response") or "")
+    lease_status = str(lease.get("status") or "")
+    found = _find_existing_task(store, account, existing_lid, chat_url)
+    if found is not None:
+        return dict(found, latest_response=latest_response, lease_status=lease_status, already_leased=True, ok=True)
+    record = store.create_task(
+        {
+            "account": account,
+            "lease_id": existing_lid,
+            "chat_url": chat_url,
+            "title": str(lease.get("title") or ""),
+            "difficulty": str(lease.get("difficulty") or "standard"),
+            "status": "ACTIVE",
+            "steer_count": 0,
+            "max_steers": DEFAULT_MAX_STEERS,
+            "idle_timeout_sec": parse_duration(DEFAULT_IDLE_SPEC),
+        }
+    )
+    return dict(record, latest_response=latest_response, lease_status=lease_status, already_leased=True, ok=True)
+
+
+def _persist_attached_task(store: TaskStore, account: str, att_doc: dict, cfg: dict) -> dict:
+    record = store.create_task(
+        {
+            "account": account,
+            "lease_id": str(att_doc.get("lease_id") or ""),
+            "chat_url": str(att_doc.get("chat_url") or cfg["chat_url"]),
+            "title": str(att_doc.get("title") or ""),
+            "difficulty": "standard",
+            "status": "ACTIVE",
+            "steer_count": 0,
+            "max_steers": cfg["max_steers"],
+            "idle_timeout_sec": cfg["idle_sec"],
+        }
+    )
+    return dict(
+        record,
+        latest_response=str(att_doc.get("latest_response") or ""),
+        lease_status=str(att_doc.get("status") or ""),
+        ok=True,
+    )
+
+
+def cmd_attach(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
+    chat_url, max_steers, idle_sec = _validate_attach_opts(opts)
+    ctx = select_target(
+        root=store.root,
+        account=str(opts.get("account") or "").strip(),
+        auto=False,
+        client_factory=client_factory,
+    )
+    client = client_factory(ctx.sock_path)
+    wake_st, wake_doc = client.wake_supervisor()
+    if wake_st >= 400 or not wake_doc.get("ok"):
+        code, msg = _extract_error(wake_doc, "ERR_SUPERVISOR_OFFLINE")
+        raise TaskError(code, msg, 1)
+    request_id = str(opts.get("request_id") or uuid.uuid4())
+    att_st, att_doc = client.attach_lease(chat_url, idle_timeout_sec=idle_sec, request_id=request_id)
+    err = att_doc.get("error") if isinstance(att_doc.get("error"), dict) else {}
+    if att_st == 409 and err.get("code") == "ERR_ALREADY_LEASED" and err.get("existing_lease_id"):
+        return _relink_existing_lease(store, ctx.name, str(err["existing_lease_id"]), chat_url, client)
+    if att_st >= 400 or not att_doc.get("ok"):
+        code, msg = _extract_error(att_doc, "ERR_ATTACH_FAILED")
+        raise TaskError(code, msg, 1)
+    cfg = {"chat_url": chat_url, "max_steers": max_steers, "idle_sec": idle_sec}
+    return _persist_attached_task(store, ctx.name, att_doc, cfg)
 
 
 def _reconcile_active_accounts(store: TaskStore, tasks: list, client_factory: Callable) -> None:

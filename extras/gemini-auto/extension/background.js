@@ -161,10 +161,9 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
             : await leaseCtl.handleRpc(msg.action, msg.payload || {}, { deadlineMs: Number(msg.deadline_ms) || 0 });
           sendOnSock({ reply_to: msg.id, gen: msg.gen, ok: true, http_status: out.httpStatus || 200, data: out.data });
         } catch (err) {
-          sendOnSock({
-            reply_to: msg.id, gen: msg.gen, ok: false, http_status: err.httpStatus || 502,
-            error: { code: err.code || 'ERR_RPC_FAILED', message: String(err.message || err) }
-          });
+          const error = { code: err.code || 'ERR_RPC_FAILED', message: String(err.message || err) };
+          if (err.existingLeaseId) error.existing_lease_id = String(err.existingLeaseId);
+          sendOnSock({ reply_to: msg.id, gen: msg.gen, ok: false, http_status: err.httpStatus || 502, error });
         }
       }
     };
