@@ -44,12 +44,21 @@ class UnixLeaseClient:
     def wake_supervisor(self) -> tuple:
         return self._request("POST", "/v1/wake", {})
 
-    def create_lease(self, difficulty: str, prompt: str, title: str = "", request_id: str = "") -> tuple:
+    def create_lease(
+        self,
+        difficulty: str,
+        prompt: str,
+        title: str = "",
+        request_id: str = "",
+        idle_timeout_sec: Optional[int] = None,
+    ) -> tuple:
         payload = {"difficulty": difficulty, "prompt": prompt}
         if title:
             payload["title"] = title
         if request_id:
             payload["request_id"] = request_id
+        if idle_timeout_sec is not None:
+            payload["idle_timeout_sec"] = int(idle_timeout_sec)
         return self._request("POST", "/v1/leases", payload)
 
     def attach_lease(self, chat_url: str, idle_timeout_sec: Optional[int] = None, request_id: str = "") -> tuple:

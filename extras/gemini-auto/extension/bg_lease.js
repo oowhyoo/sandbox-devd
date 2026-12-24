@@ -2,6 +2,7 @@
   'use strict';
 
   const MAX_WORKER_LEASES = 5;
+  const DEFAULT_IDLE_TIMEOUT_SEC = 7200;
   const DIFFICULTY_MODE_IDS = { simple: '56fdd199312815e2', standard: '797f3d0293f288ad', hard: '95a4c0abcba24364' };
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -63,6 +64,8 @@
             if (snap?.report && Number(snap.report.turnSeq) >= raw.pendingTurnSeq) raw.turnSeq = raw.pendingTurnSeq;
             raw.pendingTurnSeq = 0;
           }
+          raw.lastActivityAt = Number(raw.lastActivityAt) || Number(raw.turnStartedAt) || Number(raw.createdAt) || Date.now();
+          raw.idleTimeoutSec = Number(raw.idleTimeoutSec) || DEFAULT_IDLE_TIMEOUT_SEC;
           leases.set(lid, raw); tabToLease.set(raw.tabId, lid);
         }
       }
@@ -194,6 +197,9 @@
         chrome.tabs.sendMessage(tabId, { type: 'LEASE_SYNC_TURN', turnSeq: lease.turnSeq, baselineRespCount: lease.baselineRespCount }).catch(() => {});
         rec.turnSeq = lease.turnSeq;
       }
+      if (rec.isGenerating || rec.phase === 'RUNNING' || rec.phase === 'SETTLING' || rec.anyPendingCard || (rec.activeStreams && rec.activeStreams.size > 0)) {
+        lease.lastActivityAt = Date.now();
+      }
       if (!rec.awaitingNewDocFrom && rec.turnSeq === lease.turnSeq) {
         if (rec.isGenerating || rec.phase === 'RUNNING' || rec.phase === 'SETTLING' || rec.respCount > lease.baselineRespCount || rec.activeStreams.size > 0) {
           lease.sawTurnActivity = true;
@@ -235,6 +241,8 @@
         turn_seq: lease.turnSeq, approvals: lease.approvals || 0,
         active_streams: rec ? rec.activeStreams.size : 0,
         is_generating: Boolean(rec?.isGenerating), has_pending_card: Boolean(rec?.anyPendingCard),
+        last_activity_at: lease.lastActivityAt ? new Date(lease.lastActivityAt).toISOString() : '',
+        idle_timeout_sec: Number(lease.idleTimeoutSec) || DEFAULT_IDLE_TIMEOUT_SEC,
         latest_response: curTurn ? (rec.latestResponse || '') : ''
       };
     }
@@ -259,10 +267,12 @@
       let tab = null;
       try {
         tab = await chrome.tabs.create({ url: hubUrl, active: false, pinned: false });
+        const now = Date.now();
         const rec = {
           leaseId, tabId: tab.id, chatUrl: hubUrl, title: '', desiredTitle: '',
           difficulty: diff, turnSeq: 1, pendingTurnSeq: 1, baselineRespCount: 0, sawTurnActivity: false,
-          dispatching: true, approvals: 0, createdAt: Date.now(), turnStartedAt: Date.now()
+          dispatching: true, approvals: 0, createdAt: now, turnStartedAt: now,
+          lastActivityAt: now, idleTimeoutSec: Number(payload.idle_timeout_sec) || DEFAULT_IDLE_TIMEOUT_SEC
         };
         leases.set(leaseId, rec); tabToLease.set(tab.id, leaseId); pendingCreates.delete(leaseId); await persistLeases();
 
@@ -288,7 +298,7 @@
         });
         if (!act?.ok) throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
 
-        rec.baselineRespCount = Number(act.respCountBefore) || 0; rec.pendingTurnSeq = 0; rec.turnStartedAt = Date.now(); rec.dispatching = false;
+        rec.baselineRespCount = Number(act.respCountBefore) || 0; rec.pendingTurnSeq = 0; rec.turnStartedAt = Date.now(); rec.lastActivityAt = rec.turnStartedAt; rec.dispatching = false;
         const landedUrl = await awaitChatUrl(tab.id, true).catch(() => '');
         if (landedUrl) rec.chatUrl = landedUrl;
         if (payload.title) scheduleAsyncRename(leaseId, payload.title);
@@ -412,7 +422,8 @@
             }
           });
           if (!act?.ok) throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
-          lease.difficulty = newDiff; lease.turnSeq = nextSeq; lease.baselineRespCount = Number(act.respCountBefore) || 0; lease.sawTurnActivity = false; lease.turnStartedAt = Date.now();
+          const ts = Date.now();
+          lease.difficulty = newDiff; lease.turnSeq = nextSeq; lease.baselineRespCount = Number(act.respCountBefore) || 0; lease.sawTurnActivity = false; lease.turnStartedAt = ts; lease.lastActivityAt = ts;
         } catch (err) {
           if (err.httpStatus) throw err;
           throw makeRpcError(502, 'ERR_ACTUATION_FAILED', String(err?.message || err));
@@ -445,6 +456,26 @@
       });
     }
 
+    async function sweepIdleLeases(now = Date.now()) {
+      const reclaimed = [];
+      for (const [lid, lease] of [...leases.entries()]) {
+        if (lease.dispatching) continue;
+        const rec = ctx.getPoolRec(lease.tabId);
+        if (rec?.isGenerating || rec?.anyPendingCard || (rec?.activeStreams && rec.activeStreams.size > 0)) continue;
+        const status = computeLeaseStatus(lease, true, rec, now);
+        if (status !== 'TURN_COMPLETED') continue;
+        const idleSec = Number(lease.idleTimeoutSec) || DEFAULT_IDLE_TIMEOUT_SEC;
+        const lastTs = Number(lease.lastActivityAt) || Number(lease.turnStartedAt) || Number(lease.createdAt) || now;
+        if ((now - lastTs) < idleSec * 1000) continue;
+        leases.delete(lid); tabToLease.delete(lease.tabId); perLeaseChain.delete(lid);
+        await chrome.tabs.remove(lease.tabId).catch(() => {});
+        ctx.emitEvent('lease_reclaimed', { lease_id: lid, url: lease.chatUrl || '', idle_timeout_sec: idleSec, reason: 'idle_timeout' });
+        reclaimed.push(lid);
+      }
+      if (reclaimed.length > 0) { await persistLeases(); ctx.markDirty(); }
+      return reclaimed;
+    }
+
     async function handleRpc(action, payload, opts = {}) {
       const p = payload || {};
       const rid = String(p.request_id || '');
@@ -456,6 +487,7 @@
       if (action === 'get_lease') {
         const lid = String(p.lease_id || ''), lease = leases.get(lid);
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${lid}`);
+        lease.lastActivityAt = Date.now();
         return { httpStatus: 200, data: { ok: true, lease: await serializeLease(lease, true) } };
       }
       if (action === 'list_leases') {
@@ -466,10 +498,14 @@
     }
 
     return {
-      rehydrate, onLeaseReport, handleRpc,
+      rehydrate, onLeaseReport, handleRpc, sweepIdleLeases,
       noteApprovalOnTab: (tabId) => {
         const lid = tabToLease.get(tabId);
-        if (lid && leases.has(lid)) leases.get(lid).approvals = (leases.get(lid).approvals || 0) + 1;
+        if (lid && leases.has(lid)) {
+          const lease = leases.get(lid);
+          lease.approvals = (lease.approvals || 0) + 1;
+          lease.lastActivityAt = Date.now();
+        }
       },
       onTabRemoved: (tabId) => {
         const lid = tabToLease.get(tabId);

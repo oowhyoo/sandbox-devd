@@ -16,6 +16,7 @@ from task.service import (
     cmd_attach,
     cmd_ls,
     cmd_new,
+    cmd_prune,
     cmd_read,
     cmd_rm,
     cmd_send,
@@ -180,6 +181,21 @@ def _handle_rm(args) -> int:
     return 0
 
 
+def _format_prune(res: dict) -> str:
+    count = int(res.get("reclaimed_count") or 0)
+    ids = res.get("reclaimed_ids") or []
+    if count == 0:
+        return "[gtask] Reclaimed 0 idle task session(s)."
+    return f"[gtask] Reclaimed {count} idle task session(s): " + ", ".join(ids)
+
+
+def _handle_prune(args) -> int:
+    store = TaskStore()
+    res = cmd_prune(store, idle_spec=args.idle)
+    _emit(res, args.json, _format_prune(res))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gtask", description="Manage general Gemini Task sessions via gemini-auto")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -236,6 +252,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
     p_rm.add_argument("--keep-record", action="store_true", help="Keep RELEASED record in tasks.json (default)")
     p_rm.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_prune = sub.add_parser("prune", help="Reclaim idle completed task session leases across online sandboxes")
+    p_prune.add_argument("--idle", default="", help="Override idle threshold duration (e.g. 90m, 2h)")
+    p_prune.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     return parser
 
 
@@ -252,6 +272,7 @@ def main(argv=None) -> int:
         "stop": _handle_stop,
         "wait": _handle_wait,
         "rm": _handle_rm,
+        "prune": _handle_prune,
     }
     try:
         return handlers[args.cmd](args)
