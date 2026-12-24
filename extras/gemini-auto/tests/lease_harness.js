@@ -322,11 +322,121 @@ async function testAttachPromotesPassiveTabOpensNewAndGuardsDuplicate() {
   assert.strictEqual(h.tabs.length, tabsAfterSeed + 1, 'New tab must be opened when URL not already open');
 }
 
+async function testIdleLeaseReclamationAndActiveImmunity() {
+  const h = createLeaseHarness();
+  const cIdle = await h.leaseCtl.handleRpc('create_lease', {
+    prompt: 'Idle job',
+    difficulty: 'standard',
+    idle_timeout_sec: 120
+  });
+  const cRun = await h.leaseCtl.handleRpc('create_lease', {
+    prompt: 'Running job',
+    difficulty: 'standard',
+    idle_timeout_sec: 120
+  });
+  const cCard = await h.leaseCtl.handleRpc('create_lease', {
+    prompt: 'Pending card job',
+    difficulty: 'standard',
+    idle_timeout_sec: 120
+  });
+  const lidIdle = cIdle.data.lease_id;
+  const tabIdle = Number(cIdle.data.target_id);
+  const lidRun = cRun.data.lease_id;
+  const tabRun = Number(cRun.data.target_id);
+  const lidCard = cCard.data.lease_id;
+  const tabCard = Number(cCard.data.target_id);
+
+  // Mark idle lease as completed (past 10s quiet guard)
+  h.poolRecs.set(tabIdle, {
+    url: `https://gemini.google.com/app/chat_for_${tabIdle}`,
+    title: 'Idle Chat',
+    awaitingNewDocFrom: '',
+    turnSeq: 1,
+    phase: 'COMPLETED',
+    respCount: 1,
+    isGenerating: false,
+    anyPendingCard: false,
+    activeStreams: new Set(),
+    lastClickTs: h.now() - 20000,
+    latestResponse: 'Done.'
+  });
+  h.leaseCtl.onLeaseReport(tabIdle, h.poolRecs.get(tabIdle));
+
+  // Mark running lease as actively generating
+  h.poolRecs.set(tabRun, {
+    url: `https://gemini.google.com/app/chat_for_${tabRun}`,
+    title: 'Running Chat',
+    awaitingNewDocFrom: '',
+    turnSeq: 1,
+    phase: 'RUNNING',
+    respCount: 0,
+    isGenerating: true,
+    anyPendingCard: false,
+    activeStreams: new Set(['s-1']),
+    lastClickTs: 0,
+    latestResponse: ''
+  });
+  h.leaseCtl.onLeaseReport(tabRun, h.poolRecs.get(tabRun));
+
+  // Mark card lease with pending confirmation card
+  h.poolRecs.set(tabCard, {
+    url: `https://gemini.google.com/app/chat_for_${tabCard}`,
+    title: 'Card Chat',
+    awaitingNewDocFrom: '',
+    turnSeq: 1,
+    phase: 'COMPLETED',
+    respCount: 1,
+    isGenerating: false,
+    anyPendingCard: true,
+    activeStreams: new Set(),
+    lastClickTs: 0,
+    latestResponse: 'Waiting for approval.'
+  });
+  h.leaseCtl.onLeaseReport(tabCard, h.poolRecs.get(tabCard));
+
+  // Advance 100s (< 120s timeout): nothing reclaimed
+  h.advance(100_000);
+  const s1 = await h.leaseCtl.sweepIdleLeases();
+  assert.strictEqual(s1.length, 0, 'Must not reclaim before idleTimeoutSec');
+  assert.strictEqual(h.leaseCtl.getActiveCount(), 3);
+
+  // Reading via get_lease refreshes lastActivityAt
+  await h.leaseCtl.handleRpc('get_lease', { lease_id: lidIdle });
+  h.advance(60_000); // 160s since start, only 60s since get_lease
+  const s2 = await h.leaseCtl.sweepIdleLeases();
+  assert.strictEqual(s2.length, 0, 'get_lease must refresh lastActivityAt');
+
+  // noteApprovalOnTab refreshes lastActivityAt
+  h.advance(70_000); // 130s since get_lease -> would expire without approval
+  h.leaseCtl.noteApprovalOnTab(tabIdle);
+  const s3 = await h.leaseCtl.sweepIdleLeases();
+  assert.strictEqual(s3.length, 0, 'noteApprovalOnTab must refresh lastActivityAt');
+
+  // Advance past 120s with no activity: ONLY completed idle lease is reclaimed
+  h.advance(125_000);
+  const reclaimed = await h.leaseCtl.sweepIdleLeases();
+  assert.deepStrictEqual(Array.from(reclaimed), [lidIdle], 'Only idle TURN_COMPLETED lease must be reclaimed');
+  assert.strictEqual(h.leaseCtl.getActiveCount(), 2, 'Active running and pending-card leases must survive');
+  assert(!h.tabs.some((t) => t.id === tabIdle), 'Reclaimed lease tab must be closed');
+  assert(h.tabs.some((t) => t.id === tabRun), 'Running lease tab must stay open');
+  assert(h.tabs.some((t) => t.id === tabCard), 'Pending-card lease tab must stay open');
+  assert(h.events.some((e) => e.kind === 'lease_reclaimed' && e.fields.lease_id === lidIdle), 'Must emit lease_reclaimed event');
+
+  // Verify default idle_timeout_sec is 7200 and serialized
+  const runView = await h.leaseCtl.handleRpc('get_lease', { lease_id: lidRun });
+  assert.strictEqual(runView.data.lease.idle_timeout_sec, 120);
+  assert(runView.data.lease.last_activity_at, 'Serialized lease must expose last_activity_at');
+  const defLease = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Default TTL', difficulty: 'simple' });
+  const defView = await h.leaseCtl.handleRpc('get_lease', { lease_id: defLease.data.lease_id });
+  assert.strictEqual(defView.data.lease.idle_timeout_sec, 7200, 'Default idle_timeout_sec must be 7200');
+}
+
 runHarnessTests([
   ['capacity_and_idempotency', testCapacityAndIdempotency],
   ['hub_mode_restored_even_on_actuation_failure', testHubModeRestoredEvenOnActuationFailure],
   ['turn_completion_post_click_quiet_guard_and_release', testTurnCompletionPostClickQuietGuardAndRelease],
   ['rehydrate_recovers_pending_turn_and_prunes_dead_tabs', testRehydrateRecoversPendingTurnAndPrunesDeadTabs],
   ['attach_validation_capacity_and_halt_guards', testAttachValidationCapacityAndHaltGuards],
-  ['attach_promotes_passive_tab_opens_new_and_guards_duplicate', testAttachPromotesPassiveTabOpensNewAndGuardsDuplicate]
+  ['attach_promotes_passive_tab_opens_new_and_guards_duplicate', testAttachPromotesPassiveTabOpensNewAndGuardsDuplicate],
+  ['idle_lease_reclamation_and_active_immunity', testIdleLeaseReclamationAndActiveImmunity]
 ]);

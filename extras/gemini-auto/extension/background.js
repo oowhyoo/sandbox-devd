@@ -695,6 +695,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
       await leaseCtl.rehydrate();
       setInterval(() => {
         sendBridgeFrame({ type: 'ping', ts: Date.now() });
+        leaseCtl.sweepIdleLeases().catch(() => {});
         pool.reconcile().then(() => scheduleStatusPush()).catch(() => {});
       }, 1500);
     }

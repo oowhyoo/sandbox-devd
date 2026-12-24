@@ -692,6 +692,72 @@ class GtaskSupervisionTests(GtaskCliBase):
         self.assertEqual(halted[0]["halt_reason"], "CAPTCHA_HALT")
         self.assertEqual(halted[0]["vnc_port"], self.accounts["main"].vnc_port)
 
+    def test_prune_reclaims_idle_completed_across_sandboxes_and_skips_active(self):
+        self._add_sandbox("alpha", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        self._add_sandbox("beta", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        self._add_sandbox("offline", status={"running": False, "auth_state": "OK", "active_leases": 0}, start_server=False)
+
+        old_ts = "2020-01-01T00:00:00Z"
+        t_alpha_old = json.loads(self._run_gtask("new", "-a", "alpha", "Old completed", "--json").stdout)
+        t_alpha_fresh = json.loads(self._run_gtask("new", "-a", "alpha", "Fresh completed", "--json").stdout)
+        t_beta_run = json.loads(self._run_gtask("new", "-a", "beta", "Still running", "--json").stdout)
+        t_beta_card = json.loads(self._run_gtask("new", "-a", "beta", "Pending card", "--json").stdout)
+        t_beta_old = json.loads(self._run_gtask("new", "-a", "beta", "Beta old", "--json").stdout)
+
+        self.servers["alpha"].leases[t_alpha_old["lease_id"]].update({"status": "TURN_COMPLETED", "last_activity_at": old_ts})
+        self.servers["alpha"].leases[t_alpha_fresh["lease_id"]].update({"status": "TURN_COMPLETED"})
+        self.servers["beta"].leases[t_beta_run["lease_id"]].update({"status": "RUNNING", "last_activity_at": old_ts})
+        self.servers["beta"].leases[t_beta_card["lease_id"]].update({"status": "TURN_COMPLETED", "has_pending_card": True, "last_activity_at": old_ts})
+        self.servers["beta"].leases[t_beta_old["lease_id"]].update({"status": "TURN_COMPLETED", "last_activity_at": old_ts})
+
+        store = TaskStore(root=self.root)
+        for tid in (t_alpha_old["task_id"], t_beta_run["task_id"], t_beta_card["task_id"], t_beta_old["task_id"]):
+            store.update_task(tid, lambda item: item.__setitem__("last_activity_at", old_ts))
+
+        proc = self._run_gtask("prune", "--idle", "2h", "--json")
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr} stdout={proc.stdout}")
+        res = json.loads(proc.stdout)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reclaimed_count"], 2)
+        self.assertEqual(set(res["reclaimed_ids"]), {t_alpha_old["task_id"], t_beta_old["task_id"]})
+
+        self.assertNotIn(t_alpha_old["lease_id"], self.servers["alpha"].leases)
+        self.assertIn(t_alpha_fresh["lease_id"], self.servers["alpha"].leases)
+        self.assertIn(t_beta_run["lease_id"], self.servers["beta"].leases)
+        self.assertIn(t_beta_card["lease_id"], self.servers["beta"].leases)
+        self.assertNotIn(t_beta_old["lease_id"], self.servers["beta"].leases)
+
+        saved = json.loads((self.root / "tasks.json").read_text(encoding="utf-8"))["tasks"]
+        for reclaimed_t in (t_alpha_old, t_beta_old):
+            self.assertEqual(saved[reclaimed_t["task_id"]]["status"], "RELEASED")
+            self.assertEqual(saved[reclaimed_t["task_id"]]["chat_url"], reclaimed_t["chat_url"])
+        for kept_t in (t_alpha_fresh, t_beta_run, t_beta_card):
+            self.assertEqual(saved[kept_t["task_id"]]["status"], "ACTIVE")
+
+    def test_read_and_send_on_vanished_lease_reconcile_to_released_with_attach_hint(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        t_read = json.loads(self._run_gtask("new", "Read missing", "--json").stdout)
+        t_send = json.loads(self._run_gtask("new", "Send missing", "--json").stdout)
+        del self.servers["main"].leases[t_read["lease_id"]]
+        del self.servers["main"].leases[t_send["lease_id"]]
+
+        p_read = self._run_gtask("read", t_read["task_id"], "--json")
+        self.assertNotEqual(p_read.returncode, 0)
+        e_read = json.loads(p_read.stdout)
+        self.assertEqual(e_read["error"]["code"], "ERR_LEASE_NOT_FOUND")
+        self.assertIn(f"gtask attach {t_read['chat_url']}", e_read['error']['message'])
+
+        p_send = self._run_gtask('send', t_send['task_id'], 'Follow up', '--json')
+        self.assertNotEqual(p_send.returncode, 0)
+        e_send = json.loads(p_send.stdout)
+        self.assertEqual(e_send['error']['code'], 'ERR_LEASE_NOT_FOUND')
+        self.assertIn(f"gtask attach {t_send['chat_url']}", e_send['error']['message'])
+
+        saved = json.loads((self.root / "tasks.json").read_text(encoding="utf-8"))["tasks"]
+        for t in (t_read, t_send):
+            self.assertEqual(saved[t["task_id"]]["status"], "RELEASED")
+            self.assertEqual(saved[t["task_id"]]["chat_url"], t["chat_url"])
+
 
 if __name__ == "__main__":
     unittest.main()

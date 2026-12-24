@@ -1,9 +1,10 @@
+import datetime
 import re
 import urllib.parse
 import uuid
 from typing import Callable
 
-from account_ctx import AccountError, load_account
+from account_ctx import AccountError, list_accounts, load_account
 from swarm.lease_client import UnixLeaseClient
 from task.router import list_account_snapshots, select_target
 import json
@@ -70,7 +71,13 @@ def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseCl
         code, msg = _extract_error(wake_doc, "ERR_SUPERVISOR_OFFLINE")
         raise TaskError(code, msg, 1)
     request_id = str(opts.get("request_id") or uuid.uuid4())
-    cr_st, cr_doc = client.create_lease(difficulty, prompt, title=title, request_id=request_id)
+    cr_st, cr_doc = client.create_lease(
+        difficulty,
+        prompt,
+        title=title,
+        request_id=request_id,
+        idle_timeout_sec=idle_sec,
+    )
     if cr_st >= 400 or not cr_doc.get("ok"):
         code, msg = _extract_error(cr_doc, "ERR_LEASE_CREATE_FAILED")
         raise TaskError(code, msg, 1)
@@ -422,9 +429,16 @@ def _check_steer_budget(record: dict) -> tuple:
 def _raise_send_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
     st, doc = resp
     tid = str(record.get("task_id") or "")
-    code, msg = _extract_error(doc, "ERR_LEASE_SEND_FAILED")
     if st == 404:
-        store.update_task(tid, lambda item: item.__setitem__("status", "RELEASED"))
+        updated = store.update_task(tid, lambda item: item.__setitem__("status", "RELEASED")) or record
+        chat_url = str(updated.get("chat_url") or "")
+        raise TaskError(
+            "ERR_LEASE_NOT_FOUND",
+            f"Lease {record['lease_id']} missing; re-attach via gtask attach {chat_url}",
+            1,
+            extra={"task_id": tid, "chat_url": chat_url, "vnc_port": ctx.vnc_port},
+        )
+    code, msg = _extract_error(doc, "ERR_LEASE_SEND_FAILED")
     raise TaskError(
         code,
         msg,
@@ -587,3 +601,93 @@ def cmd_rm(
 
     updated = store.update_task(tid, _mark_released) or dict(record, status="RELEASED")
     return dict(updated, ok=True)
+
+
+def _parse_iso_ts(raw) -> float:
+    text = str(raw or "").strip()
+    if not text:
+        return 0.0
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def _is_idle_completed(lease: dict, task: dict, override_sec: int, now_ts: float) -> bool:
+    if str(lease.get("status") or "") != "TURN_COMPLETED":
+        return False
+    if lease.get("is_generating") or lease.get("has_pending_card"):
+        return False
+    if int(lease.get("active_streams") or 0) > 0:
+        return False
+    threshold = override_sec or int(task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or parse_duration(DEFAULT_IDLE_SPEC))
+    last_ts = _parse_iso_ts(lease.get("last_activity_at")) or _parse_iso_ts(task.get("last_activity_at")) or _parse_iso_ts(task.get("updated_at"))
+    if last_ts <= 0.0:
+        return False
+    return (now_ts - last_ts) >= threshold
+
+
+def _active_tasks_by_lease(store: TaskStore, acct_name: str) -> dict:
+    return {
+        str(t["lease_id"]): t
+        for t in store.list_tasks()
+        if t.get("account") == acct_name and t.get("status") == "ACTIVE" and t.get("lease_id")
+    }
+
+
+def _release_one_idle(store: TaskStore, acct_name: str, client, lease: dict, task: dict):
+    lid = str(lease["lease_id"])
+    rel_st, rel_doc = client.release_lease(lid)
+    if rel_st not in (200, 404) and not rel_doc.get("ok"):
+        return None
+    tid = str(task.get("task_id") or "")
+    if tid:
+        store.update_task(tid, lambda item: item.__setitem__("status", "RELEASED"))
+    return {
+        "account": acct_name,
+        "lease_id": lid,
+        "task_id": tid or lid,
+        "chat_url": str(task.get("chat_url") or lease.get("chat_url") or ""),
+    }
+
+
+def _prune_account(store: TaskStore, acct, override_sec: int, client_factory: Callable) -> list:
+    client = client_factory(acct.sock_path)
+    st, doc = client.list_leases()
+    if st != 200 or not doc.get("ok"):
+        return []
+    tasks_by_lease = _active_tasks_by_lease(store, acct.name)
+    now_ts = time.time()
+    reclaimed = []
+    for lease in (doc.get("leases") or []):
+        if not isinstance(lease, dict) or not lease.get("lease_id"):
+            continue
+        task = tasks_by_lease.get(str(lease["lease_id"])) or {}
+        if not _is_idle_completed(lease, task, override_sec, now_ts):
+            continue
+        entry = _release_one_idle(store, acct.name, client, lease, task)
+        if entry:
+            reclaimed.append(entry)
+    return reclaimed
+
+
+def cmd_prune(
+    store: TaskStore,
+    idle_spec: str = "",
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
+    override_sec = parse_duration(idle_spec) if str(idle_spec or "").strip() else 0
+    reclaimed = []
+    for acct in list_accounts(root=store.root):
+        reclaimed.extend(_prune_account(store, acct, override_sec, client_factory))
+    return {
+        "ok": True,
+        "reclaimed_count": len(reclaimed),
+        "reclaimed_ids": [r["task_id"] for r in reclaimed],
+        "reclaimed": reclaimed,
+    }
