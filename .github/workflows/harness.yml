@@ -1,0 +1,42 @@
+name: Harness Guardrails & Drift Audit
+
+on:
+  pull_request:
+  schedule:
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+
+jobs:
+  harness-gate:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run deterministic harness checks
+        env:
+          BASE_REF: origin/${{ github.base_ref || 'main' }}
+        run: ./ops/verify-harness.sh
+      - name: Cross-OS static vet (Windows)
+        run: GOOS=windows GOARCH=amd64 go vet ./...
+      - name: Run full Go race test suite
+        run: go test -race ./...
+
+  weekly-drift-audit:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run out-of-band drift audit
+        run: ./ops/audit-drift.sh

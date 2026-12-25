@@ -1,0 +1,11 @@
+# Human-owned guardrails, CI workflow, Immutable Security Skeleton, and review gates
+/ops/verify-harness.sh @oowhyoo
+/ops/hooks/ @oowhyoo
+/ops/harnesscheck/ @oowhyoo
+/.claude/ @oowhyoo
+/.github/workflows/harness.yml @oowhyoo
+/internal/config/ @oowhyoo
+/internal/auth/ @oowhyoo
+/internal/pathguard/ @oowhyoo
+/internal/archiveio/ @oowhyoo
+/REVIEW.md @oowhyoo

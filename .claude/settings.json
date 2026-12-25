@@ -1,0 +1,60 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(.env)",
+      "Read(.env.*)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.config/devd/**)",
+      "Read(**/*.pem)",
+      "Read(**/*.key)",
+      "Edit(.env*)",
+      "Edit(.claude/hooks/**)",
+      "Edit(.claude/settings*.json)",
+      "Edit(ops/verify-harness.sh)",
+      "Edit(ops/hooks/**)",
+      "Edit(ops/harnesscheck/**)",
+      "Edit(.github/workflows/harness.yml)",
+      "Bash(git * --hard*)",
+      "Bash(git checkout -- .*)",
+      "Bash(git checkout .*)",
+      "Bash(git restore .*)",
+      "Bash(git * push --force*)",
+      "Bash(git * push -f *)",
+      "Bash(git push --force*)",
+      "Bash(git push -f *)",
+      "Bash(git clean -fd*)",
+      "Bash(gh pr merge*)",
+      "Bash(rm -rf /*)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "allowUnsandboxedCommands": false
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "./ops/hooks/enforce-cli.sh" }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          { "type": "command", "command": "./ops/hooks/post-edit-check.sh" }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "./ops/hooks/stop-check.sh" }
+        ]
+      }
+    ]
+  }
+}

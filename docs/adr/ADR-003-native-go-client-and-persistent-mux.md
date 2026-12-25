@@ -20,5 +20,5 @@ Opening fresh short-lived HTTP clients per command suffers repeated TLS handshak
 ## Verify
 
 ```bash
-./ops/verify-harness.sh && go test -race ./...
+go test ./cmd/devctl ./cmd/devd ./internal/clientembed
 ```

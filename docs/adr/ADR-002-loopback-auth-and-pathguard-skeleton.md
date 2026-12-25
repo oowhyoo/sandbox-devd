@@ -19,5 +19,5 @@ status: accepted
 ## Verify
 
 ```bash
-./ops/verify-harness.sh && go test -race ./internal/...
+go test ./internal/config ./internal/auth ./internal/pathguard
 ```
