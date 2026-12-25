@@ -655,6 +655,34 @@ class GtaskSupervisionTests(GtaskCliBase):
                 saved = json.loads((self.root / "tasks.json").read_text(encoding="utf-8"))
                 self.assertEqual(saved["tasks"][created["task_id"]]["status"], "HALTED")
 
+    def test_card_skipped_superseded_by_auto_approved_does_not_halt(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        t_ok = json.loads(self._run_gtask("new", "Transient card task", "--json").stdout)
+        cid = t_ok["chat_url"].rsplit("/", 1)[-1]
+        (self.accounts["main"].state_dir / "diagnostics.jsonl").write_text(
+            json.dumps({
+                "kind": "card_skipped",
+                "reason": "button_disabled",
+                "chat_id": cid,
+                "epoch": 1798160438.604,
+                "ts": "2026-12-25T09:00:38+0800",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (self.accounts["main"].state_dir / "events.jsonl").write_text(
+            json.dumps({
+                "kind": "auto_approved",
+                "url": t_ok["chat_url"],
+                "epoch": 1798160438.744,
+                "ts": "2026-12-25T09:00:38+0800",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        self.servers["main"].leases[t_ok["lease_id"]]["status"] = "RUNNING"
+        res = json.loads(self._run_gtask("read", t_ok["task_id"], "--json").stdout)
+        self.assertEqual(res["status"], "RUNNING")
+        self.assertIsNone(res["anomaly"])
+
     def test_wait_all_any_halt_and_timeout(self):
         self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
         t1 = json.loads(self._run_gtask("new", "Job 1", "--json").stdout)

@@ -285,13 +285,43 @@ def _match_anomaly_row(row: dict, chat_id: str) -> dict:
     return {}
 
 
-def _find_halt_anomaly(ctx, chat_url: str) -> dict:
+def _latest_approval_epoch(ctx, chat_id: str) -> float:
+    best = 0.0
+    for row in _read_jsonl_tail(ctx.events_file):
+        if str(row.get("kind") or "").lower() != "auto_approved":
+            continue
+        if not _row_matches_chat(row, chat_id):
+            continue
+        ep = float(row.get("epoch") or 0.0)
+        if ep > best:
+            best = ep
+    return best
+
+
+def _card_skip_is_transient(row: dict, approved_epoch: float, lease: dict) -> bool:
+    skip_epoch = float(row.get("epoch") or 0.0)
+    if approved_epoch > 0.0 and (skip_epoch <= 0.0 or approved_epoch >= skip_epoch):
+        return True
+    has_card = bool(lease.get("has_pending_card"))
+    if str(lease.get("status") or "") == "TURN_COMPLETED" and not has_card:
+        return True
+    if skip_epoch > 0.0 and not has_card and (time.time() - skip_epoch) < 3.0:
+        return True
+    return False
+
+
+def _find_halt_anomaly(ctx, chat_url: str, lease=None) -> dict:
     chat_id = extract_chat_id(chat_url)
+    approved_epoch = _latest_approval_epoch(ctx, chat_id)
+    lease_info = lease if isinstance(lease, dict) else {}
     for path in (ctx.state_dir / DIAG_FILENAME, ctx.events_file):
         for row in reversed(_read_jsonl_tail(path)):
             hit = _match_anomaly_row(row, chat_id)
-            if hit:
-                return hit
+            if not hit:
+                continue
+            if hit["kind"] == "card_skipped" and _card_skip_is_transient(row, approved_epoch, lease_info):
+                continue
+            return hit
     return {}
 
 
@@ -388,7 +418,7 @@ def cmd_read(
         _raise_read_error(store, record, ctx, (st, doc))
     lease = doc.get("lease") if isinstance(doc.get("lease"), dict) else {}
     chat_url = str(lease.get("chat_url") or record.get("chat_url") or "")
-    anomaly = _find_halt_anomaly(ctx, chat_url)
+    anomaly = _find_halt_anomaly(ctx, chat_url, lease=lease)
     eff_status, halt_reason = _resolve_halt_state(
         str(lease.get("status") or record.get("status") or "ACTIVE"),
         anomaly,
