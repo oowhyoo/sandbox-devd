@@ -75,20 +75,37 @@
   }
 
   async function selectModeId(modeId, forceClick = false) {
-    const trig = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
-    if (!trig) return { ok: false, baselineModeId: '' };
-    let menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
-    if (!menu || menu.getBoundingClientRect().width === 0) {
-      clickSynthetic(trig);
-      await sleep(180);
-      menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
+    let trig = null;
+    for (let i = 0; i < 10 && !trig; i++) {
+      trig = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
+      if (!trig) await sleep(150);
     }
-    const cur = menu ? menu.querySelector('gem-menu-item[aria-checked="true"][data-mode-id]') : null;
+    if (!trig) return { ok: false, baselineModeId: '', reason: 'no_trigger' };
+    let menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
+    const wasClosed = !menu || menu.getBoundingClientRect().width === 0;
+    if (wasClosed) clickSynthetic(trig);
+    let items = [];
+    for (let i = 0; i < 10; i++) {
+      menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
+      items = Array.from(document.querySelectorAll(
+        '[data-test-id="bard-mode-desktop-gem-menu"] gem-menu-item[data-mode-id], gem-menu-item[data-mode-id]'
+      ));
+      if (items.length > 0) break;
+      await sleep(120);
+    }
+    const cur = items.find((n) => n.getAttribute('aria-checked') === 'true');
     const baselineModeId = cur ? (cur.getAttribute('data-mode-id') || '') : '';
-    const item = document.querySelector(
-      `[data-test-id="bard-mode-desktop-gem-menu"] gem-menu-item[data-mode-id="${modeId}"], gem-menu-item[data-mode-id="${modeId}"]`
-    );
-    if (!item) return { ok: false, baselineModeId };
+    const item = items.find((n) => n.getAttribute('data-mode-id') === modeId);
+    if (!item) {
+      const found = Array.from(new Set(items.map((n) => {
+        const id = n.getAttribute('data-mode-id') || '';
+        const label = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+        return id ? (label ? `${id}=${label}` : id) : '';
+      }).filter(Boolean)));
+      const reason = found.length ? `missing_id:${found.join(',')}` : (menu ? 'menu_empty' : 'menu_not_open');
+      if (wasClosed && menu && menu.getBoundingClientRect().width > 0) trig.click();
+      return { ok: false, baselineModeId, reason };
+    }
     if (forceClick || item.getAttribute('aria-checked') !== 'true') {
       clickSynthetic(item);
       await sleep(120);
@@ -152,7 +169,7 @@
     let baselineModeId = '';
     if (spec.modeId) {
       const picked = await selectModeId(spec.modeId);
-      if (!picked.ok) return { ok: false, code: `ERR_MODE_SELECT_FAILED: ${spec.modeId}` };
+      if (!picked.ok) return { ok: false, code: `ERR_MODE_SELECT_FAILED: ${spec.modeId} (${picked.reason || 'unknown'})` };
       baselineModeId = picked.baselineModeId || '';
       await sleep(100);
     }

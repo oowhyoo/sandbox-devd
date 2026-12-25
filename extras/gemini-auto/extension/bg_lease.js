@@ -3,7 +3,7 @@
 
   const MAX_WORKER_LEASES = 5;
   const DEFAULT_IDLE_TIMEOUT_SEC = 7200;
-  const DIFFICULTY_MODE_IDS = { simple: '56fdd199312815e2', standard: '797f3d0293f288ad', hard: '95a4c0abcba24364' };
+  const DIFFICULTY_MODE_IDS = { simple: '56fdd199312815e2', standard: 'e6fa609c3fa255c0', hard: '95a4c0abcba24364' };
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

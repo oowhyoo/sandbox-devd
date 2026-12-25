@@ -5,7 +5,7 @@
 ## 1. Difficulty Profiles (Task Mode)
 
 - `simple` -> `4 Hydrogen` (`56fdd199312815e2`): Mechanical renames, docs sync, boilerplate scaffolds.
-- `standard` -> `4 Neon` (`797f3d0293f288ad`): Standard feature slices, module refactors, unit/E2E tests.
+- `standard` -> `Neon` (`e6fa609c3fa255c0`): Standard feature slices, module refactors, unit/E2E tests.
 - `hard` -> `4 Carbon` (`95a4c0abcba24364`): Complex state machines, subtle bug diagnosis, targeted repair escalation.
 
 ## 2. Standard Single-Step Hub Workflow (`gswarm launch --plan -`)
