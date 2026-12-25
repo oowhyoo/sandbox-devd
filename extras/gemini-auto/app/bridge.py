@@ -388,16 +388,38 @@ class ExtensionBridge:
             raise BridgeHTTPError(status, str(err.get("code") or "ERR_RPC_FAILED"), str(err.get("message") or action), extra=extra)
         return status, dict(msg.get("data") or {"ok": True})
 
-    async def _call_idempotent(self, idem_key: str, action: str, payload: dict) -> tuple:
+    def _validate_upload_files(self, body: dict) -> list:
+        raw = body.get("files")
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            raise BridgeHTTPError(400, "ERR_INVALID_FILES", "files must be a list of container paths")
+        uploads_root = (self.cfg.state_dir / "uploads").resolve()
+        validated = []
+        for entry in raw:
+            if not isinstance(entry, str) or not entry.strip() or "\x00" in entry:
+                raise BridgeHTTPError(400, "ERR_INVALID_FILES", "invalid file path entry")
+            raw_path = pathlib.Path(entry)
+            if not raw_path.is_absolute() or ".." in raw_path.parts:
+                raise BridgeHTTPError(400, "ERR_INVALID_FILES", f"disallowed file path: {entry}")
+            resolved = raw_path.resolve()
+            if uploads_root not in resolved.parents:
+                raise BridgeHTTPError(400, "ERR_INVALID_FILES", f"file path outside uploads dir: {entry}")
+            if not resolved.is_file():
+                raise BridgeHTTPError(400, "ERR_UPLOAD_FILE_NOT_FOUND", f"staged file not found: {entry}")
+            validated.append(str(resolved))
+        return validated
+
+    async def _call_idempotent(self, idem_key: str, action: str, payload: dict, timeout: float = 45.0) -> tuple:
         if not idem_key:
-            return await self._call_ext_rpc(action, payload)
+            return await self._call_ext_rpc(action, payload, timeout=timeout)
         if idem_key in self.idem_cache:
             st, doc = self.idem_cache[idem_key]
             return st, dict(doc)
         if idem_key in self.idem_inflight:
             st, doc = await asyncio.shield(self.idem_inflight[idem_key])
             return st, dict(doc)
-        fut = asyncio.create_task(self._call_ext_rpc(action, payload))
+        fut = asyncio.create_task(self._call_ext_rpc(action, payload, timeout=timeout))
         self.idem_inflight[idem_key] = fut
         try:
             st, doc = await asyncio.shield(fut)
@@ -408,6 +430,13 @@ class ExtensionBridge:
         finally:
             self.idem_inflight.pop(idem_key, None)
 
+    async def _dispatch_create_lease(self, body: dict) -> tuple:
+        await self._require_ws_and_env(wake=True)
+        files = self._validate_upload_files(body)
+        fwd = dict(body, files=files) if files else body
+        rid = str(body.get("request_id") or "")
+        return await self._call_idempotent(f"create:{rid}" if rid else "", "create_lease", fwd, timeout=90.0 if files else 45.0)
+
     async def _dispatch_root(self, method: str, path: str, body: dict) -> Optional[tuple]:
         if (method, path) in (("GET", "/v1/health"), ("POST", "/v1/wake")):
             woke = await self._require_ws_and_env(wake=(method == "POST"))
@@ -416,9 +445,7 @@ class ExtensionBridge:
             await self._require_ws_and_env(wake=False)
             return await self._call_ext_rpc("list_leases", {})
         if (method, path) == ("POST", "/v1/leases"):
-            await self._require_ws_and_env(wake=True)
-            rid = str(body.get("request_id") or "")
-            return await self._call_idempotent(f"create:{rid}" if rid else "", "create_lease", body)
+            return await self._dispatch_create_lease(body)
         if (method, path) == ("POST", "/v1/leases/attach"):
             await self._require_ws_and_env(wake=True)
             rid = str(body.get("request_id") or "")
@@ -452,8 +479,12 @@ class ExtensionBridge:
             return await self._call_ext_rpc(action, {"lease_id": lid})
         if (method, tail) == ("POST", ["send"]):
             await self._require_ws_and_env(wake=True)
+            files = self._validate_upload_files(body)
+            fwd = {"lease_id": lid, **body}
+            if files:
+                fwd["files"] = files
             rid = str(body.get("request_id") or "")
-            return await self._call_idempotent(f"send:{lid}:{rid}" if rid else "", "send_turn", {"lease_id": lid, **body})
+            return await self._call_idempotent(f"send:{lid}:{rid}" if rid else "", "send_turn", fwd, timeout=90.0 if files else 45.0)
         raise BridgeHTTPError(404, "ERR_NOT_FOUND", f"unknown lease route: {method}")
 
     async def _read_http_request(self, reader: asyncio.StreamReader) -> tuple:

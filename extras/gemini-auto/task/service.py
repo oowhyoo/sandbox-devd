@@ -12,6 +12,7 @@ from app.diag_store import DIAG_FILENAME, extract_chat_id
 from swarm.lease_client import UnixLeaseClient
 from task.router import list_account_snapshots, select_target
 from task.store import TaskError, TaskStore, parse_duration, utc_now_iso
+from task.uploads import cleanup_staged_uploads, stage_upload_files, validate_upload_paths
 
 VALID_DIFFICULTIES = ("simple", "standard", "hard")
 DEFAULT_MAX_STEERS = 5
@@ -57,6 +58,7 @@ def cmd_accounts(root=None, client_factory: Callable = UnixLeaseClient) -> dict:
 
 def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
     prompt, difficulty, max_steers, idle_sec = _validate_new_opts(opts)
+    upload_paths = validate_upload_paths(opts.get("files"))
     title = str(opts.get("title") or "").strip()
     ctx = select_target(
         root=store.root,
@@ -70,13 +72,18 @@ def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseCl
         code, msg = _extract_error(wake_doc, "ERR_SUPERVISOR_OFFLINE")
         raise TaskError(code, msg, 1)
     request_id = str(opts.get("request_id") or uuid.uuid4())
-    cr_st, cr_doc = client.create_lease(
-        difficulty,
-        prompt,
-        title=title,
-        request_id=request_id,
-        idle_timeout_sec=idle_sec,
-    )
+    container_files, stage_dir = stage_upload_files(ctx.state_dir, request_id, upload_paths)
+    try:
+        cr_st, cr_doc = client.create_lease(
+            difficulty,
+            prompt,
+            title=title,
+            request_id=request_id,
+            idle_timeout_sec=idle_sec,
+            files=container_files or None,
+        )
+    finally:
+        cleanup_staged_uploads(stage_dir)
     if cr_st >= 400 or not cr_doc.get("ok"):
         code, msg = _extract_error(cr_doc, "ERR_LEASE_CREATE_FAILED")
         raise TaskError(code, msg, 1)
@@ -514,15 +521,23 @@ def cmd_send(
 ) -> dict:
     tid, record = _require_task(store, task_id)
     prompt, diff, interrupt, title = _validate_send_opts(opts)
+    upload_paths = validate_upload_paths(opts.get("files"))
     _check_steer_budget(record)
     ctx = load_account(record["account"], root=store.root)
-    st, doc = client_factory(ctx.sock_path).send_turn(
-        record["lease_id"],
-        prompt,
-        difficulty=diff or None,
-        interrupt=interrupt,
-        title=title,
-    )
+    request_id = str(opts.get("request_id") or uuid.uuid4())
+    container_files, stage_dir = stage_upload_files(ctx.state_dir, request_id, upload_paths)
+    try:
+        st, doc = client_factory(ctx.sock_path).send_turn(
+            record["lease_id"],
+            prompt,
+            difficulty=diff or None,
+            interrupt=interrupt,
+            title=title,
+            request_id=request_id,
+            files=container_files or None,
+        )
+    finally:
+        cleanup_staged_uploads(stage_dir)
     if st >= 400 or not doc.get("ok"):
         _raise_send_error(store, record, ctx, (st, doc))
     updated = store.update_task(tid, lambda item: _apply_send_metadata(item, doc, diff, title)) or record

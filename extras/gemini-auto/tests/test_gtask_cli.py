@@ -50,6 +50,8 @@ class _FakeBridgeHandler(http.server.BaseHTTPRequestHandler):
         srv = self.server
         body = self._read_json()
         srv.requests.append(("POST", self.path, body))
+        if callable(srv.on_post):
+            srv.on_post(self.path, body)
         if self.path == "/v1/wake":
             if srv.wake_error:
                 st, code, msg = srv.wake_error
@@ -177,6 +179,7 @@ class _UnixHTTPServer(socketserver.ThreadingUnixStreamServer):
         self.wake_error = None
         self.create_error = None
         self.send_error = None
+        self.on_post = None
         self.health_doc = {
             "ok": True,
             "mode": "guard",
@@ -785,6 +788,82 @@ class GtaskSupervisionTests(GtaskCliBase):
         for t in (t_read, t_send):
             self.assertEqual(saved[t["task_id"]]["status"], "RELEASED")
             self.assertEqual(saved[t["task_id"]]["chat_url"], t["chat_url"])
+
+    def test_new_and_send_file_upload_staging_0600_rpc_and_cleanup(self):
+        import stat
+
+        ctx = self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        src_dir = self.root / "src_files"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        sub_dir = src_dir / "nested"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        secret_a = b"TOP_SECRET_FILE_CONTENT_ALPHA\n"
+        secret_b = b"TOP_SECRET_FILE_CONTENT_BETA\n"
+        file_a = src_dir / "spec.txt"
+        file_b = sub_dir / "spec.txt"
+        file_a.write_bytes(secret_a)
+        file_b.write_bytes(secret_b)
+
+        observed = []
+
+        def _inspect_inflight(path, body):
+            if path not in ("/v1/leases",) and not path.endswith("/send"):
+                return
+            files = body.get("files") or []
+            snap = []
+            for cpath in files:
+                self.assertTrue(cpath.startswith("/data/state/uploads/"), f"Unexpected container path: {cpath}")
+                rel = cpath[len("/data/state/"):]
+                host_file = ctx.state_dir / rel
+                self.assertTrue(host_file.is_file(), f"Staged file missing during RPC: {host_file}")
+                mode = stat.S_IMODE(host_file.stat().st_mode)
+                snap.append((cpath, mode, host_file.read_bytes(), host_file.parent))
+            observed.append((path, list(files), snap))
+
+        self.servers["main"].on_post = _inspect_inflight
+
+        p_new = self._run_gtask("new", "--file", str(file_a), "--file", str(file_b), "Analyze both", "--json")
+        self.assertEqual(p_new.returncode, 0, msg=f"stderr={p_new.stderr} stdout={p_new.stdout}")
+        created = json.loads(p_new.stdout)
+        self.assertEqual(len(observed), 1)
+        _path1, cfiles1, snap1 = observed[0]
+        self.assertEqual(len(cfiles1), 2)
+        self.assertEqual(snap1[0][1], 0o600)
+        self.assertEqual(snap1[1][1], 0o600)
+        self.assertEqual(snap1[0][2], secret_a)
+        self.assertEqual(snap1[1][2], secret_b)
+        self.assertFalse(snap1[0][3].exists(), "Staging directory must be cleaned up immediately after gtask new")
+
+        # File contents must never appear in CLI output or tasks.json
+        self.assertNotIn("TOP_SECRET_FILE_CONTENT", p_new.stdout)
+        tasks_txt = (self.root / "tasks.json").read_text(encoding="utf-8")
+        self.assertNotIn("TOP_SECRET_FILE_CONTENT", tasks_txt)
+
+        # gtask send with --file
+        p_send = self._run_gtask("send", created["task_id"], "-f", str(file_a), "Follow up", "--json")
+        self.assertEqual(p_send.returncode, 0, msg=f"stderr={p_send.stderr} stdout={p_send.stdout}")
+        self.assertEqual(len(observed), 2)
+        _path2, cfiles2, snap2 = observed[1]
+        self.assertEqual(len(cfiles2), 1)
+        self.assertEqual(snap2[0][1], 0o600)
+        self.assertEqual(snap2[0][2], secret_a)
+        self.assertFalse(snap2[0][3].exists(), "Staging directory must be cleaned up immediately after gtask send")
+
+        # Cleanup still happens even when RPC fails
+        self.servers["main"].send_error = (502, "ERR_FILE_UPLOAD_TIMEOUT", "upload timeout")
+        p_fail = self._run_gtask("send", created["task_id"], "--file", str(file_a), "Retry fail", "--json")
+        self.assertNotEqual(p_fail.returncode, 0)
+        self.assertEqual(len(observed), 3)
+        self.assertFalse(observed[2][2][0][3].exists(), "Staging directory must be cleaned up even on RPC error")
+
+        # Missing file or directory rejected with exit code 2 without staging
+        p_missing = self._run_gtask("new", "--file", str(src_dir / "nope.txt"), "Missing", "--json")
+        self.assertEqual(p_missing.returncode, 2)
+        self.assertEqual(json.loads(p_missing.stdout)["error"]["code"], "ERR_FILE_NOT_FOUND")
+
+        p_dir = self._run_gtask("new", "--file", str(src_dir), "Dir", "--json")
+        self.assertEqual(p_dir.returncode, 2)
+        self.assertEqual(json.loads(p_dir.stdout)["error"]["code"], "ERR_INVALID_FILE")
 
 
 if __name__ == "__main__":

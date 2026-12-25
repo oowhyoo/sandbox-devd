@@ -454,7 +454,7 @@ class BridgeRPCTests(unittest.TestCase):
                     hits.append(f"{path.relative_to(root)}:{idx}: {line.strip()}")
         self.assertEqual(hits, [], msg="Unexpected authuser / /u/N references:\n" + "\n".join(hits))
         manifest = json.loads((root / "extension" / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "4.0.11")
+        self.assertEqual(manifest["version"], "4.0.12")
 
     def test_attach_lease_wakes_coalesces_and_forwards_errors(self):
         _td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
@@ -490,6 +490,59 @@ class BridgeRPCTests(unittest.TestCase):
         st4, d4 = self._unix_req(cfg.sock_path, "POST", "/v1/leases/attach", json_body={"chat_url": "https://evil.com/app/abc"})
         self.assertEqual(st4, 400)
         self.assertEqual(d4["error"]["code"], "ERR_INVALID_CHAT_URL")
+
+    def test_upload_files_validation_and_rpc_forwarding(self):
+        td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
+        peer = FakeExtensionPeer(bridge.ws_port_bound)
+        self.addCleanup(peer.close)
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "active_leases": 0}})
+        time.sleep(0.05)
+
+        up1 = td / "uploads" / "req-1" / "report.txt"
+        up1.parent.mkdir(parents=True, exist_ok=True)
+        up1.write_text("secret-payload-never-in-rpc", encoding="utf-8")
+        up2 = td / "uploads" / "req-2" / "patch.diff"
+        up2.parent.mkdir(parents=True, exist_ok=True)
+        up2.write_text("diff-body", encoding="utf-8")
+
+        st1, d1 = self._unix_req(
+            cfg.sock_path,
+            "POST",
+            "/v1/leases",
+            json_body={"difficulty": "standard", "prompt": "Review file", "files": [str(up1)]},
+        )
+        self.assertEqual(st1, 201)
+        self.assertTrue(d1["ok"])
+        create_rpcs = [m for m in peer.received if m.get("type") == "RPC" and m.get("action") == "create_lease"]
+        self.assertEqual(create_rpcs[-1]["payload"]["files"], [str(up1.resolve())])
+
+        lid = d1["lease_id"]
+        st2, d2 = self._unix_req(
+            cfg.sock_path,
+            "POST",
+            f"/v1/leases/{lid}/send",
+            json_body={"prompt": "Second file", "files": [str(up2)]},
+        )
+        self.assertEqual(st2, 200)
+        self.assertTrue(d2["ok"])
+        send_rpcs = [m for m in peer.received if m.get("type") == "RPC" and m.get("action") == "send_turn"]
+        self.assertEqual(send_rpcs[-1]["payload"]["files"], [str(up2.resolve())])
+
+        bad_cases = [
+            ("not-a-list", "ERR_INVALID_FILES"),
+            (["/etc/passwd"], "ERR_INVALID_FILES"),
+            ([str(td / "uploads" / ".." / "status.json")], "ERR_INVALID_FILES"),
+            ([str(td / "uploads" / "req-1" / "missing.txt")], "ERR_UPLOAD_FILE_NOT_FOUND"),
+        ]
+        for bad_files, expected_code in bad_cases:
+            st_err, d_err = self._unix_req(
+                cfg.sock_path,
+                "POST",
+                "/v1/leases",
+                json_body={"difficulty": "standard", "prompt": "Bad", "files": bad_files},
+            )
+            self.assertEqual(st_err, 400)
+            self.assertEqual(d_err["error"]["code"], expected_code)
 
 
 if __name__ == "__main__":

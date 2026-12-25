@@ -17,13 +17,20 @@ function createLeaseHarness() {
   const events = [];
   let actuateBehavior = () => ({ ok: true, respCountBefore: 0, baselineModeId: '797f3d0293f288ad' });
   let hubBaselineModeId = '797f3d0293f288ad';
+  let waitAttachmentsBehavior = (_tabId, payload) => ({ ok: true, count: (payload.baselineCount || 0) + (payload.expectedCount || 0) });
+  let fileInputNodeId = 42;
+  const cdpCalls = [];
+  const opLog = [];
 
   const tabFake = createFakeChromeTabs({
     initialTabs: [{ id: 1, url: 'https://gemini.google.com/app', title: 'Google Gemini', pinned: true, active: false }],
     startId: 200,
     clock,
     onSendMessage: async (tabId, payload) => {
+      opLog.push({ kind: 'tabMsg', tabId, type: payload.type });
       if (payload.type === 'LEASE_WAIT_COMPOSER') return { ok: true };
+      if (payload.type === 'LEASE_PREPARE_UPLOAD') return { ok: true, baselineCount: 0, hasInput: fileInputNodeId > 0 };
+      if (payload.type === 'LEASE_WAIT_ATTACHMENTS') return waitAttachmentsBehavior(tabId, payload);
       if (payload.type === 'LEASE_READ_BASELINE_MODE') return { baselineModeId: hubBaselineModeId };
       if (payload.type === 'LEASE_RESTORE_MODE') return { ok: true };
       if (payload.type === 'LEASE_ACTUATE_TURN') {
@@ -69,7 +76,25 @@ function createLeaseHarness() {
         }
       }
     },
-    tabs: tabFake.api
+    tabs: tabFake.api,
+    debugger: {
+      async attach(target, version) {
+        cdpCalls.push({ op: 'attach', tabId: target.tabId, version });
+        opLog.push({ kind: 'cdp', tabId: target.tabId, op: 'attach' });
+      },
+      async sendCommand(target, method, params) {
+        cdpCalls.push({ op: 'sendCommand', tabId: target.tabId, method, params });
+        opLog.push({ kind: 'cdp', tabId: target.tabId, op: method });
+        if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+        if (method === 'DOM.querySelector') return { nodeId: fileInputNodeId };
+        if (method === 'DOM.setFileInputFiles') return {};
+        return {};
+      },
+      async detach(target) {
+        cdpCalls.push({ op: 'detach', tabId: target.tabId });
+        opLog.push({ kind: 'cdp', tabId: target.tabId, op: 'detach' });
+      }
+    }
   };
 
   const sandbox = loadSwModule('bg_lease.js', { clock, chrome });
@@ -97,10 +122,14 @@ function createLeaseHarness() {
     poolRecs,
     sessionStore,
     events,
+    cdpCalls,
+    opLog,
     sentTabMessages: tabFake.sentMessages,
     advance: clock.advance,
     now: clock.now,
     setActuateBehavior: (fn) => { actuateBehavior = fn; },
+    setWaitAttachmentsBehavior: (fn) => { waitAttachmentsBehavior = fn; },
+    setFileInputNodeId: (id) => { fileInputNodeId = id; },
     setAuthState: (s) => { authState = s; },
     setCaptchaHalt: (v) => { captchaHalt = v; }
   };
@@ -431,6 +460,74 @@ async function testIdleLeaseReclamationAndActiveImmunity() {
   assert.strictEqual(defView.data.lease.idle_timeout_sec, 7200, 'Default idle_timeout_sec must be 7200');
 }
 
+async function testFileUploadCreateAndSendViaCdp() {
+  const h = createLeaseHarness();
+  const files1 = ['/data/state/uploads/req1/a.txt', '/data/state/uploads/req1/b.png'];
+  const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Analyze files', difficulty: 'standard', files: files1 });
+  assert.strictEqual(created.httpStatus, 201);
+  const lid = created.data.lease_id;
+  const tabId = Number(created.data.target_id);
+
+  const setCalls = h.cdpCalls.filter((c) => c.method === 'DOM.setFileInputFiles');
+  assert.strictEqual(setCalls.length, 1, 'create_lease with files must invoke DOM.setFileInputFiles');
+  assert.deepStrictEqual(Array.from(setCalls[0].params.files), files1);
+  assert.strictEqual(setCalls[0].params.nodeId, 42);
+  assert.strictEqual(h.cdpCalls.filter((c) => c.op === 'detach').length, 1, 'debugger must detach after upload');
+
+  const tabOps = h.opLog.filter((e) => e.tabId === tabId).map((e) => e.type || e.op);
+  const idxSet = tabOps.indexOf('DOM.setFileInputFiles');
+  const idxWait = tabOps.indexOf('LEASE_WAIT_ATTACHMENTS');
+  const idxAct = tabOps.indexOf('LEASE_ACTUATE_TURN');
+  assert(idxSet >= 0 && idxWait > idxSet && idxAct > idxWait, `Expected setFileInputFiles -> wait -> actuate order, got ${tabOps.join(' -> ')}`);
+
+  const files2 = ['/data/state/uploads/req2/c.pdf'];
+  const sent = await h.leaseCtl.handleRpc('send_turn', { lease_id: lid, prompt: 'Follow up with pdf', files: files2 });
+  assert.strictEqual(sent.httpStatus, 200);
+  const setCalls2 = h.cdpCalls.filter((c) => c.method === 'DOM.setFileInputFiles');
+  assert.strictEqual(setCalls2.length, 2, 'send_turn with files must invoke DOM.setFileInputFiles');
+  assert.deepStrictEqual(Array.from(setCalls2[1].params.files), files2);
+  assert.strictEqual(h.cdpCalls.filter((c) => c.op === 'detach').length, 2, 'debugger must detach after send_turn upload');
+}
+
+async function testFileUploadValidationAndFailureGuards() {
+  const h = createLeaseHarness();
+  for (const badFiles of ['not-an-array', ['/etc/passwd'], ['/data/state/uploads/../secret.txt']]) {
+    let err = null;
+    try {
+      await h.leaseCtl.handleRpc('create_lease', { prompt: 'Bad upload', difficulty: 'standard', files: badFiles });
+    } catch (e) {
+      err = e;
+    }
+    assert(err && err.httpStatus === 400 && err.code === 'ERR_INVALID_FILES', `Expected 400 ERR_INVALID_FILES for ${JSON.stringify(badFiles)}`);
+  }
+  assert.strictEqual(h.leaseCtl.getActiveCount(), 0, 'Invalid files must fail before opening tab');
+
+  h.setFileInputNodeId(0);
+  let missingErr = null;
+  try {
+    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Missing input', difficulty: 'standard', files: ['/data/state/uploads/r1/a.txt'] });
+  } catch (e) {
+    missingErr = e;
+  }
+  assert(missingErr && missingErr.httpStatus === 502 && missingErr.code === 'ERR_FILE_INPUT_NOT_FOUND', `Expected 502 ERR_FILE_INPUT_NOT_FOUND, got ${missingErr}`);
+  assert.strictEqual(h.leaseCtl.getActiveCount(), 0, 'Missing file input must roll back lease slot');
+  assert.strictEqual(h.cdpCalls.filter((c) => c.op === 'detach').length, 1, 'debugger must detach even when input not found');
+
+  h.setFileInputNodeId(42);
+  h.setWaitAttachmentsBehavior(() => ({ ok: false, code: 'ERR_FILE_UPLOAD_TIMEOUT' }));
+  const actBefore = h.sentTabMessages.filter((m) => m.payload.type === 'LEASE_ACTUATE_TURN').length;
+  let timeoutErr = null;
+  try {
+    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Timeout upload', difficulty: 'standard', files: ['/data/state/uploads/r2/a.txt'] });
+  } catch (e) {
+    timeoutErr = e;
+  }
+  assert(timeoutErr && timeoutErr.httpStatus === 502 && timeoutErr.code === 'ERR_FILE_UPLOAD_TIMEOUT', `Expected 502 ERR_FILE_UPLOAD_TIMEOUT, got ${timeoutErr}`);
+  const actAfter = h.sentTabMessages.filter((m) => m.payload.type === 'LEASE_ACTUATE_TURN').length;
+  assert.strictEqual(actAfter, actBefore, 'Must not actuate turn when attachment upload times out');
+  assert.strictEqual(h.leaseCtl.getActiveCount(), 0, 'Attachment timeout must roll back lease slot');
+}
+
 runHarnessTests([
   ['capacity_and_idempotency', testCapacityAndIdempotency],
   ['hub_mode_restored_even_on_actuation_failure', testHubModeRestoredEvenOnActuationFailure],
@@ -438,5 +535,7 @@ runHarnessTests([
   ['rehydrate_recovers_pending_turn_and_prunes_dead_tabs', testRehydrateRecoversPendingTurnAndPrunesDeadTabs],
   ['attach_validation_capacity_and_halt_guards', testAttachValidationCapacityAndHaltGuards],
   ['attach_promotes_passive_tab_opens_new_and_guards_duplicate', testAttachPromotesPassiveTabOpensNewAndGuardsDuplicate],
-  ['idle_lease_reclamation_and_active_immunity', testIdleLeaseReclamationAndActiveImmunity]
+  ['idle_lease_reclamation_and_active_immunity', testIdleLeaseReclamationAndActiveImmunity],
+  ['file_upload_create_and_send_via_cdp', testFileUploadCreateAndSendViaCdp],
+  ['file_upload_validation_and_failure_guards', testFileUploadValidationAndFailureGuards]
 ]);

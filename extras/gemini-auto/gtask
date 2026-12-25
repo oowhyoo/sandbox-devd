@@ -75,6 +75,7 @@ def _handle_new(args) -> int:
         "title": args.title,
         "max_steers": args.max_steers,
         "idle": args.idle,
+        "files": list(args.files or []),
         "prompt": args.prompt,
     }
     res = cmd_new(store, opts)
@@ -132,6 +133,7 @@ def _handle_send(args) -> int:
         "difficulty": args.difficulty,
         "interrupt": args.interrupt,
         "title": args.title,
+        "files": list(args.files or []),
         "message": args.message,
     }
     res = cmd_send(store, args.task_id, opts)
@@ -210,6 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("-t", "--title", default="", help="Optional session title")
     p_new.add_argument("--max-steers", type=int, default=DEFAULT_MAX_STEERS, help="Max follow-up steers")
     p_new.add_argument("--idle", default=DEFAULT_IDLE_SPEC, help="Idle timeout duration (e.g. 90m, 2h)")
+    p_new.add_argument("-f", "--file", dest="files", action="append", default=[], help="Attach local file (repeatable)")
     p_new.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_new.add_argument("prompt", help="Initial prompt for the task session")
 
@@ -235,6 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("-d", "--difficulty", default="", help="simple | standard | hard")
     p_send.add_argument("--interrupt", action="store_true", help="Interrupt active generation before sending")
     p_send.add_argument("-t", "--title", default="", help="Update session title")
+    p_send.add_argument("-f", "--file", dest="files", action="append", default=[], help="Attach local file (repeatable)")
     p_send.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_send.add_argument("message", help="Follow-up prompt message")
 

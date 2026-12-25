@@ -370,6 +370,8 @@
     if (!ctl) return false;
     const asyncMap = {
       LEASE_WAIT_COMPOSER: () => ctl.waitComposer(Boolean(msg.requireTaskToggle), msg.timeoutMs || 12000),
+      LEASE_PREPARE_UPLOAD: () => ctl.prepareUpload(),
+      LEASE_WAIT_ATTACHMENTS: () => ctl.waitAttachmentsReady(msg.expectedCount || 0, msg.baselineCount || 0, msg.timeoutMs || 30000),
       LEASE_READ_BASELINE_MODE: () => ctl.readBaselineMode(),
       LEASE_RESTORE_MODE: () => ctl.selectModeId(msg.modeId, true),
       LEASE_ACTUATE_TURN: () => ctl.actuateTurn(msg.spec || {}, { resetPhase: () => phaseTracker.reset(), scheduleSync: scheduleStateSync }),

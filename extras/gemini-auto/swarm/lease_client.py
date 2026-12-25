@@ -48,9 +48,11 @@ class UnixLeaseClient:
         self,
         difficulty: str,
         prompt: str,
+        *,
         title: str = "",
         request_id: str = "",
         idle_timeout_sec: Optional[int] = None,
+        files: Optional[list] = None,
     ) -> tuple:
         payload = {"difficulty": difficulty, "prompt": prompt}
         if title:
@@ -59,6 +61,8 @@ class UnixLeaseClient:
             payload["request_id"] = request_id
         if idle_timeout_sec is not None:
             payload["idle_timeout_sec"] = int(idle_timeout_sec)
+        if files:
+            payload["files"] = [str(f) for f in files if str(f).strip()]
         return self._request("POST", "/v1/leases", payload)
 
     def attach_lease(self, chat_url: str, idle_timeout_sec: Optional[int] = None, request_id: str = "") -> tuple:
@@ -69,12 +73,26 @@ class UnixLeaseClient:
             payload["request_id"] = request_id
         return self._request("POST", "/v1/leases/attach", payload)
 
-    def send_turn(self, lease_id: str, prompt: str, difficulty: Optional[str] = None, interrupt: bool = False, title: str = "") -> tuple:
+    def send_turn(
+        self,
+        lease_id: str,
+        prompt: str,
+        *,
+        difficulty: Optional[str] = None,
+        interrupt: bool = False,
+        title: str = "",
+        request_id: str = "",
+        files: Optional[list] = None,
+    ) -> tuple:
         payload = {"prompt": prompt, "interrupt": bool(interrupt)}
         if difficulty:
             payload["difficulty"] = difficulty
         if title:
             payload["title"] = title
+        if request_id:
+            payload["request_id"] = request_id
+        if files:
+            payload["files"] = [str(f) for f in files if str(f).strip()]
         return self._request("POST", f"/v1/leases/{lease_id}/send", payload)
 
     def stop_turn(self, lease_id: str) -> tuple:

@@ -4,6 +4,13 @@
   const MAX_WORKER_LEASES = 5;
   const DEFAULT_IDLE_TIMEOUT_SEC = 7200;
   const DIFFICULTY_MODE_IDS = { simple: '56fdd199312815e2', standard: 'e6fa609c3fa255c0', hard: '95a4c0abcba24364' };
+  const UPLOAD_ROOT_PREFIX = '/data/state/uploads/';
+  const FILE_INPUT_SELECTORS = [
+    'input-area-v2 input[type="file"]',
+    'input-container input[type="file"]',
+    'uploader input[type="file"]',
+    'input[type="file"]'
+  ];
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -159,6 +166,71 @@
       return val;
     }
 
+    function validateUploadFiles(raw) {
+      if (raw === undefined || raw === null) return [];
+      if (!Array.isArray(raw)) throw makeRpcError(400, 'ERR_INVALID_FILES', 'files must be an array');
+      const out = [];
+      for (const item of raw) {
+        if (typeof item !== 'string') throw makeRpcError(400, 'ERR_INVALID_FILES', 'file path must be a string');
+        const p = item.trim();
+        if (!p || p.includes('\0') || !p.startsWith(UPLOAD_ROOT_PREFIX) || p.split('/').includes('..')) {
+          throw makeRpcError(400, 'ERR_INVALID_FILES', `disallowed file path: ${p}`);
+        }
+        if (p.length <= UPLOAD_ROOT_PREFIX.length || p.endsWith('/')) {
+          throw makeRpcError(400, 'ERR_INVALID_FILES', `incomplete file path: ${p}`);
+        }
+        out.push(p);
+      }
+      return out;
+    }
+
+    async function injectFilesViaCdp(tabId, files) {
+      if (!chrome.debugger || typeof chrome.debugger.attach !== 'function' || typeof chrome.debugger.sendCommand !== 'function') {
+        throw makeRpcError(502, 'ERR_DEBUGGER_UNAVAILABLE', 'chrome.debugger API unavailable');
+      }
+      const target = { tabId };
+      let attached = false;
+      try {
+        await chrome.debugger.attach(target, '1.3');
+        attached = true;
+        const doc = await chrome.debugger.sendCommand(target, 'DOM.getDocument', { depth: 1, pierce: true });
+        const rootId = Number(doc?.root?.nodeId) || 0;
+        if (!rootId) throw makeRpcError(502, 'ERR_FILE_INPUT_NOT_FOUND', 'failed to inspect document root');
+        let nodeId = 0;
+        for (const selector of FILE_INPUT_SELECTORS) {
+          const hit = await chrome.debugger.sendCommand(target, 'DOM.querySelector', { nodeId: rootId, selector });
+          if (Number(hit?.nodeId) > 0) {
+            nodeId = Number(hit.nodeId);
+            break;
+          }
+        }
+        if (!nodeId) throw makeRpcError(502, 'ERR_FILE_INPUT_NOT_FOUND', 'file input element not found');
+        await chrome.debugger.sendCommand(target, 'DOM.setFileInputFiles', { nodeId, files });
+        return { ok: true, nodeId, count: files.length };
+      } finally {
+        if (attached) await chrome.debugger.detach(target).catch(() => {});
+      }
+    }
+
+    async function attachFilesToTab(tabId, files, deadlineMs) {
+      if (!files || files.length === 0) return;
+      checkDeadline(deadlineMs);
+      const prep = await sendTabMsg(tabId, { type: 'LEASE_PREPARE_UPLOAD' }, 4000);
+      const baselineCount = Number(prep?.baselineCount) || 0;
+      await injectFilesViaCdp(tabId, files);
+      checkDeadline(deadlineMs);
+      const rem = deadlineMs ? Math.max(2000, Math.min(30000, deadlineMs - Date.now())) : 30000;
+      const waited = await sendTabMsg(tabId, {
+        type: 'LEASE_WAIT_ATTACHMENTS',
+        expectedCount: files.length,
+        baselineCount,
+        timeoutMs: rem
+      }, rem + 2000);
+      if (!waited?.ok) {
+        throw makeRpcError(502, waited?.code || 'ERR_FILE_UPLOAD_TIMEOUT', waited?.message || 'attachment upload did not complete');
+      }
+    }
+
     function normalizeChatUrl(raw) {
       let parsed;
       try {
@@ -257,6 +329,7 @@
     async function createLease(payload, opts = {}) {
       const diff = validateDifficulty(payload.difficulty);
       const prompt = requirePrompt(payload.prompt);
+      const files = validateUploadFiles(payload.files);
       const deadlineMs = Number(opts.deadlineMs) || 0;
       if (ctx.isCaptchaHalt()) throw makeRpcError(503, 'ERR_CAPTCHA_HALT', 'captcha challenge active');
       if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(503, 'ERR_AUTH_REQUIRED', 'Google session signed out');
@@ -287,6 +360,7 @@
           let res = null;
           try {
             await chrome.tabs.update(tab.id, { active: true });
+            if (files.length > 0) await attachFilesToTab(tab.id, files, deadlineMs);
             res = await sendTabMsg(tab.id, {
               type: 'LEASE_ACTUATE_TURN',
               spec: { turnSeq: 1, modeId, ensureTask: true, prompt, interrupt: false, deadlineMs }
@@ -390,6 +464,7 @@
     function sendTurn(payload, opts = {}) {
       const leaseId = String(payload.lease_id || '');
       const prompt = requirePrompt(payload.prompt);
+      const files = validateUploadFiles(payload.files);
       const deadlineMs = Number(opts.deadlineMs) || 0;
       return withLeaseLock(leaseId, async () => {
         const lease = leases.get(leaseId);
@@ -412,6 +487,7 @@
             let res = null;
             try {
               await chrome.tabs.update(lease.tabId, { active: true });
+              if (files.length > 0) await attachFilesToTab(lease.tabId, files, deadlineMs);
               res = await sendTabMsg(lease.tabId, {
                 type: 'LEASE_ACTUATE_TURN',
                 spec: { turnSeq: nextSeq, modeId, ensureTask: false, prompt, interrupt: Boolean(payload.interrupt), deadlineMs }

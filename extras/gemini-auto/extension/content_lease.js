@@ -3,6 +3,10 @@
   if (window.top !== window) return;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const ATTACHMENT_PREVIEW_SEL = 'uploader-file-preview, file-preview-container, [data-test-id="file-preview"], .file-preview-wrapper, uploader-file-chip, mat-chip-row';
+  const UPLOAD_PROGRESS_SEL = 'input-area-v2 mat-progress-spinner, input-area-v2 mat-progress-bar, input-area-v2 [role="progressbar"], input-container mat-progress-spinner, input-container mat-progress-bar, uploader mat-progress-spinner, uploader mat-progress-bar';
+  const UPLOAD_ERROR_SEL = 'input-area-v2 [data-test-id="upload-error"], input-container [data-test-id="upload-error"], uploader [data-test-id="upload-error"], .upload-error';
+  const UPLOAD_TRIGGER_SEL = 'uploader button, file-uploader button, button[data-test-id="upload-file-button"], button.upload-card-button, xap-deferred-trigger-button button';
 
   const prevTurn = window.__gautoLeaseCtl ? window.__gautoLeaseCtl.getTurnState() : null;
   let activeTurnSeq = prevTurn ? prevTurn.turnSeq : 0;
@@ -156,6 +160,51 @@
     return { ok: true, stopped: true };
   }
 
+  async function prepareUpload() {
+    const baselineCount = document.querySelectorAll(ATTACHMENT_PREVIEW_SEL).length;
+    if (!document.querySelector('input[type="file"]')) {
+      const trig = document.querySelector(UPLOAD_TRIGGER_SEL);
+      if (trig) {
+        clickSynthetic(trig);
+        await sleep(180);
+      }
+    }
+    return {
+      ok: true,
+      baselineCount,
+      hasInput: Boolean(document.querySelector('input[type="file"]'))
+    };
+  }
+
+  async function waitAttachmentsReady(expectedCount, baselineCount = 0, timeoutMs = 30000) {
+    const targetCount = (Number(baselineCount) || 0) + (Number(expectedCount) || 0);
+    if (targetCount <= (Number(baselineCount) || 0)) return { ok: true, count: Number(baselineCount) || 0 };
+    const deadline = Date.now() + (Number(timeoutMs) || 30000);
+    while (Date.now() < deadline) {
+      if (document.querySelector(UPLOAD_ERROR_SEL)) {
+        return { ok: false, code: 'ERR_FILE_UPLOAD_FAILED' };
+      }
+      const uploading = Boolean(document.querySelector(UPLOAD_PROGRESS_SEL));
+      const count = document.querySelectorAll(ATTACHMENT_PREVIEW_SEL).length;
+      if (!uploading && count >= targetCount) {
+        return { ok: true, count };
+      }
+      await sleep(180);
+    }
+    return { ok: false, code: 'ERR_FILE_UPLOAD_TIMEOUT' };
+  }
+
+  async function waitSubmitButton(timeoutMs = 1500) {
+    const sel = 'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"]), [data-test-id="send-button-container"] button:not([disabled]):not([aria-disabled="true"])';
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const btn = document.querySelector(sel);
+      if (btn) return btn;
+      await sleep(100);
+    }
+    return document.querySelector(sel);
+  }
+
   async function actuateTurn(spec, hooks) {
     if (spec.interrupt) {
       stopGeneration();
@@ -176,9 +225,7 @@
     const filled = fillComposerText(spec.prompt || '');
     if (!filled.ok) return { ok: false, code: 'ERR_COMPOSER_FILL_FAILED' };
     await sleep(110);
-    const btn = document.querySelector(
-      'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"]), [data-test-id="send-button-container"] button:not([disabled]):not([aria-disabled="true"])'
-    );
+    const btn = await waitSubmitButton(1500);
     if (!btn) return { ok: false, code: 'ERR_SUBMIT_BUTTON_NOT_READY' };
     if (spec.deadlineMs && Date.now() >= Number(spec.deadlineMs)) return { ok: false, code: 'ERR_RPC_DEADLINE_EXCEEDED' };
     clickSynthetic(btn);
@@ -229,6 +276,8 @@
     syncTurnSeq: (seq, baseResp) => { if (Number(seq) > activeTurnSeq) { activeTurnSeq = Number(seq); if (baseResp !== undefined) baselineRespCount = Number(baseResp) || 0; } return { ok: true, turnSeq: activeTurnSeq }; },
     extractLatestResponse,
     waitComposer,
+    prepareUpload,
+    waitAttachmentsReady,
     readBaselineMode,
     selectModeId,
     actuateTurn,
