@@ -62,40 +62,110 @@
     return false;
   }
 
+  const MODE_TRIGGER_SELS = [
+    'button[data-test-id="bard-mode-menu-button"]',
+    '[data-test-id="bard-mode-menu-button"] button',
+    '[data-test-id*="mode-menu"] button',
+    'button[data-test-id*="mode-menu"]',
+    'button[data-test-id*="mode-switcher"]',
+    'bard-mode-switcher button',
+    'input-area-v2 button.input-area-switch',
+    'input-area-v2 button[aria-haspopup="listbox"]',
+    'input-area-v2 button[aria-haspopup="true"]:not([data-test-id="upload-file-button"]):not(.upload-card-button)',
+    'input-area-v2 button[aria-haspopup="menu"]:not([data-test-id="upload-file-button"]):not(.upload-card-button)'
+  ];
+
+  function findModeTriggers() {
+    const seen = new Set();
+    const out = [];
+    for (const sel of MODE_TRIGGER_SELS) {
+      const list = Array.from(document.querySelectorAll(sel));
+      if (sel.includes('aria-haspopup=')) list.reverse();
+      for (const el of list) {
+        if (!el || seen.has(el) || el.closest('uploader, file-uploader, gem-icon-button, conversations-list, model-response')) continue;
+        if (el.getBoundingClientRect().width > 0) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+    }
+    return out;
+  }
+
+  function describeComposerButtons() {
+    const scope = document.querySelector('input-area-v2, input-container') || document.body;
+    if (!scope) return '';
+    return Array.from(scope.querySelectorAll('button, [role="button"], [role="combobox"]'))
+      .filter((b) => b.getBoundingClientRect().width > 0)
+      .slice(0, 15)
+      .map((b) => {
+        const tid = b.getAttribute('data-test-id') || '';
+        const hp = b.getAttribute('aria-haspopup') || '';
+        const role = b.getAttribute('role') || '';
+        const cls = (typeof b.className === 'string' ? b.className : '').trim().split(/\s+/).slice(0, 2).join('.');
+        const parent = b.parentElement ? b.parentElement.tagName.toLowerCase() : '';
+        const txt = (b.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 16);
+        return `${parent}>${b.tagName.toLowerCase()}[tid=${tid},hp=${hp},r=${role},cls=${cls},t=${txt}]`;
+      }).join(';');
+  }
+
+  function findModeMenu() {
+    return document.querySelector(
+      '[data-test-id="bard-mode-desktop-gem-menu"], .mat-mdc-menu-panel, [role="menu"]'
+    );
+  }
+
+  function queryModeItems() {
+    return Array.from(document.querySelectorAll(
+      '[data-test-id="bard-mode-desktop-gem-menu"] gem-menu-item[data-mode-id], gem-menu-item[data-mode-id], [role="menuitemradio"][data-mode-id], [data-mode-id]'
+    )).filter((n) => n.getAttribute('data-mode-id'));
+  }
+
   async function readBaselineMode() {
-    const trig = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
-    if (!trig) return { ok: false, baselineModeId: '' };
-    let menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
+    const trigs = findModeTriggers();
+    if (!trigs.length) return { ok: false, baselineModeId: '' };
+    const trig = trigs[0];
+    let menu = findModeMenu();
     const wasClosed = !menu || menu.getBoundingClientRect().width === 0;
     if (wasClosed) {
       clickSynthetic(trig);
-      await sleep(140);
-      menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
+      await sleep(160);
+      menu = findModeMenu();
     }
-    const cur = menu ? menu.querySelector('gem-menu-item[aria-checked="true"][data-mode-id]') : null;
+    const cur = document.querySelector('gem-menu-item[aria-checked="true"][data-mode-id], [role="menuitemradio"][aria-checked="true"][data-mode-id]');
     const baselineModeId = cur ? (cur.getAttribute('data-mode-id') || '') : '';
     if (wasClosed && menu && menu.getBoundingClientRect().width > 0) trig.click();
     return { ok: true, baselineModeId };
   }
 
   async function selectModeId(modeId, forceClick = false) {
-    let trig = null;
-    for (let i = 0; i < 10 && !trig; i++) {
-      trig = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
-      if (!trig) await sleep(150);
+    let trigs = [];
+    for (let i = 0; i < 20 && !trigs.length; i++) {
+      trigs = findModeTriggers();
+      if (!trigs.length) await sleep(150);
     }
-    if (!trig) return { ok: false, baselineModeId: '', reason: 'no_trigger' };
-    let menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
-    const wasClosed = !menu || menu.getBoundingClientRect().width === 0;
-    if (wasClosed) clickSynthetic(trig);
+    if (!trigs.length) return { ok: false, baselineModeId: '', reason: `no_trigger:${describeComposerButtons()}` };
+    let trig = trigs[0];
+    let menu = null;
+    let wasClosed = true;
     let items = [];
-    for (let i = 0; i < 10; i++) {
-      menu = document.querySelector('[data-test-id="bard-mode-desktop-gem-menu"]');
-      items = Array.from(document.querySelectorAll(
-        '[data-test-id="bard-mode-desktop-gem-menu"] gem-menu-item[data-mode-id], gem-menu-item[data-mode-id]'
-      ));
+    for (const cand of trigs) {
+      trig = cand;
+      menu = findModeMenu();
+      wasClosed = !menu || menu.getBoundingClientRect().width === 0;
+      if (wasClosed) clickSynthetic(trig);
+      items = [];
+      for (let i = 0; i < 10; i++) {
+        menu = findModeMenu();
+        items = queryModeItems();
+        if (items.length > 0) break;
+        await sleep(100);
+      }
       if (items.length > 0) break;
-      await sleep(120);
+      if (wasClosed && menu && menu.getBoundingClientRect().width > 0) {
+        trig.click();
+        await sleep(100);
+      }
     }
     const cur = items.find((n) => n.getAttribute('aria-checked') === 'true');
     const baselineModeId = cur ? (cur.getAttribute('data-mode-id') || '') : '';
@@ -106,7 +176,8 @@
         const label = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 32);
         return id ? (label ? `${id}=${label}` : id) : '';
       }).filter(Boolean)));
-      const reason = found.length ? `missing_id:${found.join(',')}` : (menu ? 'menu_empty' : 'menu_not_open');
+      const menuSnap = menu ? Array.from(menu.querySelectorAll('button, [role="menuitem"], [role="menuitemradio"], gem-menu-item')).slice(0, 6).map((n) => `${n.tagName.toLowerCase()}[tid=${n.getAttribute('data-test-id') || ''},role=${n.getAttribute('role') || ''}]`).join(',') : '';
+      const reason = found.length ? `missing_id:${found.join(',')}` : `${menu ? 'menu_empty' : 'menu_not_open'}:btns=${describeComposerButtons()}|menu=${menuSnap}`;
       if (wasClosed && menu && menu.getBoundingClientRect().width > 0) trig.click();
       return { ok: false, baselineModeId, reason };
     }
