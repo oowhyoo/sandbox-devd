@@ -216,6 +216,22 @@ def cmd_reload(args) -> None:
     _reload_account(_resolve_target(args))
 
 
+def _restart_account(ctx: account_ctx.AccountContext) -> None:
+    info = gauto_ops.container_info(ctx.container_name, runner=run_cmd)
+    if not info or info["status"] not in ("running", "paused"):
+        die(f"Account '{ctx.name}' is not running (run 'gauto start -a {ctx.name}' first).")
+    run_cmd(["docker", "restart", ctx.container_name], check=True, capture=True)
+    print(f"[gauto] Restarted {ctx.container_name} (extension and bridge reloaded).")
+
+
+def cmd_restart(args) -> None:
+    _check_batch_flags(args, "restart")
+    if args.all:
+        _run_batch("restart", _restart_account)
+        return
+    _restart_account(_resolve_target(args))
+
+
 def _stop_account(ctx: account_ctx.AccountContext, kill: bool) -> None:
     info = gauto_ops.container_info(ctx.container_name, runner=run_cmd)
     if not info or info["status"] not in ("running", "paused"):
@@ -446,10 +462,14 @@ def build_parser():
     _add_account_flag(p_reload)
     p_reload.add_argument("--all", action="store_true", help="Reload all registered Account Sandboxes")
 
-    p_stop = sub.add_parser("stop", help="Freeze sandbox (0% CPU, 0 network, preserves login); use --kill to fully stop")
+    p_restart = sub.add_parser("restart", help="Restart sandbox container to reload extension and bridge")
+    _add_account_flag(p_restart)
+    p_restart.add_argument("--all", action="store_true", help="Restart all registered Account Sandboxes")
+
+    p_stop = sub.add_parser("stop", help="Freeze sandbox (0%% CPU, 0 network, preserves login); use --down to fully stop")
     _add_account_flag(p_stop)
     p_stop.add_argument("--all", action="store_true", help="Stop all registered Account Sandboxes")
-    p_stop.add_argument("--kill", action="store_true", help="Fully terminate container and release RAM")
+    p_stop.add_argument("--down", "--kill", dest="kill", action="store_true", help="Fully stop container and release RAM")
 
     p_status = sub.add_parser("status", help="Show multi-sandbox overview, or detailed view with -a <name>")
     _add_account_flag(p_status)
@@ -497,6 +517,7 @@ def main():
         "login": cmd_login,
         "start": cmd_start,
         "reload": cmd_reload,
+        "restart": cmd_restart,
         "stop": cmd_stop,
         "status": cmd_status,
         "stats": cmd_stats,

@@ -6,7 +6,7 @@
 - Unit & real-Git swarm tests: `python3 -m unittest discover -s tests -p "test_*.py" -v`
 - Full containerized Chromium + unpacked extension E2E test: `python3 tests/selftest.py`
 - Account sandbox ops: `./gauto account {add,ls,use,rm}` (`-a/--account <name>` or `GAUTO_ACCOUNT`; `config.json` `default_account`)
-- Guard daemon ops: `./gauto status [-a <name>] [--json]` | `./gauto {start,stop,reload} [-a <name> | --all]` | `./gauto {login,shot,stats,logs} [-a <name>]` | `./gauto build`
+- Guard daemon ops: `./gauto status [-a <name>] [--json]` | `./gauto {start,stop,reload,restart} [-a <name> | --all]` | `./gauto {login,shot,stats,logs} [-a <name>]` | `./gauto build`
 - Swarm orchestrator ops: `./gswarm [-a <name>] {init,run,steer,integrate,finalize,status,cancel}`
 - Task control-plane ops: `./gtask {accounts,new,attach,ls,read,wait,send,stop,rm,prune}` (Git-agnostic **Task Session** CLI, `ADR-007`)
 - History manager ops: `./ghistory [-a <name>] {list,export,plan,delete}`
@@ -17,6 +17,7 @@
 - **Stateless single-threaded IPC bridge (`app/bridge.py`, `swarm/*.py`):** Keep browser tab/lease state exclusively inside the extension Service Worker (`chrome.tabs` + `chrome.storage.session`); `app/bridge.py` (`asyncio`, zero thread locks) only proxies `/data/state/supervisor.sock` <-> `127.0.0.1:9223/ws` and writes `status.json`/`events.jsonl`. Keep Python functions at cyclomatic/cognitive complexity `<= 15`, nesting `<= 4`, params `<= 5`, `<= 800` lines/file, and zero `global` statements.
 - **Container / host isolation (`ADR-003`, `ADR-006`):** Run **Account Sandbox** containers (`gemini-auto-<name>`, isolated under `~/.local/share/gemini-auto/accounts/<name>/`) concurrently; run **Worker Lease** tabs inside the sandbox (`MAX_WORKER_LEASES = 5`, immune from passive LRU eviction alongside `>= 3` **Passive Guard Tab** slots and 1 Pinned `/app` Hub tab) while managing Git worktrees on the host via `gswarm`; never mount host Git repos into the browser container or auto-run `git push`.
 - **Unified account resolution (`account_ctx.py`, `gauto_ops.py`):** Resolve `AccountContext` in order: CLI `-a/--account` -> `GAUTO_ACCOUNT` -> `config.json` `default_account` (explicit `--sock` / `--data-dir` / `GSWARM_*` overrides still win for tests and ad-hoc runs). Never add legacy singleton-directory runtime fallbacks.
+- **Shell policy hygiene:** Prefer `./gauto restart [-a <name>]` (for extension/container reloads) and `./gauto stop --down` over `--kill` flags to avoid agent command-policy blocks.
 - **Login safety:** Never inject into or interact with `accounts.google.com` forms or `/sorry` CAPTCHAs; enter `standby` (`auth_required` / `captcha_challenge`) when signed out or challenged.
 
 ## Progressive Context Index

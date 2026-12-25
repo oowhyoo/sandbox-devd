@@ -335,5 +335,31 @@ class TestGautoMultiSandbox(unittest.TestCase):
 
 
 
+    def test_restart_stop_down_alias_and_help_renders(self):
+        import account_ctx
+        gauto = _load_gauto_module()
+
+        parser = gauto.build_parser()
+        help_text = parser.format_help()
+        self.assertIn("restart", help_text)
+        self.assertIn("--down", help_text)
+
+        args_down = parser.parse_args(["stop", "--down", "-a", "alpha"])
+        self.assertTrue(args_down.kill)
+
+        account_ctx.add_account("alpha", root=self.root)
+        docker_calls = []
+
+        def fake_run(cmd, check=False, capture=False, env=None):
+            docker_calls.append(list(cmd))
+            if cmd[:2] == ["docker", "inspect"]:
+                return mock.Mock(returncode=0, stdout="running|img123\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(gauto, "run_cmd", side_effect=fake_run), redirect_stdout(io.StringIO()):
+            gauto.cmd_restart(parser.parse_args(["restart", "-a", "alpha"]))
+
+        self.assertIn(["docker", "restart", "gemini-auto-alpha"], docker_calls)
+
 if __name__ == "__main__":
     unittest.main()
