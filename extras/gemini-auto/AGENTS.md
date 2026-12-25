@@ -8,6 +8,7 @@
 - Account sandbox ops: `./gauto account {add,ls,use,rm}` (`-a/--account <name>` or `GAUTO_ACCOUNT`; `config.json` `default_account`)
 - Guard daemon ops: `./gauto status [-a <name>] [--json]` | `./gauto {start,stop,reload} [-a <name> | --all]` | `./gauto {login,shot,stats,logs} [-a <name>]` | `./gauto build`
 - Swarm orchestrator ops: `./gswarm [-a <name>] {init,run,steer,integrate,finalize,status,cancel}`
+- Task control-plane ops: `./gtask {accounts,new,attach,ls,read,wait,send,stop,rm,prune}` (Git-agnostic **Task Session** CLI, `ADR-007`)
 - History manager ops: `./ghistory [-a <name>] {list,export,plan,delete}`
 
 ## Core Invariants & Red Lines
@@ -22,5 +23,5 @@
 
 - Architecture & review judgement standards: `ARCHITECTURE.md`, `CODING_STANDARDS.md`
 - Hub Session swarm reference: `docs/swarm-usage.md`
-- Executable ADRs: `docs/adr/ADR-001-structural-dom-and-reactive-reflex.md`, `docs/adr/ADR-002-event-driven-state-and-zero-polling.md`, `docs/adr/ADR-003-container-worker-leases-and-host-worktrees.md`, `docs/adr/ADR-004-history-dom-worker-and-deletion-guardrails.md`, `docs/adr/ADR-005-change-driven-miss-diagnostics.md`, `docs/adr/ADR-006-multi-account-sandboxes.md`
+- Executable ADRs: `docs/adr/ADR-001-structural-dom-and-reactive-reflex.md`, `docs/adr/ADR-002-event-driven-state-and-zero-polling.md`, `docs/adr/ADR-003-container-worker-leases-and-host-worktrees.md`, `docs/adr/ADR-004-history-dom-worker-and-deletion-guardrails.md`, `docs/adr/ADR-005-change-driven-miss-diagnostics.md`, `docs/adr/ADR-006-multi-account-sandboxes.md`, `docs/adr/ADR-007-general-task-session-control-plane.md`
 - Domain glossary & specs: `GLOSSARY.md`, `docs/specs/`
