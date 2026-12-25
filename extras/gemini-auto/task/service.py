@@ -1,17 +1,16 @@
 import datetime
+import json
+import pathlib
 import re
+import time
 import urllib.parse
 import uuid
 from typing import Callable
 
 from account_ctx import AccountError, list_accounts, load_account
+from app.diag_store import DIAG_FILENAME, extract_chat_id
 from swarm.lease_client import UnixLeaseClient
 from task.router import list_account_snapshots, select_target
-import json
-import pathlib
-import time
-
-from app.diag_store import DIAG_FILENAME, extract_chat_id
 from task.store import TaskError, TaskStore, parse_duration, utc_now_iso
 
 VALID_DIFFICULTIES = ("simple", "standard", "hard")
@@ -129,7 +128,8 @@ def _find_existing_task(store: TaskStore, account: str, lease_id: str, chat_url:
     return None
 
 
-def _relink_existing_lease(store: TaskStore, account: str, existing_lid: str, chat_url: str, client) -> dict:
+def _relink_existing_lease(store: TaskStore, account: str, existing_lid: str, cfg: dict, client) -> dict:
+    chat_url = cfg["chat_url"]
     live_st, live_doc = client.get_lease(existing_lid)
     lease = live_doc.get("lease") if (live_st == 200 and isinstance(live_doc.get("lease"), dict)) else {}
     latest_response = str(lease.get("latest_response") or "")
@@ -146,8 +146,8 @@ def _relink_existing_lease(store: TaskStore, account: str, existing_lid: str, ch
             "difficulty": str(lease.get("difficulty") or "standard"),
             "status": "ACTIVE",
             "steer_count": 0,
-            "max_steers": DEFAULT_MAX_STEERS,
-            "idle_timeout_sec": parse_duration(DEFAULT_IDLE_SPEC),
+            "max_steers": cfg["max_steers"],
+            "idle_timeout_sec": cfg["idle_sec"],
         }
     )
     return dict(record, latest_response=latest_response, lease_status=lease_status, already_leased=True, ok=True)
@@ -191,12 +191,12 @@ def cmd_attach(store: TaskStore, opts: dict, client_factory: Callable = UnixLeas
     request_id = str(opts.get("request_id") or uuid.uuid4())
     att_st, att_doc = client.attach_lease(chat_url, idle_timeout_sec=idle_sec, request_id=request_id)
     err = att_doc.get("error") if isinstance(att_doc.get("error"), dict) else {}
+    cfg = {"chat_url": chat_url, "max_steers": max_steers, "idle_sec": idle_sec}
     if att_st == 409 and err.get("code") == "ERR_ALREADY_LEASED" and err.get("existing_lease_id"):
-        return _relink_existing_lease(store, ctx.name, str(err["existing_lease_id"]), chat_url, client)
+        return _relink_existing_lease(store, ctx.name, str(err["existing_lease_id"]), cfg, client)
     if att_st >= 400 or not att_doc.get("ok"):
         code, msg = _extract_error(att_doc, "ERR_ATTACH_FAILED")
         raise TaskError(code, msg, 1)
-    cfg = {"chat_url": chat_url, "max_steers": max_steers, "idle_sec": idle_sec}
     return _persist_attached_task(store, ctx.name, att_doc, cfg)
 
 
@@ -335,6 +335,9 @@ def _raise_read_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
             extra={"task_id": tid, "chat_url": chat_url},
         )
     code, msg = _extract_error(doc, "ERR_LEASE_READ_FAILED")
+    if code in ("ERR_AUTH_REQUIRED", "ERR_CAPTCHA_HALT"):
+        reason = "AUTH_REQUIRED" if code == "ERR_AUTH_REQUIRED" else "CAPTCHA_HALT"
+        store.update_task(tid, lambda item: item.update({"status": "HALTED", "halt_reason": reason}))
     raise TaskError(code, msg, 1, extra={"vnc_port": ctx.vnc_port, "chat_url": record.get("chat_url", "")})
 
 

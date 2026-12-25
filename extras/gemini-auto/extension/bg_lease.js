@@ -355,7 +355,7 @@
           difficulty: 'standard', turnSeq: 0, pendingTurnSeq: 0, baselineRespCount: 0,
           sawTurnActivity: true, dispatching: false, approvals: 0,
           createdAt: now, turnStartedAt: now, lastActivityAt: now,
-          idleTimeoutSec: Number(payload.idle_timeout_sec) || 7200
+          idleTimeoutSec: Number(payload.idle_timeout_sec) || DEFAULT_IDLE_TIMEOUT_SEC
         };
         leases.set(leaseId, rec); tabToLease.set(tab.id, leaseId); pendingCreates.delete(leaseId);
         await persistLeases();

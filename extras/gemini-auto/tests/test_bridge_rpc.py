@@ -454,7 +454,7 @@ class BridgeRPCTests(unittest.TestCase):
                     hits.append(f"{path.relative_to(root)}:{idx}: {line.strip()}")
         self.assertEqual(hits, [], msg="Unexpected authuser / /u/N references:\n" + "\n".join(hits))
         manifest = json.loads((root / "extension" / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "4.0.9")
+        self.assertEqual(manifest["version"], "4.0.10")
 
     def test_attach_lease_wakes_coalesces_and_forwards_errors(self):
         _td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
