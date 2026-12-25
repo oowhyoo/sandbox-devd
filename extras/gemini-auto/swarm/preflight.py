@@ -10,7 +10,7 @@ from typing import Optional
 from swarm.git_ops import SwarmGitError, run_git
 from swarm.lease_client import UnixLeaseClient
 
-VALID_DIFFICULTIES = {"", "simple", "standard", "hard"}
+VALID_MODELS = {"", "helium", "neon", "carbon"}
 VERIFY_HEAD_LINES = 20
 VERIFY_TAIL_LINES = 25
 RESPONSE_HEAD_LINES = 10
@@ -22,7 +22,7 @@ BASE_SUMMARY_FIELDS = (
     "task_id",
     "title",
     "status",
-    "difficulty",
+    "model",
     "branch",
     "commit_sha",
     "summary",
@@ -103,9 +103,9 @@ def _validate_single_task(item: object, seen: set) -> str:
         raise SwarmGitError("ERR_INVALID_PLAN", f"invalid or missing task_id: {tid!r}", exit_code=2)
     if tid in seen:
         raise SwarmGitError("ERR_DUPLICATE_TASK_ID", f"duplicate task_id in plan: {tid}", exit_code=2)
-    diff = str(item.get("difficulty") or "").strip().lower()
-    if diff not in VALID_DIFFICULTIES:
-        raise SwarmGitError("ERR_INVALID_DIFFICULTY", f"unsupported difficulty {diff!r} for task {tid}", exit_code=2)
+    model = str(item.get("model") or "").strip().lower()
+    if model not in VALID_MODELS:
+        raise SwarmGitError("ERR_INVALID_MODEL", f"unsupported model {model!r} for task {tid}", exit_code=2)
     seen.add(tid)
     return tid
 

@@ -14,7 +14,7 @@ from task.router import list_account_snapshots, select_target
 from task.store import TaskError, TaskStore, parse_duration, utc_now_iso
 from task.uploads import cleanup_staged_uploads, stage_upload_files, validate_upload_paths
 
-VALID_DIFFICULTIES = ("simple", "standard", "hard")
+VALID_MODELS = ("helium", "neon", "carbon")
 DEFAULT_MAX_STEERS = 5
 DEFAULT_IDLE_SPEC = "2h"
 CANONICAL_APP_ORIGIN = "https://gemini.google.com"
@@ -41,15 +41,15 @@ def _validate_new_opts(opts: dict) -> tuple:
     prompt = str(opts.get("prompt") or "").strip()
     if not prompt:
         raise TaskError("ERR_INVALID_ARGS", "Prompt must not be empty", 2)
-    difficulty = str(opts.get("difficulty") or "standard").strip().lower()
-    if difficulty not in VALID_DIFFICULTIES:
-        allowed = ", ".join(VALID_DIFFICULTIES)
-        raise TaskError("ERR_INVALID_ARGS", f"Invalid difficulty {difficulty!r} (expected {allowed})", 2)
+    model = str(opts.get("model") or "neon").strip().lower()
+    if model not in VALID_MODELS:
+        allowed = ", ".join(VALID_MODELS)
+        raise TaskError("ERR_INVALID_ARGS", f"Invalid model {model!r} (expected {allowed})", 2)
     max_steers = int(opts.get("max_steers") if opts.get("max_steers") is not None else DEFAULT_MAX_STEERS)
     if max_steers < 1:
         raise TaskError("ERR_INVALID_ARGS", "--max-steers must be >= 1", 2)
     idle_sec = parse_duration(opts.get("idle") or DEFAULT_IDLE_SPEC)
-    return prompt, difficulty, max_steers, idle_sec
+    return prompt, model, max_steers, idle_sec
 
 
 def cmd_accounts(root=None, client_factory: Callable = UnixLeaseClient) -> dict:
@@ -57,7 +57,7 @@ def cmd_accounts(root=None, client_factory: Callable = UnixLeaseClient) -> dict:
 
 
 def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
-    prompt, difficulty, max_steers, idle_sec = _validate_new_opts(opts)
+    prompt, model, max_steers, idle_sec = _validate_new_opts(opts)
     upload_paths = validate_upload_paths(opts.get("files"))
     title = str(opts.get("title") or "").strip()
     ctx = select_target(
@@ -75,7 +75,7 @@ def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseCl
     container_files, stage_dir = stage_upload_files(ctx.state_dir, request_id, upload_paths)
     try:
         cr_st, cr_doc = client.create_lease(
-            difficulty,
+            model,
             prompt,
             title=title,
             request_id=request_id,
@@ -93,7 +93,7 @@ def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseCl
             "lease_id": str(cr_doc.get("lease_id") or ""),
             "chat_url": str(cr_doc.get("chat_url") or ""),
             "title": str(cr_doc.get("desired_title") or title),
-            "difficulty": str(cr_doc.get("difficulty") or difficulty),
+            "model": str(cr_doc.get("model") or model),
             "status": "ACTIVE",
             "steer_count": 0,
             "max_steers": max_steers,
@@ -150,7 +150,7 @@ def _relink_existing_lease(store: TaskStore, account: str, existing_lid: str, cf
             "lease_id": existing_lid,
             "chat_url": chat_url,
             "title": str(lease.get("title") or ""),
-            "difficulty": str(lease.get("difficulty") or "standard"),
+            "model": str(lease.get("model") or "neon"),
             "status": "ACTIVE",
             "steer_count": 0,
             "max_steers": cfg["max_steers"],
@@ -167,7 +167,7 @@ def _persist_attached_task(store: TaskStore, account: str, att_doc: dict, cfg: d
             "lease_id": str(att_doc.get("lease_id") or ""),
             "chat_url": str(att_doc.get("chat_url") or cfg["chat_url"]),
             "title": str(att_doc.get("title") or ""),
-            "difficulty": "standard",
+            "model": "neon",
             "status": "ACTIVE",
             "steer_count": 0,
             "max_steers": cfg["max_steers"],
@@ -351,8 +351,8 @@ def _apply_lease_update(item: dict, lease: dict, status: str, halt_reason: str) 
         item["chat_url"] = str(lease["chat_url"])
     if lease.get("title"):
         item["title"] = str(lease["title"])
-    if lease.get("difficulty"):
-        item["difficulty"] = str(lease["difficulty"])
+    if lease.get("model"):
+        item["model"] = str(lease["model"])
     item["last_activity_at"] = utc_now_iso()
     if status == "HALTED":
         item["status"] = "HALTED"
@@ -400,7 +400,7 @@ def _build_read_payload(updated: dict, lease: dict, ctx, full: bool, anomaly: di
         "lease_id": str(updated.get("lease_id") or ""),
         "chat_url": str(updated.get("chat_url") or ""),
         "title": str(updated.get("title") or ""),
-        "difficulty": str(updated.get("difficulty") or ""),
+        "model": str(updated.get("model") or ""),
         "status": eff_status,
         "turn_seq": int(lease.get("turn_seq") or 0),
         "approvals": int(lease.get("approvals") or 0),
@@ -438,13 +438,13 @@ def _validate_send_opts(opts: dict) -> tuple:
     prompt = str(opts.get("message") or opts.get("prompt") or "").strip()
     if not prompt:
         raise TaskError("ERR_INVALID_ARGS", "Message must not be empty", 2)
-    raw_diff = str(opts.get("difficulty") or "").strip().lower()
-    if raw_diff and raw_diff not in VALID_DIFFICULTIES:
-        allowed = ", ".join(VALID_DIFFICULTIES)
-        raise TaskError("ERR_INVALID_ARGS", f"Invalid difficulty {raw_diff!r} (expected {allowed})", 2)
+    raw_model = str(opts.get("model") or "").strip().lower()
+    if raw_model and raw_model not in VALID_MODELS:
+        allowed = ", ".join(VALID_MODELS)
+        raise TaskError("ERR_INVALID_ARGS", f"Invalid model {raw_model!r} (expected {allowed})", 2)
     title = str(opts.get("title") or "").strip()
     interrupt = bool(opts.get("interrupt"))
-    return prompt, raw_diff, interrupt, title
+    return prompt, raw_model, interrupt, title
 
 
 def _check_steer_budget(record: dict) -> tuple:
@@ -487,12 +487,12 @@ def _raise_send_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
     )
 
 
-def _apply_send_metadata(item: dict, doc: dict, diff: str, title: str) -> None:
+def _apply_send_metadata(item: dict, doc: dict, model: str, title: str) -> None:
     item["steer_count"] = int(item.get("steer_count") or 0) + 1
     item["status"] = "ACTIVE"
     item["last_activity_at"] = utc_now_iso()
-    if diff:
-        item["difficulty"] = str(doc.get("difficulty") or diff)
+    if model:
+        item["model"] = str(doc.get("model") or model)
     if title:
         item["title"] = str(doc.get("desired_title") or title)
 
@@ -505,7 +505,7 @@ def _build_send_payload(updated: dict, ctx, doc: dict) -> dict:
         "lease_id": str(updated.get("lease_id") or ""),
         "chat_url": str(updated.get("chat_url") or ""),
         "title": str(updated.get("title") or ""),
-        "difficulty": str(updated.get("difficulty") or ""),
+        "model": str(updated.get("model") or ""),
         "turn_seq": int(doc.get("turn_seq") or 0),
         "steer_count": int(updated.get("steer_count") or 0),
         "max_steers": int(updated.get("max_steers") or DEFAULT_MAX_STEERS),
@@ -520,7 +520,7 @@ def cmd_send(
     client_factory: Callable = UnixLeaseClient,
 ) -> dict:
     tid, record = _require_task(store, task_id)
-    prompt, diff, interrupt, title = _validate_send_opts(opts)
+    prompt, model, interrupt, title = _validate_send_opts(opts)
     upload_paths = validate_upload_paths(opts.get("files"))
     _check_steer_budget(record)
     ctx = load_account(record["account"], root=store.root)
@@ -530,7 +530,7 @@ def cmd_send(
         st, doc = client_factory(ctx.sock_path).send_turn(
             record["lease_id"],
             prompt,
-            difficulty=diff or None,
+            model=model or None,
             interrupt=interrupt,
             title=title,
             request_id=request_id,
@@ -540,7 +540,7 @@ def cmd_send(
         cleanup_staged_uploads(stage_dir)
     if st >= 400 or not doc.get("ok"):
         _raise_send_error(store, record, ctx, (st, doc))
-    updated = store.update_task(tid, lambda item: _apply_send_metadata(item, doc, diff, title)) or record
+    updated = store.update_task(tid, lambda item: _apply_send_metadata(item, doc, model, title)) or record
     return _build_send_payload(updated, ctx, doc)
 
 

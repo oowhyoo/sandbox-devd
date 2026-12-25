@@ -33,20 +33,20 @@ from swarm.preflight import (
 )
 
 MAX_CONCURRENT_LEASES = 5
-MODEL_DISPLAY_NAMES = {"simple": "Hydrogen", "standard": "Neon", "hard": "Carbon"}
+MODEL_DISPLAY_NAMES = {"helium": "Helium", "neon": "Neon", "carbon": "Carbon"}
 
 
-def format_worker_title(difficulty: str, parent_title: str, task_title: str) -> str:
-    model = MODEL_DISPLAY_NAMES.get((difficulty or "standard").lower(), "Neon")
+def format_worker_title(model: str, parent_title: str, task_title: str) -> str:
+    label = MODEL_DISPLAY_NAMES.get((model or "neon").lower(), "Neon")
     parent = (parent_title or "").strip()
     sub = (task_title or "").strip()
     body = f"{parent} · {sub}" if (parent and sub and parent != sub) else (sub or parent or "task")
-    return f"[sub:{model}] {body}"[:120]
+    return f"[sub:{label}] {body}"[:120]
 
 
 def _task_worker_title(manifest: dict, task: dict) -> str:
     parent = manifest.get("parent_title") or manifest.get("repo_name") or ""
-    return format_worker_title(task.get("difficulty") or "standard", parent, task.get("title") or task["task_id"])
+    return format_worker_title(task.get("model") or "neon", parent, task.get("title") or task["task_id"])
 
 
 @dataclasses.dataclass
@@ -63,7 +63,7 @@ class SteerRequest:
     run_id: str
     task_id: str
     message: str
-    difficulty: str = ""
+    model: str = ""
     interrupt: bool = False
     wait: bool = True
     poll_interval: float = 1.0
@@ -201,7 +201,7 @@ class SwarmOrchestrator:
         entry = {
             "task_id": tid,
             "title": raw.get("title") or tid,
-            "difficulty": (raw.get("difficulty") or "standard").lower(),
+            "model": (raw.get("model") or "neon").lower(),
             "depends_on": list(raw.get("depends_on") or []),
             "ownership": list(raw.get("ownership") or []),
             "skills": list(raw.get("skills") or ["devctl"]),
@@ -351,7 +351,7 @@ class SwarmOrchestrator:
         if res_file.exists():
             res_file.unlink()
         prompt = build_pointer_prompt(manifest["repo_name"], task, wt_dir)
-        code, doc = self.client.create_lease(task["difficulty"], prompt, title=_task_worker_title(manifest, task))
+        code, doc = self.client.create_lease(task["model"], prompt, title=_task_worker_title(manifest, task))
         if code == 201 and doc.get("ok"):
             task["status"], task["lease_id"], task["chat_url"] = "RUNNING", doc["lease_id"], doc.get("chat_url", "")
             return "launched", None
@@ -408,18 +408,18 @@ class SwarmOrchestrator:
         return self.summarize(manifest)
 
     def _send_or_respawn_steer(self, manifest: dict, task: dict, prompt: str, req: SteerRequest) -> None:
-        if req.difficulty:
-            task["difficulty"] = req.difficulty.lower()
+        if req.model:
+            task["model"] = req.model.lower()
         if task.get("lease_id"):
-            wtitle = _task_worker_title(manifest, task) if req.difficulty else ""
-            code, doc = self.client.send_turn(task["lease_id"], prompt, difficulty=req.difficulty or None, interrupt=req.interrupt, title=wtitle)
+            wtitle = _task_worker_title(manifest, task) if req.model else ""
+            code, doc = self.client.send_turn(task["lease_id"], prompt, model=req.model or None, interrupt=req.interrupt, title=wtitle)
             if code == 200 and doc.get("ok"):
                 task["status"] = "RUNNING"
                 return
             if code != 404:
                 raise SwarmGitError(doc.get("error", {}).get("code", "ERR_STEER_FAILED"), str(doc))
         wtitle = _task_worker_title(manifest, task)
-        code, doc = self.client.create_lease(task["difficulty"], prompt, title=wtitle)
+        code, doc = self.client.create_lease(task["model"], prompt, title=wtitle)
         if code != 201 or not doc.get("ok"):
             raise SwarmGitError(doc.get("error", {}).get("code", "ERR_RESPAWN_FAILED"), str(doc))
         task["lease_id"], task["chat_url"], task["status"] = doc["lease_id"], doc.get("chat_url", ""), "RUNNING"

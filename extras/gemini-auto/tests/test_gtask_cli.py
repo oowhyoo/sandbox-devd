@@ -74,7 +74,7 @@ class _FakeBridgeHandler(http.server.BaseHTTPRequestHandler):
                 "target_id": f"tab_{srv.seq}",
                 "chat_url": chat_url,
                 "title": "Attached Chat",
-                "difficulty": "standard",
+                "model": "neon",
                 "status": "TURN_COMPLETED",
                 "turn_seq": 0,
                 "latest_response": "Existing answer preview text.",
@@ -101,8 +101,8 @@ class _FakeBridgeHandler(http.server.BaseHTTPRequestHandler):
                 return self._send_json(st, {"ok": False, "error": {"code": code, "message": msg}})
             lease = srv.leases[lid]
             lease["turn_seq"] = int(lease.get("turn_seq") or 0) + 1
-            if body.get("difficulty"):
-                lease["difficulty"] = body["difficulty"]
+            if body.get("model"):
+                lease["model"] = body["model"]
             if body.get("title"):
                 lease["title"] = body["title"]
             lease["status"] = "RUNNING"
@@ -110,7 +110,7 @@ class _FakeBridgeHandler(http.server.BaseHTTPRequestHandler):
                 "ok": True,
                 "lease_id": lid,
                 "turn_seq": lease["turn_seq"],
-                "difficulty": lease["difficulty"],
+                "model": lease["model"],
                 "desired_title": lease.get("title") or "",
             })
         if self.path.endswith("/stop") and self.path.startswith("/v1/leases/"):
@@ -134,7 +134,7 @@ class _FakeBridgeHandler(http.server.BaseHTTPRequestHandler):
                 "target_id": f"tab_{srv.seq}",
                 "chat_url": chat_url,
                 "title": body.get("title") or "",
-                "difficulty": body.get("difficulty") or "standard",
+                "model": body.get("model") or "neon",
                 "status": "STARTING",
                 "turn_seq": 1,
             }
@@ -144,7 +144,7 @@ class _FakeBridgeHandler(http.server.BaseHTTPRequestHandler):
                 "lease_id": lid,
                 "target_id": lease["target_id"],
                 "chat_url": chat_url,
-                "difficulty": lease["difficulty"],
+                "model": lease["model"],
                 "turn_seq": 1,
                 "desired_title": lease["title"],
             }
@@ -205,13 +205,13 @@ class LeaseClientExtensionTests(unittest.TestCase):
 
     def test_create_lease_passes_request_id_and_list_leases_returns_all(self):
         client = UnixLeaseClient(self.sock_path)
-        st, doc = client.create_lease("standard", "hello", title="T1", request_id="req-123")
+        st, doc = client.create_lease("neon", "hello", title="T1", request_id="req-123")
         self.assertEqual(st, 201)
         self.assertTrue(doc["ok"])
         self.assertEqual(self.srv.requests[-1][2].get("request_id"), "req-123")
 
         # Idempotent retry returns the same lease
-        st2, doc2 = client.create_lease("standard", "hello", title="T1", request_id="req-123")
+        st2, doc2 = client.create_lease("neon", "hello", title="T1", request_id="req-123")
         self.assertEqual(st2, 201)
         self.assertEqual(doc2["lease_id"], doc["lease_id"])
 
@@ -335,7 +335,7 @@ from task.store import TaskStore
 class GtaskLifecycleTests(GtaskCliBase):
     def test_new_defaults_to_default_account_persists_and_passes_request_id(self):
         self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
-        proc = self._run_gtask("new", "-d", "hard", "-t", "Research", "--max-steers", "7", "--idle", "90m", "Summarize X", "--json")
+        proc = self._run_gtask("new", "-m", "carbon", "-t", "Research", "--max-steers", "7", "--idle", "90m", "Summarize X", "--json")
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr} stdout={proc.stdout}")
         res = json.loads(proc.stdout)
         self.assertTrue(res["ok"])
@@ -343,7 +343,7 @@ class GtaskLifecycleTests(GtaskCliBase):
         self.assertEqual(res["account"], "main")
         self.assertEqual(res["lease_id"], "ls_001")
         self.assertEqual(res["status"], "ACTIVE")
-        self.assertEqual(res["difficulty"], "hard")
+        self.assertEqual(res["model"], "carbon")
         self.assertEqual(res["max_steers"], 7)
         self.assertEqual(res["idle_timeout_sec"], 5400)
 
@@ -452,7 +452,7 @@ class GtaskLifecycleTests(GtaskCliBase):
                     "lease_id": f"ls_{idx:03d}",
                     "chat_url": f"https://gemini.google.com/app/c_{idx:03d}",
                     "title": f"T{idx}",
-                    "difficulty": "standard",
+                    "model": "neon",
                     "status": "ACTIVE",
                     "steer_count": 0,
                     "max_steers": 5,
@@ -549,13 +549,13 @@ class GtaskSupervisionTests(GtaskCliBase):
         created = json.loads(self._run_gtask("new", "--max-steers", "2", "Initial", "--json").stdout)
         tid = created["task_id"]
 
-        p1 = self._run_gtask("send", tid, "-d", "hard", "--interrupt", "-t", "Escalated", "Refine 1", "--json")
+        p1 = self._run_gtask("send", tid, "-m", "carbon", "--interrupt", "-t", "Escalated", "Refine 1", "--json")
         self.assertEqual(p1.returncode, 0, msg=f"stderr={p1.stderr} stdout={p1.stdout}")
         r1 = json.loads(p1.stdout)
         self.assertTrue(r1["ok"])
         self.assertEqual(r1["steer_count"], 1)
         self.assertEqual(r1["max_steers"], 2)
-        self.assertEqual(r1["difficulty"], "hard")
+        self.assertEqual(r1["model"], "carbon")
         self.assertEqual(r1["title"], "Escalated")
 
         p2 = self._run_gtask("send", tid, "Refine 2", "--json")
@@ -565,7 +565,7 @@ class GtaskSupervisionTests(GtaskCliBase):
         send_reqs_before = [r for r in self.servers["main"].requests if r[1].endswith("/send")]
         self.assertEqual(len(send_reqs_before), 2)
         self.assertTrue(send_reqs_before[0][2]["interrupt"])
-        self.assertEqual(send_reqs_before[0][2]["difficulty"], "hard")
+        self.assertEqual(send_reqs_before[0][2]["model"], "carbon")
 
         # 3rd send exceeds max_steers=2 -> exit code 3, no /send request emitted
         p3 = self._run_gtask("send", tid, "Refine 3", "--json")
@@ -581,7 +581,7 @@ class GtaskSupervisionTests(GtaskCliBase):
 
         saved = json.loads((self.root / "tasks.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["tasks"][tid]["steer_count"], 2)
-        self.assertEqual(saved["tasks"][tid]["difficulty"], "hard")
+        self.assertEqual(saved["tasks"][tid]["model"], "carbon")
         self.assertEqual(saved["tasks"][tid]["title"], "Escalated")
 
     def test_send_fails_fast_on_auth_or_captcha_halt(self):

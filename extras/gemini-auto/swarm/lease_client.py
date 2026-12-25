@@ -46,7 +46,7 @@ class UnixLeaseClient:
 
     def create_lease(
         self,
-        difficulty: str,
+        model: str,
         prompt: str,
         *,
         title: str = "",
@@ -54,7 +54,7 @@ class UnixLeaseClient:
         idle_timeout_sec: Optional[int] = None,
         files: Optional[list] = None,
     ) -> tuple:
-        payload = {"difficulty": difficulty, "prompt": prompt}
+        payload = {"model": model, "prompt": prompt}
         if title:
             payload["title"] = title
         if request_id:
@@ -78,15 +78,15 @@ class UnixLeaseClient:
         lease_id: str,
         prompt: str,
         *,
-        difficulty: Optional[str] = None,
+        model: Optional[str] = None,
         interrupt: bool = False,
         title: str = "",
         request_id: str = "",
         files: Optional[list] = None,
     ) -> tuple:
         payload = {"prompt": prompt, "interrupt": bool(interrupt)}
-        if difficulty:
-            payload["difficulty"] = difficulty
+        if model:
+            payload["model"] = model
         if title:
             payload["title"] = title
         if request_id:

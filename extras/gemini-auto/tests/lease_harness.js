@@ -138,20 +138,20 @@ function createLeaseHarness() {
 async function testCapacityAndIdempotency() {
   const h = createLeaseHarness();
   const [r1, r2] = await Promise.all([
-    h.leaseCtl.handleRpc('create_lease', { prompt: 'Task A', difficulty: 'hard', request_id: 'idem-1' }),
-    h.leaseCtl.handleRpc('create_lease', { prompt: 'Task A', difficulty: 'hard', request_id: 'idem-1' })
+    h.leaseCtl.handleRpc('create_lease', { prompt: 'Task A', model: 'carbon', request_id: 'idem-1' }),
+    h.leaseCtl.handleRpc('create_lease', { prompt: 'Task A', model: 'carbon', request_id: 'idem-1' })
   ]);
   assert.strictEqual(r1.data.lease_id, r2.data.lease_id, 'Concurrent create_lease with same request_id must coalesce');
   assert.strictEqual(h.leaseCtl.getActiveCount(), 1);
 
   for (let i = 2; i <= 5; i++) {
-    await h.leaseCtl.handleRpc('create_lease', { prompt: `Task ${i}`, difficulty: 'standard' });
+    await h.leaseCtl.handleRpc('create_lease', { prompt: `Task ${i}`, model: 'neon' });
   }
   assert.strictEqual(h.leaseCtl.getActiveCount(), 5);
 
   let capErr = null;
   try {
-    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Task 6', difficulty: 'simple' });
+    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Task 6', model: 'helium' });
   } catch (err) {
     capErr = err;
   }
@@ -163,7 +163,7 @@ async function testHubModeRestoredEvenOnActuationFailure() {
   h.setActuateBehavior(() => ({ ok: false, code: 'ERR_COMPOSER_LOCKED' }));
   let errCaught = null;
   try {
-    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Carbon job', difficulty: 'hard' });
+    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Carbon job', model: 'carbon' });
   } catch (err) {
     errCaught = err;
   }
@@ -176,7 +176,7 @@ async function testHubModeRestoredEvenOnActuationFailure() {
 
 async function testTurnCompletionPostClickQuietGuardAndRelease() {
   const h = createLeaseHarness();
-  const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Implement feature', difficulty: 'standard' });
+  const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Implement feature', model: 'neon' });
   const lid = created.data.lease_id;
   const tabId = Number(created.data.target_id);
 
@@ -236,11 +236,11 @@ async function testRehydrateRecoversPendingTurnAndPrunesDeadTabs() {
   h.sessionStore.gautoLeases = {
     ls_live: {
       leaseId: 'ls_live', tabId: 250, chatUrl: 'https://gemini.google.com/app/live_worker',
-      difficulty: 'hard', turnSeq: 1, pendingTurnSeq: 2, dispatching: true
+      model: 'carbon', turnSeq: 1, pendingTurnSeq: 2, dispatching: true
     },
     ls_dead: {
       leaseId: 'ls_dead', tabId: 999, chatUrl: 'https://gemini.google.com/app/dead_worker',
-      difficulty: 'simple', turnSeq: 1, pendingTurnSeq: 0, dispatching: false
+      model: 'helium', turnSeq: 1, pendingTurnSeq: 0, dispatching: false
     }
   };
   await h.leaseCtl.rehydrate();
@@ -355,17 +355,17 @@ async function testIdleLeaseReclamationAndActiveImmunity() {
   const h = createLeaseHarness();
   const cIdle = await h.leaseCtl.handleRpc('create_lease', {
     prompt: 'Idle job',
-    difficulty: 'standard',
+model: 'neon',
     idle_timeout_sec: 120
   });
   const cRun = await h.leaseCtl.handleRpc('create_lease', {
     prompt: 'Running job',
-    difficulty: 'standard',
+model: 'neon',
     idle_timeout_sec: 120
   });
   const cCard = await h.leaseCtl.handleRpc('create_lease', {
     prompt: 'Pending card job',
-    difficulty: 'standard',
+model: 'neon',
     idle_timeout_sec: 120
   });
   const lidIdle = cIdle.data.lease_id;
@@ -455,7 +455,7 @@ async function testIdleLeaseReclamationAndActiveImmunity() {
   const runView = await h.leaseCtl.handleRpc('get_lease', { lease_id: lidRun });
   assert.strictEqual(runView.data.lease.idle_timeout_sec, 120);
   assert(runView.data.lease.last_activity_at, 'Serialized lease must expose last_activity_at');
-  const defLease = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Default TTL', difficulty: 'simple' });
+  const defLease = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Default TTL', model: 'helium' });
   const defView = await h.leaseCtl.handleRpc('get_lease', { lease_id: defLease.data.lease_id });
   assert.strictEqual(defView.data.lease.idle_timeout_sec, 7200, 'Default idle_timeout_sec must be 7200');
 }
@@ -463,7 +463,7 @@ async function testIdleLeaseReclamationAndActiveImmunity() {
 async function testFileUploadCreateAndSendViaCdp() {
   const h = createLeaseHarness();
   const files1 = ['/data/state/uploads/req1/a.txt', '/data/state/uploads/req1/b.png'];
-  const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Analyze files', difficulty: 'standard', files: files1 });
+  const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Analyze files', model: 'neon', files: files1 });
   assert.strictEqual(created.httpStatus, 201);
   const lid = created.data.lease_id;
   const tabId = Number(created.data.target_id);
@@ -494,7 +494,7 @@ async function testFileUploadValidationAndFailureGuards() {
   for (const badFiles of ['not-an-array', ['/etc/passwd'], ['/data/state/uploads/../secret.txt']]) {
     let err = null;
     try {
-      await h.leaseCtl.handleRpc('create_lease', { prompt: 'Bad upload', difficulty: 'standard', files: badFiles });
+      await h.leaseCtl.handleRpc('create_lease', { prompt: 'Bad upload', model: 'neon', files: badFiles });
     } catch (e) {
       err = e;
     }
@@ -505,7 +505,7 @@ async function testFileUploadValidationAndFailureGuards() {
   h.setFileInputNodeId(0);
   let missingErr = null;
   try {
-    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Missing input', difficulty: 'standard', files: ['/data/state/uploads/r1/a.txt'] });
+    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Missing input', model: 'neon', files: ['/data/state/uploads/r1/a.txt'] });
   } catch (e) {
     missingErr = e;
   }
@@ -518,7 +518,7 @@ async function testFileUploadValidationAndFailureGuards() {
   const actBefore = h.sentTabMessages.filter((m) => m.payload.type === 'LEASE_ACTUATE_TURN').length;
   let timeoutErr = null;
   try {
-    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Timeout upload', difficulty: 'standard', files: ['/data/state/uploads/r2/a.txt'] });
+    await h.leaseCtl.handleRpc('create_lease', { prompt: 'Timeout upload', model: 'neon', files: ['/data/state/uploads/r2/a.txt'] });
   } catch (e) {
     timeoutErr = e;
   }

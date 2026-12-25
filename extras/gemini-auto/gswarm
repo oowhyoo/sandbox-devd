@@ -56,7 +56,7 @@ def _cmd_steer(args) -> tuple:
         run_id=args.run,
         task_id=args.task,
         message=args.message,
-        difficulty=args.difficulty or "",
+        model=args.model or "",
         interrupt=bool(args.interrupt),
         wait=not bool(args.no_wait),
         poll_interval=args.poll_interval,
@@ -118,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_steer.add_argument("--run", required=True)
     p_steer.add_argument("--task", required=True)
     p_steer.add_argument("--message", required=True)
-    p_steer.add_argument("--difficulty", choices=["", "simple", "standard", "hard"], default="")
+    p_steer.add_argument("-m", "--model", choices=["", "helium", "neon", "carbon"], default="")
     p_steer.add_argument("--interrupt", action="store_true")
     p_steer.add_argument("--no-wait", action="store_true")
     p_steer.add_argument("--poll-interval", type=float, default=1.0)

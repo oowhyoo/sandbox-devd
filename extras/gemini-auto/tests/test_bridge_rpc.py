@@ -79,7 +79,7 @@ class FakeExtensionPeer:
             lid = f"ls_{len(self.leases) + 1}"
             rec = {
                 "lease_id": lid, "target_id": f"tab_{lid}", "chat_url": f"https://gemini.google.com/app/{lid}",
-                "title": p.get("title", ""), "difficulty": p.get("difficulty", "standard"),
+                "title": p.get("title", ""), "model": p.get("model", "neon"),
                 "status": "RUNNING", "page_phase": "RUNNING", "turn_seq": 1, "approvals": 0,
                 "active_streams": 0, "is_generating": True, "has_pending_card": False, "latest_response": "",
             }
@@ -97,7 +97,7 @@ class FakeExtensionPeer:
             lid = f"ls_{len(self.leases) + 1}"
             rec = {
                 "lease_id": lid, "target_id": f"tab_{lid}", "chat_url": url,
-                "title": "Attached", "difficulty": "standard", "status": "TURN_COMPLETED",
+                "title": "Attached", "model": "neon", "status": "TURN_COMPLETED",
                 "page_phase": "COMPLETED", "turn_seq": 0, "approvals": 0,
                 "active_streams": 0, "is_generating": False, "has_pending_card": False,
                 "latest_response": "Existing answer.",
@@ -115,9 +115,9 @@ class FakeExtensionPeer:
         elif action == "send_turn":
             rec = self.leases[p["lease_id"]]
             rec["turn_seq"] += 1
-            if p.get("difficulty"):
-                rec["difficulty"] = p["difficulty"]
-            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "lease_id": rec["lease_id"], "turn_seq": rec["turn_seq"], "difficulty": rec["difficulty"]}})
+            if p.get("model"):
+                rec["model"] = p["model"]
+            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "lease_id": rec["lease_id"], "turn_seq": rec["turn_seq"], "model": rec["model"]}})
         elif action == "stop_turn":
             self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "lease_id": p["lease_id"], "stopped": True}})
         elif action == "release_lease":
@@ -228,7 +228,7 @@ class BridgeRPCTests(unittest.TestCase):
 
         def create_worker():
             barrier.wait()
-            results.append(self._unix_req(cfg.sock_path, "POST", "/v1/leases", json_body={"difficulty": "simple", "prompt": "hi", "request_id": "idem-1"}))
+            results.append(self._unix_req(cfg.sock_path, "POST", "/v1/leases", json_body={"model": "helium", "prompt": "hi", "request_id": "idem-1"}))
 
         t1, t2 = threading.Thread(target=create_worker), threading.Thread(target=create_worker)
         t1.start()
@@ -244,8 +244,8 @@ class BridgeRPCTests(unittest.TestCase):
         peer.rpc_delay = 0.0
         self.assertEqual(self._unix_req(cfg.sock_path, "GET", "/v1/leases")[1]["leases"][0]["lease_id"], lid)
         self.assertEqual(self._unix_req(cfg.sock_path, "GET", f"/v1/leases/{lid}")[1]["lease"]["turn_seq"], 1)
-        c_send, d_send = self._unix_req(cfg.sock_path, "POST", f"/v1/leases/{lid}/send", json_body={"prompt": "p2", "difficulty": "hard", "request_id": "s-1"})
-        self.assertEqual((c_send, d_send["turn_seq"], d_send["difficulty"]), (200, 2, "hard"))
+        c_send, d_send = self._unix_req(cfg.sock_path, "POST", f"/v1/leases/{lid}/send", json_body={"prompt": "p2", "model": "carbon", "request_id": "s-1"})
+        self.assertEqual((c_send, d_send["turn_seq"], d_send["model"]), (200, 2, "carbon"))
         self.assertEqual(self._unix_req(cfg.sock_path, "POST", f"/v1/leases/{lid}/stop", json_body={})[0], 200)
         self.assertEqual(self._unix_req(cfg.sock_path, "DELETE", f"/v1/leases/{lid}")[0], 200)
         self.assertEqual(self._unix_req(cfg.sock_path, "GET", f"/v1/leases/{lid}")[0], 404)
@@ -454,7 +454,7 @@ class BridgeRPCTests(unittest.TestCase):
                     hits.append(f"{path.relative_to(root)}:{idx}: {line.strip()}")
         self.assertEqual(hits, [], msg="Unexpected authuser / /u/N references:\n" + "\n".join(hits))
         manifest = json.loads((root / "extension" / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "4.0.12")
+        self.assertEqual(manifest["version"], "4.0.13")
 
     def test_attach_lease_wakes_coalesces_and_forwards_errors(self):
         _td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
@@ -509,7 +509,7 @@ class BridgeRPCTests(unittest.TestCase):
             cfg.sock_path,
             "POST",
             "/v1/leases",
-            json_body={"difficulty": "standard", "prompt": "Review file", "files": [str(up1)]},
+            json_body={"model": "neon", "prompt": "Review file", "files": [str(up1)]},
         )
         self.assertEqual(st1, 201)
         self.assertTrue(d1["ok"])
@@ -539,7 +539,7 @@ class BridgeRPCTests(unittest.TestCase):
                 cfg.sock_path,
                 "POST",
                 "/v1/leases",
-                json_body={"difficulty": "standard", "prompt": "Bad", "files": bad_files},
+                json_body={"model": "neon", "prompt": "Bad", "files": bad_files},
             )
             self.assertEqual(st_err, 400)
             self.assertEqual(d_err["error"]["code"], expected_code)

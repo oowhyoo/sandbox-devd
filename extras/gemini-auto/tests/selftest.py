@@ -46,7 +46,7 @@ def _wait_lease_reply(sock_path: pathlib.Path, lid: str, want_sub: str, timeout_
 
 def _verify_task_mode_lease_rpc(state_dir: pathlib.Path, get_mock_state):
     sock_path = state_dir / "supervisor.sock"
-    code, created = _unix_rpc(sock_path, "POST", "/v1/leases", {"difficulty": "simple", "prompt": "[Swarm:demo/t1] hello"})
+    code, created = _unix_rpc(sock_path, "POST", "/v1/leases", {"model": "helium", "prompt": "[Swarm:demo/t1] hello"})
     assert code == 201 and created.get("ok"), f"create lease failed: {code} {created}"
     lid = created["lease_id"]
     assert "/app/swarm_leased_" in created["chat_url"], f"expected /app/swarm_leased_* url, got {created}"
@@ -56,15 +56,15 @@ def _verify_task_mode_lease_rpc(state_dir: pathlib.Path, get_mock_state):
     assert ms.get("hub_mode") == "797f3d0293f288ad", f"expected Hub baseline mode restored to Neon, got {ms}"
 
     # Verify turnSeq fence: Turn 2 (slow 900ms) must NOT prematurely settle from Turn 1's COMPLETED DOM
-    code2, up = _unix_rpc(sock_path, "POST", f"/v1/leases/{lid}/send", {"prompt": "slow_escalate", "difficulty": "hard"})
-    assert code2 == 200 and up["difficulty"] == "hard" and up["turn_seq"] == 2, f"carbon upgrade failed: {up}"
+    code2, up = _unix_rpc(sock_path, "POST", f"/v1/leases/{lid}/send", {"prompt": "slow_escalate", "model": "carbon"})
+    assert code2 == 200 and up["model"] == "carbon" and up["turn_seq"] == 2, f"carbon upgrade failed: {up}"
     _, imm = _unix_rpc(sock_path, "GET", f"/v1/leases/{lid}")
     assert imm["lease"]["status"] != "TURN_COMPLETED", f"stale Turn 1 DOM prematurely settled Turn 2: {imm}"
     _wait_lease_reply(sock_path, lid, "mode=95a4c0abcba24364")
 
     del_code, _ = _unix_rpc(sock_path, "DELETE", f"/v1/leases/{lid}")
     assert del_code == 200, f"release lease failed: {del_code}"
-    print("[PASS] 5/8 Task-mode Worker Lease RPC (Task toggle, Hydrogen->Carbon upgrade, Hub baseline restore, turnSeq fence)")
+    print("[PASS] 5/8 Task-mode Worker Lease RPC (Task toggle, Helium->Carbon upgrade, Hub baseline restore, turnSeq fence)")
 
 
 def _verify_history_e2e(state_dir: pathlib.Path, get_mock_state):
@@ -148,7 +148,7 @@ COMPOSER_WIDGET = (
     "<gem-segmented-button data-value='40' id='seg-40'><button id='seg-40-btn' aria-pressed='false'>Task</button></gem-segmented-button>"
     "<button data-test-id='bard-mode-menu-button' id='mode-trig'>Neon</button>"
     "<div data-test-id='bard-mode-desktop-gem-menu' id='mode-menu' style='display:none;width:180px;height:90px'>"
-    "<gem-menu-item role='menuitemradio' data-mode-id='56fdd199312815e2' aria-checked='false'>4 Hydrogen</gem-menu-item>"
+    "<gem-menu-item role='menuitemradio' data-mode-id='56fdd199312815e2' aria-checked='false'>Helium</gem-menu-item>"
     "<gem-menu-item role='menuitemradio' data-mode-id='797f3d0293f288ad' aria-checked='true'>4 Neon</gem-menu-item>"
     "<gem-menu-item role='menuitemradio' data-mode-id='95a4c0abcba24364' aria-checked='false'>4 Carbon</gem-menu-item>"
     "</div>"

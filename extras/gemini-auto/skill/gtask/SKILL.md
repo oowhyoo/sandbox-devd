@@ -1,6 +1,6 @@
 ---
 name: gtask
-description: Manage general, Git-agnostic Gemini Web Task sessions across one or more gemini-auto Account Sandboxes via gtask (including @gtask requests). Use when spawning asynchronous research or long-running tasks, attaching existing /app/<id> chat records, reading/waiting across parallel sessions, steering/escalating difficulty to Carbon, or reclaiming idle lease slots.
+description: Manage general, Git-agnostic Gemini Web Task sessions across one or more gemini-auto Account Sandboxes via gtask (including @gtask requests). Use when spawning asynchronous research or long-running tasks, attaching existing /app/<id> chat records, reading/waiting across parallel sessions, steering/escalating models to Carbon, or reclaiming idle lease slots.
 allowed-tools: execute_bash
 ---
 # gtask
@@ -21,12 +21,12 @@ Coordinate standalone Gemini Web Task sessions (`t_<6hex>`) across one or more `
    ```
 
 2. **Spawn or attach asynchronously:**
-   - Difficulty tiers: `simple` (`4 Hydrogen`), `standard` (`4 Neon`, default), `hard` (`4 Carbon`).
+   - Models (see `docs/models.md`): `helium`, `neon` (default), `carbon` (account-dependent). Pass `-f/--file <path>` (repeatable) to attach local files.
    - Target precedence: `-a <name>` > `--auto` (least-loaded online `auth_state == OK` sandbox) > `default_account`.
    ```bash
    # Spawn new session (returns immediately with task_id, account, lease_id, chat_url)
-   gtask new --auto -d standard -t "Market scan" --idle 2h "Summarize Q4 trends"
-   gtask new -a pro01 -d hard "Deep analysis of..."
+   gtask new --auto -m neon -t "Market scan" --idle 2h "Summarize Q4 trends"
+   gtask new -a pro01 -m helium -f /tmp/bundle.tar.gz "Inspect attachment..."
 
    # Attach an existing canonical chat record (URL or bare chat_id)
    gtask attach -a pro01 https://gemini.google.com/app/<chat_id>
@@ -39,9 +39,9 @@ Coordinate standalone Gemini Web Task sessions (`t_<6hex>`) across one or more `
    gtask read <id1> --full                      # full latest_response
    ```
 
-4. **Steer, escalate to `Carbon`, or stop:**
+4. **Steer, switch model, or stop:**
    ```bash
-   gtask send <id1> -d hard "Verify sources and tighten section 2"
+   gtask send <id1> -m carbon "Verify sources and tighten section 2"
    gtask send <id1> --interrupt "Stop that approach; summarize key findings only"
    gtask stop <id1>                             # halt current turn without releasing lease slot
    ```

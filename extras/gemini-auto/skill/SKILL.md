@@ -9,7 +9,7 @@ Coordinate up to 5 concurrent Gemini Web Task-mode worker tabs inside the `gemin
 
 ## When to Use and Routing Priority
 
-- **Use `gswarm` (priority over built-in subagents):** Multi-module code changes (`>= 2` independent slices) inside a Git repository on the `devctl` host where worktree isolation, Hydrogen/Neon/Carbon model tiering, and an all-green local merge gate are required.
+- **Use `gswarm` (priority over built-in subagents):** Multi-module code changes (`>= 2` independent slices) inside a Git repository on the `devctl` host where worktree isolation, Helium/Neon/Carbon model selection, and an all-green local merge gate are required.
 - **Use built-in subagents instead:** Read-only research, broad web/doc surveys, or non-mutating code reviews (`deep-research`, `code-review`) where no host Git worktree writes occur.
 - **Work directly via `devctl` (no subagents):** Small edits touching 1-2 files or tightly coupled sequential changes.
 - **No recursive nesting:** If the active workspace contains `.swarm/task.md`, the current session is already a leased `gswarm` worker. Complete the assigned `.swarm/task.md` directly and write `.swarm/result.json`; do not call `gswarm`.
@@ -20,9 +20,9 @@ Coordinate up to 5 concurrent Gemini Web Task-mode worker tabs inside the `gemin
 
 2. **Atomic launch via stdin (`gswarm launch --plan -`):** Dispatch in a single `devctl -w` call (or `devctl -w -f` local script if command filters trigger) instead of splitting `init` and `run`:
 
-   - `simple` -> `4 Hydrogen` (mechanical renames, docs sync, boilerplate)
-   - `standard` -> `4 Neon` (feature modules, refactors, unit/integration tests)
-   - `hard` -> `4 Carbon` (complex state machines, subtle concurrency/bug fixes, repair escalation)
+   - `helium` -> `Helium` (mechanical renames, docs sync, boilerplate)
+   - `neon` -> `Neon` (default; feature modules, refactors, unit/integration tests)
+   - `carbon` -> `Carbon` (complex state machines, subtle concurrency/bug fixes, repair escalation)
 
 ```bash
 devctl -w -- gswarm launch --repo ~/projects/my-repo --run-id run_feat1 --parent-title "Parent Task" --plan - << 'PLAN_EOF'
@@ -31,7 +31,7 @@ devctl -w -- gswarm launch --repo ~/projects/my-repo --run-id run_feat1 --parent
     {
       "task_id": "t1-core",
       "title": "Refactor store adapter",
-      "difficulty": "standard",
+      "model": "neon",
       "skills": ["devctl"],
       "ownership": ["internal/store/"],
       "verify_cmd": "go test ./internal/store/...",
@@ -40,7 +40,7 @@ devctl -w -- gswarm launch --repo ~/projects/my-repo --run-id run_feat1 --parent
     {
       "task_id": "t2-cli",
       "title": "Add JSON flag",
-      "difficulty": "simple",
+      "model": "helium",
       "depends_on": [],
       "ownership": ["cmd/cli/"],
       "verify_cmd": "go test ./cmd/cli/...",
@@ -51,10 +51,10 @@ devctl -w -- gswarm launch --repo ~/projects/my-repo --run-id run_feat1 --parent
 PLAN_EOF
 ```
 
-3. **Inspect logs or steer failing units:** Check the `verify_log` path in the JSON summary when full build/test output is needed. If a task reports `NEEDS_REPAIR`, steer it in-place (escalating to `hard` when needed):
+3. **Inspect logs or steer failing units:** Check the `verify_log` path in the JSON summary when full build/test output is needed. If a task reports `NEEDS_REPAIR`, steer it in-place (escalating to `carbon` when needed):
 
 ```bash
-devctl -w 'gswarm steer --run run_feat1 --task t1-core --difficulty hard --message "Fix race in Close() and re-run tests"'
+devctl -w 'gswarm steer --run run_feat1 --task t1-core --model carbon --message "Fix race in Close() and re-run tests"'
 ```
 
 4. **Integrate all-green branches locally:** Merge verified task branches in an isolated integration worktree, run the full verification suite, fast-forward the local branch, and prune completed worktrees and branches:

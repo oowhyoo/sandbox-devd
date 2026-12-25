@@ -3,7 +3,7 @@
 
   const MAX_WORKER_LEASES = 5;
   const DEFAULT_IDLE_TIMEOUT_SEC = 7200;
-  const DIFFICULTY_MODE_IDS = { simple: '56fdd199312815e2', standard: 'e6fa609c3fa255c0', hard: '95a4c0abcba24364' };
+  const MODEL_MODE_IDS = { helium: '56fdd199312815e2', neon: 'e6fa609c3fa255c0', carbon: '95a4c0abcba24364' };
   const UPLOAD_ROOT_PREFIX = '/data/state/uploads/';
   const FILE_INPUT_SELECTORS = [
     'input-area-v2 input[type="file"]',
@@ -154,9 +154,9 @@
       })().catch(() => {});
     }
 
-    function validateDifficulty(raw) {
-      const key = String(raw || 'standard').trim().toLowerCase();
-      if (!DIFFICULTY_MODE_IDS[key]) throw makeRpcError(400, 'ERR_INVALID_DIFFICULTY', `unsupported difficulty: ${raw}`);
+    function validateModel(raw) {
+      const key = String(raw || 'neon').trim().toLowerCase();
+      if (!MODEL_MODE_IDS[key]) throw makeRpcError(400, 'ERR_INVALID_MODEL', `unsupported model: ${raw}`);
       return key;
     }
 
@@ -308,7 +308,7 @@
       return {
         lease_id: lease.leaseId, target_id: String(lease.tabId),
         chat_url: lease.chatUrl || tab?.url || '', title: lease.title || tab?.title || '',
-        difficulty: lease.difficulty, status,
+        model: lease.model, status,
         page_phase: curTurn ? (rec.phase || 'IDLE') : 'STARTING',
         turn_seq: lease.turnSeq, approvals: lease.approvals || 0,
         active_streams: rec ? rec.activeStreams.size : 0,
@@ -327,7 +327,7 @@
     }
 
     async function createLease(payload, opts = {}) {
-      const diff = validateDifficulty(payload.difficulty);
+      const model = validateModel(payload.model);
       const prompt = requirePrompt(payload.prompt);
       const files = validateUploadFiles(payload.files);
       const deadlineMs = Number(opts.deadlineMs) || 0;
@@ -343,7 +343,7 @@
         const now = Date.now();
         const rec = {
           leaseId, tabId: tab.id, chatUrl: hubUrl, title: '', desiredTitle: '',
-          difficulty: diff, turnSeq: 1, pendingTurnSeq: 1, baselineRespCount: 0, sawTurnActivity: false,
+          model, turnSeq: 1, pendingTurnSeq: 1, baselineRespCount: 0, sawTurnActivity: false,
           dispatching: true, approvals: 0, createdAt: now, turnStartedAt: now,
           lastActivityAt: now, idleTimeoutSec: Number(payload.idle_timeout_sec) || DEFAULT_IDLE_TIMEOUT_SEC
         };
@@ -353,7 +353,7 @@
         if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');
         checkDeadline(deadlineMs);
 
-        const modeId = DIFFICULTY_MODE_IDS[diff];
+        const modeId = MODEL_MODE_IDS[model];
         const act = await ui.enqueue(1, async () => {
           checkDeadline(deadlineMs);
           const hubBase = await readHubBaselineMode().catch(() => '');
@@ -378,7 +378,7 @@
         if (payload.title) scheduleAsyncRename(leaseId, payload.title);
         await persistLeases();
         ctx.markDirty();
-        return { httpStatus: 201, data: { ok: true, lease_id: leaseId, target_id: String(tab.id), chat_url: rec.chatUrl, difficulty: diff, turn_seq: 1, desired_title: rec.desiredTitle } };
+        return { httpStatus: 201, data: { ok: true, lease_id: leaseId, target_id: String(tab.id), chat_url: rec.chatUrl, model, turn_seq: 1, desired_title: rec.desiredTitle } };
       } catch (err) {
         pendingCreates.delete(leaseId); leases.delete(leaseId);
         if (tab?.id) { tabToLease.delete(tab.id); await chrome.tabs.remove(tab.id).catch(() => {}); }
@@ -426,7 +426,7 @@
         const now = Date.now();
         const rec = {
           leaseId, tabId: tab.id, chatUrl, title: String(tab.title || ''), desiredTitle: '',
-          difficulty: 'standard', turnSeq: 0, pendingTurnSeq: 0, baselineRespCount: 0,
+          model: 'neon', turnSeq: 0, pendingTurnSeq: 0, baselineRespCount: 0,
           sawTurnActivity: true, dispatching: false, approvals: 0,
           createdAt: now, turnStartedAt: now, lastActivityAt: now,
           idleTimeoutSec: Number(payload.idle_timeout_sec) || DEFAULT_IDLE_TIMEOUT_SEC
@@ -471,8 +471,8 @@
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${leaseId}`);
         if (ctx.isCaptchaHalt()) throw makeRpcError(503, 'ERR_CAPTCHA_HALT', 'captcha challenge active');
         if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(503, 'ERR_AUTH_REQUIRED', 'Google session signed out');
-        const newDiff = payload.difficulty ? validateDifficulty(payload.difficulty) : lease.difficulty;
-        const modeId = newDiff !== lease.difficulty ? DIFFICULTY_MODE_IDS[newDiff] : '';
+        const newModel = payload.model ? validateModel(payload.model) : lease.model;
+        const modeId = newModel !== lease.model ? MODEL_MODE_IDS[newModel] : '';
         const nextSeq = lease.turnSeq + 1;
         lease.dispatching = true;
         lease.pendingTurnSeq = nextSeq;
@@ -499,14 +499,14 @@
           });
           if (!act?.ok) throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
           const ts = Date.now();
-          lease.difficulty = newDiff; lease.turnSeq = nextSeq; lease.baselineRespCount = Number(act.respCountBefore) || 0; lease.sawTurnActivity = false; lease.turnStartedAt = ts; lease.lastActivityAt = ts;
+          lease.model = newModel; lease.turnSeq = nextSeq; lease.baselineRespCount = Number(act.respCountBefore) || 0; lease.sawTurnActivity = false; lease.turnStartedAt = ts; lease.lastActivityAt = ts;
         } catch (err) {
           if (err.httpStatus) throw err;
           throw makeRpcError(502, 'ERR_ACTUATION_FAILED', String(err?.message || err));
         } finally { lease.pendingTurnSeq = 0; lease.dispatching = false; }
         if (payload.title) scheduleAsyncRename(leaseId, payload.title);
         await persistLeases(); ctx.markDirty();
-        return { httpStatus: 200, data: { ok: true, lease_id: leaseId, turn_seq: lease.turnSeq, difficulty: lease.difficulty, desired_title: lease.desiredTitle } };
+        return { httpStatus: 200, data: { ok: true, lease_id: leaseId, turn_seq: lease.turnSeq, model: lease.model, desired_title: lease.desiredTitle } };
       });
     }
 
@@ -594,5 +594,5 @@
     };
   }
 
-  self.GautoLease = { createLeaseController, DIFFICULTY_MODE_IDS };
+  self.GautoLease = { createLeaseController, MODEL_MODE_IDS };
 })();

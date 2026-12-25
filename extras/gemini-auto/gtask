@@ -71,7 +71,7 @@ def _handle_new(args) -> int:
     opts = {
         "account": args.account,
         "auto": args.auto,
-        "difficulty": args.difficulty,
+        "model": args.model,
         "title": args.title,
         "max_steers": args.max_steers,
         "idle": args.idle,
@@ -130,7 +130,7 @@ def _handle_read(args) -> int:
 def _handle_send(args) -> int:
     store = TaskStore()
     opts = {
-        "difficulty": args.difficulty,
+        "model": args.model,
         "interrupt": args.interrupt,
         "title": args.title,
         "files": list(args.files or []),
@@ -139,7 +139,7 @@ def _handle_send(args) -> int:
     res = cmd_send(store, args.task_id, opts)
     msg = (
         f"[gtask] Sent turn={res['turn_seq']} to {res['task_id']} "
-        f"(steers={res['steer_count']}/{res['max_steers']} diff={res['difficulty']})"
+        f"(steers={res['steer_count']}/{res['max_steers']} model={res['model']})"
     )
     _emit(res, args.json, msg)
     return 0
@@ -208,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new = sub.add_parser("new", help="Spawn a new asynchronous task session")
     p_new.add_argument("-a", "--account", default="", help="Target account sandbox name")
     p_new.add_argument("--auto", action="store_true", help="Auto-select least-loaded online sandbox")
-    p_new.add_argument("-d", "--difficulty", default="standard", help="simple | standard | hard")
+    p_new.add_argument("-m", "--model", default="neon", help="helium | neon | carbon")
     p_new.add_argument("-t", "--title", default="", help="Optional session title")
     p_new.add_argument("--max-steers", type=int, default=DEFAULT_MAX_STEERS, help="Max follow-up steers")
     p_new.add_argument("--idle", default=DEFAULT_IDLE_SPEC, help="Idle timeout duration (e.g. 90m, 2h)")
@@ -235,7 +235,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_send = sub.add_parser("send", help="Send a follow-up turn asynchronously")
     p_send.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
-    p_send.add_argument("-d", "--difficulty", default="", help="simple | standard | hard")
+    p_send.add_argument("-m", "--model", default="", help="helium | neon | carbon")
     p_send.add_argument("--interrupt", action="store_true", help="Interrupt active generation before sending")
     p_send.add_argument("-t", "--title", default="", help="Update session title")
     p_send.add_argument("-f", "--file", dest="files", action="append", default=[], help="Attach local file (repeatable)")

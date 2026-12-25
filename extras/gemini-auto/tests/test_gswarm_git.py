@@ -87,7 +87,7 @@ class FakeSupervisorSocket:
                 lid = f"ls_stub_{self._seq}"
                 rec = {
                     "lease_id": lid,
-                    "difficulty": body.get("difficulty", "standard"),
+                    "model": body.get("model", "neon"),
                     "prompt": body.get("prompt", ""),
                     "turn_seq": 1,
                     "polls": 0,
@@ -95,8 +95,8 @@ class FakeSupervisorSocket:
                 }
                 self.leases[lid] = rec
                 self.max_active_seen = max(self.max_active_seen, len(self.leases))
-                self.history.append(("create", lid, rec["difficulty"], rec["prompt"]))
-            rec["latest_response"] = self.worker_fn(self._extract_wt(rec["prompt"]), rec["difficulty"], 1, False)
+                self.history.append(("create", lid, rec["model"], rec["prompt"]))
+            rec["latest_response"] = self.worker_fn(self._extract_wt(rec["prompt"]), rec["model"], 1, False)
             return 201, {"ok": True, "lease_id": lid, "chat_url": f"https://gemini.google.com/app/{lid}", "turn_seq": 1}
         parts = [p for p in clean.split("/") if p]
         if len(parts) == 4 and parts[3] == "send":
@@ -105,14 +105,14 @@ class FakeSupervisorSocket:
                 rec = self.leases.get(lid)
                 if not rec:
                     return 404, {"ok": False, "error": {"code": "ERR_LEASE_NOT_FOUND"}}
-                if body.get("difficulty"):
-                    rec["difficulty"] = body["difficulty"]
+                if body.get("model"):
+                    rec["model"] = body["model"]
                 rec["turn_seq"] += 1
                 rec["polls"] = 0
                 interrupt = bool(body.get("interrupt"))
-                self.history.append(("send", lid, rec["difficulty"], interrupt, body.get("prompt", "")))
-            rec["latest_response"] = self.worker_fn(self._extract_wt(body["prompt"]), rec["difficulty"], rec["turn_seq"], interrupt)
-            return 200, {"ok": True, "lease_id": lid, "turn_seq": rec["turn_seq"], "difficulty": rec["difficulty"]}
+                self.history.append(("send", lid, rec["model"], interrupt, body.get("prompt", "")))
+            rec["latest_response"] = self.worker_fn(self._extract_wt(body["prompt"]), rec["model"], rec["turn_seq"], interrupt)
+            return 200, {"ok": True, "lease_id": lid, "turn_seq": rec["turn_seq"], "model": rec["model"]}
         return 200, {"ok": True}
 
     def handle_get(self, path: str) -> tuple:
@@ -171,13 +171,13 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertIn("dirty-local-line", (self.repo / "base.txt").read_text(encoding="utf-8"))
         self.assertEqual(self._git(self.repo, "diff", "--cached", "--name-only"), "")
 
-        def worker_fn(wt_dir: pathlib.Path, difficulty: str, turn_seq: int, _interrupt: bool) -> str:
+        def worker_fn(wt_dir: pathlib.Path, model: str, turn_seq: int, _interrupt: bool) -> str:
             tid = wt_dir.name
             self.assertIn("dirty-local-line", (wt_dir / "base.txt").read_text(encoding="utf-8"))
-            if tid == "t7" and difficulty != "hard":
-                # Simulate missing result.json / failed attempt until escalated to Carbon ('hard')
-                return f"stuck on {tid} with {difficulty} at turn {turn_seq}"
-            (wt_dir / f"{tid}.txt").write_text(f"done by {tid} ({difficulty})\n", encoding="utf-8")
+            if tid == "t7" and model != "carbon":
+                # Simulate missing result.json / failed attempt until escalated to Carbon
+                return f"stuck on {tid} with {model} at turn {turn_seq}"
+            (wt_dir / f"{tid}.txt").write_text(f"done by {tid} ({model})\n", encoding="utf-8")
             (wt_dir / ".swarm" / "result.json").write_text(
                 json.dumps({"status": "done", "summary": f"completed {tid}"}),
                 encoding="utf-8",
@@ -192,7 +192,7 @@ class GswarmGitRunnerTests(unittest.TestCase):
             {
                 "task_id": f"t{i}",
                 "title": f"Slice {i}",
-                "difficulty": "simple" if i <= 2 else "standard",
+                "model": "helium" if i <= 2 else "neon",
                 "depends_on": ["t1"] if i == 7 else [],
                 "verify_cmd": f"test -f t{i}.txt",
                 "instructions": f"Create t{i}.txt",
@@ -211,17 +211,17 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertIn("stuck on t7", t7["latest_response"])
         self.assertTrue(all(item[3].startswith("@devctl") for item in stub.history if item[0] == "create"))
 
-        # Targeted repair with in-place escalation to Carbon (--difficulty hard --interrupt)
+        # Targeted repair with in-place escalation to Carbon (--model carbon --interrupt)
         _, steered = self._run_cli(
             "steer", "--run", "r_wave", "--task", "t7",
-            "--message", " Escalate and complete t7.txt ", "--difficulty", "hard",
+            "--message", " Escalate and complete t7.txt ", "--model", "carbon",
             "--interrupt", "--poll-interval", "0.02",
         )
         self.assertEqual(steered["state"], "ALL_VERIFIED")
         self.assertEqual(steered["counts"]["VERIFIED"], 7)
         send_events = [h for h in stub.history if h[0] == "send"]
         self.assertEqual(len(send_events), 1)
-        self.assertEqual(send_events[0][2], "hard")
+        self.assertEqual(send_events[0][2], "carbon")
         self.assertTrue(send_events[0][3])
         self.assertEqual(len(stub.leases), 0)
 
@@ -243,7 +243,7 @@ class GswarmGitRunnerTests(unittest.TestCase):
         (self.repo / "base.txt").write_text("committed-v1\nuser-dirty-kept\n", encoding="utf-8")
         _, init_doc = self._run_cli("init", "--repo", str(self.repo), "--run-id", "r_int")
 
-        def worker_fn(wt_dir: pathlib.Path, difficulty: str, _turn_seq: int, _intr: bool) -> str:
+        def worker_fn(wt_dir: pathlib.Path, model: str, _turn_seq: int, _intr: bool) -> str:
             tid = wt_dir.name
             if tid == "t_alpha":
                 (wt_dir / "alpha").mkdir(exist_ok=True)
@@ -253,7 +253,7 @@ class GswarmGitRunnerTests(unittest.TestCase):
                 (wt_dir / "shared" / "helper.py").write_text("HELPER = True\n", encoding="utf-8")
                 (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "done", "summary": "alpha ok"}), encoding="utf-8")
             elif tid == "t_beta":
-                if difficulty != "hard":
+                if model != "carbon":
                     (wt_dir / ".swarm" / "result.json").write_text(json.dumps({"status": "blocked", "summary": "need carbon"}), encoding="utf-8")
                     return "beta blocked"
                 (wt_dir / "beta").mkdir(exist_ok=True)
@@ -276,7 +276,7 @@ class GswarmGitRunnerTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertEqual(blocked_err["error"]["code"], "ERR_TASKS_NOT_GREEN")
 
-        self._run_cli("steer", "--run", "r_int", "--task", "t_beta", "--message", "finish beta", "--difficulty", "hard", "--poll-interval", "0.02")
+        self._run_cli("steer", "--run", "r_int", "--task", "t_beta", "--message", "finish beta", "--model", "carbon", "--poll-interval", "0.02")
         _, int_doc = self._run_cli("integrate", "--run", "r_int", "--verify-cmd", "test -f alpha/a.py && test -f shared/helper.py && test -f beta/b.py")
         self.assertEqual(int_doc["status"], "INTEGRATED")
         self.assertTrue((self.repo / "alpha" / "a.py").exists())
@@ -358,7 +358,7 @@ class GswarmGitRunnerTests(unittest.TestCase):
             {
                 "task_id": "t_noisy",
                 "title": "Noisy verify",
-                "difficulty": "simple",
+                "model": "helium",
                 "verify_cmd": "python3 -c 'print(\"X\" * 2500)'",
                 "instructions": "LONG_INSTRUCTIONS_OMITTED_FROM_SUMMARY " * 30,
             }
@@ -394,7 +394,7 @@ class GswarmGitRunnerTests(unittest.TestCase):
         t_out = doc["tasks"][0]
         self.assertEqual(
             set(t_out.keys()),
-            {"task_id", "title", "status", "difficulty", "branch", "commit_sha", "summary", "chat_url"},
+            {"task_id", "title", "status", "model", "branch", "commit_sha", "summary", "chat_url"},
         )
         self.assertEqual(t_out["summary"], "noisy ok")
         self.assertTrue(t_out["commit_sha"])
@@ -427,10 +427,10 @@ class GswarmGitRunnerTests(unittest.TestCase):
         multi_cmd = 'python3 -c "import sys; print(\'ROOT_CAUSE_LINE_1\'); [print(f\'noise_{i}\') for i in range(2, 80)]; print(\'FINAL_TAIL_LINE_80\'); sys.exit(1)"'
         one_cmd = 'python3 -c "import sys; print(\'HEAD_MARK_\' + \'E\' * 2400 + \'_TAIL_MARK\'); sys.exit(1)"'
         plan = json.dumps({"tasks": [
-            {"task_id": "t_pass", "title": "Pass slice", "difficulty": "simple", "verify_cmd": 'python3 -c "print(\'G\' * 2000)"', "instructions": "pass"},
-            {"task_id": "t_fail_multiline", "title": "Multi-line fail", "difficulty": "standard", "verify_cmd": multi_cmd, "instructions": "fail multi"},
-            {"task_id": "t_fail_oneline", "title": "One-line fail", "difficulty": "standard", "verify_cmd": one_cmd, "instructions": "fail one"},
-            {"task_id": "t_no_result", "title": "Missing result", "difficulty": "standard", "instructions": "missing"},
+            {"task_id": "t_pass", "title": "Pass slice", "model": "helium", "verify_cmd": 'python3 -c "print(\'G\' * 2000)"', "instructions": "pass"},
+            {"task_id": "t_fail_multiline", "title": "Multi-line fail", "model": "neon", "verify_cmd": multi_cmd, "instructions": "fail multi"},
+            {"task_id": "t_fail_oneline", "title": "One-line fail", "model": "neon", "verify_cmd": one_cmd, "instructions": "fail one"},
+            {"task_id": "t_no_result", "title": "Missing result", "model": "neon", "instructions": "missing"},
             {"task_id": "t_blocked_dep", "title": "Queued dep", "depends_on": ["t_fail_multiline"], "instructions": "dep"},
         ]})
 
