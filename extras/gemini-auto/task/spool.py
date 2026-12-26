@@ -267,3 +267,14 @@ def process_spool_inbox(
                 pass
     pruned = prune_spool_outbox(root)
     return {"processed": processed, "count": len(processed), "pruned": pruned}
+
+
+def _cli_main() -> int:
+    default_root = pathlib.Path.home() / ".local" / "share" / "gemini-auto"
+    res = process_spool_inbox(default_root)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

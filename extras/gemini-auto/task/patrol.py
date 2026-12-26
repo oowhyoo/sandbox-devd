@@ -38,6 +38,7 @@ from task.router import (
     summarize_account_quota,
 )
 from task.service import cmd_ls, cmd_prune, cmd_read, cmd_rm
+from task.spool import process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, task_title_match_rank, utc_now_iso, write_json_atomic, write_text_atomic
 
 PATROL_LOG_MAX_LINES = 200
@@ -738,6 +739,7 @@ def cmd_patrol(
     mem_summary = get_memory_summary(root=store.root)
     all_reclaimed = pruned_ids + mission_reclaimed + control_reclaimed
     _append_dispatcher_stale(store.root, health_anomalies)
+    spool_summary = process_spool_inbox(store.root)
     readiness_map = build_parity_readiness_map(snaps)
     parity = run_idle_parity_gate(store.root, snaps, opts=cfg.get("parity_opts"))
     acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps)
@@ -780,6 +782,7 @@ def cmd_patrol(
         "supervised": supervised,
         "exception_wake": exception_wake,
         "reactive_meta": reactive_meta,
+        "spool": spool_summary,
     }
     _append_patrol_log(store.root, entry)
     return entry
