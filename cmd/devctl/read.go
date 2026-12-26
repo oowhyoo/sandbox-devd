@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type cliReadResponse struct {
@@ -32,6 +33,7 @@ type readCLIOpts struct {
 	offset     int64
 	hasOffset  bool
 	numbered   bool
+	waitSec    int
 }
 
 func cmdReadFile(args []string) int {
@@ -45,7 +47,7 @@ func cmdReadFile(args []string) int {
 		fmt.Fprintf(os.Stderr, "devctl read_file: %v\n", err)
 		return 2
 	}
-	status, body, _, err := poolJSONRequestWithOp(http.MethodGet, "/v1/read?"+q.Encode(), nil, "read_file")
+	status, body, err := fetchReadWithWait(q, opts.waitSec)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devctl read_file: %v\n", err)
 		return 1
@@ -87,6 +89,8 @@ func applyReadArg(opts *readCLIOpts, args []string, i int) (int, error) {
 	case "-N", "--no-numbers":
 		opts.numbered = false
 		return i, nil
+	case "--wait":
+		return takeReadVal(args, i, "--wait", func(v string) error { return parsePosInt(v, &opts.waitSec, "--wait") })
 	}
 	if strings.HasPrefix(a, "-") {
 		return i, fmt.Errorf("unknown flag %q", a)
@@ -229,4 +233,28 @@ func parseLineRangeSpec(spec string) (int, int, error) {
 		return 0, 0, fmt.Errorf("invalid end line in %q", spec)
 	}
 	return start, end, nil
+}
+
+func fetchReadWithWait(q url.Values, waitSec int) (int, []byte, error) {
+	path := "/v1/read?" + q.Encode()
+	status, body, _, err := poolJSONRequestWithOp(http.MethodGet, path, nil, "read_file")
+	if err != nil || status != http.StatusNotFound || waitSec <= 0 {
+		return status, body, err
+	}
+	deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
+	for time.Now().Before(deadline) {
+		rem := time.Until(deadline)
+		sleep := 150 * time.Millisecond
+		if rem < sleep {
+			sleep = rem
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
+		status, body, _, err = poolJSONRequestWithOp(http.MethodGet, path, nil, "read_file")
+		if err != nil || status != http.StatusNotFound {
+			return status, body, err
+		}
+	}
+	return status, body, err
 }

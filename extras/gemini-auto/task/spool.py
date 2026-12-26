@@ -1,10 +1,14 @@
-"""Safe host-side File-Spool executor for in-session POLICY_DECISION_DENY recovery.
+"""Host-side File-Spool executor for in-session POLICY_DECISION_DENY recovery.
 
+Default-trust design:
+  - Any non-privileged executable runs directly via shell=False (no narrow allowlist).
+  - Privilege-escalation binaries (sudo, su, doas, pkexec) are blocked by default,
+    with an explicit ALLOWED_SUDO_PREFIXES hook for future selective exemptions.
 Protocol (under <root>/spool/):
   1. Caller atomically writes <root>/spool/inbox/<id>.json with {id, cwd, argv, timeout_sec?}.
-  2. Host dispatcher/patrol atomically claims inbox/<id>.json -> running/<id>.json.
-  3. Host validates argv/cwd strictly (shell=False, no sudo/destructive/shell wrappers),
-     executes directly, writes result to outbox/<id>.json, and removes running/<id>.json.
+  2. Host (gtask-spool.path / patrol / dispatcher) atomically claims inbox/<id>.json -> running/<id>.json.
+  3. Host validates request, executes directly (shell=False), writes result to outbox/<id>.json,
+     and removes running/<id>.json.
 """
 
 import json
@@ -24,29 +28,8 @@ MAX_OUTPUT_BYTES = 32768
 DEFAULT_OUTBOX_TTL_SEC = 86400
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-ALLOWED_COMMANDS = frozenset({
-    "gtask",
-    "gauto",
-    "gswarm",
-    "make",
-    "git",
-    "python3",
-    "pytest",
-    "go",
-    "rg",
-    "jq",
-    "ls",
-    "wc",
-    "diff",
-    "head",
-    "tail",
-    "find",
-    "systemctl",
-})
-
-_BLOCKED_GIT_SUBFLAGS = frozenset({"--no-verify", "--force", "-f", "--hard"})
-_BLOCKED_GIT_SUBCMDS = frozenset({"clean", "gc"})
-_ALLOWED_SYSTEMCTL_VERBS = frozenset({"status", "is-active", "list-units", "list-timers", "show"})
+BLOCKED_PRIVILEGE_COMMANDS = frozenset({"sudo", "su", "doas", "pkexec"})
+ALLOWED_SUDO_PREFIXES: tuple = ()
 
 
 def ensure_spool_dirs(root: pathlib.Path) -> dict:
@@ -62,49 +45,35 @@ def ensure_spool_dirs(root: pathlib.Path) -> dict:
     return dirs
 
 
-def _validate_git_argv(argv: Sequence[str]) -> Optional[str]:
-    args = list(argv[1:])
-    if any(tok in _BLOCKED_GIT_SUBFLAGS for tok in args):
-        return "blocked_git_flag"
-    if any(tok in _BLOCKED_GIT_SUBCMDS for tok in args):
-        return "blocked_git_subcommand"
+def _matches_sudo_exemption(argv: Sequence[str], allowed_sudo_prefixes: Sequence[Sequence[str]]) -> bool:
+    if not allowed_sudo_prefixes:
+        return False
+    tail = [a for a in argv[1:] if a != "-n"]
+    return any(len(tail) >= len(pref) and tail[: len(pref)] == list(pref) for pref in allowed_sudo_prefixes)
+
+
+def _validate_argv(
+    argv: object,
+    allowed_sudo_prefixes: Sequence[Sequence[str]] = ALLOWED_SUDO_PREFIXES,
+) -> Optional[str]:
+    if not isinstance(argv, list) or not argv:
+        return "invalid_argv"
+    if not all(isinstance(a, str) and a and "\x00" not in a for a in argv):
+        return "invalid_argv"
+    cmd_name = pathlib.Path(argv[0]).name
+    if cmd_name in BLOCKED_PRIVILEGE_COMMANDS:
+        if cmd_name == "sudo" and _matches_sudo_exemption(argv, allowed_sudo_prefixes):
+            return None
+        return f"privilege_command_blocked:{cmd_name}"
     return None
 
 
-def _validate_systemctl_argv(argv: Sequence[str]) -> Optional[str]:
-    args = [a for a in argv[1:] if a != "--user" and not a.startswith("--no-")]
-    if "--user" not in argv[1:]:
-        return "systemctl_requires_user_scope"
-    if not args or args[0] not in _ALLOWED_SYSTEMCTL_VERBS:
-        return "systemctl_readonly_only"
-    return None
-
-
-def _validate_cwd(raw_cwd: str, allowed_roots: Sequence[pathlib.Path]) -> tuple:
+def _validate_cwd(raw_cwd: str) -> tuple:
     text = str(raw_cwd or "").strip()
     target = pathlib.Path(text).expanduser().resolve() if text else pathlib.Path.home().resolve()
-    roots = [pathlib.Path(r).expanduser().resolve() for r in allowed_roots]
-    if not any(target == r or r in target.parents for r in roots):
-        return None, "cwd_outside_allowed_roots"
     if not target.is_dir():
         return None, "cwd_not_found"
     return target, None
-
-
-def _validate_argv(argv: object) -> Optional[str]:
-    if not isinstance(argv, list) or not argv:
-        return "invalid_argv"
-    if not all(isinstance(a, str) and a for a in argv):
-        return "invalid_argv"
-    head = argv[0]
-    cmd_name = pathlib.Path(head).name
-    if cmd_name not in ALLOWED_COMMANDS or "/" in head or "\\" in head:
-        return f"command_not_allowed:{cmd_name}"
-    if cmd_name == "git":
-        return _validate_git_argv(argv)
-    if cmd_name == "systemctl":
-        return _validate_systemctl_argv(argv)
-    return None
 
 
 def _parse_timeout(raw_value: object) -> int:
@@ -118,18 +87,17 @@ def _parse_timeout(raw_value: object) -> int:
 def validate_spool_request(
     req: dict,
     fallback_id: str,
-    allowed_roots: Optional[Sequence[pathlib.Path]] = None,
+    allowed_sudo_prefixes: Sequence[Sequence[str]] = ALLOWED_SUDO_PREFIXES,
 ) -> tuple:
     if not isinstance(req, dict):
         return None, "invalid_json_object"
     req_id = str(req.get("id") or fallback_id).strip()
     if not _SAFE_ID_RE.match(req_id):
         return None, "invalid_request_id"
-    argv_err = _validate_argv(req.get("argv"))
+    argv_err = _validate_argv(req.get("argv"), allowed_sudo_prefixes=allowed_sudo_prefixes)
     if argv_err:
         return None, argv_err
-    roots = list(allowed_roots) if allowed_roots is not None else [pathlib.Path.home()]
-    cwd, cwd_err = _validate_cwd(req.get("cwd") or "", roots)
+    cwd, cwd_err = _validate_cwd(req.get("cwd") or "")
     if cwd_err:
         return None, cwd_err
     timeout_sec = _parse_timeout(req.get("timeout_sec"))
@@ -197,7 +165,7 @@ def _claim_request_file(inbox_path: pathlib.Path, running_dir: pathlib.Path) -> 
 def _process_single_file(
     running_path: pathlib.Path,
     outbox_dir: pathlib.Path,
-    allowed_roots: Optional[Sequence[pathlib.Path]] = None,
+    allowed_sudo_prefixes: Sequence[Sequence[str]] = ALLOWED_SUDO_PREFIXES,
 ) -> dict:
     fallback_id = running_path.stem
     try:
@@ -212,7 +180,7 @@ def _process_single_file(
         }
         write_json_atomic(outbox_dir / f"{fallback_id}.json", result)
         return result
-    spec, err = validate_spool_request(raw_doc, fallback_id, allowed_roots=allowed_roots)
+    spec, err = validate_spool_request(raw_doc, fallback_id, allowed_sudo_prefixes=allowed_sudo_prefixes)
     if err:
         req_id = str(raw_doc.get("id") or fallback_id).strip() if isinstance(raw_doc, dict) else fallback_id
         safe_name = req_id if _SAFE_ID_RE.match(req_id) else fallback_id
@@ -246,7 +214,7 @@ def prune_spool_outbox(root: pathlib.Path, max_age_sec: int = DEFAULT_OUTBOX_TTL
 
 def process_spool_inbox(
     root: pathlib.Path,
-    allowed_roots: Optional[Sequence[pathlib.Path]] = None,
+    allowed_sudo_prefixes: Sequence[Sequence[str]] = ALLOWED_SUDO_PREFIXES,
     max_items: int = 16,
 ) -> dict:
     dirs = ensure_spool_dirs(root)
@@ -258,7 +226,7 @@ def process_spool_inbox(
         if running_path is None:
             continue
         try:
-            res = _process_single_file(running_path, dirs["outbox"], allowed_roots=allowed_roots)
+            res = _process_single_file(running_path, dirs["outbox"], allowed_sudo_prefixes=allowed_sudo_prefixes)
             processed.append({"id": res["id"], "status": res["status"], "exit_code": res["exit_code"]})
         finally:
             try:

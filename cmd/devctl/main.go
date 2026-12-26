@@ -27,7 +27,7 @@ var subHelpText = map[string]string{
 	"status":     "Usage: devctl status",
 	"push":       "Usage: devctl [-C DIR] push [--include-all] <local_path> <remote_path> [--mode OCTAL]\n(Directory pushes exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
 	"pull":       "Usage: devctl [-C DIR] pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
-	"read_file":  "Usage: devctl [-C DIR] read_file <remote_path> [--start-line N] [--end-line M] [--lines A:B] [--offset BYTES] [-N|--no-numbers]",
+	"read_file":  "Usage: devctl [-C DIR] read_file <remote_path> [--start-line N] [--end-line M] [--lines A:B] [--offset BYTES] [--wait SEC] [-N|--no-numbers]",
 	"write_file": "Usage: devctl [-C DIR] write_file <remote_path> [--overwrite | --append] [--content STR | --stdin | -f FILE]",
 	"edit_file":  "Usage: devctl [-C DIR] edit_file <remote_path> (--target STR --replacement STR | -f FILE | stdin SEARCH/REPLACE) [--all] [--dry-run]",
 	"job":        "Usage:\n  devctl job start [--wait|-w] [-C DIR] [-f SCRIPT | --shell CMD | cmd | -- <prog> args...] [--label NAME] [--timeout SEC]\n  devctl job list\n  devctl job logs <job_id> [--follow|-f] [--timeout <sec>]\n  devctl job wait <job_id> [--timeout <sec>] [--tail <lines>]\n  devctl job cancel <job_id>",
