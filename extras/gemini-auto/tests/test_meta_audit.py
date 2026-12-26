@@ -301,5 +301,18 @@ class TestL2CriticAndL3TrajectoryMiner(unittest.TestCase):
             self.assertLess(res["l3_metrics"]["first_pass_rate"], 0.70)
 
 
+    def test_l3_audit_report_isolated_outside_git_repo_and_reactive_backoff(self):
+        from task.meta_audit import META_REPORT_REL, _compute_reactive_cooldown
+        self.assertIn(".local/share/gemini-auto/audits/", META_REPORT_REL)
+        self.assertNotIn("projects/sandbox-devd", META_REPORT_REL)
+        # First fire: base 900s; 2nd identical trigger: 3600s; 3rd+: 14400s; new trigger resets to 900s
+        s0 = {"reactive_cooldown_sec": 900, "last_reactive_trigger": "", "reactive_repeat_count": 0}
+        self.assertEqual(_compute_reactive_cooldown(s0, "supervised_all_missions_repo_blocked"), 900)
+        s1 = {"reactive_cooldown_sec": 900, "last_reactive_trigger": "supervised_all_missions_repo_blocked", "reactive_repeat_count": 1}
+        self.assertEqual(_compute_reactive_cooldown(s1, "supervised_all_missions_repo_blocked"), 3600)
+        s2 = {"reactive_cooldown_sec": 900, "last_reactive_trigger": "supervised_all_missions_repo_blocked", "reactive_repeat_count": 2}
+        self.assertEqual(_compute_reactive_cooldown(s2, "supervised_all_missions_repo_blocked"), 14400)
+        self.assertEqual(_compute_reactive_cooldown(s2, "anomaly_auth_required_detected"), 900)
+
 if __name__ == "__main__":
     unittest.main()

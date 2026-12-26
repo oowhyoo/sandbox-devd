@@ -18,7 +18,9 @@ from task.store import (
 )
 
 META_STATE_FILE = "meta_audit_state.json"
-META_REPORT_REL = "~/projects/sandbox-devd/extras/gemini-auto/docs/meta-system-audit.md"
+META_AUDIT_DIR_REL = "~/.local/share/gemini-auto/audits"
+META_REPORT_REL = "~/.local/share/gemini-auto/audits/meta-system-audit.md"
+_REACTIVE_BACKOFF_SCHEDULE = (900, 3600, 14400)
 META_TITLE = "GTask L3 Trajectory Miner"
 CRITIC_TITLE = "GTask L2 Critic"
 CRITIC_ROLE = "critic"
@@ -588,7 +590,7 @@ def _build_meta_prompt(
         metric_line,
         "STAGE 1 (Read-Only Snapshot): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`) to inspect sandboxes, idle/expiring quota, TURN_COMPLETED lease bloat, VERIFY_PENDING queues, and patrol/dispatcher health.",
         "STAGE 2 (Silent-Friction & Drift Audit): (a) Compare recent DONE/retried worker traces (`~/.local/bin/devctl -- gtask export <task_id>`) against ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\") to flag POLICY_DECISION_DENY, cold-start path/warmup waste, and high-churn retries; (b) inspect `git log`, normalized quota ROI in quota_state.json, idle account headroom, and systemd vs. control-plane.md drift; (c) flag bloated/drifting SKILL.md or AGENTS.md (changelogs, --help caches, no-ops).",
-        f"STAGE 3 (Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL} and write structural architectural RFC proposals to docs/specs/ for human approval. NEVER auto-inject P5-P15 META-*/ARCH-* cards; any non-P0 self-infra card must respect priority >= 20 and the hard <=20% self-infra queue cap via `~/.local/bin/devctl -- gtask mission add`.",
+        f"STAGE 3 (Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL} and write structural architectural RFC proposals to `~/.local/share/gemini-auto/audits/rfc-*.md` (outside live git checkouts to avoid repo_dirty) for human approval. NEVER auto-inject P5-P15 META-*/ARCH-* cards; any non-P0 self-infra card must respect priority >= 20 and the hard <=20% self-infra queue cap via `~/.local/bin/devctl -- gtask mission add`.",
         "Guardrails: never touch live devd; never restart containers; never bypass hooks or CAPTCHA/login; never delete user data.",
     ])
 
@@ -609,6 +611,14 @@ def _detect_reactive_trigger(supervised: Optional[dict], health_anomalies: Optio
     return ""
 
 
+def _compute_reactive_cooldown(state: dict, trigger: str) -> int:
+    base = int(state.get("reactive_cooldown_sec") or DEFAULT_REACTIVE_COOLDOWN_SEC)
+    same = str(state.get("last_reactive_trigger") or "") == trigger
+    repeat = int(state.get("reactive_repeat_count") or 0) if same else 0
+    idx = min(max(0, repeat), len(_REACTIVE_BACKOFF_SCHEDULE) - 1)
+    return max(base, _REACTIVE_BACKOFF_SCHEDULE[idx])
+
+
 def maybe_trigger_reactive_meta_audit(
     store: TaskStore,
     supervised: Optional[dict],
@@ -623,13 +633,15 @@ def maybe_trigger_reactive_meta_audit(
     if not state.get("enabled"):
         return None
     now_ts = time.time()
-    cooldown = int(state.get("reactive_cooldown_sec") or DEFAULT_REACTIVE_COOLDOWN_SEC)
+    cooldown = _compute_reactive_cooldown(state, trigger)
     last_ts = max(float(state.get("last_reactive_ts") or 0), float(state.get("last_run_ts") or 0))
     if (now_ts - last_ts) < cooldown:
-        return {"skipped": True, "reason": "reactive_cooldown", "trigger": trigger}
+        return {"skipped": True, "reason": "reactive_cooldown", "trigger": trigger, "cooldown_sec": cooldown}
     out = cmd_meta_audit(store, force=True, model="helium", reason=trigger, client_factory=client_factory)
     if out.get("ok") and not out.get("skipped"):
         def _mark_reactive(fresh: dict) -> None:
+            same = str(fresh.get("last_reactive_trigger") or "") == trigger
+            fresh["reactive_repeat_count"] = (int(fresh.get("reactive_repeat_count") or 0) + 1) if same else 1
             fresh["last_reactive_ts"] = int(now_ts)
             fresh["last_reactive_trigger"] = trigger
 
