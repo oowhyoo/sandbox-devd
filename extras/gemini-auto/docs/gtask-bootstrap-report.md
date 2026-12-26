@@ -824,3 +824,19 @@
   - `python3 -m unittest tests.test_harness_gates tests.test_vnext08_reclamation -v`: **8/8 PASS** (`2.628s`).
   - `python3 -m unittest discover -s tests -p "test_*.py" -v`: **230/230 PASS** (`69.738s`).
   - Pre-commit & change-time harness gates (`TestRepoHarnessGates` / `ops/verify-harness.sh`): **PASS** (`8c4d1de`).
+
+### Mission VNEXT-11 — Zero-Bloat Policy-Deny Resilience: Snapshot File, Standard Makefile Targets & Passive `POLICY_TAINTED` Auto-Recovery (`2026-12-27`, commit `cdd7062` on `mission/vnext-11`)
+- **Target**: `/home/ffmx_debian/.local/share/gemini-auto/worktrees/sandbox-devd-vnext-11/extras/gemini-auto` (`10 files changed, +624/-20`, zero hook bypass, 0 `POLICY_DECISION_DENY`).
+- **Static Fleet Snapshot File (`task/snapshot.py`, `task/patrol.py`, `skill/gtask/SKILL.md`)**:
+  - Added `SNAPSHOT_FILE = "snapshot.json"` and `write_snapshot_file()` in `task/snapshot.py`, invoked atomically at the end of every `cmd_patrol` tick right after `patrol_status.json` is written.
+  - Updated `skill/gtask/SKILL.md` concisely to prefer `devctl read_file ~/.local/share/gemini-auto/snapshot.json` for read-only fleet/account/mission/task checks.
+- **Clean Standard Makefile Entrypoints (`extras/gemini-auto/Makefile`)**:
+  - Added idiomatic `test`, `check`, `sync-skills`, and `snapshot` targets encapsulating harness scripts, unittest flags, and multi-account skill sync host-side with zero truncation/obfuscation hacks.
+- **Passive Event-Driven `POLICY_TAINTED` Auto-Recovery & >=2-Hit Consolidation (`task/anomalies.py`, `task/policy_recovery.py`, `task/dag_kernel.py`, `task/mission.py`, `task/dispatcher.py`, `task/patrol.py`)**:
+  - Added `detect_policy_tainted()` and `extract_blocked_command_signature()` in `task/anomalies.py` to detect `POLICY_DECISION_DENY` / circuit-breaker replies (ignoring benign zero-deny summaries) and normalize worktree-agnostic command signatures.
+  - Added cohesive `task/policy_recovery.py` implementing tainted-lease release/rm, worktree-preserving `PENDING` retry with one-shot `ephemeral_avoid_hint` + `avoid_account` preference (`MissionNode.avoid_account` in `task/dag_kernel.py`), immediate post-dispatch clearing of ephemeral fields (zero permanent context pollution), and `task_id`-deduplicated 24h signature tracking in `policy_deny_state.json` that passively enqueues a compact `POL-<6hex>` consolidation mission on `>=2` hits within 24h.
+  - Wired `POLICY_TAINTED` handling into `task/dispatcher.py` (`_reconcile_completed_turn`, never treating tainted turns as normal `TURN_COMPLETED`) and `task/patrol.py` (`_inspect_active_tasks`).
+- **Verification**:
+  - Added `tests/test_policy_recovery_and_snapshot.py` covering `Makefile` targets, `snapshot.json` atomic write, `POLICY_TAINTED` detection/classification, tainted-lease recycle + real git worktree preservation + alternate-sandbox fresh-session retry + ephemeral hint cleanup, and 24h `>=2`-hit passive consolidation.
+  - `make check` (`./ops/verify-harness.sh` + `ops/harnesscheck.py` + full unittest suite): **231/231 PASS** (`73.663s`).
+  - Pre-commit & change-time harness gates (`TestRepoHarnessGates`): **PASS** (`cdd7062`).
