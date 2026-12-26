@@ -89,13 +89,16 @@ class TestFileSpool(unittest.TestCase):
         out_dir = ensure_spool_dirs(self.root)["outbox"]
         old_file = out_dir / "old.json"
         new_file = out_dir / "new.json"
-        old_file.write_text("{}", encoding="utf-8")
-        new_file.write_text("{}", encoding="utf-8")
-        now = 2_000_000.0
-        os.utime(old_file, (now - 100_000, now - 100_000))
+        old_file.write_text("x" * 100, encoding="utf-8")
+        new_file.write_text("y" * 100, encoding="utf-8")
+        now = 10_000_000.0
+        os.utime(old_file, (now - 31 * 86400, now - 31 * 86400))
         os.utime(new_file, (now - 10, now - 10))
-        removed = prune_spool_outbox(self.root, max_age_sec=3600, now_ts=now)
-        self.assertEqual(removed, 1)
+        # Under size threshold: keep even 31-day-old file
+        self.assertEqual(prune_spool_outbox(self.root, max_total_bytes=1024, now_ts=now), 0)
+        self.assertTrue(old_file.exists())
+        # Over size threshold: prune only files older than 30 days
+        self.assertEqual(prune_spool_outbox(self.root, max_total_bytes=120, now_ts=now), 1)
         self.assertFalse(old_file.exists())
         self.assertTrue(new_file.exists())
 

@@ -26,7 +26,8 @@ SPOOL_DIRNAME = "spool"
 DEFAULT_TIMEOUT_SEC = 120
 MAX_TIMEOUT_SEC = 300
 MAX_OUTPUT_BYTES = 32768
-DEFAULT_OUTBOX_TTL_SEC = 86400
+DEFAULT_OUTBOX_TTL_SEC = 30 * 86400
+DEFAULT_OUTBOX_MAX_BYTES = 100 * 1024 * 1024
 MAX_CONCURRENT_WORKERS = 8
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -228,15 +229,40 @@ def _claim_available_batch(dirs: dict, limit: int) -> list:
     return claimed
 
 
-def prune_spool_outbox(root: pathlib.Path, max_age_sec: int = DEFAULT_OUTBOX_TTL_SEC, now_ts: Optional[float] = None) -> int:
+def _collect_outbox_entries(outbox_dir: pathlib.Path) -> tuple:
+    entries = []
+    total_bytes = 0
+    for fpath in outbox_dir.glob("*.json"):
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        total_bytes += st.st_size
+        entries.append((st.st_mtime, st.st_size, fpath))
+    entries.sort(key=lambda item: item[0])
+    return entries, total_bytes
+
+
+def prune_spool_outbox(
+    root: pathlib.Path,
+    max_age_sec: int = DEFAULT_OUTBOX_TTL_SEC,
+    max_total_bytes: int = DEFAULT_OUTBOX_MAX_BYTES,
+    now_ts: Optional[float] = None,
+) -> int:
     dirs = ensure_spool_dirs(root)
+    entries, total_bytes = _collect_outbox_entries(dirs["outbox"])
+    limit = max(0, int(max_total_bytes))
+    if total_bytes <= limit:
+        return 0
     cutoff = (time.time() if now_ts is None else float(now_ts)) - max(60, int(max_age_sec))
     removed = 0
-    for fpath in dirs["outbox"].glob("*.json"):
+    for mtime, size, fpath in entries:
+        if total_bytes <= limit or mtime >= cutoff:
+            break
         try:
-            if fpath.stat().st_mtime < cutoff:
-                fpath.unlink()
-                removed += 1
+            fpath.unlink()
+            total_bytes -= size
+            removed += 1
         except OSError:
             continue
     return removed
