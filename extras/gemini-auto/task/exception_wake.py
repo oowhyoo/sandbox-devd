@@ -205,7 +205,7 @@ def wake_exception_handler(store: TaskStore, triggers: Sequence[str], opts: Opti
         if wait > 0:
             return {"ok": True, "skipped": True, "reason": "cooldown_active", "wait_sec": wait}
         try:
-            spawned = cmd_new(store, {"auto": True, "model": model, "title": EXCEPTION_WAKE_TITLE, "role": EXCEPTION_WAKE_ROLE, "prompt": _build_prompt(trig_list, cfg.get("context"))}, client_factory=client_factory)
+            spawned = cmd_new(store, {"auto": True, "model": model, "title": EXCEPTION_WAKE_TITLE, "role": EXCEPTION_WAKE_ROLE, "idle": "30m", "auto_release": True, "prompt": _build_prompt(trig_list, cfg.get("context"))}, client_factory=client_factory)
         except TaskError as exc:
             return {"ok": False, "skipped": True, "reason": exc.code, "message": str(exc)}
         _record_wake_state(state_path, now_ts, trig_list, model, str(spawned.get("task_id") or ""))

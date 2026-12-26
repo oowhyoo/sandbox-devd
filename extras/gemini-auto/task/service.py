@@ -126,6 +126,15 @@ def _try_reuse_session(store: TaskStore, opts: dict, title: str, client_factory:
         raise
 
 
+def _attach_task_policy_fields(fields: dict, role: str, opts: dict) -> None:
+    if role:
+        fields["role"] = role
+    if opts.get("auto_release"):
+        fields["auto_release"] = True
+    if opts.get("keep_warm") or opts.get("pinned"):
+        fields["keep_warm"] = True
+
+
 def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
     prompt, model, max_steers, idle_sec = _validate_new_opts(opts)
     upload_paths = validate_upload_paths(opts.get("files"))
@@ -156,8 +165,7 @@ def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseCl
         "max_steers": max_steers,
         "idle_timeout_sec": idle_sec,
     }
-    if role:
-        fields["role"] = role
+    _attach_task_policy_fields(fields, role, opts)
     record = store.create_task(fields)
     QuotaStore(root=store.root).record_dispatch(ctx.name, model)
     extra = {"fallback_from": fallback_from} if fallback_from else {}
@@ -222,19 +230,22 @@ def _relink_existing_lease(store: TaskStore, account: str, existing_lid: str, cf
 
 
 def _persist_attached_task(store: TaskStore, account: str, att_doc: dict, cfg: dict) -> dict:
-    record = store.create_task(
-        {
-            "account": account,
-            "lease_id": str(att_doc.get("lease_id") or ""),
-            "chat_url": str(att_doc.get("chat_url") or cfg["chat_url"]),
-            "title": str(att_doc.get("title") or ""),
-            "model": "neon",
-            "status": "ACTIVE",
-            "steer_count": 0,
-            "max_steers": cfg["max_steers"],
-            "idle_timeout_sec": cfg["idle_sec"],
-        }
-    )
+    fields = {
+        "account": account,
+        "lease_id": str(att_doc.get("lease_id") or ""),
+        "chat_url": str(att_doc.get("chat_url") or cfg["chat_url"]),
+        "title": str(att_doc.get("title") or ""),
+        "model": "neon",
+        "status": "ACTIVE",
+        "steer_count": 0,
+        "max_steers": cfg["max_steers"],
+        "idle_timeout_sec": cfg["idle_sec"],
+    }
+    if cfg.get("auto_release"):
+        fields["auto_release"] = True
+    if cfg.get("keep_warm"):
+        fields["keep_warm"] = True
+    record = store.create_task(fields)
     return dict(
         record,
         latest_response=str(att_doc.get("latest_response") or ""),
@@ -259,7 +270,13 @@ def cmd_attach(store: TaskStore, opts: dict, client_factory: Callable = UnixLeas
     request_id = str(opts.get("request_id") or uuid.uuid4())
     att_st, att_doc = client.attach_lease(chat_url, idle_timeout_sec=idle_sec, request_id=request_id)
     err = att_doc.get("error") if isinstance(att_doc.get("error"), dict) else {}
-    cfg = {"chat_url": chat_url, "max_steers": max_steers, "idle_sec": idle_sec}
+    cfg = {
+        "chat_url": chat_url,
+        "max_steers": max_steers,
+        "idle_sec": idle_sec,
+        "auto_release": bool(opts.get("auto_release")),
+        "keep_warm": bool(opts.get("keep_warm") or opts.get("pinned")),
+    }
     if att_st == 409 and err.get("code") == "ERR_ALREADY_LEASED" and err.get("existing_lease_id"):
         return _relink_existing_lease(store, ctx.name, str(err["existing_lease_id"]), cfg, client)
     if att_st >= 400 or not att_doc.get("ok"):
@@ -326,10 +343,22 @@ def _apply_lease_update(item: dict, lease: dict, status: str, halt_reason: str) 
         item["title"] = str(lease["title"])
     if lease.get("model"):
         item["model"] = str(lease["model"])
-    item["last_activity_at"] = utc_now_iso()
+    live_turn = int(lease.get("turn_seq") or 0)
+    if live_turn > int(item.get("turn_seq") or 0):
+        item["turn_seq"] = live_turn
+        item["turn_completed_at"] = ""
+        item["last_activity_at"] = utc_now_iso()
+    is_busy = bool(lease.get("is_generating") or lease.get("has_pending_card") or int(lease.get("active_streams") or 0) > 0)
+    if status == "TURN_COMPLETED":
+        if not is_busy and not item.get("turn_completed_at"):
+            item["turn_completed_at"] = str(lease.get("turn_completed_at") or utc_now_iso())
+        return
     if status == "HALTED":
         item["status"] = "HALTED"
         item["halt_reason"] = halt_reason
+        return
+    item["turn_completed_at"] = ""
+    item["last_activity_at"] = utc_now_iso()
 
 
 def _raise_read_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
@@ -381,6 +410,10 @@ def _build_read_payload(updated: dict, lease: dict, ctx, read_opts: dict, anomal
         "status": eff_status,
         "turn_seq": int(lease.get("turn_seq") or 0),
         "approvals": int(lease.get("approvals") or 0),
+        "is_generating": bool(lease.get("is_generating")),
+        "has_pending_card": bool(lease.get("has_pending_card")),
+        "active_streams": int(lease.get("active_streams") or 0),
+        "turn_completed_at": str(updated.get("turn_completed_at") or ""),
         "latest_response": preview,
         "truncated": truncated,
         "vnc_port": ctx.vnc_port,
@@ -468,7 +501,10 @@ def _raise_send_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
 def _apply_send_metadata(item: dict, doc: dict, model: str, title: str) -> None:
     item["steer_count"] = int(item.get("steer_count") or 0) + 1
     item["status"] = "ACTIVE"
+    item["turn_completed_at"] = ""
     item["last_activity_at"] = utc_now_iso()
+    if doc.get("turn_seq"):
+        item["turn_seq"] = max(int(item.get("turn_seq") or 0), int(doc.get("turn_seq") or 0))
     if doc.get("chat_url"):
         item["chat_url"] = merge_chat_url(item.get("chat_url", ""), str(doc["chat_url"]))
     if model:

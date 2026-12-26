@@ -46,6 +46,11 @@ from task.mission import (
 )
 from task.parity import enrich_dispatch_accounts
 from task.quota import QuotaStore
+from task.reclamation import (
+    reclaim_completed_mission_leases,
+    record_mission_attempt,
+    release_superseded_task_quietly,
+)
 from task.router import (
     build_account_budget,
     build_budget_policy,
@@ -248,6 +253,9 @@ def _transition_completed_mission(
         _record_outcome_once(mission, True, store.root)
         if cfg.auto_release_completed:
             _release_lease_quietly(store, task_id, client_factory)
+            for prev_tid in mission.get("attempt_task_ids") or []:
+                if prev_tid and prev_tid != task_id:
+                    release_superseded_task_quietly(store, str(prev_tid), client_factory)
     return {"mission_id": str(mission.get("id") or ""), "task_id": task_id, "from": "IN_PROGRESS", "to": "VERIFY_PENDING", "lease_status": "TURN_COMPLETED"}
 
 
@@ -308,6 +316,8 @@ def reconcile_running_missions(
         tr = _reconcile_single_mission(store, mission, cfg, client_factory)
         if tr is not None:
             transitions.append(tr)
+    if not cfg.dry_run and cfg.auto_release_completed:
+        reclaim_completed_mission_leases(store, doc, client_factory)
     return transitions
 
 
@@ -361,7 +371,8 @@ def _dispatch_single_wake(
             "reuse": False,
             "title": f"GTask Brain ({event.trigger.value})",
             "role": f"brain:{event.trigger.value}",
-            "idle": "1h",
+            "idle": "30m",
+            "auto_release": True,
             "max_steers": 8,
             "prompt": _build_wake_prompt(event, store.root),
         }
@@ -427,18 +438,23 @@ def _execute_worker_dispatch(
         "reuse": False,
         "title": f"Mission {decision.mission_id}: {mission.get('title', '')}".strip(),
         "role": "worker",
-        "idle": "2h",
+        "idle": "30m",
+        "auto_release": True,
         "max_steers": 6,
         "prompt": _build_worker_prompt(mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"]),
     }
     res = cmd_new(store, opts, client_factory=client_factory)
+    new_tid = str(res.get("task_id") or "")
+    superseded_tid = record_mission_attempt(mission, new_tid)
+    if superseded_tid:
+        release_superseded_task_quietly(store, superseded_tid, client_factory)
     qstart = QuotaStore(root=store.root).record_mission_start(
         decision.mission_id, decision.account, decision.model, _account_usage(store.root, decision.account)
     )
     mission.update({
         "status": "IN_PROGRESS",
         "attempts": int(mission.get("attempts") or 0) + 1,
-        "last_task_id": str(res.get("task_id") or ""),
+        "last_task_id": new_tid,
         "last_account": decision.account,
         "last_model": decision.model,
         "last_run_at": utc_now_iso(),

@@ -367,6 +367,7 @@ def trigger_critic(
         "title": f"{CRITIC_TITLE}: {mid}",
         "role": CRITIC_ROLE,
         "idle": "30m",
+        "auto_release": True,
         "max_steers": 4,
         "prompt": build_critic_prompt(mission, store.root, reason=reason),
     }
@@ -724,6 +725,7 @@ def run_trajectory_audit(
         "title": META_TITLE,
         "role": "meta_audit",
         "idle": "45m",
+        "auto_release": True,
         "max_steers": 10,
         "prompt": _build_meta_prompt(
             store.root,
