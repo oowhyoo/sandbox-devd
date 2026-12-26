@@ -14,6 +14,7 @@ from task.dag_kernel import (
     BudgetPolicy,
     account_from_dict,
     account_rank_key,
+    compute_account_slot_limit,
     compute_control_in_flight_burn,
     compute_in_flight_burn,
     compute_next_refresh_at,
@@ -173,8 +174,8 @@ def collect_in_flight_models(root=None) -> dict:
 
 def build_budget_policy(
     root=None,
-    target_concurrency: int = 3,
-    max_concurrency: int = 3,
+    target_concurrency: int = 0,
+    max_concurrency: int = 0,
     now_ts: Optional[float] = None,
 ) -> BudgetPolicy:
     costs = QuotaStore(root=root).estimate_model_5h_costs(now_ts=now_ts)
@@ -218,6 +219,20 @@ def _resolve_lease_breakdown(snap: dict, quota: dict, in_flight_models: tuple, i
     }
 
 
+def _is_recently_challenged(snap: dict, quota: dict) -> bool:
+    if bool(snap.get("recently_challenged")):
+        return True
+    halt = str(snap.get("recent_halt_reason") or "").strip().lower()
+    if "captcha" in halt or "challenge" in halt:
+        return True
+    for item in quota.get("cooldowns") or []:
+        if isinstance(item, dict):
+            reason = str(item.get("reason") or "").lower()
+            if "captcha" in reason or "challenge" in reason:
+                return True
+    return False
+
+
 def build_account_budget(
     snap: dict,
     in_flight_models: tuple = (),
@@ -249,6 +264,7 @@ def build_account_budget(
         "cooldown_models": cds,
         "cooldown_until": cd_until,
         "ext_lag": ext_lag,
+        "recently_challenged": _is_recently_challenged(snap, quota),
         **leases,
     })
 
@@ -262,6 +278,8 @@ def summarize_account_quota(acct: AccountBudget, policy: BudgetPolicy) -> dict:
         "active_worker_leases": acct.worker_leases,
         "active_control_leases": acct.active_control_leases,
         "free_slots": acct.free_slots,
+        "slot_limit": compute_account_slot_limit(acct, policy),
+        "recently_challenged": acct.recently_challenged,
         "current_pct": acct.current_pct,
         "projected_5h_pct": compute_projected_5h_pct(acct, policy),
         "worker_projected_5h_pct": compute_worker_projected_5h_pct(acct, policy),

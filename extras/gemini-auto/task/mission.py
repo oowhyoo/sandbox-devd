@@ -15,6 +15,10 @@ SELF_INFRA_PREFIXES = ("META-", "ARCH-")
 SELF_INFRA_CAP_RATIO = 0.20
 SELF_INFRA_MIN_PRIORITY = 20
 VALID_MISSION_MODELS = ("helium", "neon", "carbon")
+SUBAGENT_FANOUT_INSTRUCTION = (
+    "In-slot parallelism: whenever this task spans >=2 independent modules, file groups, or review axes, "
+    "natively fan out parallel read-only exploration/analysis via `invoke_subagent` in the same turn before synthesizing."
+)
 
 
 def read_missions(path: pathlib.Path) -> Optional[dict]:
@@ -269,11 +273,47 @@ def _build_worker_prompt(
         f"Objective: {obj}",
         f"Done Criteria (mandatory primary verification): {criteria}",
         "Engineering bar: optimize the whole chain structurally—NO minimal band-aid patches; fix root causes and clean architectural seams within repo harness gates; read target functions once and batch cohesive multi-hunk edits per file before running one combined verification pass; if you uncover a deeper systemic issue outside this card, add a prioritized structural follow-up card via `devctl -- gtask mission add`.",
-        "Rules: Use in-session subagents for parallel exploration to avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
+        f"Rules: {SUBAGENT_FANOUT_INSTRUCTION} Avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
         f"when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (or update status/notes atomically via `gtask mission`) and append a verified entry to ~/projects/sandbox-devd/extras/gemini-auto/docs/gtask-bootstrap-report.md.",
         "Guardrails: never touch live devd, never restart your own container, never delete user data/backups, never bypass CAPTCHA/login.",
     ]
     return " ".join(parts)
+
+
+def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
+    """Build fresh-context read-only helium L2 Critic prompt with native subagent fan-out."""
+    _ = root
+    mid = str(mission.get("id") or "M?").strip()
+    repo = str(mission.get("repo") or "").strip() or "(target repo)"
+    task_id = str(mission.get("last_task_id") or "").strip()
+    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
+    criteria = str(mission.get("done_criteria") or "").strip()
+    read_cmd = f"`~/.local/bin/devctl -- gtask read {task_id}`" if task_id else "`~/.local/bin/devctl -- gtask ls`"
+    parts = [
+        f"[GTask L2 Critic] Fresh-context read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
+        f"STAGE 1 (Primary Evidence): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`), inspect `git status`/`git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}. If the mission worktree has 0 commits and no diff, REJECT immediately.",
+        f"STAGE 2 (Two-Axis Check): Verify (a) Standards Axis (repo REVIEW.md/AGENTS.md invariants, test integrity, and writing-for-agents conciseness if SKILL.md/AGENTS.md changed) and (b) Spec Axis (full faithfulness to objective and Done Criteria). {SUBAGENT_FANOUT_INSTRUCTION}",
+    ]
+    if criteria:
+        parts.append(f"Done Criteria: {criteria}")
+    parts.extend([
+        f"STAGE 3 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
+        f"(a) PASS (both axes pass): run `~/.local/bin/devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
+        f"(b) REJECT: state failing axis + 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
+        f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION.",
+        "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
+    ])
+    return " ".join(parts)
+
+
+def build_harvester_prompt(signal: dict, trigger_kind: str, protected_paths: str) -> str:
+    """Build Portfolio Patrol Harvester mission objective with native subagent fan-out."""
+    return (
+        f"[Portfolio Patrol ({trigger_kind}) | signal={signal['signal_id']}] {signal['summary']}. "
+        f"Keep changes tightly bounded to this signal; NEVER edit protected harness/eval files ({protected_paths}); "
+        f"{SUBAGENT_FANOUT_INSTRUCTION} "
+        "verify with the repository's existing test/harness suite and report the user-visible outcome."
+    )
 
 
 def _skip_repo_outcome(mid: str, reason: str, state: dict, extra: Optional[dict] = None) -> dict:
@@ -368,7 +408,8 @@ def run_mission_tick(
         return None
     from task.dispatcher import DispatcherConfig, dispatch_once
 
-    conc = max(1, int(cfg.get("target_concurrency") or 3))
+    raw_conc = cfg.get("target_concurrency")
+    conc = max(0, int(raw_conc)) if raw_conc is not None else 0
     conf = DispatcherConfig(target_concurrency=conc, max_concurrency=conc, force=force)
     return dispatch_once(store, cfg=conf, client_factory=client_factory)
 
@@ -493,7 +534,7 @@ def _cmd_mission_add(mpath: pathlib.Path, cfg_opts: dict) -> dict:
     with _FileLock(mpath.with_name(".missions.lock")):
         fresh = read_missions(mpath)
         if fresh is None:
-            fresh = {"config": {"enabled": False, "target_concurrency": 3}, "missions": [], "done_ids": []}
+            fresh = {"config": {"enabled": False, "target_concurrency": 0}, "missions": [], "done_ids": []}
         missions = fresh.setdefault("missions", [])
         existing_ids = {
             str(m.get("id") or "").strip() for m in missions if isinstance(m, dict)

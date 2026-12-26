@@ -628,7 +628,7 @@ def _add_control_parsers(sub) -> None:
 
     p_disp = sub.add_parser("dispatch", help="Event-driven DAG dispatcher (ADR-009)")
     p_disp.add_argument("action", nargs="?", default="status", help="status | once | run")
-    p_disp.add_argument("--target-concurrency", type=int, default=DEFAULT_TARGET_CONCURRENCY, help="Target concurrent workers (default 3)")
+    p_disp.add_argument("--target-concurrency", type=int, default=DEFAULT_TARGET_CONCURRENCY, help="Target concurrent workers (0 = dynamic per-account sizing)")
     p_disp.add_argument("--fallback-sec", type=float, default=DEFAULT_FALLBACK_TIMEOUT_SEC, help="Bounded fallback timeout in seconds")
     p_disp.add_argument("--max-cycles", type=int, default=0, help="Max event loop cycles for run (0 = unlimited)")
     p_disp.add_argument("--dry-run", action="store_true", help="Plan without mutating missions or spawning tasks")

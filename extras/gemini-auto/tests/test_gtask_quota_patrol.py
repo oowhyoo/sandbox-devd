@@ -507,8 +507,8 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             mpath.write_text(json.dumps({
                 "config": {"enabled": True, "observer_every_n_ticks": 9, "ticks_completed": 1, "last_tick_ts": 0},
                 "missions": [
-                    {"id": "M19", "priority": 5, "status": "PENDING", "repo": str(repo), "model": "neon", "title": "Ready"},
-                    {"id": "M20", "priority": 10, "status": "IN_PROGRESS", "repo": str(repo), "model": "neon", "title": "Running", "last_task_id": active["task_id"]},
+                    {"id": "M19", "priority": 5, "status": "PENDING", "repo": str(repo), "model": "neon", "title": "Ready", "shared_checkout": True},
+                    {"id": "M20", "priority": 10, "status": "IN_PROGRESS", "repo": str(repo), "model": "neon", "title": "Running", "last_task_id": active["task_id"], "shared_checkout": True},
                 ],
             }), encoding="utf-8")
 
