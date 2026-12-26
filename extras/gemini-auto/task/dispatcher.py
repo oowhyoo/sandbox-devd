@@ -34,7 +34,9 @@ from task.dag_kernel import (
     resolve_ready_missions,
     select_account_and_model,
 )
+from task.anomalies import detect_policy_tainted
 from task.memory import build_prompt_memory_block, record_mission_outcome
+from task.policy_recovery import recover_policy_tainted_mission
 from task.mission import (
     DEFAULT_MISSIONS_FILE,
     _build_worker_prompt,
@@ -230,10 +232,10 @@ def _build_failure_event(mission: dict, kind: str, summary: str) -> dict:
 
 def _read_lease_status(store: TaskStore, task_id: str, client_factory: Callable) -> tuple:
     try:
-        snap = cmd_read(store, task_id, full=False, client_factory=client_factory)
-        return str(snap.get("status") or "").upper(), str(snap.get("halt_reason") or "")
+        snap = cmd_read(store, task_id, full=True, client_factory=client_factory)
+        return str(snap.get("status") or "").upper(), str(snap.get("halt_reason") or ""), str(snap.get("latest_response") or "")
     except TaskError:
-        return "RELEASED", "task_missing"
+        return "RELEASED", "task_missing", ""
 
 
 def _transition_completed_mission(
@@ -251,21 +253,24 @@ def _transition_completed_mission(
     return {"mission_id": str(mission.get("id") or ""), "task_id": task_id, "from": "IN_PROGRESS", "to": "VERIFY_PENDING", "lease_status": "TURN_COMPLETED"}
 
 
-def _reconcile_single_mission(
-    store: TaskStore,
-    mission: dict,
-    cfg: DispatcherConfig,
-    client_factory: Callable,
-) -> Optional[dict]:
+def _reconcile_completed_turn(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, ctx: dict) -> dict:
+    taint = detect_policy_tainted(ctx["latest_resp"])
+    if taint:
+        return recover_policy_tainted_mission(store, doc, mission, taint, ctx)
+    return _transition_completed_mission(store, mission, ctx["task_id"], cfg, ctx["client_factory"])
+
+
+def _reconcile_single_mission(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, client_factory: Callable) -> Optional[dict]:
     mid = str(mission.get("id") or "")
     task_id = str(mission.get("last_task_id") or "")
     if not task_id:
         return None
-    status, halt_reason = _read_lease_status(store, task_id, client_factory)
+    status, halt_reason, latest_resp = _read_lease_status(store, task_id, client_factory)
     if status in _RUNNING_TASK_STATES:
         return None
     if status == "TURN_COMPLETED":
-        return _transition_completed_mission(store, mission, task_id, cfg, client_factory)
+        ctx = {"client_factory": client_factory, "dry_run": cfg.dry_run, "task_id": task_id, "latest_resp": latest_resp}
+        return _reconcile_completed_turn(store, doc, mission, cfg, ctx)
     if status == "HALTED":
         mission.update({"status": "HALTED", "last_halt_reason": halt_reason})
         if not cfg.dry_run:
@@ -305,7 +310,7 @@ def reconcile_running_missions(
     for mission in doc.get("missions") or []:
         if not isinstance(mission, dict) or str(mission.get("status") or "").upper() != "IN_PROGRESS":
             continue
-        tr = _reconcile_single_mission(store, mission, cfg, client_factory)
+        tr = _reconcile_single_mission(store, doc, mission, cfg, client_factory)
         if tr is not None:
             transitions.append(tr)
     return transitions
@@ -432,6 +437,8 @@ def _execute_worker_dispatch(
         "prompt": _build_worker_prompt(mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"]),
     }
     res = cmd_new(store, opts, client_factory=client_factory)
+    mission.pop("ephemeral_avoid_hint", None)
+    mission.pop("avoid_account", None)
     qstart = QuotaStore(root=store.root).record_mission_start(
         decision.mission_id, decision.account, decision.model, _account_usage(store.root, decision.account)
     )

@@ -15,11 +15,12 @@ Coordinate standalone Gemini Web Task sessions (`t_<6hex>`) across one or more `
 ## Workflow
 
 1. **One-shot observability & CLI discovery (always start here):**
+   Prefer reading the static fleet snapshot file (atomically refreshed on every patrol tick) for read-only fleet/account/mission/task checks; fall back to `gtask snapshot --json` only when an immediate live probe is needed:
    ```bash
-   devctl -- gtask snapshot --json              # sandboxes, live tabs, active tasks, missions, patrol, dispatcher, Meta-Triage
-   devctl -- gtask capabilities --json          # machine-readable command & flag manifest
-   devctl -- gtask accounts                     # registered sandboxes, free slots, 5h/weekly quota
-   devctl -- gtask ls                           # active sessions reconciled against live leases (--all includes RELEASED/HALTED)
+   devctl read_file ~/.local/share/gemini-auto/snapshot.json  # preferred read-only fleet/account/mission/task snapshot
+   devctl -- gtask snapshot --json                            # live on-demand snapshot fallback
+   devctl -- gtask capabilities --json                        # machine-readable command & flag manifest
+   devctl -- gtask ls                                         # live lease-reconciled active sessions (--all includes RELEASED/HALTED)
    ```
 
 2. **Spawn or attach asynchronously:**

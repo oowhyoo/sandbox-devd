@@ -58,6 +58,7 @@ class MissionNode:
     pin_model: bool = False
     needs_verification: bool = False
     needs_decomposition: bool = False
+    avoid_account: str = ""
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,7 @@ def mission_from_dict(raw: Mapping) -> MissionNode:
         pin_model=bool(raw.get("pin_model", False)),
         needs_verification=bool(raw.get("needs_verification", False)),
         needs_decomposition=bool(raw.get("needs_decomposition", False)),
+        avoid_account=str(raw.get("avoid_account") or "").strip(),
     )
 
 
@@ -612,11 +614,12 @@ def compute_next_refresh_at(accounts: Sequence[AccountBudget], model: str, polic
 def select_account_and_model(node: MissionNode, accounts: Sequence[AccountBudget], policy: Optional[BudgetPolicy] = None) -> Optional[tuple]:
     pol = policy or BudgetPolicy()
     req = str(node.model or "neon").strip().lower()
+    avoid = str(node.avoid_account or "").strip()
     candidates = []
     for acct in accounts:
         if not has_projected_headroom(acct, req, pol):
             continue
-        rank = account_rank_key(acct, req, pol)
+        rank = (1 if (avoid and acct.name == avoid) else 0,) + account_rank_key(acct, req, pol)
         candidates.append((rank, acct.name, req, False))
     if not candidates:
         return None
