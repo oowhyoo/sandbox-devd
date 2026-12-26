@@ -25,7 +25,7 @@ class BgPoolTest(unittest.TestCase):
         harness = pathlib.Path(__file__).resolve().parent / "reflex_harness.js"
         proc = subprocess.run(["node", str(harness)], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
-        self.assertIn("Summary: 4/4 passed", proc.stdout)
+        self.assertIn("Summary: 8/8 passed", proc.stdout)
 
     def test_sidenav_backoff_and_grace_window(self):
         harness = pathlib.Path(__file__).resolve().parent / "sidenav_harness.js"

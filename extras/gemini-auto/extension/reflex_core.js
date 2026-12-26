@@ -5,22 +5,26 @@
   const CARD_ATTR_SEL = 'remy-confirmation-card-v2, gem-button, gem-button button, response-element, .attachment-container';
   const STOP_BTN_SEL = 'gem-icon-button.send-button.stop button, button.stop-button';
   const STOP_EXCLUDE_SEL = 'model-response, message-actions, user-query, conversations-list';
-  const THINKING_SEL = 'thinking-dots-animation, .thinking-dots-animation, model-response mat-progress-spinner, model-response mat-spinner, model-response mat-progress-bar, bard-avatar[data-is-loading="true"], .avatar_spinner_animation, model-response [aria-busy="true"], model-response lottie-player';
+  const GLOBAL_THINKING_SEL = 'thinking-dots-animation, .thinking-dots-animation';
+  const LATEST_RESP_THINKING_SEL = 'thinking-dots-animation, .thinking-dots-animation, mat-progress-spinner, mat-spinner, mat-progress-bar, bard-avatar[data-is-loading="true"], bard-avatar[data-is-loading="true"] .avatar_spinner_animation, bard-avatar[data-is-loading="true"] lottie-player, [aria-busy="true"]';
   const THINKING_EXCLUDE_SEL = 'conversations-list, side-navigation-content, remy-confirmation-card-v2';
   const PROC_HEADER_SEL = '.response-container-header-processing-state';
+  const RESPONSE_ACTIONS_SEL = 'message-actions button:not([disabled]):not([aria-disabled="true"]), message-actions [role="button"]:not([aria-disabled="true"])';
   const CMD_NODE_SEL = 'pre, code, code-block, .code-block, .command, [data-test-id*="command"], [data-test-id*="code"]';
   const PENDING_CARD_SEL = 'remy-confirmation-card-v2 gem-button:not(.secondary-button) button:not([disabled]):not([aria-disabled="true"])';
   const PENDING_REVEAL_CSS = 'response-element.pending:has(remy-confirmation-card-v2), .attachment-container.pending:has(remy-confirmation-card-v2) { display: block !important; }';
   const SIDENAV_MENU_BTN_SEL = 'button[data-test-id="side-nav-menu-button"]';
   const MAX_TAIL_SKIP_SCAN = 4;
 
-  function checkVisible(el, strict) {
+  function checkVisible(el, mode) {
     if (!el || !el.isConnected) return false;
+    const checkOpacity = mode === true || mode === 'visual';
+    const checkPointer = mode === true;
     for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
       const cs = window.getComputedStyle(cur);
       if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return false;
-      if (strict && !cur.classList.contains('ng-animating') && parseFloat(cs.opacity) <= 0.02) return false;
-      if (strict && cur === el && cs.pointerEvents === 'none') return false;
+      if (checkOpacity && !cur.classList.contains('ng-animating') && parseFloat(cs.opacity) <= 0.02) return false;
+      if (checkPointer && cur === el && cs.pointerEvents === 'none') return false;
       if (cur === document.body) break;
     }
     const r = el.getBoundingClientRect();
@@ -28,6 +32,7 @@
   }
 
   const isLayoutVisible = (el) => checkVisible(el, false);
+  const isVisualVisible = (el) => checkVisible(el, 'visual');
   const isShown = (el) => checkVisible(el, true);
   const extractText = (el, limit = 160) => (el?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, limit);
   const isCommandCard = (card) => !!(card && card.querySelector(CMD_NODE_SEL));
@@ -142,13 +147,30 @@
     return false;
   }
 
-  function hasThinkingIndicator() {
-    for (const el of document.querySelectorAll(THINKING_SEL)) {
-      if (!el.closest(THINKING_EXCLUDE_SEL) && isLayoutVisible(el)) return true;
+  function isResponseCompleted(resp) {
+    if (!resp || typeof resp.querySelectorAll !== 'function') return false;
+    for (const btn of resp.querySelectorAll(RESPONSE_ACTIONS_SEL)) {
+      if (isVisualVisible(btn)) return true;
     }
+    return false;
+  }
+
+  function hasThinkingIndicator(opts = {}) {
     const resps = document.querySelectorAll('model-response');
-    const proc = resps.length ? resps[resps.length - 1].querySelector(PROC_HEADER_SEL) : null;
-    return !!(proc && isLayoutVisible(proc) && (proc.textContent || '').trim().length > 0);
+    const latestResp = resps.length ? resps[resps.length - 1] : null;
+    for (const el of document.querySelectorAll(GLOBAL_THINKING_SEL)) {
+      if (el.closest(THINKING_EXCLUDE_SEL) || el.closest('model-response')) continue;
+      if (isVisualVisible(el)) return true;
+    }
+    if (!latestResp) return false;
+    const hasStop = typeof opts.hasStopButton === 'boolean' ? opts.hasStopButton : hasComposerStopButton();
+    const hasPending = typeof opts.hasPendingCard === 'boolean' ? opts.hasPendingCard : hasPendingElement();
+    if (!hasStop && !hasPending && isResponseCompleted(latestResp)) return false;
+    for (const el of latestResp.querySelectorAll(LATEST_RESP_THINKING_SEL)) {
+      if (!el.closest(THINKING_EXCLUDE_SEL) && isVisualVisible(el)) return true;
+    }
+    const proc = latestResp.querySelector(PROC_HEADER_SEL);
+    return !!(proc && isVisualVisible(proc) && (proc.textContent || '').trim().length > 0);
   }
 
   function hasPendingElement() {
@@ -160,7 +182,8 @@
 
   function classifyDomActivity(anyPendingOverride) {
     const hasPendingCard = typeof anyPendingOverride === 'boolean' ? anyPendingOverride : hasPendingElement();
-    const hasThinking = hasThinkingIndicator(), hasStopButton = hasComposerStopButton();
+    const hasStopButton = hasComposerStopButton();
+    const hasThinking = hasThinkingIndicator({ hasStopButton, hasPendingCard });
     const domState = hasPendingCard ? 'WAITING_APPROVAL' : (hasThinking ? 'THINKING' : (hasStopButton ? 'TOOL_RUNNING' : 'IDLE'));
     return { domState, hasPendingCard, hasThinking, hasStopButton };
   }
@@ -283,10 +306,11 @@
     function getActiveReasons(now = Date.now()) {
       const reasons = [];
       const hasStop = hasComposerStopButton();
-      const hasThink = hasThinkingIndicator();
+      const hasPending = hasPendingElement();
+      const hasThink = hasThinkingIndicator({ hasStopButton: hasStop, hasPendingCard: hasPending });
       if (hasStop) reasons.push('stop-btn');
       if (hasThink) reasons.push('thinking-indicator');
-      if (hasPendingElement()) reasons.push('pending-element');
+      if (hasPending) reasons.push('pending-element');
       if (lastApproveAt && (hasStop || hasThink) && now - lastApproveAt > 250) lastApproveAt = 0;
       if (lastApproveAt && now - lastApproveAt < approveCooldownMs) reasons.push('post-approve-cooldown');
       if ((phase === 'RUNNING' || phase === 'SETTLING') && sampleLatestResponse(now)) reasons.push('response-mutating');
@@ -513,9 +537,9 @@
   }
 
   window.__GeminiReflexCore = {
-    CARD_SEL, CMD_NODE_SEL, PENDING_REVEAL_CSS, SIDENAV_MENU_BTN_SEL, isLayoutVisible, isShown, isButtonEnabled, isButtonReady,
+    CARD_SEL, CMD_NODE_SEL, PENDING_REVEAL_CSS, SIDENAV_MENU_BTN_SEL, isLayoutVisible, isVisualVisible, isShown, isButtonEnabled, isButtonReady,
     extractText, isCommandCard, findRawPrimaryButton, findPrimaryButton, findConfirmCandidates, dispatchSyntheticClick,
-    hasComposerStopButton, hasThinkingIndicator, hasPendingElement, classifyDomActivity,
+    isResponseCompleted, hasComposerStopButton, hasThinkingIndicator, hasPendingElement, classifyDomActivity,
     findSidenavMenuBtn, findSidenavAnchor, dispatchHoverReveal, isSidenavOpen, locateSidenavTarget,
     probeTrustedButton,
     syncRevealCss, createPhaseTracker, mount
