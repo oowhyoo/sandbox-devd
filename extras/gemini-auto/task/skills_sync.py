@@ -14,7 +14,7 @@ from task.store import TaskError, TaskStore
 
 DEFAULT_SYNC_MODEL = "helium"
 DEFAULT_SYNC_TIMEOUT = "10m"
-DEFAULT_SYNC_IDLE = "30m"
+DEFAULT_SYNC_IDLE = "10m"
 MIRROR_SUBDIR = "skills-mirror"
 MANIFEST_NAME = "manifest.json"
 DEFAULT_BUNDLE_NAME = "skills-bundle.tar.gz"
@@ -119,10 +119,11 @@ def _sync_local_git_skills(mirror_dir: pathlib.Path, repo_root: pathlib.Path) ->
         dst.mkdir(parents=True, exist_ok=True)
         shutil.copy2(gswarm_src, dst / "SKILL.md")
         synced.append("gswarm")
-    gtask_src = repo_root / "extras" / "gemini-auto" / "skill" / "gtask"
-    if (gtask_src / "SKILL.md").is_file():
-        _copy_skill_dir(gtask_src, mirror_dir / "gtask")
-        synced.append("gtask")
+    for skill_name in ("norn", "gtask"):
+        src_dir = repo_root / "extras" / "gemini-auto" / "skill" / skill_name
+        if (src_dir / "SKILL.md").is_file():
+            _copy_skill_dir(src_dir, mirror_dir / skill_name)
+            synced.append(skill_name)
     return synced
 
 
@@ -339,6 +340,7 @@ def _cmd_push(store: TaskStore, cfg: dict, client_factory: Callable) -> dict:
                 "account": acct,
                 "model": model,
                 "title": f"sync-skills ({packed['skill_count']})",
+                "role": "sync_skills",
                 "prompt": prompt,
                 "files": [packed["bundle_path"]],
                 "idle": DEFAULT_SYNC_IDLE,
