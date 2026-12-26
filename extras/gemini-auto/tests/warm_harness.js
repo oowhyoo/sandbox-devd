@@ -268,10 +268,35 @@ async function testQuotaGateBlocksHotAndAllowsCoolOrNull() {
   assert.strictEqual(h.warm.getStatus().quota_routable, true);
 }
 
+async function testChallengePausesReplenishAndRpc() {
+  const h = createWarmHarness({ composerReady: true });
+  h.setCaptchaHalt(true);
+  assert.strictEqual(h.warm.getStatus().paused_reason, 'captcha_challenge');
+  h.warm.scheduleReplenish(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(h.warm.getStatus().tab_id, null, 'scheduleReplenish must not spawn during captcha_challenge');
+  await assert.rejects(
+    () => h.warm.handleRpc('replenish_warm', {}),
+    (err) => err.httpStatus === 429 && err.code === 'ERR_CAPTCHA_CHALLENGE'
+  );
+
+  h.setCaptchaHalt(false);
+  h.setAuthState('AUTH_REQUIRED');
+  assert.strictEqual(h.warm.getStatus().paused_reason, 'auth_required');
+  h.warm.scheduleReplenish(0);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(h.warm.getStatus().tab_id, null, 'scheduleReplenish must not spawn during auth_required');
+  await assert.rejects(
+    () => h.warm.handleRpc('replenish_warm', {}),
+    (err) => err.httpStatus === 401 && err.code === 'ERR_AUTH_REQUIRED'
+  );
+}
+
 runHarnessTests([
   ['spawns_hydrates_claims_and_replenishes', testSpawnsHydratesClaimsAndReplenishes],
   ['recycles_on_auth_broken_captcha_drift_stale_and_standby', testRecyclesOnAuthBrokenCaptchaDriftStaleAndStandby],
   ['hydrate_timeout_and_capacity_and_hub_safety', testHydrateTimeoutAndCapacityAndHubSafety],
   ['rehydrate_persists_across_sw_restart_and_rpc_control', testRehydratePersistsAcrossSwRestartAndRpcControl],
-  ['quota_gate_blocks_hot_and_allows_cool_or_null', testQuotaGateBlocksHotAndAllowsCoolOrNull]
+  ['quota_gate_blocks_hot_and_allows_cool_or_null', testQuotaGateBlocksHotAndAllowsCoolOrNull],
+  ['challenge_pauses_replenish_and_rpc', testChallengePausesReplenishAndRpc]
 ]);

@@ -182,8 +182,13 @@
       return claimed;
     }
 
+    function clearReplenishTimer() {
+      if (replenishTimer) { clearTimeout(replenishTimer); replenishTimer = null; }
+    }
+
     function scheduleReplenish(delayMs = 250) {
-      if (replenishTimer) clearTimeout(replenishTimer);
+      clearReplenishTimer();
+      if (ctx.isCaptchaHalt() || ctx.getAuthState() === 'AUTH_REQUIRED') return;
       replenishTimer = setTimeout(() => {
         replenishTimer = null;
         reconcile().catch(() => {});
@@ -277,6 +282,7 @@
         const hubId = ctx.getHubTabId ? ctx.getHubTabId() : 0;
         const eligible = mode === 'guard' && auth === 'OK' && !captcha && Boolean(hubId);
         if (!eligible) {
+          clearReplenishTimer();
           if (slot) {
             const reason = mode !== 'guard'
               ? 'standby'
@@ -324,6 +330,9 @@
     function getStatus() {
       const now = Date.now();
       const quotaOk = isQuotaRoutable(ctx.getCachedUsage ? ctx.getCachedUsage() : null);
+      const pausedReason = ctx.isCaptchaHalt()
+        ? 'captcha_challenge'
+        : (ctx.getAuthState() === 'AUTH_REQUIRED' ? 'auth_required' : null);
       return {
         target: 1,
         tab_id: slot ? slot.tabId : null,
@@ -332,6 +341,7 @@
         ready_age_s: (slot && slot.ready && slot.readyAt) ? Math.max(0, Math.round((now - slot.readyAt) / 1000)) : null,
         quota_routable: quotaOk,
         quota_gate_pct: WARM_QUOTA_MAX_PCT,
+        paused_reason: pausedReason,
         hits: stats.hits,
         misses: stats.misses,
         replenishes: stats.replenishes,
@@ -345,6 +355,8 @@
         return { httpStatus: 200, data: { ok: true, warm_pool: getStatus() } };
       }
       if (action === 'replenish_warm') {
+        if (ctx.isCaptchaHalt()) throw makeRpcError(429, 'ERR_CAPTCHA_CHALLENGE', 'captcha challenge active');
+        if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(401, 'ERR_AUTH_REQUIRED', 'Google session signed out');
         if (payload?.force && slot) await recycleSlot('manual_replenish');
         lastSpawnTs = 0;
         await reconcile();

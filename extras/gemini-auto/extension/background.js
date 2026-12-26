@@ -21,6 +21,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
   let serverRole = false;
   let bridgeUrl = '';
   let serverMode = 'standby';
+  let serverStopReason = null;
   let maxTabs = 8;
   let appOrigin = 'https://gemini.google.com';
   let tabStaggerSec = 10.0;
@@ -44,6 +45,18 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
 
   const ctx = {
     getMode: () => serverMode,
+    getStopReason: () => serverStopReason,
+    requestAutoResume: async (prevReason) => {
+      if (!serverRole || serverMode !== 'standby') return false;
+      if (prevReason !== 'captcha_challenge' && prevReason !== 'auth_required') return false;
+      serverMode = 'guard';
+      serverStopReason = null;
+      await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, appOrigin } }).catch(() => {});
+      sendBridgeFrame({ type: 'AUTO_RESUME_GUARD', prev_reason: prevReason });
+      updateBadge().catch(() => {});
+      ctx.markDirty();
+      return true;
+    },
     getMaxTabs: () => maxTabs,
     getAppOrigin: () => appOrigin,
     getTabStaggerSec: () => tabStaggerSec,
@@ -125,6 +138,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
 
   async function applyServerModeFrame(msg) {
     serverMode = String(msg.mode || serverMode);
+    serverStopReason = msg.stop_reason ? String(msg.stop_reason) : null;
     maxTabs = Math.max(2, Number(msg.max_tabs) || maxTabs);
     if (msg.app_origin) {
       appOrigin = String(msg.app_origin).replace(/\/+$/, '');
@@ -134,6 +148,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
     if (Number(msg.total_approved) > totalApproved) totalApproved = Number(msg.total_approved);
     if (Number(msg.total_refreshes) > 0) pool.setSeedRefreshes(Number(msg.total_refreshes));
     await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, appOrigin } });
+    updateBadge().catch(() => {});
     const tabs = await chrome.tabs.query({}).catch(() => []);
     for (const t of tabs) {
       if (t.id && (t.url || '').startsWith(appOrigin)) {

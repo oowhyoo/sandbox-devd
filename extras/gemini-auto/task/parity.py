@@ -107,6 +107,8 @@ def format_patrol_account_row(snap: dict, acct_quota: dict, readiness_map: Optio
         "name": name,
         "running": snap["running"],
         "auth_state": snap["auth_state"],
+        "needs_human_action": bool(snap.get("needs_human_action")),
+        "vnc_url": snap.get("vnc_url"),
         "ext_version": snap.get("ext_version") or "",
         "ext_lagging": rd["ext_lagging"],
         "warm_pool_present": rd["warm_pool_present"],
