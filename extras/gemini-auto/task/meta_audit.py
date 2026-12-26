@@ -294,17 +294,18 @@ def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify
     task_id = str(mission.get("last_task_id") or "").strip()
     attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
     criteria = str(mission.get("done_criteria") or "").strip()
-    read_cmd = f"`devctl -- gtask read {task_id}`" if task_id else "`devctl -- gtask ls`"
+    read_cmd = f"`~/.local/bin/devctl -- gtask read {task_id}`" if task_id else "`~/.local/bin/devctl -- gtask ls`"
     parts = [
-        f"[GTask L2 Critic] Read-only verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
-        f"STAGE 1 (Primary Evidence): Run `devctl -- gtask snapshot --json`, inspect `git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}.",
+        f"[GTask L2 Critic] Fresh-context read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
+        f"STAGE 1 (Primary Evidence): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`), inspect `git status`/`git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}. If the mission worktree has 0 commits and no diff, REJECT immediately.",
+        "STAGE 2 (Two-Axis Check): Verify (a) Standards Axis (repo REVIEW.md/AGENTS.md invariants, test integrity, and writing-for-agents conciseness if SKILL.md/AGENTS.md changed) and (b) Spec Axis (full faithfulness to objective and Done Criteria).",
     ]
     if criteria:
         parts.append(f"Done Criteria: {criteria}")
     parts.extend([
-        f"STAGE 2 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
-        f"(a) PASS: run `devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
-        f"(b) REJECT: record 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
+        f"STAGE 3 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
+        f"(a) PASS (both axes pass): run `~/.local/bin/devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
+        f"(b) REJECT: state failing axis + 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
         f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION.",
         "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
     ])
@@ -583,11 +584,11 @@ def _build_meta_prompt(
         f"inactive={mem['playbooks_inactive']} episodes={mem['episodes_total']}."
     )
     return " ".join([
-        f"You are the L3 Batch Trajectory Miner (Run #{run_no}, trigger={reason}) auditing primary worker trajectories.",
+        f"You are the L3 Batch Trajectory Miner & System Auditor (Run #{run_no}, trigger={reason}). Audit systemic friction across workers, scheduling, and quota ROI—not individual PR reviews.",
         metric_line,
-        "STAGE 1 (Single-Shot Observation): Run `devctl -- gtask snapshot --json` to inspect sandboxes, active missions, patrol anomalies, and dispatcher state.",
-        "STAGE 2 (Primary Trajectory Mining): Mine ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\"), run policy-safe `devctl -- gtask export <task_id>` on recent completed/retried missions, inspect `git log`, and review normalized quota ROI in quota_state.json.",
-        f"STAGE 3 (Anti-Goodhart Output): Append concise trajectory findings to {META_REPORT_REL} and write any structural architectural RFC proposals to docs/specs/ for human approval. NEVER auto-inject P5-P15 META-*/ARCH-* cards; any non-P0 self-infra card must respect priority >= 20 and the hard <=20% self-infra queue cap via `devctl -- gtask mission add`.",
+        "STAGE 1 (Read-Only Snapshot): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`) to inspect sandboxes, idle/expiring quota, TURN_COMPLETED lease bloat, VERIFY_PENDING queues, and patrol/dispatcher health.",
+        "STAGE 2 (Silent-Friction & Drift Audit): (a) Compare recent DONE/retried worker traces (`~/.local/bin/devctl -- gtask export <task_id>`) against ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\") to flag POLICY_DECISION_DENY, cold-start path/warmup waste, and high-churn retries; (b) inspect `git log`, normalized quota ROI in quota_state.json, idle account headroom, and systemd vs. control-plane.md drift; (c) flag bloated/drifting SKILL.md or AGENTS.md (changelogs, --help caches, no-ops).",
+        f"STAGE 3 (Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL} and write structural architectural RFC proposals to docs/specs/ for human approval. NEVER auto-inject P5-P15 META-*/ARCH-* cards; any non-P0 self-infra card must respect priority >= 20 and the hard <=20% self-infra queue cap via `~/.local/bin/devctl -- gtask mission add`.",
         "Guardrails: never touch live devd; never restart containers; never bypass hooks or CAPTCHA/login; never delete user data.",
     ])
 
