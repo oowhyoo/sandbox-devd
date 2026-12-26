@@ -361,5 +361,35 @@ class TestGautoMultiSandbox(unittest.TestCase):
 
         self.assertIn(["docker", "restart", "gemini-auto-alpha"], docker_calls)
 
+    def test_norn05_unless_stopped_and_persistent_guard_defaults(self):
+        import account_ctx
+        import gauto_ops
+
+        gauto = _load_gauto_module()
+        parser = gauto.build_parser()
+        args = parser.parse_args(["start", "-a", "alpha"])
+        self.assertEqual(args.ttl, 0)
+        self.assertEqual(args.idle, 0)
+
+        alpha = account_ctx.add_account("alpha", root=self.root)
+        saved = gauto_ops.read_saved_control(alpha)
+        self.assertEqual((saved["mode"], saved["ttl_sec"], saved["idle_sec"]), ("guard", 0, 0))
+
+        calls = []
+
+        def fake_run(cmd, check=True, capture=False):
+            calls.append(list(cmd))
+            if cmd[:2] == ["docker", "inspect"]:
+                return mock.Mock(returncode=1, stdout="", stderr="No such object")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(gauto_ops, "dockerfile_sha", return_value=""):
+            gauto_ops.ensure_container_running(alpha, runner=fake_run)
+
+        run_cmds = [c for c in calls if c[:2] == ["docker", "run"]]
+        self.assertEqual(len(run_cmds), 1)
+        self.assertIn("--restart=unless-stopped", run_cmds[0])
+
+
 if __name__ == "__main__":
     unittest.main()

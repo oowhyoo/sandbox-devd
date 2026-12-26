@@ -190,7 +190,7 @@ class ExtensionBridge:
     def __init__(self, cfg: Optional[BridgeConfig] = None):
         self.cfg, now = cfg or BridgeConfig(), time.time()
         self.mode, self.max_tabs = os.environ.get("GAUTO_MODE", "guard"), max(2, int(os.environ.get("GAUTO_MAX_TABS", "8")))
-        self.ttl_sec, self.idle_sec = int(os.environ.get("GAUTO_TTL_SEC", "7200")), int(os.environ.get("GAUTO_IDLE_SEC", "2700"))
+        self.ttl_sec, self.idle_sec = int(os.environ.get("GAUTO_TTL_SEC", "0")), int(os.environ.get("GAUTO_IDLE_SEC", "0"))
         self.mode_started_ts, self.standby_reason, self.control_sig = now, None, None
         self.auth_required_since, self.dirty, self.stopping = 0.0, True, False
         self.ws_writer: Optional[asyncio.StreamWriter] = None
@@ -288,7 +288,8 @@ class ExtensionBridge:
         self.control_sig, self.mode = sig, str(cfg.get("mode") or self.mode)
         self.ttl_sec, self.idle_sec = int(cfg.get("ttl_sec", self.ttl_sec)), int(cfg.get("idle_sec", self.idle_sec))
         self.max_tabs = max(2, int(cfg.get("max_tabs", self.max_tabs)))
-        self.mode_started_ts, self.standby_reason, self.dirty = float(cfg.get("started_at") or now), None, True
+        self.mode_started_ts = float(cfg.get("started_at") or now) if push else now
+        self.standby_reason, self.dirty = None, True
         if self.mode == "guard":
             self.summary["last_activity_ts"] = max(float(self.summary["last_activity_ts"]), now)
         if self.summary["auth_state"] == "AUTH_REQUIRED" and self.mode == "guard":
