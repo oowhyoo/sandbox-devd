@@ -275,6 +275,7 @@ class TestL2CriticAndL3TrajectoryMiner(unittest.TestCase):
             self.assertIn("gtask export", prompt)
             self.assertIn("client_timing", prompt)
             self.assertNotIn("PARADIGM-QUESTIONING MANDATE", prompt)
+            self.assertIn("Autonomous Triage", prompt)
 
             # Second tick with same 10 completed missions must NOT fire again
             res2 = run_trajectory_audit(store, opts={"devd_audit_path": str(audit_path)}, client_factory=cf)
