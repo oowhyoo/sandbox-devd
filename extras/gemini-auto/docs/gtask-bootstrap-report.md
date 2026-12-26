@@ -804,3 +804,23 @@
   - Updated `estimate_model_5h_costs` to use `attributed_delta_5h_pct` and exclude `saturated_100pct` / `cache_stale` rows; added attributed/saturated/stale totals to `summarize_mission_roi`.
 - **Verification (`commit_deferred` preserved, zero hook bypass):**
   - `devctl -C ~/projects/sandbox-devd/extras/gemini-auto -w -- python3 -m unittest discover -s tests -p "test_*.py"`: **206/206 PASS** (including `tests.test_meta_audit`, `tests.test_gtask_quota_patrol`, `tests.test_harness_gates`, and `test_bridge_rpc.test_harnesscheck_gate`).
+
+### Mission VNEXT-08 — Lease Auto-Release, Superseded-Attempt Cleanup & Quota-Saturated Reclamation (`2026-12-26`, commit `8c4d1de` on `mission/vnext-08`)
+- **Target**: `/home/ffmx_debian/.local/share/gemini-auto/worktrees/sandbox-devd-vnext-08/extras/gemini-auto` (`11 files changed, +757/-108`, zero hook bypass).
+- **Superseded-Attempt & Terminal Mission Cleanup (`task/reclamation.py`, `task/dispatcher.py`, `task/patrol.py`, `task/meta_audit.py`, `task/exception_wake.py`)**:
+  - Extracted centralized reclamation engine in `task/reclamation.py` (`record_mission_attempt`, `release_superseded_task_quietly`, `collect_reclaimable_mission_task_ids`, `reclaim_completed_mission_leases`, `safe_reclaim_completed_task`, `safe_reclaim_terminal_mission_task`, `reclaim_mission_leases`, `reclaim_saturated_sandbox_leases`).
+  - Tracked prior attempt `attempt_task_ids` on mission records during retry/re-dispatch and quietly released superseded non-`RUNNING` leases (`TURN_COMPLETED`/`HALTED`, no pending card, no active streams) without deleting cloud `chat_url` history.
+  - Extended patrol terminal/superseded cleanup to reclaim both `last_task_id` and orphaned `attempt_task_ids`, and set `auto_release=True` (with `idle="30m"`) on autonomous/control roles (`worker`, `brain:*`, `observer`, `critic`, `meta_audit`, `exception_wake`) so they do not linger 2h after completion.
+- **Idle-Timer Starvation Fix (`task/store.py`, `task/lifecycle.py`, `task/service.py`)**:
+  - Stamped `turn_completed_at` once when a lease reaches `TURN_COMPLETED` without busy flags, cleared it on new turns (`turn_seq` increase / `cmd_send`), and stopped passive `cmd_read`/`cmd_ls` syncs from bumping `last_activity_at` on `TURN_COMPLETED`/`HALTED` leases.
+  - Anchored `resolve_idle_anchor_ts` to `turn_completed_at` / `completed_at` before falling back to legacy `last_activity_at` / `updated_at`, making host-side idle pruning immune to passive read/poll refreshes without requiring an extension version bump.
+  - Exposed live `is_generating`, `has_pending_card`, `active_streams`, and `turn_completed_at` in `_build_read_payload`.
+- **Quota-Saturated Proactive Reclamation & Explicit Opt-In (`task/patrol.py`, `task/lifecycle.py`, `gtask`)**:
+  - Added `SATURATED_5H_PCT = 95.0` and `saturated_account_reason` so patrol proactively reclaims safe `TURN_COMPLETED` leases on online sandboxes with `>=95%` 5h usage or active quota cooldown (while respecting `keep_warm`/`pinned` protection and active streams/pending cards), returning `saturated_reclaimed_ids`.
+  - Added explicit `--auto-release` opt-in flag to `gtask new` and `gtask attach`, preserving default 2h follow-up retention for interactive user sessions.
+- **Spec & Verification**:
+  - Documented the lease lifecycle state machine, safety invariants, idle-anchor precedence, and reclamation precedence in `docs/specs/vnext-08-lease-auto-release-and-reclamation.md` (referencing `ADR-003`, `ADR-007`, `ADR-008`, `ADR-009`).
+  - Added `tests/test_vnext08_reclamation.py` covering superseded-attempt cleanup, read-immune idle timer, saturated-sandbox reclamation, and interactive-session preservation.
+  - `python3 -m unittest tests.test_harness_gates tests.test_vnext08_reclamation -v`: **8/8 PASS** (`2.628s`).
+  - `python3 -m unittest discover -s tests -p "test_*.py" -v`: **230/230 PASS** (`69.738s`).
+  - Pre-commit & change-time harness gates (`TestRepoHarnessGates` / `ops/verify-harness.sh`): **PASS** (`8c4d1de`).
