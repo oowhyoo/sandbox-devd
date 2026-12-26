@@ -55,6 +55,7 @@ from task.router import (
     summarize_account_quota,
 )
 from task.service import cmd_new, cmd_read, cmd_rm
+from task.spool import ensure_spool_dirs, process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, parse_iso_ts, utc_now_iso, write_json_atomic
 
 DISPATCHER_STATE_FILE = "dispatcher_state.json"
@@ -692,6 +693,7 @@ def _dispatch_once_unlocked(
         if not dispatched and not transitions:
             summary["reason"] = "all_missions_repo_blocked" if len(repo_blocked) > 1 else repo_blocked[0]["reason"]
     if not conf.dry_run:
+        summary["spool"] = process_spool_inbox(store.root)
         _save_dispatcher_state(store.root, summary)
     return summary
 
@@ -712,7 +714,7 @@ def dispatch_once(
 
 
 def build_default_watch_dirs(root: pathlib.Path) -> list:
-    return [pathlib.Path(root)] + [ctx.state_dir for ctx in list_accounts(root)]
+    return [pathlib.Path(root), ensure_spool_dirs(root)["inbox"]] + [ctx.state_dir for ctx in list_accounts(root)]
 
 
 def run_event_loop(
