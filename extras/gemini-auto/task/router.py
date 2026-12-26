@@ -1,3 +1,4 @@
+import time
 from typing import Callable, Optional
 
 from account_ctx import (
@@ -8,11 +9,71 @@ from account_ctx import (
     resolve_account,
 )
 from swarm.lease_client import UnixLeaseClient
-from task.quota import QuotaStore
-from task.store import TaskError
+from task.dag_kernel import (
+    AccountBudget,
+    BudgetPolicy,
+    account_from_dict,
+    account_rank_key,
+    compute_control_in_flight_burn,
+    compute_in_flight_burn,
+    compute_next_refresh_at,
+    compute_projected_5h_pct,
+    compute_worker_in_flight_burn,
+    compute_worker_projected_5h_pct,
+    has_projected_headroom,
+)
+from task.quota import (
+    QuotaStore,
+    classify_account_leases,
+    hours_until_weekly_reset,
+    is_weekly_reset_imminent,
+    minutes_until_5h_reset,
+    next_5h_reset_ts,
+)
+from task.store import TaskError, TaskStore
 
 MAX_WORKER_LEASES = 5
+DEFAULT_USAGE_STALE_SEC = 1800
+SOFT_5H_PCT = 85.0
+SOFT_WEEKLY_PCT = 90.0
+HARD_WEEKLY_PCT = 98.0
 _HALT_STATES = {"AUTH_REQUIRED", "CAPTCHA_HALT"}
+
+
+def parse_ext_version(ver: object) -> tuple:
+    raw = str(ver or "").strip().lstrip("vV")
+    parts = raw.split(".") if raw else []
+    if len(parts) < 2 or not all(p.isdigit() for p in parts):
+        return ()
+    return tuple(int(p) for p in parts)
+
+
+def latest_ext_version(snaps: list) -> tuple:
+    parsed = [parse_ext_version(s.get("ext_version")) for s in snaps if isinstance(s, dict)]
+    valid = [p for p in parsed if p]
+    return max(valid) if valid else ()
+
+
+def detect_ext_version_drift(versions: dict) -> list:
+    if len(versions) < 2:
+        return []
+    reported = {acct: str(ver or "").strip() for acct, ver in versions.items() if parse_ext_version(ver)}
+    if not reported:
+        return []
+    latest_t = max(parse_ext_version(v) for v in reported.values())
+    latest_ver = next(v for v in reported.values() if parse_ext_version(v) == latest_t)
+    lagging = sorted(acct for acct, ver in versions.items() if parse_ext_version(ver) < latest_t)
+    if not lagging:
+        return []
+    return [{
+        "account": "fleet",
+        "kind": "ext_version_drift",
+        "latest_version": latest_ver,
+        "versions": {k: (str(v or "").strip() or "unknown") for k, v in sorted(versions.items())},
+        "lagging_accounts": lagging,
+        "count": len(lagging),
+        "window_sec": 0,
+    }]
 
 
 def _default_client(sock_path) -> UnixLeaseClient:
@@ -25,14 +86,22 @@ def _health_halt_reason(err_code: str) -> str:
     return ""
 
 
+def _apply_ok_health(snap: dict, doc: dict) -> None:
+    snap["running"] = True
+    if doc.get("auth_state"):
+        snap["auth_state"] = str(doc["auth_state"])
+    raw_leases = doc.get("active_leases")
+    if isinstance(raw_leases, int) and not isinstance(raw_leases, bool):
+        snap["active_leases"] = max(0, raw_leases)
+    if doc.get("ext_version"):
+        snap["ext_version"] = str(doc["ext_version"]).strip()
+    if isinstance(doc.get("warm_pool"), dict):
+        snap["warm_pool"] = doc["warm_pool"]
+
+
 def _merge_health(snap: dict, status_code: int, doc: dict) -> None:
     if status_code == 200 and doc.get("ok"):
-        snap["running"] = True
-        if doc.get("auth_state"):
-            snap["auth_state"] = str(doc["auth_state"])
-        raw_leases = doc.get("active_leases")
-        if isinstance(raw_leases, int) and not isinstance(raw_leases, bool):
-            snap["active_leases"] = max(0, raw_leases)
+        _apply_ok_health(snap, doc)
         return
     err_code = str((doc.get("error") or {}).get("code") or "")
     halt = _health_halt_reason(err_code)
@@ -53,9 +122,12 @@ def inspect_account(ctx: AccountContext, client_factory: Callable = _default_cli
         "running": bool(status.get("running")),
         "auth_state": str(status.get("auth_state") or "UNKNOWN"),
         "signed_in_account": status.get("signed_in_account") or "",
+        "ext_version": str(status.get("ext_version") or "").strip(),
         "active_leases": active_leases,
         "free_slots": max(0, MAX_WORKER_LEASES - active_leases),
         "recent_halt_reason": str(status.get("stop_reason") or ""),
+        "usage": status.get("usage") if isinstance(status.get("usage"), dict) else None,
+        "warm_pool": status.get("warm_pool") if isinstance(status.get("warm_pool"), dict) else None,
     }
     client = client_factory(ctx.sock_path)
     st_code, doc = client.health()
@@ -70,24 +142,139 @@ def list_account_snapshots(root=None, client_factory: Callable = _default_client
     return [inspect_account(ctx, client_factory=client_factory) for ctx in list_accounts(root)]
 
 
-def _is_eligible(snap: dict, model: str = "", qstore: Optional[QuotaStore] = None) -> bool:
-    if not snap.get("running"):
+def is_usage_fresh(
+    usage: Optional[dict],
+    now_ts: Optional[float] = None,
+    max_age_sec: int = DEFAULT_USAGE_STALE_SEC,
+) -> bool:
+    if not isinstance(usage, dict):
         return False
-    if snap.get("auth_state") != "OK":
+    cur = usage.get("current_pct")
+    if isinstance(cur, bool) or not isinstance(cur, (int, float)):
         return False
-    if snap.get("free_slots", 0) <= 0:
-        return False
-    reason = str(snap.get("recent_halt_reason") or "").upper()
-    if reason in _HALT_STATES:
-        return False
-    if model and qstore is not None and qstore.is_cooled_down(snap["name"], model):
-        return False
-    return True
+    fetched_at = usage.get("fetched_at")
+    if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)) or fetched_at <= 0:
+        return True
+    ref = time.time() if now_ts is None else float(now_ts)
+    return (ref - float(fetched_at)) <= max_age_sec
 
 
-def _rank_sandbox(snap: dict, model: str) -> tuple:
-    turns = ((snap.get("quota") or {}).get("turns_5h") or {}).get(model, 0)
-    return (snap["active_leases"], turns, snap["name"])
+def collect_in_flight_leases(root=None) -> dict:
+    try:
+        tasks = TaskStore(root=root).list_tasks()
+    except Exception:
+        return {}
+    return classify_account_leases(tasks)
+
+
+def collect_in_flight_models(root=None) -> dict:
+    return {k: v["all_models"] for k, v in collect_in_flight_leases(root).items()}
+
+
+def build_budget_policy(
+    root=None,
+    target_concurrency: int = 3,
+    max_concurrency: int = 3,
+    now_ts: Optional[float] = None,
+) -> BudgetPolicy:
+    costs = QuotaStore(root=root).estimate_model_5h_costs(now_ts=now_ts)
+    return BudgetPolicy(
+        target_concurrency=target_concurrency,
+        max_concurrency=max_concurrency,
+        model_5h_costs=tuple(sorted(costs.items())),
+    )
+
+
+def _extract_cooldowns(quota: dict) -> tuple:
+    cds: list = []
+    cd_until: list = []
+    for item in quota.get("cooldowns") or []:
+        if not isinstance(item, dict):
+            continue
+        model = str(item.get("model") or "").strip().lower()
+        if not model:
+            continue
+        cds.append(model)
+        until = item.get("until_ts")
+        if isinstance(until, (int, float)) and not isinstance(until, bool):
+            cd_until.append((model, float(until)))
+    return cds, cd_until
+
+
+def _resolve_lease_breakdown(snap: dict, quota: dict, in_flight_models: tuple, in_flight_meta: Optional[dict]) -> dict:
+    meta = in_flight_meta if isinstance(in_flight_meta, dict) else {}
+    active = int(snap.get("active_leases") or 0)
+    ctrl_models = meta.get("control_models", snap.get("control_in_flight_models") or ())
+    raw_ctrl = meta.get("active_control_leases", quota.get("active_control_leases"))
+    ctrl_leases = len(ctrl_models) if raw_ctrl is None else max(0, int(raw_ctrl))
+    raw_worker = meta.get("active_worker_leases", quota.get("active_worker_leases"))
+    worker_leases = max(0, active - ctrl_leases) if raw_worker is None else max(0, int(raw_worker))
+    return {
+        "active_leases": active,
+        "active_worker_leases": worker_leases,
+        "active_control_leases": ctrl_leases,
+        "in_flight_models": meta.get("all_models", in_flight_models),
+        "control_in_flight_models": ctrl_models,
+    }
+
+
+def build_account_budget(
+    snap: dict,
+    in_flight_models: tuple = (),
+    latest_ext: tuple = (),
+    now_ts: Optional[float] = None,
+    in_flight_meta: Optional[dict] = None,
+) -> AccountBudget:
+    quota = snap.get("quota") if isinstance(snap.get("quota"), dict) else {}
+    turns_5h = int((quota.get("turns_5h") or {}).get("total") or 0)
+    cds, cd_until = _extract_cooldowns(quota)
+    usage = snap.get("usage") if isinstance(snap.get("usage"), dict) else {}
+    leases = _resolve_lease_breakdown(snap, quota, in_flight_models, in_flight_meta)
+    free = int(snap.get("free_slots") or 0)
+    halt = str(snap.get("recent_halt_reason") or "").strip().upper()
+    auth = halt if halt in _HALT_STATES else str(snap.get("auth_state") or "UNKNOWN").strip().upper()
+    ext_lag = 1 if (latest_ext and parse_ext_version(snap.get("ext_version")) < latest_ext) else 0
+    return account_from_dict({
+        "name": snap.get("name", ""),
+        "running": bool(snap.get("running", False)),
+        "auth_state": auth,
+        "max_leases": (leases["active_leases"] + free) or MAX_WORKER_LEASES,
+        "turns_5h": turns_5h,
+        "usage": usage,
+        "usage_fresh": is_usage_fresh(usage, now_ts=now_ts),
+        "weekly_reset_imminent": is_weekly_reset_imminent(usage, now_ts=now_ts),
+        "mins_to_5h_reset": minutes_until_5h_reset(usage, now_ts=now_ts),
+        "hours_to_weekly_reset": hours_until_weekly_reset(usage, now_ts=now_ts),
+        "next_reset_ts": next_5h_reset_ts(usage, now_ts=now_ts),
+        "cooldown_models": cds,
+        "cooldown_until": cd_until,
+        "ext_lag": ext_lag,
+        **leases,
+    })
+
+
+def summarize_account_quota(acct: AccountBudget, policy: BudgetPolicy) -> dict:
+    return {
+        "name": acct.name,
+        "running": acct.running,
+        "auth_state": acct.auth_state,
+        "active_leases": acct.active_leases,
+        "active_worker_leases": acct.worker_leases,
+        "active_control_leases": acct.active_control_leases,
+        "free_slots": acct.free_slots,
+        "current_pct": acct.current_pct,
+        "projected_5h_pct": compute_projected_5h_pct(acct, policy),
+        "worker_projected_5h_pct": compute_worker_projected_5h_pct(acct, policy),
+        "in_flight_burn_pct": compute_in_flight_burn(acct, policy),
+        "worker_in_flight_burn_pct": compute_worker_in_flight_burn(acct, policy),
+        "control_in_flight_burn_pct": compute_control_in_flight_burn(acct, policy),
+        "in_flight_models": list(acct.in_flight_models),
+        "control_in_flight_models": list(acct.control_in_flight_models),
+        "mins_to_5h_reset": acct.mins_to_5h_reset,
+        "weekly_pct": acct.weekly_pct,
+        "hours_to_weekly_reset": acct.hours_to_weekly_reset,
+        "weekly_reset_imminent": acct.weekly_reset_imminent,
+    }
 
 
 def select_target(
@@ -105,22 +292,38 @@ def select_target(
     return ctx
 
 
-def _select_auto_sandbox(root, model: str, fallback: bool, client_factory: Callable) -> tuple:
-    qstore = QuotaStore(root=root)
+def _select_auto_sandbox(
+    root,
+    model: str,
+    fallback: bool,
+    client_factory: Callable,
+    now_ts: Optional[float] = None,
+) -> tuple:
+    ts_now = time.time() if now_ts is None else float(now_ts)
     snaps = list_account_snapshots(root=root, client_factory=client_factory)
-    eligible = [s for s in snaps if _is_eligible(s, model=model, qstore=qstore)]
-    chosen_model = model
-    if not eligible and fallback and model in ("neon", "carbon"):
-        eligible = [s for s in snaps if _is_eligible(s, model="helium", qstore=qstore)]
-        chosen_model = "helium" if eligible else model
-    if not eligible:
-        raise TaskError(
-            "ERR_NO_ELIGIBLE_SANDBOX",
-            "No online account sandbox with auth_state=OK, free lease slots, and available quota",
-            1,
-        )
-    chosen = sorted(eligible, key=lambda s: _rank_sandbox(s, chosen_model or "neon"))[0]
-    return chosen["name"], chosen_model
+    in_flight = collect_in_flight_leases(root)
+    latest_ext = latest_ext_version(snaps)
+    policy = build_budget_policy(root=root, now_ts=ts_now)
+    budgets = [
+        build_account_budget(s, latest_ext=latest_ext, now_ts=ts_now, in_flight_meta=in_flight.get(s["name"]))
+        for s in snaps
+    ]
+    req = str(model or "neon").strip().lower()
+    primary = [b for b in budgets if has_projected_headroom(b, req, policy)]
+    if primary:
+        chosen = min(primary, key=lambda b: account_rank_key(b, req, policy))
+        return chosen.name, model
+    if fallback and req in ("neon", "carbon"):
+        alt = [b for b in budgets if has_projected_headroom(b, "helium", policy)]
+        if alt:
+            chosen = min(alt, key=lambda b: account_rank_key(b, "helium", policy))
+            return chosen.name, "helium"
+    next_iso, detail = compute_next_refresh_at(budgets, req, policy, now_ts=ts_now)
+    raise TaskError(
+        "ERR_NO_ELIGIBLE_SANDBOX",
+        f"DEFERRED_QUOTA_WAIT ({detail}, next_refresh_at={next_iso})",
+        1,
+    )
 
 
 def select_target_with_quota(
@@ -137,5 +340,11 @@ def select_target_with_quota(
         raise TaskError("ERR_INVALID_ARGS", "Cannot specify both -a/--account and --auto", 2)
     if account or not auto:
         return resolve_account(explicit=account or None, root=root, env=env), model
-    chosen_name, chosen_model = _select_auto_sandbox(root, model, bool(cfg.get("fallback")), client_factory)
+    chosen_name, chosen_model = _select_auto_sandbox(
+        root,
+        model,
+        bool(cfg.get("fallback")),
+        client_factory,
+        now_ts=cfg.get("now_ts"),
+    )
     return resolve_account(explicit=chosen_name, root=root, env=env), chosen_model

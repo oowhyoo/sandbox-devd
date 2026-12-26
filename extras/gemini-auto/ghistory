@@ -87,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", default="", help="Override host history archive directory")
     parser.add_argument("--sock", default="", help="Override path to supervisor.sock")
     parser.add_argument("--status-file", default="", help="Optional path to status.json for Active Session Guard")
+    parser.add_argument("--tasks-file", default="", help="Optional path to tasks.json for Active Session Guard")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_list = sub.add_parser("list", help="Paginate Gemini sidebar and update local History Index")
@@ -145,7 +146,8 @@ def main(argv=None) -> int:
         return 2
     store = HistoryStore(data_dir)
     status_file = pathlib.Path(args.status_file) if args.status_file else None
-    client = HistoryClient(sock_path, status_file=status_file)
+    tasks_file = pathlib.Path(args.tasks_file).expanduser() if args.tasks_file else None
+    client = HistoryClient(sock_path, status_file=status_file, tasks_file=tasks_file)
     handlers = {"list": _cmd_list, "export": _cmd_export, "plan": _cmd_plan, "delete": _cmd_delete}
     try:
         return handlers[args.cmd](args, client, store)

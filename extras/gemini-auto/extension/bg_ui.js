@@ -137,5 +137,69 @@
     return { enqueue, performTrustedClick, performTrustedSidenavExpand };
   }
 
-  self.GautoUI = { createForegroundUI };
+  function createSidenavBackoff(storageKey = "gautoSidenavBackoffV1") {
+    const state = new Map();
+    let hydrated = false;
+
+    async function rehydrate() {
+      if (hydrated) return;
+      hydrated = true;
+      try {
+        if (!chrome.storage?.session?.get) return;
+        const raw = await chrome.storage.session.get(storageKey);
+        const saved = raw?.[storageKey];
+        if (!saved || typeof saved !== "object") return;
+        const now = Date.now();
+        for (const [k, v] of Object.entries(saved)) {
+          const fc = Number(v?.failCount || 0);
+          const until = Number(v?.backoffUntilTs || 0);
+          if (k && (until > now || fc > 0)) state.set(k, { failCount: fc, backoffUntilTs: until });
+        }
+      } catch (_) {}
+    }
+
+    function persist() {
+      try {
+        if (!chrome.storage?.session?.set) return;
+        const out = {};
+        for (const [k, v] of state.entries()) out[k] = { failCount: v.failCount, backoffUntilTs: v.backoffUntilTs };
+        chrome.storage.session.set({ [storageKey]: out }).catch(() => {});
+      } catch (_) {}
+    }
+
+    function getState(key, now = Date.now()) {
+      const e = key ? state.get(key) : null;
+      const failCount = Number(e?.failCount || 0);
+      const backoffUntilTs = Number(e?.backoffUntilTs || 0);
+      return { failCount, backoffUntilTs, active: now < backoffUntilTs };
+    }
+
+    function reset(key) {
+      if (!key || !state.has(key)) return false;
+      state.delete(key);
+      persist();
+      return true;
+    }
+
+    function recordResult(key, res, now = Date.now()) {
+      if (!key) return { failCount: 0, backoffUntilTs: 0, active: false };
+      if (res?.ok) {
+        reset(key);
+        return { failCount: 0, backoffUntilTs: 0, active: false };
+      }
+      const prev = state.get(key);
+      const failCount = Number(prev?.failCount || 0) + 1;
+      const waitMs = res?.reason === "not_hub_or_history_tab"
+        ? 600000
+        : Math.min(480000, 30000 * (2 ** Math.min(failCount - 1, 4)));
+      const backoffUntilTs = now + waitMs;
+      state.set(key, { failCount, backoffUntilTs });
+      persist();
+      return { failCount, backoffUntilTs, active: true };
+    }
+
+    return { rehydrate, getState, reset, recordResult };
+  }
+
+  self.GautoUI = { createForegroundUI, createSidenavBackoff };
 })();

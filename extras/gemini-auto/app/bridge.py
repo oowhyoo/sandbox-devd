@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import pathlib
+import random
 import secrets
 import signal
 import struct
@@ -38,6 +39,8 @@ class BridgeConfig:
     ws_port: int = field(default_factory=lambda: int(os.environ.get("GAUTO_BRIDGE_PORT", "9223")))
     app_origin: str = field(default_factory=lambda: os.environ.get("GAUTO_APP_ORIGIN", "https://gemini.google.com").rstrip("/"))
     tab_stagger_sec: float = field(default_factory=lambda: float(os.environ.get("GAUTO_TAB_STAGGER_SEC", "10.0")))
+    spawn_min_interval_sec: float = field(default_factory=lambda: max(0.0, float(os.environ.get("GAUTO_SPAWN_MIN_INTERVAL_SEC", "4.0"))))
+    spawn_jitter_max_sec: float = field(default_factory=lambda: max(0.0, float(os.environ.get("GAUTO_SPAWN_JITTER_MAX_SEC", "3.0"))))
     ws_wait_sec: float = 3.0
     ping_sec: float = 15.0
     ws_token: Optional[str] = None
@@ -137,6 +140,45 @@ def _normalize_signed_in_account(val) -> Optional[str]:
     return cleaned or None
 
 
+_REFRESH_EVENT_KINDS = ("dead_stream_refreshed", "remote_stall_refreshed")
+_REFRESH_WINDOW_SEC = 86400.0
+WARM_QUOTA_MAX_PCT = 80.0
+
+
+def _is_warm_quota_routable(usage: Optional[dict], max_pct: float = WARM_QUOTA_MAX_PCT) -> bool:
+    if not isinstance(usage, dict):
+        return True
+    raw = usage.get("current_pct")
+    if raw is None or isinstance(raw, bool):
+        return True
+    try:
+        return float(raw) < max_pct
+    except (TypeError, ValueError):
+        return True
+
+
+def _load_recent_refresh_epochs(ev_file: pathlib.Path, now: float, window_sec: float = _REFRESH_WINDOW_SEC) -> list:
+    if not ev_file.is_file():
+        return []
+    cutoff = now - window_sec
+    epochs = []
+    try:
+        for line in ev_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "refreshed" not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("kind") in _REFRESH_EVENT_KINDS:
+                ep = float(rec.get("epoch") or 0.0)
+                if ep >= cutoff:
+                    epochs.append(ep)
+    except OSError:
+        return []
+    return epochs
+
+
 def _atomic_write_json(path: pathlib.Path, doc: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
@@ -155,6 +197,8 @@ class ExtensionBridge:
         self.ws_ready, self.ws_port_bound = asyncio.Event(), self.cfg.ws_port
         self.boot_id, self.ws_gen = secrets.token_hex(4), 0
         self.rpc_seq, self.pending_rpcs, self.idem_inflight, self.idem_cache = 0, {}, {}, {}
+        self._mono_clock, self._async_sleep, self._spawn_rng, self._next_spawn_mono = time.monotonic, asyncio.sleep, random.Random(), 0.0
+        self._refresh_epochs = _load_recent_refresh_epochs(self.cfg.state_dir / "events.jsonl", now)
         self.summary = self._initial_summary(now)
         self._check_control_file(now, push=False)
 
@@ -166,11 +210,18 @@ class ExtensionBridge:
                 approved, refreshes = int(prev.get("total_approved") or 0), int(prev.get("total_dead_stream_refreshes") or 0)
             except Exception:
                 pass
-        return {"auth_state": "CHECKING", "captcha_halt": False, "signed_in_account": None, "active_leases": 0, "last_activity_ts": now, "total_approved": approved, "total_refreshes": refreshes, "usage": None, "tabs": []}
+        return {"auth_state": "CHECKING", "captcha_halt": False, "signed_in_account": None, "active_leases": 0, "last_activity_ts": now, "total_approved": approved, "total_refreshes": refreshes, "ext_version": None, "usage": None, "warm_pool": None, "tabs": []}
+
+    def _recent_refreshes_24h(self, now: float) -> int:
+        cutoff = now - _REFRESH_WINDOW_SEC
+        self._refresh_epochs = [ep for ep in self._refresh_epochs if ep >= cutoff]
+        return len(self._refresh_epochs)
 
     def log_event(self, kind: str, **fields) -> None:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
         ev_file, now = self.cfg.state_dir / "events.jsonl", time.time()
+        if kind in _REFRESH_EVENT_KINDS:
+            self._refresh_epochs.append(now)
         rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "epoch": round(now, 3), "kind": kind, **fields}
         try:
             with ev_file.open("a", encoding="utf-8") as f:
@@ -198,7 +249,10 @@ class ExtensionBridge:
             "ws_connected": bool(self.ws_ready.is_set()),
             "auth_state": self.summary["auth_state"], "signed_in_account": self.summary["signed_in_account"], "active_leases": int(self.summary["active_leases"]),
             "total_approved": int(self.summary["total_approved"]), "total_dead_stream_refreshes": int(self.summary["total_refreshes"]),
+            "dead_stream_refreshes_24h": self._recent_refreshes_24h(now),
+            "ext_version": self.summary.get("ext_version"),
             "usage": self.summary.get("usage"),
+            "warm_pool": self.summary.get("warm_pool"),
             "tabs": list(self.summary["tabs"]),
         }
         try:
@@ -280,11 +334,13 @@ class ExtensionBridge:
         else:
             signed_in = self.summary.get("signed_in_account")
         usage_val = snap.get("usage") if isinstance(snap.get("usage"), dict) else self.summary.get("usage")
+        warm_val = snap.get("warm_pool") if isinstance(snap.get("warm_pool"), dict) else self.summary.get("warm_pool")
+        ext_ver = str(snap.get("ext_version") or self.summary.get("ext_version") or "").strip() or None
         self.summary.update({
             "auth_state": new_auth, "captcha_halt": bool(snap.get("captcha_halt")), "signed_in_account": signed_in, "active_leases": int(snap.get("active_leases", 0)),
             "last_activity_ts": max(float(self.summary["last_activity_ts"]), float(snap.get("last_activity_ts") or 0.0)),
             "total_approved": int(snap.get("total_approved", self.summary["total_approved"])),
-            "total_refreshes": int(snap.get("total_refreshes", self.summary["total_refreshes"])), "usage": usage_val, "tabs": list(snap.get("tabs") or []),
+            "total_refreshes": int(snap.get("total_refreshes", self.summary["total_refreshes"])), "ext_version": ext_ver, "usage": usage_val, "warm_pool": warm_val, "tabs": list(snap.get("tabs") or []),
         })
         self.dirty = True
 
@@ -441,18 +497,36 @@ class ExtensionBridge:
         finally:
             self.idem_inflight.pop(idem_key, None)
 
+    async def _pace_spawn(self) -> float:
+        base = max(0.0, float(self.cfg.spawn_min_interval_sec))
+        jitter = max(0.0, float(self.cfg.spawn_jitter_max_sec))
+        if base <= 0.0 and jitter <= 0.0:
+            return 0.0
+        now = float(self._mono_clock())
+        wait_sec = max(0.0, self._next_spawn_mono - now)
+        slot_start = now + wait_sec
+        step = base + (self._spawn_rng.uniform(0.0, jitter) if jitter > 0.0 else 0.0)
+        self._next_spawn_mono = slot_start + step
+        if wait_sec > 0.0:
+            self.log_event("spawn_paced", wait_sec=round(wait_sec, 3), next_step_sec=round(step, 3))
+            await self._async_sleep(wait_sec)
+        return wait_sec
+
     async def _dispatch_create_lease(self, body: dict) -> tuple:
         await self._require_ws_and_env(wake=True)
         files = self._validate_upload_files(body)
         fwd = dict(body, files=files) if files else body
         rid = str(body.get("request_id") or "")
-        return await self._call_idempotent(f"create:{rid}" if rid else "", "create_lease", fwd, timeout=90.0 if files else 45.0)
+        idem_key = f"create:{rid}" if rid else ""
+        if not (idem_key and (idem_key in self.idem_cache or idem_key in self.idem_inflight)):
+            await self._pace_spawn()
+        return await self._call_idempotent(idem_key, "create_lease", fwd, timeout=90.0 if files else 45.0)
 
     async def _dispatch_root(self, method: str, path: str, body: dict) -> Optional[tuple]:
         if (method, path) in (("GET", "/v1/health"), ("POST", "/v1/wake")):
             is_wake = method == "POST"
             woke = await self._require_ws_and_env(wake=is_wake, renew=is_wake)
-            return 200, {"ok": True, "mode": self.mode, "woke": woke, "renewed": bool(is_wake and self.mode == "guard"), "auth_state": self.summary["auth_state"], "active_leases": self.summary["active_leases"]}
+            return 200, {"ok": True, "mode": self.mode, "woke": woke, "renewed": bool(is_wake and self.mode == "guard"), "auth_state": self.summary["auth_state"], "active_leases": self.summary["active_leases"], "ext_version": self.summary.get("ext_version"), "warm_pool": self.summary.get("warm_pool")}
         if (method, path) in (("GET", "/v1/usage"), ("POST", "/v1/usage")):
             await self._require_ws_and_env(wake=False)
             st, doc = await self._call_ext_rpc("get_usage", body, timeout=35.0)
@@ -481,10 +555,29 @@ class ExtensionBridge:
             return await self._call_ext_rpc("history_delete", body, timeout=45.0)
         return None
 
+    async def _dispatch_warm(self, method: str, path: str, body: dict) -> Optional[tuple]:
+        if (method, path) == ("GET", "/v1/warm"):
+            await self._require_ws_and_env(wake=False)
+            return await self._call_ext_rpc("warm_status", {})
+        if (method, path) == ("POST", "/v1/warm/replenish"):
+            if not body.get("ignore_quota") and not _is_warm_quota_routable(self.summary.get("usage")):
+                return 200, {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "quota_hot",
+                    "warm_pool": self.summary.get("warm_pool"),
+                }
+            await self._require_ws_and_env(wake=True)
+            return await self._call_ext_rpc("replenish_warm", body)
+        return None
+
     async def _dispatch_http(self, method: str, path: str, body: dict) -> tuple:
         hit = await self._dispatch_root(method, path, body)
         if hit is not None:
             return hit
+        warm_hit = await self._dispatch_warm(method, path, body)
+        if warm_hit is not None:
+            return warm_hit
         parts = [p for p in path.split("/") if p]
         if len(parts) >= 3 and parts[:2] == ["v1", "leases"]:
             return await self._dispatch_lease_item(method, parts[2], parts[3:], body)
@@ -571,6 +664,7 @@ class ExtensionBridge:
 
     async def serve(self) -> None:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        prune_diag_if_needed(self.cfg.state_dir)
         if self.cfg.sock_path.exists():
             self.cfg.sock_path.unlink()
         ws_srv = await asyncio.start_server(self._handle_ws_client, self.cfg.ws_host, self.cfg.ws_port)

@@ -134,6 +134,9 @@ class FakeExtensionPeer:
                 "weekly_reset": "Resets Dec 26 at 10:44 PM",
             }
             self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "cached": False, "usage": usage}})
+        elif action in ("warm_status", "replenish_warm"):
+            wp = {"target": 1, "tab_id": 77, "ready": True, "hits": 2, "misses": 0, "replenishes": 3, "recycles": 0}
+            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "warm_pool": wp}})
 
     def _loop(self) -> None:
         try:
@@ -465,7 +468,7 @@ class BridgeRPCTests(unittest.TestCase):
                     hits.append(f"{path.relative_to(root)}:{idx}: {line.strip()}")
         self.assertEqual(hits, [], msg="Unexpected authuser / /u/N references:\n" + "\n".join(hits))
         manifest = json.loads((root / "extension" / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "4.0.14")
+        self.assertEqual(manifest["version"], "4.0.19")
 
     def test_attach_lease_wakes_coalesces_and_forwards_errors(self):
         _td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
@@ -590,6 +593,70 @@ class BridgeRPCTests(unittest.TestCase):
         st_disk = json.loads((td / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(st_disk["usage"]["current_pct"], 12)
         self.assertEqual(st_disk["usage"]["weekly_pct"], 65)
+
+    def test_warm_pool_status_passthrough_and_endpoints(self):
+        td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
+        peer = FakeExtensionPeer(bridge.ws_port_bound)
+        self.addCleanup(peer.close)
+        warm_snap = {"target": 1, "tab_id": 77, "ready": True, "age_s": 14, "hits": 2, "misses": 0}
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "active_leases": 0, "warm_pool": warm_snap}})
+        time.sleep(0.1)
+
+        st_disk = json.loads((td / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_disk["warm_pool"]["tab_id"], 77)
+        self.assertTrue(st_disk["warm_pool"]["ready"])
+
+        st_h, d_h = self._unix_req(cfg.sock_path, "GET", "/v1/health")
+        self.assertEqual(st_h, 200)
+        self.assertEqual(d_h["warm_pool"]["tab_id"], 77)
+
+        st_w, d_w = self._unix_req(cfg.sock_path, "GET", "/v1/warm")
+        self.assertEqual(st_w, 200)
+        self.assertTrue(d_w["warm_pool"]["ready"])
+
+        st_r, d_r = self._unix_req(cfg.sock_path, "POST", "/v1/warm/replenish", json_body={"force": True})
+        self.assertEqual(st_r, 200)
+        self.assertEqual(d_r["warm_pool"]["replenishes"], 3)
+
+        # Quota >= 80% gates replenish cleanly without waking or spawning
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "active_leases": 0, "usage": {"current_pct": 85}, "warm_pool": warm_snap}})
+        time.sleep(0.1)
+        st_hot, d_hot = self._unix_req(cfg.sock_path, "POST", "/v1/warm/replenish", json_body={"force": True})
+        self.assertEqual(st_hot, 200)
+        self.assertTrue(d_hot.get("skipped"))
+        self.assertEqual(d_hot.get("reason"), "quota_hot")
+
+        # Quota < 80% allows replenish again
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "active_leases": 0, "usage": {"current_pct": 40}, "warm_pool": warm_snap}})
+        time.sleep(0.1)
+        st_ok, d_ok = self._unix_req(cfg.sock_path, "POST", "/v1/warm/replenish", json_body={"force": True})
+        self.assertEqual(st_ok, 200)
+        self.assertFalse(d_ok.get("skipped", False))
+        self.assertEqual(d_ok["warm_pool"]["replenishes"], 3)
+
+    def test_dead_stream_refreshes_24h_excludes_old_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            now = time.time()
+            ev_lines = [
+                json.dumps({"epoch": now - 90000, "kind": "dead_stream_refreshed"}),
+                json.dumps({"epoch": now - 86500, "kind": "remote_stall_refreshed"}),
+                json.dumps({"epoch": now - 3600, "kind": "dead_stream_refreshed"}),
+                json.dumps({"epoch": now - 120, "kind": "remote_stall_refreshed"}),
+                json.dumps({"epoch": now - 60, "kind": "auto_approved"}),
+            ]
+            (td / "events.jsonl").write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
+            (td / "status.json").write_text(json.dumps({"total_dead_stream_refreshes": 253}), encoding="utf-8")
+            cfg = BridgeConfig(state_dir=td, sock_path=td / "s.sock", ws_port=0)
+            bridge = ExtensionBridge(cfg)
+            bridge.write_status()
+            st = json.loads((td / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["total_dead_stream_refreshes"], 253)
+            self.assertEqual(st["dead_stream_refreshes_24h"], 2)
+            bridge.log_event("dead_stream_refreshed")
+            bridge.write_status()
+            st2 = json.loads((td / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(st2["dead_stream_refreshes_24h"], 3)
 
 
 if __name__ == "__main__":

@@ -26,17 +26,29 @@ _Avoid_: worker tab, job slot
 A host-tracked handle binding a short task ID to a target **Account Sandbox**, its active **Worker Lease**, and its cloud **Chat Record**, created either by spawning a fresh Gemini Task or attaching an existing **Chat Record**.
 _Avoid_: job, thread handle, proxy session
 
-**Supervisor Session**:
-A lightweight **Task Session** (defaulting to `helium` and reused by title when active) triggered by the **Patrol Loop** to inspect, steer, or advance another **Task Session** without self-attachment or sidebar pollution.
-_Avoid_: monitor loop, self-watcher, watchdog tab
+**DAG Kernel**:
+The pure, deterministic scheduling engine (`task/dag_kernel.py`) that resolves mission dependency graphs, enforces per-repo/per-worktree/scoped mutex locks, budgets quota across **Account Sandbox** instances, and selects concurrent missions with zero LLM token overhead (`ADR-009`).
+_Avoid_: priority script, mission sorter
+
+**Event-Driven Dispatcher**:
+The host control-plane coordinator (`task/dispatcher.py`, `gtask dispatch`) that watches lease state transitions via Linux `inotify`, reconciles mission states against `missions.json`, injects 3-tier memory playbooks, and wakes **Semantic Brain** sessions strictly on the 4 `ADR-009` triggers.
+_Avoid_: commander loop, polling scheduler
+
+**Semantic Brain**:
+A one-shot LLM **Task Session** (`role: "brain:<trigger>"`) woken by the **Event-Driven Dispatcher** strictly on one of the 4 `ADR-009` triggers (`dag_decomposition`, `anti_laziness_verification`, `deadlock_exception`, `paradigm_rfc_reflection`), never for routine polling or prose state copying.
+_Avoid_: macro observer, polling commander, supervisor queue
+
+**3-Tier Agent Memory**:
+The host-side memory store (`task/memory.py`, under `<GAUTO_ROOT>/memory/`) comprising Hot Injected Playbooks (`playbooks.json`, Top-3 `<= 900` chars injected on dispatch), Warm Distilled Rules (promoted from failure episodes and pruned on low help-rate/staleness), and Cold Episode Logs (`episodes.jsonl`).
+_Avoid_: chat cache, prompt dump
 
 **Quota Cooldown**:
 A per-(**Account Sandbox**, model) temporary backoff window recorded on the host when a model hits its 5-hour rolling quota or a sandbox halts on CAPTCHA/auth, steering `--auto` dispatch to fail over to another healthy **Account Sandbox** or downgrade from `neon` to `helium`.
 _Avoid_: rate-limit flag, ban timer, throttle cache
 
 **Patrol Loop**:
-A host-side scheduled check (`gtask patrol`) that reconciles live **Worker Lease** states, reclaims idle leases, records **Quota Cooldown** transitions, and optionally triggers a **Supervisor Session** for queued missions.
-_Avoid_: cron poller, infinite watcher, daemon loop
+A host-side watchdog check (`gtask patrol`) that reconciles live **Worker Lease** states, reclaims idle leases and completed `brain:*` sessions, records **Quota Cooldown** transitions, detects dead-stream stalls (`META-06`), runs **3-Tier Agent Memory** maintenance, and delegates mission dispatch to the **Event-Driven Dispatcher**.
+_Avoid_: cron poller, infinite watcher, patrol queue
 
 **History Worker Tab**:
 A dedicated, single-concurrency background Gemini Web tab managed by the extension to execute structural DOM sidebar pagination, conversation export, and cloud deletion without disrupting the **Pinned `/app` Hub**, **Passive Guard Tab** pool, or active **Worker Lease** slots.

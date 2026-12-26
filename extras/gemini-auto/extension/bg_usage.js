@@ -34,19 +34,32 @@
     async function pollUsageSnapshot(tabId, timeoutMs = 12000) {
       const deadline = Date.now() + timeoutMs;
       let lastRes = null;
+      let lastFailureReason = '';
       while (Date.now() < deadline) {
         try {
           const res = await chrome.tabs.sendMessage(tabId, { type: 'GAUTO_EXTRACT_USAGE' });
           if (res && res.ok) {
             lastRes = res;
             if (res.ready) return res;
+          } else if (res && res.reason) {
+            lastFailureReason = String(res.reason);
           }
         } catch (_) {
           await ctx.ensureTabInjected(tabId);
         }
         await sleep(250);
       }
-      return lastRes || { ok: false, ready: false, reason: 'usage_extract_timeout' };
+      if (lastRes && lastRes.ready === false) {
+        return { ok: false, ready: false, reason: String(lastRes.reason || 'usage_not_ready_timeout') };
+      }
+      if (lastFailureReason) {
+        return { ok: false, ready: false, reason: lastFailureReason };
+      }
+      return { ok: false, ready: false, reason: 'usage_extract_timeout' };
+    }
+
+    function hasValidUsageSnapshot(res) {
+      return Boolean(res && res.ok && res.ready === true && res.usage && typeof res.usage === 'object');
     }
 
     async function fetchUsage(payload = {}) {
@@ -67,8 +80,15 @@
         await waitTabComplete(tabId, 18000);
         await ctx.ensureTabInjected(tabId);
         const res = await pollUsageSnapshot(tabId, 12000);
-        if (!res || !res.ok) {
-          throw makeRpcError(502, 'ERR_USAGE_EXTRACT_FAILED', String(res?.reason || 'usage extract failed'));
+        if (!hasValidUsageSnapshot(res)) {
+          const reason = String(res?.reason || (res?.ready === false ? 'usage_not_ready_timeout' : 'usage extract failed'));
+          if (cachedUsage && res?.ready === false && reason.includes('timeout')) {
+            return {
+              httpStatus: 200,
+              data: { ok: true, cached: true, stale: true, reason, usage: cachedUsage }
+            };
+          }
+          throw makeRpcError(502, 'ERR_USAGE_EXTRACT_FAILED', reason);
         }
         cachedUsage = {
           fetched_at: Math.floor(Date.now() / 1000),

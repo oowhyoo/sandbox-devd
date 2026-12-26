@@ -5,14 +5,21 @@ import re
 import time
 import urllib.parse
 import uuid
-from typing import Callable
+from typing import Callable, Optional
 
-from account_ctx import AccountError, list_accounts, load_account
-from app.diag_store import DIAG_FILENAME, extract_chat_id
+from account_ctx import load_account
 from swarm.lease_client import UnixLeaseClient
+from task.anomalies import _card_skip_is_transient, _find_halt_anomaly
+from task.lifecycle import (
+    DEFAULT_WAIT_POLL_SEC,
+    DEFAULT_WAIT_TIMEOUT,
+    cmd_prune,
+    reconcile_active_accounts,
+    wait_for_tasks,
+)
 from task.quota import QuotaStore
 from task.router import list_account_snapshots, select_target, select_target_with_quota
-from task.store import TaskError, TaskStore, parse_duration, utc_now_iso
+from task.store import TaskError, TaskStore, merge_chat_url, parse_duration, task_title_match_rank, utc_now_iso
 from task.uploads import cleanup_staged_uploads, stage_upload_files, validate_upload_paths
 
 VALID_MODELS = ("helium", "neon", "carbon")
@@ -23,12 +30,11 @@ _CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CHAT_PATH_RE = re.compile(r"^/app/([A-Za-z0-9_-]+)/?$")
 LATEST_RESPONSE_PREVIEW_CHARS = 500
 _HALT_LEASE_STATUSES = {"AUTH_REQUIRED", "CAPTCHA_HALT", "TAB_CLOSED"}
-_SANDBOX_HALT_KINDS = {
-    "captcha_breaker_halt": "captcha_challenge",
-    "captcha_challenge": "captcha_challenge",
-    "auth_required": "auth_required",
-    "stale_auth_tab_closed": "auth_required",
-}
+_REUSE_FALLBACK_ERROR_CODES = frozenset({
+    "ERR_LEASE_NOT_FOUND",
+    "ERR_STEER_BUDGET_EXCEEDED",
+    "ERR_UNKNOWN_TASK",
+})
 
 
 def _extract_error(doc: dict, fallback_code: str) -> tuple:
@@ -57,18 +63,19 @@ def cmd_accounts(root=None, client_factory: Callable = UnixLeaseClient) -> dict:
     return {"ok": True, "accounts": list_account_snapshots(root=root, client_factory=client_factory)}
 
 
-def _find_reusable_task(store: TaskStore, title: str, account: str) -> dict:
-    if not title:
-        return {}
+def _find_reusable_task(store: TaskStore, title: str, account: str, role: str = "") -> dict:
+    fallback = {}
     for rec in reversed(store.list_tasks()):
-        if rec.get("status") != "ACTIVE":
+        if rec.get("status") != "ACTIVE" or (account and rec.get("account") != account):
             continue
-        if account and rec.get("account") != account:
+        if int(rec.get("steer_count") or 0) >= int(rec.get("max_steers") or DEFAULT_MAX_STEERS):
             continue
-        raw_t = str(rec.get("title") or "").removesuffix(" - Google Gemini").strip()
-        if raw_t == title and int(rec.get("steer_count") or 0) < int(rec.get("max_steers") or DEFAULT_MAX_STEERS):
+        rank = task_title_match_rank(rec, title, role=role)
+        if rank == 2:
             return rec
-    return {}
+        if rank == 1 and not fallback:
+            fallback = rec
+    return fallback
 
 
 def _create_remote_lease(client, state_dir, spec: dict) -> dict:
@@ -97,7 +104,12 @@ def _create_remote_lease(client, state_dir, spec: dict) -> dict:
 def _try_reuse_session(store: TaskStore, opts: dict, title: str, client_factory: Callable) -> dict:
     if not opts.get("reuse") or not title:
         return {}
-    reusable = _find_reusable_task(store, title, str(opts.get("account") or "").strip())
+    reusable = _find_reusable_task(
+        store,
+        title,
+        str(opts.get("account") or "").strip(),
+        role=str(opts.get("role") or "").strip().lower(),
+    )
     if not reusable:
         return {}
     try:
@@ -108,15 +120,19 @@ def _try_reuse_session(store: TaskStore, opts: dict, title: str, client_factory:
             client_factory=client_factory,
         )
         return dict(sent, reused=True)
-    except TaskError:
-        return {}
+    except TaskError as exc:
+        if exc.code in _REUSE_FALLBACK_ERROR_CODES:
+            return {}
+        raise
 
 
 def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
     prompt, model, max_steers, idle_sec = _validate_new_opts(opts)
     upload_paths = validate_upload_paths(opts.get("files"))
     title = str(opts.get("title") or "").strip()
-    reused = _try_reuse_session(store, {"reuse": opts.get("reuse"), "account": opts.get("account"), "prompt": prompt, "model": model, "files": opts.get("files")}, title, client_factory)
+    role = str(opts.get("role") or "").strip().lower()
+    reuse_opts = {"reuse": opts.get("reuse"), "account": opts.get("account"), "role": role, "prompt": prompt, "model": model, "files": opts.get("files")}
+    reused = _try_reuse_session(store, reuse_opts, title, client_factory)
     if reused:
         return reused
     route_opts = {"account": opts.get("account"), "auto": bool(opts.get("auto")), "model": model, "fallback": bool(opts.get("fallback"))}
@@ -128,19 +144,21 @@ def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseCl
         ctx.state_dir,
         {"model": model, "prompt": prompt, "title": title, "idle_sec": idle_sec, "request_id": str(opts.get("request_id") or uuid.uuid4()), "upload_paths": upload_paths},
     )
-    record = store.create_task(
-        {
-            "account": ctx.name,
-            "lease_id": str(cr_doc.get("lease_id") or ""),
-            "chat_url": str(cr_doc.get("chat_url") or ""),
-            "title": str(cr_doc.get("desired_title") or title),
-            "model": str(cr_doc.get("model") or model),
-            "status": "ACTIVE",
-            "steer_count": 0,
-            "max_steers": max_steers,
-            "idle_timeout_sec": idle_sec,
-        }
-    )
+    fields = {
+        "account": ctx.name,
+        "lease_id": str(cr_doc.get("lease_id") or ""),
+        "chat_url": str(cr_doc.get("chat_url") or ""),
+        "title": str(cr_doc.get("desired_title") or title),
+        "requested_title": title,
+        "model": str(cr_doc.get("model") or model),
+        "status": "ACTIVE",
+        "steer_count": 0,
+        "max_steers": max_steers,
+        "idle_timeout_sec": idle_sec,
+    }
+    if role:
+        fields["role"] = role
+    record = store.create_task(fields)
     QuotaStore(root=store.root).record_dispatch(ctx.name, model)
     extra = {"fallback_from": fallback_from} if fallback_from else {}
     return dict(record, ok=True, **extra)
@@ -250,22 +268,17 @@ def cmd_attach(store: TaskStore, opts: dict, client_factory: Callable = UnixLeas
     return _persist_attached_task(store, ctx.name, att_doc, cfg)
 
 
-def _reconcile_active_accounts(store: TaskStore, tasks: list, client_factory: Callable) -> None:
-    active_accounts = sorted({t.get("account") for t in tasks if t.get("status") == "ACTIVE" and t.get("account")})
-    for acct_name in active_accounts:
-        try:
-            ctx = load_account(acct_name, root=store.root)
-        except AccountError:
-            continue
-        st, doc = client_factory(ctx.sock_path).list_leases()
-        if st != 200 or not doc.get("ok"):
-            continue
-        live_ids = {
-            str(item.get("lease_id"))
-            for item in (doc.get("leases") or [])
-            if isinstance(item, dict) and item.get("lease_id")
-        }
-        store.reconcile_account(acct_name, live_ids)
+def _overlay_live_lease(rec: dict, live_by_lease: dict) -> dict:
+    out = dict(rec)
+    meta = live_by_lease.get((out.get("account", ""), out.get("lease_id", "")))
+    if not isinstance(meta, dict):
+        return out
+    out["turn_seq"] = max(int(out.get("turn_seq") or 0), int(meta.get("turn_seq") or 0))
+    out["is_generating"] = bool(meta.get("is_generating"))
+    out["lease_status"] = str(meta.get("status") or "")
+    out["has_pending_card"] = bool(meta.get("has_pending_card"))
+    out["approvals"] = int(meta.get("approvals") or 0)
+    return out
 
 
 def cmd_ls(
@@ -278,101 +291,17 @@ def cmd_ls(
     initial = store.list_tasks()
     if acct_filter:
         initial = [t for t in initial if t.get("account") == acct_filter]
-    _reconcile_active_accounts(store, initial, client_factory)
+    live_by_lease = reconcile_active_accounts(store, initial, client_factory) or {}
     tasks = store.list_tasks()
     if acct_filter:
         tasks = [t for t in tasks if t.get("account") == acct_filter]
     if not show_all:
         tasks = [t for t in tasks if t.get("status") == "ACTIVE"]
-    return {"ok": True, "tasks": tasks}
+    enriched = [_overlay_live_lease(t, live_by_lease) for t in tasks]
+    return {"ok": True, "tasks": enriched}
 
 
-def _read_jsonl_tail(path: pathlib.Path, max_lines: int = 200) -> list:
-    if not path.is_file():
-        return []
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
-    except OSError:
-        return []
-    rows = []
-    for line in lines:
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            rows.append(obj)
-    return rows
-
-
-def _row_matches_chat(row: dict, chat_id: str) -> bool:
-    if not chat_id:
-        return False
-    row_cid = str(row.get("chat_id") or "")
-    if row_cid == chat_id:
-        return True
-    return extract_chat_id(str(row.get("url") or "")) == chat_id
-
-
-def _match_anomaly_row(row: dict, chat_id: str) -> dict:
-    kind = str(row.get("kind") or "").lower()
-    reason = str(row.get("reason") or "").lower()
-    if kind == "card_skipped" and "button_disabled" in reason and _row_matches_chat(row, chat_id):
-        return {
-            "kind": "card_skipped",
-            "reason": "card_skipped (button_disabled)",
-            "chat_id": chat_id,
-            "ts": str(row.get("ts") or ""),
-        }
-    if kind in _SANDBOX_HALT_KINDS:
-        if not chat_id or not (row.get("chat_id") or row.get("url")) or _row_matches_chat(row, chat_id):
-            return {
-                "kind": _SANDBOX_HALT_KINDS[kind],
-                "reason": _SANDBOX_HALT_KINDS[kind],
-                "chat_id": chat_id,
-                "ts": str(row.get("ts") or ""),
-            }
-    return {}
-
-
-def _latest_approval_epoch(ctx, chat_id: str) -> float:
-    best = 0.0
-    for row in _read_jsonl_tail(ctx.events_file):
-        if str(row.get("kind") or "").lower() != "auto_approved":
-            continue
-        if not _row_matches_chat(row, chat_id):
-            continue
-        ep = float(row.get("epoch") or 0.0)
-        if ep > best:
-            best = ep
-    return best
-
-
-def _card_skip_is_transient(row: dict, approved_epoch: float, lease: dict) -> bool:
-    skip_epoch = float(row.get("epoch") or 0.0)
-    if approved_epoch > 0.0 and (skip_epoch <= 0.0 or approved_epoch >= skip_epoch):
-        return True
-    has_card = bool(lease.get("has_pending_card"))
-    if str(lease.get("status") or "") == "TURN_COMPLETED" and not has_card:
-        return True
-    if skip_epoch > 0.0 and not has_card and (time.time() - skip_epoch) < 3.0:
-        return True
-    return False
-
-
-def _find_halt_anomaly(ctx, chat_url: str, lease=None) -> dict:
-    chat_id = extract_chat_id(chat_url)
-    approved_epoch = _latest_approval_epoch(ctx, chat_id)
-    lease_info = lease if isinstance(lease, dict) else {}
-    for path in (ctx.state_dir / DIAG_FILENAME, ctx.events_file):
-        for row in reversed(_read_jsonl_tail(path)):
-            hit = _match_anomaly_row(row, chat_id)
-            if not hit:
-                continue
-            if hit["kind"] == "card_skipped" and _card_skip_is_transient(row, approved_epoch, lease_info):
-                continue
-            return hit
-    return {}
+# Anomaly and card_skipped correlation live in task.anomalies (re-exported above).
 
 
 def _truncate_response(text: str, full: bool, max_chars: int = LATEST_RESPONSE_PREVIEW_CHARS) -> tuple:
@@ -392,7 +321,7 @@ def _require_task(store: TaskStore, task_id: str) -> tuple:
 
 def _apply_lease_update(item: dict, lease: dict, status: str, halt_reason: str) -> None:
     if lease.get("chat_url"):
-        item["chat_url"] = str(lease["chat_url"])
+        item["chat_url"] = merge_chat_url(item.get("chat_url", ""), str(lease["chat_url"]))
     if lease.get("title"):
         item["title"] = str(lease["title"])
     if lease.get("model"):
@@ -540,6 +469,8 @@ def _apply_send_metadata(item: dict, doc: dict, model: str, title: str) -> None:
     item["steer_count"] = int(item.get("steer_count") or 0) + 1
     item["status"] = "ACTIVE"
     item["last_activity_at"] = utc_now_iso()
+    if doc.get("chat_url"):
+        item["chat_url"] = merge_chat_url(item.get("chat_url", ""), str(doc["chat_url"]))
     if model:
         item["model"] = str(doc.get("model") or model)
     if title:
@@ -617,69 +548,47 @@ def cmd_stop(
     }
 
 
-_TERMINAL_WAIT_STATUSES = {"TURN_COMPLETED", "HALTED"}
-DEFAULT_WAIT_TIMEOUT = "10m"
-DEFAULT_WAIT_POLL_SEC = 0.25
-
-
-def _poll_wait_once(store: TaskStore, task_ids: list, client_factory: Callable) -> list:
-    return [cmd_read(store, tid, full=False, client_factory=client_factory) for tid in task_ids]
-
-
-def _wait_is_done(snapshots: list, wait_any: bool) -> bool:
-    flags = [s.get("status") in _TERMINAL_WAIT_STATUSES for s in snapshots]
-    return any(flags) if wait_any else all(flags)
-
-
-def _wait_backoff(poll_sec: float, remaining: float, timeout_sec: int) -> float:
-    time.sleep(min(poll_sec, remaining))
-    return min(5.0, poll_sec * 1.5) if timeout_sec > 5 else poll_sec
-
-
-def _format_halt_summary(halted: list) -> str:
-    parts = [
-        f"{s['task_id']}({s['halt_reason']} vnc_port={s['vnc_port']} url={s['chat_url']})"
-        for s in halted
-    ]
-    return "Task session halted: " + ", ".join(parts)
-
-
 def cmd_wait(
     store: TaskStore,
     task_ids: list,
     timeout_spec: str = DEFAULT_WAIT_TIMEOUT,
-    wait_any: bool = False,
+    wait_opts: Optional[dict] = None,
     client_factory: Callable = UnixLeaseClient,
 ) -> dict:
-    ids = [str(t or "").strip() for t in task_ids if str(t or "").strip()]
-    if not ids:
-        raise TaskError("ERR_INVALID_ARGS", "At least one task_id is required", 2)
-    timeout_sec = parse_duration(timeout_spec or DEFAULT_WAIT_TIMEOUT)
-    deadline = time.monotonic() + timeout_sec
-    poll_sec = DEFAULT_WAIT_POLL_SEC if timeout_sec <= 5 else 1.0
-    snapshots = []
-    while True:
-        snapshots = _poll_wait_once(store, ids, client_factory)
-        if _wait_is_done(snapshots, wait_any):
-            break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TaskError(
-                "ERR_WAIT_TIMEOUT",
-                f"Timed out after {timeout_spec} waiting for {', '.join(ids)}",
-                1,
-                extra={"sessions": snapshots},
-            )
-        poll_sec = _wait_backoff(poll_sec, remaining, timeout_sec)
-    halted = [s for s in snapshots if s.get("status") == "HALTED"]
-    if halted:
-        raise TaskError(
-            "ERR_TASK_HALTED",
-            _format_halt_summary(halted),
-            1,
-            extra={"sessions": snapshots},
-        )
-    return {"ok": True, "outcome": "COMPLETED", "sessions": snapshots}
+    return wait_for_tasks(
+        store,
+        task_ids,
+        read_fn=lambda s, tid: cmd_read(s, tid, full=False, client_factory=client_factory),
+        timeout_spec=timeout_spec,
+        opts=wait_opts,
+    )
+
+
+def _purge_released_chat_history(store: TaskStore, ctx: object, chat_url: str, purge_opts: dict) -> dict:
+    from history.client import HistoryClient, HistoryError, extract_chat_id_from_url
+    from history.runner import run_delete
+    from history.store import HistoryStore
+
+    chat_id = extract_chat_id_from_url(str(chat_url or ""))
+    if not chat_id:
+        return {"ok": True, "mode": "skipped", "reason": "no_chat_id", "chat_id": ""}
+    h_factory = purge_opts.get("history_client_factory")
+    h_client = (
+        h_factory(ctx.sock_path, ctx.status_file, store.tasks_path)
+        if h_factory is not None
+        else HistoryClient(ctx.sock_path, status_file=ctx.status_file, tasks_file=store.tasks_path)
+    )
+    opts = {
+        "ids": chat_id,
+        "execute": bool(purge_opts.get("execute")),
+        "include_pinned": False,
+        "delay_range": str(purge_opts.get("delay_range") or "0,0"),
+    }
+    try:
+        report = run_delete(h_client, HistoryStore(ctx.history_dir), opts)
+    except HistoryError as exc:
+        raise TaskError(exc.code, exc.message, 1) from exc
+    return dict(report, chat_id=chat_id)
 
 
 def cmd_rm(
@@ -687,6 +596,7 @@ def cmd_rm(
     task_id: str,
     keep_record: bool = False,
     client_factory: Callable = UnixLeaseClient,
+    purge_opts: Optional[dict] = None,
 ) -> dict:
     _ = keep_record
     tid = str(task_id or "").strip()
@@ -702,96 +612,62 @@ def cmd_rm(
 
     def _mark_released(item: dict) -> None:
         item["status"] = "RELEASED"
+        if isinstance(doc, dict) and doc.get("chat_url"):
+            item["chat_url"] = merge_chat_url(item.get("chat_url", ""), str(doc["chat_url"]))
 
     updated = store.update_task(tid, _mark_released) or dict(record, status="RELEASED")
-    return dict(updated, ok=True)
+    result = dict(updated, ok=True)
+    if isinstance(purge_opts, dict) and purge_opts.get("enabled"):
+        result["history_purge"] = _purge_released_chat_history(store, ctx, updated.get("chat_url", ""), purge_opts)
+    return result
 
 
-def _parse_iso_ts(raw) -> float:
-    text = str(raw or "").strip()
-    if not text:
-        return 0.0
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.datetime.fromisoformat(text)
-    except ValueError:
-        return 0.0
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.timezone.utc)
-    return dt.timestamp()
-
-
-def _is_idle_completed(lease: dict, task: dict, override_sec: int, now_ts: float) -> bool:
-    if str(lease.get("status") or "") != "TURN_COMPLETED":
-        return False
-    if lease.get("is_generating") or lease.get("has_pending_card"):
-        return False
-    if int(lease.get("active_streams") or 0) > 0:
-        return False
-    threshold = override_sec or int(task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or parse_duration(DEFAULT_IDLE_SPEC))
-    last_ts = _parse_iso_ts(lease.get("last_activity_at")) or _parse_iso_ts(task.get("last_activity_at")) or _parse_iso_ts(task.get("updated_at"))
-    if last_ts <= 0.0:
-        return False
-    return (now_ts - last_ts) >= threshold
-
-
-def _active_tasks_by_lease(store: TaskStore, acct_name: str) -> dict:
-    return {
-        str(t["lease_id"]): t
-        for t in store.list_tasks()
-        if t.get("account") == acct_name and t.get("status") == "ACTIVE" and t.get("lease_id")
-    }
-
-
-def _release_one_idle(store: TaskStore, acct_name: str, client, lease: dict, task: dict):
-    lid = str(lease["lease_id"])
-    rel_st, rel_doc = client.release_lease(lid)
-    if rel_st not in (200, 404) and not rel_doc.get("ok"):
-        return None
-    tid = str(task.get("task_id") or "")
-    if tid:
-        store.update_task(tid, lambda item: item.__setitem__("status", "RELEASED"))
-    return {
-        "account": acct_name,
-        "lease_id": lid,
-        "task_id": tid or lid,
-        "chat_url": str(task.get("chat_url") or lease.get("chat_url") or ""),
-    }
-
-
-def _prune_account(store: TaskStore, acct, override_sec: int, client_factory: Callable) -> list:
-    client = client_factory(acct.sock_path)
-    st, doc = client.list_leases()
-    if st != 200 or not doc.get("ok"):
-        return []
-    tasks_by_lease = _active_tasks_by_lease(store, acct.name)
-    now_ts = time.time()
-    reclaimed = []
-    for lease in (doc.get("leases") or []):
-        if not isinstance(lease, dict) or not lease.get("lease_id"):
-            continue
-        task = tasks_by_lease.get(str(lease["lease_id"])) or {}
-        if not _is_idle_completed(lease, task, override_sec, now_ts):
-            continue
-        entry = _release_one_idle(store, acct.name, client, lease, task)
-        if entry:
-            reclaimed.append(entry)
-    return reclaimed
-
-
-def cmd_prune(
+def cmd_export(
     store: TaskStore,
-    idle_spec: str = "",
-    client_factory: Callable = UnixLeaseClient,
+    task_id: str,
+    opts: Optional[dict] = None,
+    history_client_factory: Optional[Callable] = None,
 ) -> dict:
-    override_sec = parse_duration(idle_spec) if str(idle_spec or "").strip() else 0
-    reclaimed = []
-    for acct in list_accounts(root=store.root):
-        reclaimed.extend(_prune_account(store, acct, override_sec, client_factory))
-    return {
-        "ok": True,
-        "reclaimed_count": len(reclaimed),
-        "reclaimed_ids": [r["task_id"] for r in reclaimed],
-        "reclaimed": reclaimed,
+    from history.client import HistoryClient, HistoryError, extract_chat_id_from_url
+    from history.runner import run_export
+    from history.store import HistoryStore
+
+    cfg_opts = opts if isinstance(opts, dict) else {}
+    tid = str(task_id or "").strip()
+    record = store.get_task(tid)
+    if not record:
+        raise TaskError("ERR_UNKNOWN_TASK", f"Unknown task {tid!r}", 2)
+    chat_url = str(record.get("chat_url") or "")
+    chat_id = extract_chat_id_from_url(chat_url)
+    if not chat_id:
+        raise TaskError("ERR_NO_CHAT_ID", f"Task {tid!r} has no canonical /app/<id> chat_url to export", 1)
+    ctx = load_account(record["account"], root=store.root)
+    h_client = (
+        history_client_factory(ctx.sock_path, ctx.status_file, store.tasks_path)
+        if history_client_factory is not None
+        else HistoryClient(ctx.sock_path, status_file=ctx.status_file, tasks_file=store.tasks_path)
+    )
+    export_opts = {
+        "ids": chat_id,
+        "force": bool(cfg_opts.get("force")),
+        "include_thoughts_md": bool(cfg_opts.get("include_thoughts")),
+        "delay_range": str(cfg_opts.get("delay_range") or "0.2,0.5"),
+        "progress": False,
     }
+    try:
+        report = run_export(h_client, HistoryStore(ctx.history_dir), export_opts)
+    except HistoryError as exc:
+        raise TaskError(exc.code, exc.message, 1) from exc
+    return {
+        "ok": bool(report.get("ok")),
+        "task_id": tid,
+        "account": record["account"],
+        "chat_url": chat_url,
+        "exported": list(report.get("exported") or []),
+        "skipped": list(report.get("skipped") or []),
+        "failed": list(report.get("failed") or []),
+        "aborted_reason": report.get("aborted_reason"),
+    }
+
+
+# cmd_prune, wait_for_tasks, and reconcile_active_accounts live in task.lifecycle (re-exported above).

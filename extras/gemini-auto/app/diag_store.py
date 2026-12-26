@@ -8,8 +8,8 @@ from typing import Optional
 
 DIAG_FILENAME = "diagnostics.jsonl"
 EVENTS_FILENAME = "events.jsonl"
-MAX_DIAG_BYTES = 10_000_000
-COMPACT_TARGET_BYTES = 6_000_000
+MAX_DIAG_BYTES = 2_000_000
+COMPACT_TARGET_BYTES = 1_000_000
 RETENTION_SEC = 7 * 86400
 ANOMALY_GUARD_KINDS = frozenset({
     "entered_standby",

@@ -1,0 +1,211 @@
+import time
+from typing import Callable, Optional
+
+from account_ctx import AccountError, list_accounts, load_account
+from swarm.lease_client import UnixLeaseClient
+from task.store import TaskError, TaskStore, parse_duration, parse_iso_ts
+
+DEFAULT_IDLE_SPEC = "2h"
+_TERMINAL_WAIT_STATUSES = {"TURN_COMPLETED", "HALTED"}
+DEFAULT_WAIT_TIMEOUT = "10m"
+DEFAULT_WAIT_POLL_SEC = 0.25
+
+
+def _compact_live_lease(item: dict) -> dict:
+    return {
+        "lease_id": str(item.get("lease_id") or ""),
+        "chat_url": str(item.get("chat_url") or ""),
+        "status": str(item.get("status") or ""),
+        "turn_seq": int(item.get("turn_seq") or 0),
+        "approvals": int(item.get("approvals") or 0),
+        "is_generating": bool(item.get("is_generating")),
+        "has_pending_card": bool(item.get("has_pending_card")),
+        "active_streams": int(item.get("active_streams") or 0),
+    }
+
+
+def _extract_live_lease_maps(doc: dict) -> tuple:
+    live_ids, live_urls, live_meta = set(), {}, {}
+    for item in doc.get("leases") or []:
+        if not isinstance(item, dict) or not item.get("lease_id"):
+            continue
+        lid = str(item["lease_id"])
+        live_ids.add(lid)
+        if item.get("chat_url"):
+            live_urls[lid] = str(item["chat_url"])
+        live_meta[lid] = _compact_live_lease(item)
+    return live_ids, live_urls, live_meta
+
+
+def reconcile_active_accounts(store: TaskStore, tasks: list, client_factory: Callable) -> dict:
+    active_accounts = sorted({t.get("account") for t in tasks if t.get("status") == "ACTIVE" and t.get("account")})
+    live_by_lease = {}
+    for acct_name in active_accounts:
+        try:
+            ctx = load_account(acct_name, root=store.root)
+        except AccountError:
+            continue
+        st, doc = client_factory(ctx.sock_path).list_leases()
+        if st != 200 or not doc.get("ok"):
+            continue
+        live_ids, live_urls, live_meta = _extract_live_lease_maps(doc)
+        store.reconcile_account(acct_name, live_ids, live_urls=live_urls, live_meta=live_meta)
+        for lid, meta in live_meta.items():
+            live_by_lease[(acct_name, lid)] = meta
+    return live_by_lease
+
+
+def _wait_is_done(snapshots: list, wait_any: bool) -> bool:
+    flags = [s.get("status") in _TERMINAL_WAIT_STATUSES for s in snapshots]
+    return any(flags) if wait_any else all(flags)
+
+
+def _wait_backoff(poll_sec: float, remaining: float, timeout_sec: int) -> float:
+    time.sleep(min(poll_sec, remaining))
+    return min(5.0, poll_sec * 1.5) if timeout_sec > 5 else poll_sec
+
+
+def _partition_wait_sessions(snapshots: list) -> dict:
+    completed_ids = [s["task_id"] for s in snapshots if s.get("status") == "TURN_COMPLETED"]
+    halted_ids = [s["task_id"] for s in snapshots if s.get("status") == "HALTED"]
+    pending_ids = [s["task_id"] for s in snapshots if s.get("status") not in _TERMINAL_WAIT_STATUSES]
+    return {
+        "completed_ids": completed_ids,
+        "halted_ids": halted_ids,
+        "pending_ids": pending_ids,
+    }
+
+
+def _format_halt_summary(halted: list) -> str:
+    parts = [
+        f"{s['task_id']}({s['halt_reason']} vnc_port={s['vnc_port']} url={s['chat_url']})"
+        for s in halted
+    ]
+    return "Task session halted: " + ", ".join(parts)
+
+
+def _finalize_wait_result(snapshots: list, timed_out: bool, partial: bool, label: str) -> dict:
+    parts = _partition_wait_sessions(snapshots)
+    extra = {"sessions": snapshots, **parts}
+    if timed_out:
+        if partial and parts["completed_ids"]:
+            return {"ok": True, "outcome": "PARTIAL", "timed_out": True, **extra}
+        raise TaskError("ERR_WAIT_TIMEOUT", f"Timed out {label}", 1, extra=extra)
+    if parts["halted_ids"]:
+        if partial and parts["completed_ids"]:
+            return {"ok": True, "outcome": "PARTIAL", "timed_out": False, **extra}
+        halted = [s for s in snapshots if s.get("status") == "HALTED"]
+        raise TaskError("ERR_TASK_HALTED", _format_halt_summary(halted), 1, extra=extra)
+    return {"ok": True, "outcome": "COMPLETED", **extra}
+
+
+def wait_for_tasks(
+    store: TaskStore,
+    task_ids: list,
+    read_fn: Callable,
+    timeout_spec: str = DEFAULT_WAIT_TIMEOUT,
+    opts: Optional[dict] = None,
+) -> dict:
+    ids = [str(t or "").strip() for t in task_ids if str(t or "").strip()]
+    if not ids:
+        raise TaskError("ERR_INVALID_ARGS", "At least one task_id is required", 2)
+    cfg = opts if isinstance(opts, dict) else {}
+    wait_any = bool(cfg.get("any"))
+    partial = bool(cfg.get("partial"))
+    timeout_sec = parse_duration(timeout_spec or DEFAULT_WAIT_TIMEOUT)
+    deadline = time.monotonic() + timeout_sec
+    poll_sec = DEFAULT_WAIT_POLL_SEC if timeout_sec <= 5 else 1.0
+    label = f"after {timeout_spec} waiting for {', '.join(ids)}"
+    timed_out = False
+    while True:
+        snapshots = [read_fn(store, tid) for tid in ids]
+        if _wait_is_done(snapshots, wait_any):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        poll_sec = _wait_backoff(poll_sec, remaining, timeout_sec)
+    return _finalize_wait_result(snapshots, timed_out, partial, label)
+
+
+def _is_idle_completed(lease: dict, task: dict, override_sec: int, now_ts: float) -> bool:
+    if str(lease.get("status") or "") != "TURN_COMPLETED":
+        return False
+    if lease.get("is_generating") or lease.get("has_pending_card"):
+        return False
+    if int(lease.get("active_streams") or 0) > 0:
+        return False
+    threshold = override_sec or int(
+        task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or parse_duration(DEFAULT_IDLE_SPEC)
+    )
+    last_ts = (
+        parse_iso_ts(lease.get("last_activity_at"))
+        or parse_iso_ts(task.get("last_activity_at"))
+        or parse_iso_ts(task.get("updated_at"))
+        or 0.0
+    )
+    if last_ts <= 0.0:
+        return False
+    return (now_ts - last_ts) >= threshold
+
+
+def _active_tasks_by_lease(store: TaskStore, acct_name: str) -> dict:
+    return {
+        str(t["lease_id"]): t
+        for t in store.list_tasks()
+        if t.get("account") == acct_name and t.get("status") == "ACTIVE" and t.get("lease_id")
+    }
+
+
+def _release_one_idle(store: TaskStore, acct_name: str, client, lease: dict, task: dict):
+    lid = str(lease["lease_id"])
+    rel_st, rel_doc = client.release_lease(lid)
+    if rel_st not in (200, 404) and not rel_doc.get("ok"):
+        return None
+    tid = str(task.get("task_id") or "")
+    if tid:
+        store.update_task(tid, lambda item: item.__setitem__("status", "RELEASED"))
+    return {
+        "account": acct_name,
+        "lease_id": lid,
+        "task_id": tid or lid,
+        "chat_url": str(task.get("chat_url") or lease.get("chat_url") or ""),
+    }
+
+
+def _prune_account(store: TaskStore, acct, override_sec: int, client_factory: Callable) -> list:
+    client = client_factory(acct.sock_path)
+    st, doc = client.list_leases()
+    if st != 200 or not doc.get("ok"):
+        return []
+    tasks_by_lease = _active_tasks_by_lease(store, acct.name)
+    now_ts = time.time()
+    reclaimed = []
+    for lease in (doc.get("leases") or []):
+        if not isinstance(lease, dict) or not lease.get("lease_id"):
+            continue
+        task = tasks_by_lease.get(str(lease["lease_id"])) or {}
+        if not _is_idle_completed(lease, task, override_sec, now_ts):
+            continue
+        entry = _release_one_idle(store, acct.name, client, lease, task)
+        if entry:
+            reclaimed.append(entry)
+    return reclaimed
+
+
+def cmd_prune(
+    store: TaskStore,
+    idle_spec: str = "",
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
+    override_sec = parse_duration(idle_spec) if str(idle_spec or "").strip() else 0
+    reclaimed = []
+    for acct in list_accounts(root=store.root):
+        reclaimed.extend(_prune_account(store, acct, override_sec, client_factory))
+    return {
+        "ok": True,
+        "reclaimed_count": len(reclaimed),
+        "reclaimed_ids": [r["task_id"] for r in reclaimed],
+        "reclaimed": reclaimed,
+    }

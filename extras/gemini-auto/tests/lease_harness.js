@@ -21,6 +21,9 @@ function createLeaseHarness() {
   let fileInputNodeId = 42;
   const cdpCalls = [];
   const opLog = [];
+  let claimWarmBehavior = () => null;
+  let warmReplenishCalls = 0;
+  let waitComposerBehavior = () => ({ ok: true });
 
   const tabFake = createFakeChromeTabs({
     initialTabs: [{ id: 1, url: 'https://gemini.google.com/app', title: 'Google Gemini', pinned: true, active: false }],
@@ -28,7 +31,7 @@ function createLeaseHarness() {
     clock,
     onSendMessage: async (tabId, payload) => {
       opLog.push({ kind: 'tabMsg', tabId, type: payload.type });
-      if (payload.type === 'LEASE_WAIT_COMPOSER') return { ok: true };
+      if (payload.type === 'LEASE_WAIT_COMPOSER') return waitComposerBehavior(tabId, payload);
       if (payload.type === 'LEASE_PREPARE_UPLOAD') return { ok: true, baselineCount: 0, hasInput: fileInputNodeId > 0 };
       if (payload.type === 'LEASE_WAIT_ATTACHMENTS') return waitAttachmentsBehavior(tabId, payload);
       if (payload.type === 'LEASE_READ_BASELINE_MODE') return { baselineModeId: hubBaselineModeId };
@@ -110,6 +113,8 @@ function createLeaseHarness() {
       const prev = poolRecs.get(tab.id) || { activeStreams: new Set(), lastClickTs: 0, awaitingNewDocFrom: '' };
       poolRecs.set(tab.id, { ...prev, ...report });
     },
+    claimWarmTab: () => claimWarmBehavior(),
+    scheduleWarmReplenish: () => { warmReplenishCalls += 1; },
     emitEvent: (kind, fields = {}) => events.push({ kind, fields }),
     markDirty: () => {},
     ensureTabInjected: async () => {}
@@ -130,6 +135,9 @@ function createLeaseHarness() {
     setActuateBehavior: (fn) => { actuateBehavior = fn; },
     setWaitAttachmentsBehavior: (fn) => { waitAttachmentsBehavior = fn; },
     setFileInputNodeId: (id) => { fileInputNodeId = id; },
+    setClaimWarmBehavior: (fn) => { claimWarmBehavior = fn; },
+    setWaitComposerBehavior: (fn) => { waitComposerBehavior = fn; },
+    getWarmReplenishCalls: () => warmReplenishCalls,
     setAuthState: (s) => { authState = s; },
     setCaptchaHalt: (v) => { captchaHalt = v; }
   };
@@ -528,6 +536,26 @@ async function testFileUploadValidationAndFailureGuards() {
   assert.strictEqual(h.leaseCtl.getActiveCount(), 0, 'Attachment timeout must roll back lease slot');
 }
 
+async function testCanonicalUrlMonotonicAndReturnedOnSendAndRelease() {
+  const h = createLeaseHarness();
+  const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Check URL', model: 'neon' });
+  const lid = created.data.lease_id;
+  const tid = Number(created.data.target_id);
+  const canon = created.data.chat_url;
+  assert(canon.includes('/app/chat_for_'), `Expected canonical URL, got ${canon}`);
+
+  // Stale bare /app report must NOT downgrade canonical URL
+  h.leaseCtl.onLeaseReport(tid, { url: 'https://gemini.google.com/app', title: 'Google Gemini', turnSeq: 1, phase: 'RUNNING', activeStreams: new Set() });
+  h.leaseCtl.onTabUrlChanged(tid, 'https://gemini.google.com/app');
+  const sent = await h.leaseCtl.handleRpc('send_turn', { lease_id: lid, prompt: 'Follow-up' });
+  assert.strictEqual(sent.data.chat_url, canon, 'send_turn must return preserved canonical chat_url');
+
+  const upgraded = 'https://gemini.google.com/app/upgraded999';
+  h.leaseCtl.onTabUrlChanged(tid, upgraded);
+  const rel = await h.leaseCtl.handleRpc('release_lease', { lease_id: lid });
+  assert.strictEqual(rel.data.chat_url, upgraded, 'release_lease must return latest canonical chat_url');
+}
+
 runHarnessTests([
   ['capacity_and_idempotency', testCapacityAndIdempotency],
   ['hub_mode_restored_even_on_actuation_failure', testHubModeRestoredEvenOnActuationFailure],
@@ -537,5 +565,36 @@ runHarnessTests([
   ['attach_promotes_passive_tab_opens_new_and_guards_duplicate', testAttachPromotesPassiveTabOpensNewAndGuardsDuplicate],
   ['idle_lease_reclamation_and_active_immunity', testIdleLeaseReclamationAndActiveImmunity],
   ['file_upload_create_and_send_via_cdp', testFileUploadCreateAndSendViaCdp],
-  ['file_upload_validation_and_failure_guards', testFileUploadValidationAndFailureGuards]
+  ['file_upload_validation_and_failure_guards', testFileUploadValidationAndFailureGuards],
+  ['canonical_url_monotonic_and_returned_on_send_and_release', testCanonicalUrlMonotonicAndReturnedOnSendAndRelease],
+  ['warm_tab_claim_hits_without_cold_create_and_schedules_replenish', async function testWarmTabClaimHitsWithoutColdCreate() {
+    const h = createLeaseHarness();
+    const warmTab = { id: 77, url: 'https://gemini.google.com/app', title: 'Google Gemini', pinned: false, active: false, status: 'complete', autoDiscardable: false };
+    h.tabs.push(warmTab);
+    let claimedOnce = false;
+    h.setClaimWarmBehavior(() => {
+      if (claimedOnce) return null;
+      claimedOnce = true;
+      return { tabId: 77, url: warmTab.url, createdAt: h.now() - 5000, readyAt: h.now() - 3000 };
+    });
+    const res = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Fast warm dispatch', model: 'neon' });
+    assert.strictEqual(res.httpStatus, 201);
+    assert.strictEqual(res.data.target_id, '77', 'Must reuse claimed warm tab without creating a cold tab');
+    assert.strictEqual(res.data.warm_hit, true, 'Expected warm_hit=true telemetry');
+    assert.strictEqual(typeof res.data.dispatch_ms, 'number');
+    assert.strictEqual(h.getWarmReplenishCalls(), 1, 'Must schedule warm pool replenishment after claim');
+  }],
+  ['warm_tab_unready_falls_back_cleanly_to_cold_tab', async function testWarmTabUnreadyFallsBackCleanly() {
+    const h = createLeaseHarness();
+    const brokenWarm = { id: 88, url: 'https://gemini.google.com/app', title: 'Google Gemini', pinned: false, active: false, status: 'complete', autoDiscardable: false };
+    h.tabs.push(brokenWarm);
+    h.setClaimWarmBehavior(() => ({ tabId: 88, url: brokenWarm.url, createdAt: h.now() - 5000, readyAt: h.now() - 3000 }));
+    h.setWaitComposerBehavior((tabId) => (tabId === 88 ? { ok: false, code: 'ERR_COMPOSER_NOT_READY' } : { ok: true }));
+    const res = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Fallback dispatch', model: 'neon' });
+    assert.strictEqual(res.httpStatus, 201);
+    assert.notStrictEqual(res.data.target_id, '88', 'Broken warm tab must be discarded in favor of cold tab');
+    assert.strictEqual(res.data.warm_hit, false, 'Fallback to cold tab must report warm_hit=false');
+    assert.strictEqual(h.tabs.some((t) => t.id === 88), false, 'Broken warm tab must be closed');
+    assert.strictEqual(h.getWarmReplenishCalls(), 1);
+  }]
 ]);

@@ -1,0 +1,252 @@
+"""Idle-only extension parity and warm-pool readiness gate (PB-04)."""
+
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import time
+from typing import Callable, Optional
+
+from task.router import latest_ext_version, parse_ext_version
+from task.store import write_json_atomic
+
+PARITY_STATE_FILE = "parity_state.json"
+PARITY_COOLDOWN_SEC = 1800
+SELF_SANDBOX_ENV = "GAUTO_SELF_ACCOUNT"
+_CONTAINER_PREFIX = "gemini-auto-"
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _read_parity_state(root: pathlib.Path) -> dict:
+    path = pathlib.Path(root) / PARITY_STATE_FILE
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def detect_self_sandbox(explicit: str = "", env: Optional[dict] = None) -> str:
+    norm = str(explicit or "").strip().lower()
+    if norm:
+        return norm
+    src_env = os.environ if env is None else env
+    env_val = str(src_env.get(SELF_SANDBOX_ENV) or "").strip().lower()
+    if env_val:
+        return env_val
+    host = socket.gethostname().strip().lower()
+    if host.startswith(_CONTAINER_PREFIX):
+        return host[len(_CONTAINER_PREFIX):]
+    return ""
+
+
+def _readiness_reasons(snap: dict, ext_ver: str, ext_lagging: bool, warm: Optional[dict]) -> list:
+    if not snap.get("running"):
+        return ["offline"]
+    reasons = []
+    if str(snap.get("auth_state") or "").upper() != "OK":
+        reasons.append("auth_not_ok")
+    if not parse_ext_version(ext_ver):
+        reasons.append("ext_version_missing")
+    elif ext_lagging:
+        reasons.append("ext_version_lagging")
+    if warm is None:
+        reasons.append("warm_pool_missing")
+    elif not warm.get("ready"):
+        reasons.append("warm_pool_not_ready")
+    return reasons
+
+
+def evaluate_sandbox_readiness(snap: dict, latest_ext: tuple = ()) -> dict:
+    ext_ver = str(snap.get("ext_version") or "").strip()
+    parsed = parse_ext_version(ext_ver)
+    ext_lagging = bool(latest_ext and parsed < latest_ext)
+    raw_warm = snap.get("warm_pool")
+    warm = raw_warm if isinstance(raw_warm, dict) else None
+    warm_present = warm is not None
+    warm_ready = bool(warm.get("ready")) if warm is not None else False
+    reasons = _readiness_reasons(snap, ext_ver, ext_lagging, warm)
+    running = bool(snap.get("running"))
+    auth_ok = str(snap.get("auth_state") or "").upper() == "OK"
+    parity_ready = bool(running and auth_ok and not ext_lagging and warm_present)
+    return {
+        "ext_version": ext_ver or "unknown",
+        "ext_lagging": ext_lagging,
+        "warm_pool_present": warm_present,
+        "warm_pool_ready": warm_ready,
+        "warm_pool_hits": int(warm.get("hits") or 0) if warm is not None else None,
+        "warm_pool_misses": int(warm.get("misses") or 0) if warm is not None else None,
+        "parity_ready": parity_ready,
+        "readiness_reason": ",".join(reasons) if reasons else "ok",
+        "readiness_reasons": reasons,
+    }
+
+
+def _latest_ext_label(snaps: list) -> str:
+    latest_t = latest_ext_version(snaps)
+    return ".".join(str(p) for p in latest_t) if latest_t else ""
+
+
+def build_parity_readiness_map(snaps: list) -> dict:
+    latest_t = latest_ext_version(snaps)
+    return {
+        str(s.get("name") or ""): evaluate_sandbox_readiness(s, latest_ext=latest_t)
+        for s in snaps
+        if isinstance(s, dict) and s.get("name")
+    }
+
+
+def format_patrol_account_row(snap: dict, acct_quota: dict, readiness_map: Optional[dict] = None) -> dict:
+    name = snap["name"]
+    q = acct_quota.get(name) or {}
+    rd = (readiness_map or {}).get(name) or evaluate_sandbox_readiness(snap)
+    return {
+        "name": name,
+        "running": snap["running"],
+        "auth_state": snap["auth_state"],
+        "ext_version": snap.get("ext_version") or "",
+        "ext_lagging": rd["ext_lagging"],
+        "warm_pool_present": rd["warm_pool_present"],
+        "warm_pool_ready": rd["warm_pool_ready"],
+        "warm_pool_hits": rd["warm_pool_hits"],
+        "warm_pool_misses": rd["warm_pool_misses"],
+        "parity_ready": rd["parity_ready"],
+        "readiness_reason": rd["readiness_reason"],
+        "active_leases": snap["active_leases"],
+        "active_worker_leases": q.get("active_worker_leases", snap["active_leases"]),
+        "active_control_leases": q.get("active_control_leases", 0),
+        "free_slots": snap["free_slots"],
+        "turns_5h": ((snap.get("quota") or {}).get("turns_5h") or {}).get("total", 0),
+        "cooldowns": len((snap.get("quota") or {}).get("cooldowns") or []),
+        "current_pct": q.get("current_pct"),
+        "projected_5h_pct": q.get("projected_5h_pct"),
+        "worker_projected_5h_pct": q.get("worker_projected_5h_pct", q.get("projected_5h_pct")),
+        "in_flight_burn_pct": q.get("in_flight_burn_pct", 0.0),
+        "control_in_flight_burn_pct": q.get("control_in_flight_burn_pct", 0.0),
+        "mins_to_5h_reset": q.get("mins_to_5h_reset"),
+        "weekly_pct": q.get("weekly_pct"),
+    }
+
+
+def enrich_dispatch_accounts(summaries: list, snaps: list) -> list:
+    readiness = build_parity_readiness_map(snaps)
+    by_name = {str(s.get("name") or ""): s for s in snaps if isinstance(s, dict)}
+    enriched = []
+    for row in summaries:
+        name = str(row.get("name") or "")
+        rd = readiness.get(name) or evaluate_sandbox_readiness(by_name.get(name) or row)
+        merged = dict(row)
+        merged.update({
+            "ext_version": rd["ext_version"],
+            "ext_lagging": rd["ext_lagging"],
+            "warm_pool_present": rd["warm_pool_present"],
+            "warm_pool_ready": rd["warm_pool_ready"],
+            "parity_ready": rd["parity_ready"],
+            "readiness_reason": rd["readiness_reason"],
+        })
+        enriched.append(merged)
+    return enriched
+
+
+def _default_restart_account(account_name: str) -> tuple:
+    gauto_bin = str(_REPO_ROOT / "gauto")
+    try:
+        proc = subprocess.run(
+            [gauto_bin, "restart", "-a", account_name],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if proc.returncode == 0:
+        return True, (proc.stdout or "").strip()
+    return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+
+
+def _parity_action_for(snap: dict, rd: dict, ctx: dict) -> dict:
+    name = str(snap.get("name") or "")
+    leases = int(snap.get("active_leases") or 0)
+    base = {
+        "account": name,
+        "ext_version": rd["ext_version"],
+        "warm_pool_present": rd["warm_pool_present"],
+        "warm_pool_ready": rd["warm_pool_ready"],
+        "active_leases": leases,
+        "readiness_reason": rd["readiness_reason"],
+    }
+    if not snap.get("running"):
+        return {**base, "eligible": False, "action": "skip", "reason": "offline"}
+    if str(snap.get("auth_state") or "").upper() != "OK":
+        return {**base, "eligible": False, "action": "skip", "reason": "auth_not_ok"}
+    if rd["parity_ready"]:
+        return {**base, "eligible": False, "action": "none", "reason": "ready"}
+    if ctx["self_sandbox"] and name == ctx["self_sandbox"]:
+        return {**base, "eligible": False, "action": "deferred_self_container", "reason": "self_container_protected"}
+    if leases > 0:
+        return {**base, "eligible": False, "action": "deferred_active_leases", "reason": "active_leases_present"}
+    last_ts = float((ctx["last_attempts"].get(name) or {}).get("ts") or 0.0)
+    if last_ts > 0 and (ctx["now_ts"] - last_ts) < ctx["cooldown_sec"]:
+        return {**base, "eligible": False, "action": "deferred_cooldown", "reason": "reload_cooldown"}
+    return {**base, "eligible": True, "action": "restart_ready", "reason": rd["readiness_reason"]}
+
+
+def _maybe_trigger_restart(item: dict, opts: dict, ctx: dict) -> Optional[dict]:
+    name = item["account"]
+    if not opts.get("auto_reload") or opts.get("dry_run"):
+        return None
+    if not item.get("eligible") or int(item.get("active_leases") or 0) > 0:
+        return None
+    if ctx["self_sandbox"] and name == ctx["self_sandbox"]:
+        return None
+    restart_fn = opts.get("restart_fn") or _default_restart_account
+    ok, detail = restart_fn(name)
+    ctx["last_attempts"][name] = {"ts": int(ctx["now_ts"]), "ok": bool(ok), "detail": detail[:200]}
+    return {"account": name, "ok": bool(ok), "detail": detail[:200], "reason": item["reason"]}
+
+
+def _eval_parity_snaps(snaps: list, readiness: dict, eff_opts: dict, ctx: dict) -> tuple:
+    candidates, deferred, triggered = [], [], []
+    for snap in snaps:
+        name = str(snap.get("name") or "")
+        if not name:
+            continue
+        item = _parity_action_for(snap, readiness[name], ctx)
+        if item["eligible"]:
+            candidates.append(item)
+            hit = _maybe_trigger_restart(item, eff_opts, ctx)
+            if hit is not None:
+                triggered.append(hit)
+        elif item["action"].startswith("deferred_"):
+            deferred.append(item)
+    return candidates, deferred, triggered
+
+
+def run_idle_parity_gate(root: pathlib.Path, snaps: list, opts: Optional[dict] = None) -> dict:
+    cfg = opts if isinstance(opts, dict) else {}
+    state = _read_parity_state(root)
+    raw_last = state.get("last_attempts")
+    auto_reload = bool(cfg.get("auto_reload", state.get("auto_reload", False)))
+    ctx = {
+        "self_sandbox": detect_self_sandbox(str(cfg.get("self_account") or "")),
+        "cooldown_sec": max(0, int(cfg.get("cooldown_sec", PARITY_COOLDOWN_SEC))),
+        "now_ts": time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"]),
+        "last_attempts": dict(raw_last) if isinstance(raw_last, dict) else {},
+    }
+    readiness = build_parity_readiness_map(snaps)
+    candidates, deferred, triggered = _eval_parity_snaps(snaps, readiness, {**cfg, "auto_reload": auto_reload}, ctx)
+    if triggered:
+        state["last_attempts"] = ctx["last_attempts"]
+        write_json_atomic(pathlib.Path(root) / PARITY_STATE_FILE, state)
+    return {
+        "latest_ext_version": _latest_ext_label(snaps),
+        "self_sandbox": ctx["self_sandbox"],
+        "auto_reload": auto_reload,
+        "candidates": candidates,
+        "deferred": deferred,
+        "triggered": triggered,
+        "runbook_commands": [f"gauto restart -a {c['account']}" for c in candidates],
+    }

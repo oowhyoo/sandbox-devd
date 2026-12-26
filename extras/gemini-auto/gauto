@@ -17,6 +17,29 @@ for _p in (str(REPO_DIR), str(REPO_DIR / "app")):
 import account_ctx
 import gauto_ops
 from diag_store import LogQuery, format_anomaly_line, format_log_line, query_logs, recent_anomalies
+from task.cli_ux import (
+    SelfGuidingArgumentParser,
+    build_capabilities_manifest,
+    format_capabilities_text,
+)
+from task.snapshot import collect_sandbox_tabs, format_tabs_text
+
+_GAUTO_CAPABILITIES_META = {
+    "one_shot": [
+        "gauto tabs [sandbox] --json  # list live browser tabs (HUB/PASSIVE/LEASED) directly",
+        "gauto status --json  # overview of all registered Account Sandboxes",
+        "gauto capabilities --json  # machine-readable CLI command & flag manifest",
+    ],
+    "exit_codes": {
+        "0": "success",
+        "1": "runtime / sandbox error",
+        "2": "CLI usage / argument validation error (includes self-guiding hint)",
+    },
+    "invariants": [
+        "Prefer `gauto stop --down` over `--kill` and `gauto restart` / `gauto reload` for updates.",
+        "Use `gtask snapshot --json` for full cross-sandbox + control-plane state.",
+    ],
+}
 
 IMAGE_NAME = gauto_ops.IMAGE_NAME
 DOCKERFILE_LABEL = gauto_ops.DOCKERFILE_LABEL
@@ -216,20 +239,27 @@ def cmd_reload(args) -> None:
     _reload_account(_resolve_target(args))
 
 
-def _restart_account(ctx: account_ctx.AccountContext) -> None:
+def _restart_account(ctx: account_ctx.AccountContext, force: bool = False) -> None:
     info = gauto_ops.container_info(ctx.container_name, runner=run_cmd)
     if not info or info["status"] not in ("running", "paused"):
-        die(f"Account '{ctx.name}' is not running (run 'gauto start -a {ctx.name}' first).")
+        _fail(f"Account '{ctx.name}' is not running (run 'gauto start -a {ctx.name}' first).")
+    leases = account_ctx.count_active_leases(account_ctx.read_account_status(ctx))
+    if leases > 0 and not force:
+        _fail(
+            f"Refusing to restart '{ctx.name}': {leases} active lease(s) detected. "
+            f"Use 'gauto reload -a {ctx.name}' to hot-reload bridge.py safely, or pass --force."
+        )
     run_cmd(["docker", "restart", ctx.container_name], check=True, capture=True)
     print(f"[gauto] Restarted {ctx.container_name} (extension and bridge reloaded).")
 
 
 def cmd_restart(args) -> None:
     _check_batch_flags(args, "restart")
+    force = bool(getattr(args, "force", False))
     if args.all:
-        _run_batch("restart", _restart_account)
+        _run_batch("restart", lambda ctx: _restart_account(ctx, force=force))
         return
-    _restart_account(_resolve_target(args))
+    _restart_account(_resolve_target(args), force=force)
 
 
 def _stop_account(ctx: account_ctx.AccountContext, kill: bool) -> None:
@@ -435,12 +465,39 @@ def cmd_account(args) -> None:
         _fail(str(exc))
 
 
+def cmd_tabs(args) -> None:
+    pos = str(getattr(args, "sandbox", None) or "").strip()
+    opt = str(getattr(args, "account", None) or "").strip()
+    if pos and opt and pos != opt:
+        _fail("Specify sandbox either positionally (`gauto tabs <name>`) or via `-a <name>`, not both.", code=2)
+    target = pos or opt
+    try:
+        doc = collect_sandbox_tabs(account=target)
+    except account_ctx.AccountError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": {"code": exc.code, "message": str(exc)}}, ensure_ascii=False, indent=2))
+            raise SystemExit(1)
+        _fail(str(exc))
+    if args.json:
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+    else:
+        print(format_tabs_text(doc))
+
+
+def cmd_capabilities(args, parser: argparse.ArgumentParser) -> None:
+    manifest = build_capabilities_manifest(parser, "gauto", _GAUTO_CAPABILITIES_META)
+    if args.json:
+        print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    else:
+        print(format_capabilities_text(manifest))
+
+
 def _add_account_flag(parser) -> None:
     parser.add_argument("-a", "--account", default=None, help="Target Account Sandbox name")
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="gauto", description="Containerized Gemini Auto-Approve & Dead-Stream Guard")
+    p = SelfGuidingArgumentParser(prog="gauto", description="Containerized Gemini Auto-Approve & Dead-Stream Guard")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("build", help="Build sandbox Docker image and hot-swap running Account Sandboxes")
@@ -465,6 +522,7 @@ def build_parser():
     p_restart = sub.add_parser("restart", help="Restart sandbox container to reload extension and bridge")
     _add_account_flag(p_restart)
     p_restart.add_argument("--all", action="store_true", help="Restart all registered Account Sandboxes")
+    p_restart.add_argument("--force", action="store_true", help="Restart even when active Worker Leases are present")
 
     p_stop = sub.add_parser("stop", help="Freeze sandbox (0%% CPU, 0 network, preserves login); use --down to fully stop")
     _add_account_flag(p_stop)
@@ -474,6 +532,14 @@ def build_parser():
     p_status = sub.add_parser("status", help="Show multi-sandbox overview, or detailed view with -a <name>")
     _add_account_flag(p_status)
     p_status.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_tabs = sub.add_parser("tabs", help="List live browser tabs (HUB/PASSIVE/LEASED) without parsing status.json")
+    p_tabs.add_argument("sandbox", nargs="?", default=None, help="Optional Account Sandbox name (default: all)")
+    _add_account_flag(p_tabs)
+    p_tabs.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_caps = sub.add_parser("capabilities", help="Emit concise machine-readable CLI capabilities manifest")
+    p_caps.add_argument("--json", action="store_true", help="Output raw JSON")
 
     p_stats = sub.add_parser("stats", help="Show per-tab cumulative auto-click and refresh counts")
     _add_account_flag(p_stats)
@@ -509,9 +575,9 @@ def build_parser():
     return p
 
 
-def main():
+def main(argv=None):
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     dispatch = {
         "build": cmd_build,
         "login": cmd_login,
@@ -520,6 +586,8 @@ def main():
         "restart": cmd_restart,
         "stop": cmd_stop,
         "status": cmd_status,
+        "tabs": cmd_tabs,
+        "capabilities": lambda a: cmd_capabilities(a, parser),
         "stats": cmd_stats,
         "logs": cmd_logs,
         "shot": cmd_shot,

@@ -1,21 +1,23 @@
 import json
+import os
 import pathlib
-import time
 from typing import Callable, Optional
 
+from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
-from task.service import cmd_new, cmd_read, cmd_rm
-from task.store import TaskError, TaskStore, utc_now_iso, write_json_atomic
+from task.cli_ux import nested_action_hint
+from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
+from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
 
-OBSERVER_TITLE = "GTask Macro Observer"
 DEFAULT_MISSIONS_FILE = "missions.json"
-DEFAULT_HANDOFF_FILE = "observer_handoff.md"
-_ACTIVE_STATUSES = ("IN_PROGRESS", "PENDING")
-_DONE_TASK_STATES = ("TURN_COMPLETED", "RELEASED", "HALTED")
-DEFAULT_REACTIVE_GAP_SEC = 90
+DEFAULT_MISSIONS_ARCHIVE_FILE = "missions_archive.jsonl"
+SELF_INFRA_PREFIXES = ("META-", "ARCH-")
+SELF_INFRA_CAP_RATIO = 0.20
+SELF_INFRA_MIN_PRIORITY = 20
+VALID_MISSION_MODELS = ("helium", "neon", "carbon")
 
 
-def _read_missions(path: pathlib.Path) -> Optional[dict]:
+def read_missions(path: pathlib.Path) -> Optional[dict]:
     if not path.is_file():
         return None
     try:
@@ -25,219 +27,533 @@ def _read_missions(path: pathlib.Path) -> Optional[dict]:
     return doc if isinstance(doc, dict) else None
 
 
-def _pick_next_mission(missions: list) -> Optional[dict]:
-    candidates = [m for m in missions if isinstance(m, dict) and m.get("status") in _ACTIVE_STATUSES]
-    if not candidates:
-        return None
-    order = {"IN_PROGRESS": 0, "PENDING": 1}
-    candidates.sort(key=lambda m: (order.get(m.get("status"), 9), int(m.get("priority") or 50), str(m.get("id") or "")))
-    return candidates[0]
+_read_missions = read_missions
 
 
-def _should_run_observer(doc: dict, next_mission: Optional[dict]) -> bool:
-    cfg = doc.get("config") or {}
-    ticks = int(cfg.get("ticks_completed") or 0)
-    every_n = max(1, int(cfg.get("observer_every_n_ticks") or 2))
-    if next_mission is None:
-        return True
-    if ticks > 0 and ticks % every_n == 0:
-        return True
-    if int(next_mission.get("attempts") or 0) >= 2:
-        return True
-    return False
+def read_done_ids(doc: Optional[dict]) -> list:
+    if not isinstance(doc, dict):
+        return []
+    seen = set()
+    out = []
+    for raw in doc.get("done_ids") or []:
+        mid = str(raw or "").strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            out.append(mid)
+    return out
 
 
-def _find_active_observer(store: TaskStore) -> Optional[dict]:
-    for rec in reversed(store.list_tasks()):
-        if rec.get("status") != "ACTIVE":
+def build_done_id_stubs(doc: Optional[dict]) -> list:
+    if not isinstance(doc, dict):
+        return []
+    existing = {
+        str(m.get("id") or "").strip()
+        for m in (doc.get("missions") or [])
+        if isinstance(m, dict)
+    }
+    return [
+        {"id": did, "status": "DONE"}
+        for did in read_done_ids(doc)
+        if did not in existing
+    ]
+
+
+def _read_archived_ids(archive_path: pathlib.Path) -> set:
+    if not archive_path.is_file():
+        return set()
+    ids = set()
+    try:
+        with open(archive_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    rec = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("id"):
+                    ids.add(str(rec["id"]).strip())
+    except OSError:
+        return set()
+    return ids
+
+
+def _append_archive_rows(archive_path: pathlib.Path, rows: list) -> None:
+    if not rows:
+        return
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    with open(archive_path, "a", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def archive_done_missions(mpath: pathlib.Path, doc: dict) -> int:
+    """Move DONE mission cards into append-only missions_archive.jsonl, keeping done_ids[]."""
+    raw_missions = doc.get("missions")
+    if not isinstance(raw_missions, list):
+        return 0
+    done_cards = []
+    active_cards = []
+    for item in raw_missions:
+        if isinstance(item, dict) and str(item.get("status") or "").upper() == "DONE":
+            done_cards.append(item)
+        else:
+            active_cards.append(item)
+    if not done_cards:
+        return 0
+    archive_path = mpath.with_name(DEFAULT_MISSIONS_ARCHIVE_FILE)
+    existing_archived = _read_archived_ids(archive_path)
+    now = utc_now_iso()
+    to_append = []
+    done_ids = read_done_ids(doc)
+    done_seen = set(done_ids)
+    for card in done_cards:
+        mid = str(card.get("id") or "").strip()
+        if mid and mid not in existing_archived:
+            entry = dict(card)
+            entry.setdefault("archived_at", now)
+            to_append.append(entry)
+            existing_archived.add(mid)
+        if mid and mid not in done_seen:
+            done_ids.append(mid)
+            done_seen.add(mid)
+    _append_archive_rows(archive_path, to_append)
+    doc["missions"] = active_cards
+    doc["done_ids"] = done_ids
+    return len(done_cards)
+
+
+def write_missions_compacted(mpath: pathlib.Path, doc: dict) -> int:
+    archived = archive_done_missions(mpath, doc)
+    write_json_atomic(mpath, doc)
+    return archived
+
+
+DEFAULT_ARCHIVE_TAIL_LINES = 200
+DEFAULT_ARCHIVE_TAIL_BYTES = 262144
+
+
+def _parse_archive_lines(lines: list) -> list:
+    out = []
+    for line in lines:
+        text = line.strip()
+        if not text:
             continue
-        raw = str(rec.get("title") or "").removesuffix(" - Google Gemini").strip()
-        if raw == OBSERVER_TITLE:
-            return rec
+        try:
+            rec = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def read_archived_missions_tail(
+    archive_path: pathlib.Path,
+    max_lines: int = DEFAULT_ARCHIVE_TAIL_LINES,
+    max_bytes: int = DEFAULT_ARCHIVE_TAIL_BYTES,
+) -> list:
+    if not archive_path.is_file() or max_lines <= 0:
+        return []
+    try:
+        size = archive_path.stat().st_size
+        with open(archive_path, "rb") as fh:
+            truncated = size > max_bytes > 0
+            if truncated:
+                fh.seek(size - max_bytes)
+            raw = fh.read()
+    except OSError:
+        return []
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if truncated and lines:
+        lines = lines[1:]
+    return _parse_archive_lines(lines[-max_lines:])
+
+
+def read_missions_with_archive(
+    root: pathlib.Path,
+    max_archive_lines: int = DEFAULT_ARCHIVE_TAIL_LINES,
+) -> list:
+    mpath = root / DEFAULT_MISSIONS_FILE
+    doc = read_missions(mpath)
+    out = [m for m in ((doc or {}).get("missions") or []) if isinstance(m, dict)]
+    seen = {str(m.get("id") or "").strip() for m in out if str(m.get("id") or "").strip()}
+    archived = read_archived_missions_tail(
+        mpath.with_name(DEFAULT_MISSIONS_ARCHIVE_FILE),
+        max_lines=max_archive_lines,
+    )
+    for rec in reversed(archived):
+        mid = str(rec.get("id") or "").strip()
+        if mid and mid in seen:
+            continue
+        if mid:
+            seen.add(mid)
+        out.append(rec)
+    return out
+
+
+def _read_archived_missions(archive_path: pathlib.Path) -> list:
+    if not archive_path.is_file():
+        return []
+    try:
+        with open(archive_path, "r", encoding="utf-8") as fh:
+            return _parse_archive_lines(fh.readlines())
+    except OSError:
+        return []
+
+
+def _is_self_infra_card(mid: str) -> bool:
+    upper = str(mid or "").strip().upper()
+    return upper.startswith(SELF_INFRA_PREFIXES)
+
+
+def _check_anti_goodhart(doc: dict, mid: str, priority: int, severity: str) -> None:
+    if not _is_self_infra_card(mid):
+        return
+    if str(severity or "").strip().upper() == "P0":
+        return
+    if priority < SELF_INFRA_MIN_PRIORITY:
+        raise TaskError(
+            "ERR_ANTI_GOODHART_PRIORITY",
+            f"Non-P0 self-infra mission {mid} requires priority >= {SELF_INFRA_MIN_PRIORITY} (got P{priority})",
+            2,
+        )
+    non_done = [
+        m for m in (doc.get("missions") or [])
+        if isinstance(m, dict) and str(m.get("status") or "").upper() != "DONE"
+    ]
+    infra_count = sum(1 for m in non_done if _is_self_infra_card(str(m.get("id") or "")))
+    next_total = len(non_done) + 1
+    next_ratio = (infra_count + 1) / next_total
+    if next_ratio > SELF_INFRA_CAP_RATIO:
+        pct = round(next_ratio * 100.0, 1)
+        raise TaskError(
+            "ERR_ANTI_GOODHART_CAP",
+            f"Self-infra cap exceeded for {mid}: {infra_count + 1}/{next_total} ({pct}%) > 20.0% (exempt only with --severity P0)",
+            2,
+            {"infra_count": infra_count + 1, "queue_total": next_total, "ratio": round(next_ratio, 4)},
+        )
+
+
+def _build_worker_prompt(
+    mission: dict,
+    root: pathlib.Path,
+    worktree: Optional[dict] = None,
+    repo_state: Optional[dict] = None,
+    memory_block: str = "",
+) -> str:
+    _ = root
+    mid = mission.get("id", "M?")
+    target = worktree["target_path"] if worktree else mission.get("repo", "")
+    wt_note = f" [isolated worktree branch: {worktree['branch']}; edit only inside this worktree]" if worktree else ""
+    obj = mission.get("objective", "")
+    criteria = mission.get("done_criteria", "")
+    notes = []
+    if repo_state and repo_state.get("commit_deferred"):
+        base_ref = repo_state.get("merge_base_ref") or "origin/main"
+        notes.append(
+            f"[commit_deferred: pre-commit hook blocks commits due to historical harness drift vs {base_ref}; "
+            "do NOT bypass hooks or edit guarded harness files—implement, verify full tests/harness gates, "
+            "and leave verified changes ready for human commit]"
+        )
+    if repo_state and repo_state.get("dirty") and not worktree:
+        notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
+    if memory_block:
+        notes.append(str(memory_block).strip())
+    parts = [
+        f"Execute Mission {mid}: {mission.get('title', '')} (target: {target}{wt_note}).",
+        *notes,
+        f"Objective: {obj}",
+        f"Done Criteria (mandatory primary verification): {criteria}",
+        "Engineering bar: optimize the whole chain structurally—NO minimal band-aid patches; fix root causes and clean architectural seams within repo harness gates; read target functions once and batch cohesive multi-hunk edits per file before running one combined verification pass; if you uncover a deeper systemic issue outside this card, add a prioritized structural follow-up card via `devctl -- gtask mission add`.",
+        "Rules: Use in-session subagents for parallel exploration to avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
+        f"when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (or update status/notes atomically via `gtask mission`) and append a verified entry to ~/projects/sandbox-devd/extras/gemini-auto/docs/gtask-bootstrap-report.md.",
+        "Guardrails: never touch live devd, never restart your own container, never delete user data/backups, never bypass CAPTCHA/login.",
+    ]
+    return " ".join(parts)
+
+
+def _skip_repo_outcome(mid: str, reason: str, state: dict, extra: Optional[dict] = None) -> dict:
+    out = {
+        "role": "worker",
+        "mission_id": mid,
+        "skipped": True,
+        "reason": reason,
+        "repo": state.get("git_root") or state.get("repo") or "",
+        "branch": state.get("branch") or "",
+        "staged_count": int(state.get("staged_count") or 0),
+        "unstaged_count": int(state.get("unstaged_count") or 0),
+        "commit_blocked": bool(state.get("commit_blocked")),
+        "harness_working_tree_modified": bool(state.get("harness_working_tree_modified")),
+        "harness_drift_files": list(state.get("harness_working_tree_files") or state.get("harness_drift_files") or []),
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def compact_skipped_entry(skip_out: dict) -> dict:
+    entry = {
+        "mission_id": skip_out.get("mission_id") or "",
+        "reason": skip_out.get("reason") or "",
+        "repo": skip_out.get("repo") or "",
+        "branch": skip_out.get("branch") or "",
+    }
+    for key in ("blocking_mission_id", "expected_branch"):
+        if skip_out.get(key):
+            entry[key] = skip_out[key]
+    if skip_out.get("commit_blocked"):
+        entry["commit_blocked"] = True
+    drift = skip_out.get("harness_drift_files") or []
+    if drift:
+        entry["harness_drift_count"] = len(drift)
+    return entry
+
+
+def _guard_shared_checkout(doc: dict, mission: dict, state: dict) -> Optional[dict]:
+    mid = str(mission.get("id") or "M00")
+    cfg = doc.get("config") or {}
+    expected_branch = str(mission.get("expected_branch") or "").strip()
+    if expected_branch and state.get("branch") != expected_branch:
+        return _skip_repo_outcome(mid, "repo_branch_mismatch", state, {"expected_branch": expected_branch})
+    allow_dirty = bool(mission.get("allow_dirty") or cfg.get("allow_dirty") or state.get("commit_deferred"))
+    if state.get("dirty") and not allow_dirty:
+        return _skip_repo_outcome(mid, "repo_dirty", state)
     return None
 
 
-def _observer_needs_rotation(store: TaskStore, rec: dict, cfg: dict, client_factory: Callable) -> bool:
-    max_turns = max(1, int(cfg.get("observer_max_turns") or 5))
-    max_age = max(600, int(cfg.get("observer_max_age_sec") or 4500))
-    try:
-        snap = cmd_read(store, rec["task_id"], full=False, client_factory=client_factory)
-    except TaskError:
-        return True
-    if int(snap.get("turn_seq") or 0) >= max_turns:
-        return True
-    created = str(rec.get("created_at") or "")
-    if created:
-        try:
-            import datetime
-            ts = datetime.datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
-            if (time.time() - ts) >= max_age:
-                return True
-        except ValueError:
-            pass
-    return False
-
-
-def _build_observer_prompt(root: pathlib.Path, rotated: bool) -> str:
-    handoff_path = root / DEFAULT_HANDOFF_FILE
-    missions_path = root / DEFAULT_MISSIONS_FILE
-    rot_note = "You are a FRESH blank Macro Observer session inheriting from the previous Observer." if rotated else "Continue your Macro Observer oversight."
-    return " ".join([
-        f"{rot_note} Step outside any single task and audit the ENTIRE pipeline end-to-end via devctl (devctl -> gtask CLI/patrol/mission -> bridge.py -> Chrome extension -> Docker/systemd -> docs/skills):",
-        f"(1) Read {handoff_path}, {missions_path}, {root / 'patrol_status.json'}, {root / 'quota_state.json'}, {root / 'accounts'}/{{pro,pro01}}/state/{{status.json,events.jsonl,diagnostics.jsonl}} (tails/counters), and ~/projects/sandbox-devd/extras/gemini-auto/docs/{{gtask-bootstrap-report.md,meta-system-audit.md}}.",
-        "(2) Anti-laziness & Anti-band-aid audit: verify recent git diffs/tests for any DONE mission; REOPEN if unverified OR if it only applied a minimal surface band-aid instead of fixing the structural root cause.",
-        "(3) Anti-grinding stop-loss: if a mission has >=3 distinct attempts without convergence, mark it PARKED_NEEDS_DECISION with a concise diagnostic dossier and unblock the next priority.",
-        "(4) Immediate structural derivation & dynamic backlog: whenever you spot anomalies in ANY link (e.g. reload_budget_exhausted, stall->close races, orphan tabs, WS drops, quota waste, doc/ADR drift across gemini-auto, doudizhu-assist, leigod-auto-pause, Debian hygiene, careful dual-track devctl), IMMEDIATELY derive and inject prioritized structural refactoring cards (P5-P20) into missions.json—never just log passive complaints.",
-        "(5) Rewrite observer_handoff.md concisely (<250 words) so the next fresh Observer inherits full context, and append a timestamped summary to docs/gtask-bootstrap-report.md.",
-        "Guardrails: never touch live devd, never restart the container hosting your own session, never delete user code/saves/backups, and never bypass CAPTCHA/login.",
-    ])
-
-
-def _build_worker_prompt(mission: dict, root: pathlib.Path) -> str:
-    mid = mission.get("id", "M?")
-    repo = mission.get("repo", "")
-    obj = mission.get("objective", "")
-    criteria = mission.get("done_criteria", "")
-    return " ".join([
-        f"Execute Mission {mid}: {mission.get('title', '')} (target: {repo}).",
-        f"Objective: {obj}",
-        f"Done Criteria (mandatory primary verification): {criteria}",
-        "Engineering bar: optimize the whole chain structurally—NO minimal band-aid patches; fix root causes and clean architectural seams within repo harness gates; if you uncover a deeper systemic issue outside this card, immediately add a prioritized structural follow-up card in missions.json.",
-        "Rules: Use in-session subagents for parallel exploration to avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
-        f"when finished or blocked, update status/notes in {root / DEFAULT_MISSIONS_FILE} and append a verified entry to ~/projects/sandbox-devd/extras/gemini-auto/docs/gtask-bootstrap-report.md.",
-        "Guardrails: never touch live devd, never restart your own container, never delete user data/backups, never bypass CAPTCHA/login.",
-    ])
-
-
-def _dispatch_observer(store: TaskStore, doc: dict, client_factory: Callable) -> dict:
+def check_worker_repo_readonly(doc: dict, mission: dict) -> tuple:
+    state = inspect_repo_state(str(mission.get("repo") or ""))
+    if not state.get("is_git"):
+        return None, state
     cfg = doc.get("config") or {}
-    existing = _find_active_observer(store)
-    rotated = False
-    if existing and _observer_needs_rotation(store, existing, cfg, client_factory):
-        try:
-            cmd_rm(store, existing["task_id"], client_factory=client_factory)
-        except TaskError:
-            pass
-        rotated = True
-    opts = {
-        "auto": True,
-        "model": str(cfg.get("observer_model") or "neon"),
-        "fallback": True,
-        "reuse": not rotated,
-        "title": OBSERVER_TITLE,
-        "idle": "2h",
-        "max_steers": 12,
-        "prompt": _build_observer_prompt(store.root, rotated=rotated or not existing),
-    }
-    res = cmd_new(store, opts, client_factory=client_factory)
-    return {"role": "observer", "ok": True, "task_id": res.get("task_id"), "account": res.get("account"), "model": res.get("model"), "rotated": rotated, "reused": bool(res.get("reused"))}
-
-
-def _is_task_running(store: TaskStore, task_id: str, client_factory: Callable) -> bool:
-    if not task_id:
-        return False
-    try:
-        snap = cmd_read(store, task_id, full=False, client_factory=client_factory)
-    except TaskError:
-        return False
-    return str(snap.get("status") or "") in ("RUNNING", "ACTIVE", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL")
-
-
-def _last_dispatched_finished(store: TaskStore, doc: dict, client_factory: Callable) -> bool:
-    last = (doc.get("config") or {}).get("last_outcome")
-    if not isinstance(last, dict) or last.get("skipped"):
-        return False
-    tid = str(last.get("task_id") or "")
-    if not tid:
-        return False
-    try:
-        snap = cmd_read(store, tid, full=False, client_factory=client_factory)
-        return str(snap.get("status") or "") in _DONE_TASK_STATES
-    except TaskError:
-        return True
-
-
-def _dispatch_worker(store: TaskStore, mission: dict, client_factory: Callable) -> dict:
     mid = str(mission.get("id") or "M00")
-    last_tid = str(mission.get("last_task_id") or "")
-    if _is_task_running(store, last_tid, client_factory):
-        return {"role": "worker", "mission_id": mid, "skipped": True, "reason": "worker_still_running", "task_id": last_tid}
-    title = f"Mission {mid}: {str(mission.get('title') or '')[:40]}"
-    opts = {
-        "auto": True,
-        "model": str(mission.get("model") or "helium"),
-        "fallback": True,
-        "reuse": True,
-        "title": title,
-        "idle": "2h",
-        "max_steers": 15,
-        "prompt": _build_worker_prompt(mission, store.root),
-    }
-    res = cmd_new(store, opts, client_factory=client_factory)
-    mission["status"] = "IN_PROGRESS"
-    mission["attempts"] = int(mission.get("attempts") or 0) + 1
-    mission["last_task_id"] = res.get("task_id")
-    mission["last_run_at"] = utc_now_iso()
-    return {"role": "worker", "mission_id": mid, "ok": True, "task_id": res.get("task_id"), "account": res.get("account"), "model": res.get("model"), "reused": bool(res.get("reused"))}
+    if state.get("harness_working_tree_modified"):
+        return _skip_repo_outcome(mid, "repo_harness_tampered", state), state
+    if state.get("commit_blocked") and bool(mission.get("require_clean_commit")):
+        return _skip_repo_outcome(mid, "repo_commit_blocked", state), state
+    if should_use_worktree(state, cfg, mission):
+        return None, state
+    return _guard_shared_checkout(doc, mission, state), state
 
 
-def _tick_blocked_reason(store: TaskStore, doc: dict, now_ts: float, force: bool, client_factory: Callable) -> Optional[dict]:
+def guard_worker_repo(doc: dict, mission: dict, root: pathlib.Path) -> tuple:
+    skip_out, state = check_worker_repo_readonly(doc, mission)
+    if skip_out is not None or not state.get("is_git"):
+        return skip_out, None, state
     cfg = doc.get("config") or {}
-    if not cfg.get("enabled") and not force:
-        return {}
-    ticks = int(cfg.get("ticks_completed") or 0)
-    max_ticks = int(cfg.get("max_total_ticks") or 48)
-    if not force and ticks >= max_ticks:
-        return {"skipped": True, "ticks_completed": ticks, "max_total_ticks": max_ticks}
-    elapsed = now_ts - float(cfg.get("last_tick_ts") or 0)
-    min_gap = int(cfg.get("min_worker_interval_sec") or 900)
-    reactive_gap = int(cfg.get("min_reactive_gap_sec") or DEFAULT_REACTIVE_GAP_SEC)
-    if force or elapsed >= min_gap:
-        return None
-    if elapsed >= reactive_gap and _last_dispatched_finished(store, doc, client_factory):
-        return None
-    return {"skipped": True, "ticks_completed": ticks, "max_total_ticks": max_ticks}
+    mid = str(mission.get("id") or "M00")
+    if should_use_worktree(state, cfg, mission):
+        try:
+            wt = prepare_mission_worktree(str(mission.get("repo") or ""), mid, root / "worktrees")
+            return None, wt, state
+        except SwarmGitError as exc:
+            return _skip_repo_outcome(mid, "repo_worktree_failed", state, {"error": exc.message}), None, state
+    return None, None, state
 
 
-def run_mission_tick(store: TaskStore, force: bool = False, client_factory: Callable = UnixLeaseClient) -> Optional[dict]:
-    mpath = store.root / DEFAULT_MISSIONS_FILE
-    doc = _read_missions(mpath)
+def run_mission_tick(
+    store: TaskStore,
+    force: bool = False,
+    client_factory: Callable = UnixLeaseClient,
+) -> Optional[dict]:
+    doc = read_missions(store.root / DEFAULT_MISSIONS_FILE)
     if not doc:
         return None
-    cfg = doc.setdefault("config", {})
-    now_ts = time.time()
-    blocked = _tick_blocked_reason(store, doc, now_ts, force, client_factory)
-    if blocked is not None:
-        return blocked or None
-    next_m = _pick_next_mission(doc.get("missions") or [])
-    try:
-        outcome = _dispatch_observer(store, doc, client_factory) if _should_run_observer(doc, next_m) else _dispatch_worker(store, next_m, client_factory)
-    except TaskError as exc:
-        return {"ok": False, "error": exc.code, "message": exc.message}
-    ticks = int(cfg.get("ticks_completed") or 0) + (0 if outcome.get("skipped") else 1)
-    cfg["ticks_completed"] = ticks
-    cfg["last_tick_ts"] = int(now_ts)
-    cfg["last_outcome"] = outcome
-    if ticks >= int(cfg.get("max_total_ticks") or 48):
-        cfg["enabled"] = False
-    write_json_atomic(mpath, doc)
-    return outcome
+    cfg = doc.get("config") or {}
+    if not cfg.get("enabled") and not force:
+        return None
+    from task.dispatcher import DispatcherConfig, dispatch_once
+
+    conc = max(1, int(cfg.get("target_concurrency") or 3))
+    conf = DispatcherConfig(target_concurrency=conc, max_concurrency=conc, force=force)
+    return dispatch_once(store, cfg=conf, client_factory=client_factory)
 
 
-def cmd_mission(store: TaskStore, action: str = "status", opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
+def _cmd_mission_ls(mpath: pathlib.Path, doc: dict, show_all: bool, act: str) -> dict:
+    missions = list(doc.get("missions") or [])
+    done_ids = read_done_ids(doc)
+    if show_all:
+        archived = _read_archived_missions(mpath.with_name(DEFAULT_MISSIONS_ARCHIVE_FILE))
+        present = {str(m.get("id") or "") for m in missions if isinstance(m, dict)}
+        missions.extend(a for a in archived if str(a.get("id") or "") not in present)
+    return {
+        "ok": True,
+        "action": act,
+        "configured": True,
+        "config": doc.get("config") or {},
+        "missions": missions,
+        "done_ids": done_ids,
+        "done_ids_count": len(done_ids),
+    }
+
+
+def _find_mission_by_id(missions: list, mid: str) -> Optional[dict]:
+    for item in missions:
+        if isinstance(item, dict) and str(item.get("id") or "").strip() == mid:
+            return item
+    return None
+
+
+def _apply_mission_done_fields(target: dict, notes: str, verified: bool, now: str) -> None:
+    target["status"] = "DONE"
+    target["completed_at"] = now
+    if notes:
+        target["notes"] = notes
+    if verified:
+        target["verified"] = True
+        target["verified_at"] = now
+
+
+def _cmd_mission_done(mpath: pathlib.Path, cfg_opts: dict) -> dict:
+    mid = str(cfg_opts.get("id") or "").strip()
+    if not mid:
+        raise TaskError("ERR_INVALID_ARGS", "gtask mission done requires <ID>", 2)
+    notes = str(cfg_opts.get("notes") or "").strip()
+    verified = bool(cfg_opts.get("verified"))
+    with _FileLock(mpath.with_name(".missions.lock")):
+        fresh = read_missions(mpath)
+        if not fresh:
+            raise TaskError("ERR_MISSIONS_NOT_CONFIGURED", "No missions.json configured", 1)
+        target = _find_mission_by_id(fresh.setdefault("missions", []), mid)
+        if target is None:
+            if mid in set(read_done_ids(fresh)):
+                return {"ok": True, "action": "done", "id": mid, "status": "DONE", "already_done": True}
+            raise TaskError("ERR_UNKNOWN_MISSION", f"Unknown mission {mid!r}", 2)
+        _apply_mission_done_fields(target, notes, verified, utc_now_iso())
+        archived = write_missions_compacted(mpath, fresh)
+        done_count = len(read_done_ids(fresh))
+    return {
+        "ok": True,
+        "action": "done",
+        "id": mid,
+        "status": "DONE",
+        "verified": verified,
+        "archived_count": archived,
+        "done_ids_count": done_count,
+    }
+
+
+def _parse_depends_on(raw: object) -> list:
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def _norm_str(cfg_opts: dict, key: str) -> str:
+    return str(cfg_opts.get(key) or "").strip()
+
+
+def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
+    if severity:
+        card["severity"] = severity
+    if cfg_opts.get("read_only"):
+        card["read_only"] = True
+    worktree = _norm_str(cfg_opts, "worktree")
+    if worktree:
+        card["worktree"] = worktree
+
+
+def _build_new_mission_card(cfg_opts: dict) -> tuple:
+    mid = str(cfg_opts.get("id") or "").strip()
+    title = str(cfg_opts.get("title") or "").strip()
+    if not mid or not title:
+        raise TaskError("ERR_INVALID_ARGS", "gtask mission add requires --id and --title", 2)
+    priority = int(cfg_opts.get("priority") if cfg_opts.get("priority") is not None else 50)
+    model = str(cfg_opts.get("model") or "helium").strip().lower()
+    if model not in VALID_MISSION_MODELS:
+        raise TaskError("ERR_INVALID_ARGS", f"Invalid model {model!r} (expected {', '.join(VALID_MISSION_MODELS)})", 2)
+    severity = _norm_str(cfg_opts, "severity").upper()
+    card = {
+        "id": mid,
+        "priority": priority,
+        "status": "PENDING",
+        "repo": _norm_str(cfg_opts, "repo"),
+        "model": model,
+        "lock_scope": _norm_str(cfg_opts, "lock_scope"),
+        "title": title,
+        "objective": _norm_str(cfg_opts, "objective"),
+        "done_criteria": _norm_str(cfg_opts, "done_criteria"),
+        "depends_on": _parse_depends_on(cfg_opts.get("depends_on")),
+        "created_at": utc_now_iso(),
+    }
+    _attach_optional_fields(card, cfg_opts, severity)
+    return card, severity
+
+
+def _cmd_mission_add(mpath: pathlib.Path, cfg_opts: dict) -> dict:
+    card, severity = _build_new_mission_card(cfg_opts)
+    mid = card["id"]
+    with _FileLock(mpath.with_name(".missions.lock")):
+        fresh = read_missions(mpath)
+        if fresh is None:
+            fresh = {"config": {"enabled": False, "target_concurrency": 3}, "missions": [], "done_ids": []}
+        missions = fresh.setdefault("missions", [])
+        existing_ids = {
+            str(m.get("id") or "").strip() for m in missions if isinstance(m, dict)
+        } | set(read_done_ids(fresh))
+        if mid in existing_ids:
+            raise TaskError("ERR_DUPLICATE_MISSION", f"Mission {mid!r} already exists", 2)
+        _check_anti_goodhart(fresh, mid, card["priority"], severity)
+        missions.append(card)
+        archived = write_missions_compacted(mpath, fresh)
+    return {"ok": True, "action": "add", "id": mid, "mission": card, "archived_count": archived}
+
+
+def _cmd_mission_compact(mpath: pathlib.Path) -> dict:
+    with _FileLock(mpath.with_name(".missions.lock")):
+        fresh = read_missions(mpath)
+        if not fresh:
+            return {"ok": True, "action": "compact", "configured": False, "archived_count": 0, "done_ids_count": 0}
+        archived = write_missions_compacted(mpath, fresh)
+        done_count = len(read_done_ids(fresh))
+        active_count = len(fresh.get("missions") or [])
+    return {
+        "ok": True,
+        "action": "compact",
+        "configured": True,
+        "archived_count": archived,
+        "active_count": active_count,
+        "done_ids_count": done_count,
+    }
+
+
+def cmd_mission(
+    store: TaskStore,
+    action: str = "status",
+    opts: Optional[dict] = None,
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
     cfg_opts = opts if isinstance(opts, dict) else {}
     act = str(action or "status").strip().lower()
     mpath = store.root / DEFAULT_MISSIONS_FILE
-    doc = _read_missions(mpath)
+    if act == "add":
+        return _cmd_mission_add(mpath, cfg_opts)
+    if act == "done":
+        return _cmd_mission_done(mpath, cfg_opts)
+    if act == "compact":
+        return _cmd_mission_compact(mpath)
+    doc = read_missions(mpath)
     if not doc:
-        return {"ok": True, "action": act, "configured": False, "missions": []}
-    if act == "status":
-        return {"ok": True, "action": "status", "configured": True, "config": doc.get("config") or {}, "missions": doc.get("missions") or []}
+        return {"ok": True, "action": act, "configured": False, "missions": [], "done_ids": []}
+    if act in ("status", "ls", "list"):
+        return _cmd_mission_ls(mpath, doc, show_all=bool(cfg_opts.get("show_all")), act=act)
     if act in ("pause", "resume"):
-        doc.setdefault("config", {})["enabled"] = (act == "resume")
-        write_json_atomic(mpath, doc)
-        return {"ok": True, "action": act, "enabled": doc["config"]["enabled"]}
+        with _FileLock(mpath.with_name(".missions.lock")):
+            fresh = read_missions(mpath) or doc
+            fresh.setdefault("config", {})["enabled"] = (act == "resume")
+            write_missions_compacted(mpath, fresh)
+            enabled = fresh["config"]["enabled"]
+        return {"ok": True, "action": act, "enabled": enabled}
     if act == "tick":
         outcome = run_mission_tick(store, force=bool(cfg_opts.get("force")), client_factory=client_factory)
         return {"ok": True, "action": "tick", "outcome": outcome}
-    raise TaskError("ERR_INVALID_ARGS", f"Unknown mission action: {act!r}", 2)
+    hint = nested_action_hint("gtask", "mission", act)
+    msg = f"Unknown mission action: {act!r}" + (f". {hint}" if hint else "")
+    raise TaskError("ERR_INVALID_ARGS", msg, 2)

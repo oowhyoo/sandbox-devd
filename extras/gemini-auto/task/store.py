@@ -32,6 +32,70 @@ def utc_now_iso() -> str:
     )
 
 
+def parse_iso_ts(raw: object) -> Optional[float]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def normalize_title(raw: object) -> str:
+    return str(raw or "").removesuffix(" - Google Gemini").strip()
+
+
+def task_title_match_rank(rec: dict, expected_title: str, role: str = "") -> int:
+    want = normalize_title(expected_title)
+    if not want:
+        return 0
+    rec_role = str(rec.get("role") or "").strip().lower()
+    if role and rec_role and rec_role != role.strip().lower():
+        return 0
+    req = normalize_title(rec.get("requested_title") or "")
+    if req:
+        return 2 if req == want else 0
+    return 1 if normalize_title(rec.get("title") or "") == want else 0
+
+
+def _find_active_by_id(tasks: list, tracked_id: str) -> Optional[dict]:
+    if not tracked_id:
+        return None
+    for rec in reversed(tasks):
+        if rec.get("task_id") == tracked_id and rec.get("status") == "ACTIVE":
+            return rec
+    return None
+
+
+def find_active_task_by_role(
+    store: "TaskStore",
+    role: str,
+    expected_title: str,
+    tracked_id: str = "",
+) -> Optional[dict]:
+    tasks = store.list_tasks()
+    hit = _find_active_by_id(tasks, tracked_id)
+    if hit is not None:
+        return hit
+    fallback = None
+    want_role = role.strip().lower()
+    for rec in reversed(tasks):
+        if rec.get("status") != "ACTIVE":
+            continue
+        rank = task_title_match_rank(rec, expected_title, role=want_role)
+        if rank == 2 or (want_role and str(rec.get("role") or "").strip().lower() == want_role):
+            return rec
+        if rank == 1 and fallback is None:
+            fallback = rec
+    return fallback
+
+
 def parse_duration(raw: str) -> int:
     match = _DURATION_RE.match(str(raw or ""))
     if not match:
@@ -42,15 +106,26 @@ def parse_duration(raw: str) -> int:
     return value * _DURATION_MULT[match.group(2).lower()]
 
 
-def write_json_atomic(path: pathlib.Path, doc: dict) -> None:
+def write_text_atomic(path: pathlib.Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
-    content = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(content)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def write_json_atomic(path: pathlib.Path, doc: dict) -> None:
+    write_text_atomic(path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
 
 
 def _read_store_doc(path: pathlib.Path) -> dict:
@@ -138,19 +213,73 @@ class TaskStore:
             write_json_atomic(self.tasks_path, doc)
             return dict(record)
 
-    def reconcile_account(self, account: str, live_lease_ids: set) -> list:
+    def reconcile_account(
+        self,
+        account: str,
+        live_lease_ids: set,
+        live_urls: Optional[dict] = None,
+        live_meta: Optional[dict] = None,
+    ) -> list:
         changed = []
+        dirty = False
         now = utc_now_iso()
+        url_map = live_urls if isinstance(live_urls, dict) else {}
+        meta_map = live_meta if isinstance(live_meta, dict) else {}
         with _FileLock(self.lock_path):
             doc = _read_store_doc(self.tasks_path)
             for record in doc["tasks"].values():
                 if record.get("account") != account or record.get("status") != "ACTIVE":
                     continue
-                if record.get("lease_id") in live_lease_ids:
-                    continue
-                record["status"] = "RELEASED"
-                record["updated_at"] = now
-                changed.append(dict(record))
-            if changed:
+                released, updated = _reconcile_active_record(
+                    record, live_lease_ids, url_map, meta_map, now
+                )
+                if released:
+                    changed.append(dict(record))
+                dirty = dirty or updated
+            if dirty:
                 write_json_atomic(self.tasks_path, doc)
         return changed
+
+
+def _sync_live_record_fields(record: dict, url: str, meta: dict) -> bool:
+    dirty = False
+    merged = merge_chat_url(record.get("chat_url", ""), url)
+    if merged and merged != str(record.get("chat_url") or ""):
+        record["chat_url"] = merged
+        dirty = True
+    if isinstance(meta, dict):
+        live_turn = int(meta.get("turn_seq") or 0)
+        if live_turn > int(record.get("turn_seq") or 0):
+            record["turn_seq"] = live_turn
+            dirty = True
+    return dirty
+
+
+def _reconcile_active_record(
+    record: dict,
+    live_lease_ids: set,
+    url_map: dict,
+    meta_map: dict,
+    now: str,
+) -> tuple:
+    lid = str(record.get("lease_id") or "")
+    if lid in live_lease_ids:
+        dirty = _sync_live_record_fields(record, url_map.get(lid, ""), meta_map.get(lid) or {})
+        if dirty:
+            record["updated_at"] = now
+        return False, dirty
+    record["status"] = "RELEASED"
+    record["updated_at"] = now
+    return True, True
+
+
+def merge_chat_url(existing: str, candidate: str) -> str:
+    from app.diag_store import extract_chat_id
+
+    cur = str(existing or "").strip()
+    nxt = str(candidate or "").strip()
+    if extract_chat_id(nxt):
+        return nxt
+    if extract_chat_id(cur):
+        return cur
+    return nxt or cur

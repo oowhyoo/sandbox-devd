@@ -13,6 +13,7 @@
   const STATE_SEL = 'bard-sidenav, side-navigation-content, mat-sidenav, conversations-list, gem-icon-button.send-button, input-container, .response-container-header-processing-state, a[href*="/app/"]';
   const TASK_DOM_SEL = 'remy-plan-pill, remy-confirmation-card-v2, remy-goal-status-footer, spark-thinking-steps, spark-waiting-for-user-banner';
   const SOFT_SYNC_COOLDOWN_MS = 35000;
+  const SIDENAV_INIT_GRACE_MS = 12000;
   const DEFAULT_SETTINGS = {
     enabled: true, delayMs: 200, onlyCommandCards: false, useTrustedFallback: true,
     preventDiscard: true, notifyOnComplete: true, notifyMinSec: 3
@@ -20,13 +21,34 @@
 
   let settings = { ...DEFAULT_SETTINGS };
   let serverState = { active: false, mode: 'guard' };
-  let lastApprovedTs = 0, lastSoftSyncTs = 0, lastSidenavFixTs = 0;
+  const scriptInitTs = Date.now();
+  let lastApprovedTs = 0, lastSoftSyncTs = 0, lastSidenavFixTs = 0, sidenavFailCount = 0, sidenavBackoffUntilTs = 0;
+  let sidenavGraceTimer = null;
   let lastChatMutTs = Date.now(), lastStatePushTs = 0;
   let stateTimer = null, phaseTickTimer = null, desktopReportTimer = null;
   let lastDesktopSig = '';
   let instanceDestroyed = false;
   const timers = new Set();
   const diagCooldowns = new Map();
+  const APPROVED_SIGS_KEY = 'gaa_approved_card_sigs';
+  const approvedCardSigs = new Set();
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(APPROVED_SIGS_KEY) || '[]');
+    if (Array.isArray(raw)) raw.slice(-200).forEach((s) => { if (typeof s === 'string' && s) approvedCardSigs.add(s); });
+  } catch (_) {}
+
+  function cardSigKey(snippet) {
+    const norm = String(snippet || '').replace(/\s+/g, ' ').trim().slice(0, 48).toLowerCase();
+    return norm ? `${location.pathname}:${norm}` : '';
+  }
+
+  function rememberApprovedCard(snippet) {
+    const key = cardSigKey(snippet);
+    if (!key) return;
+    approvedCardSigs.add(key);
+    while (approvedCardSigs.size > 200) approvedCardSigs.delete(approvedCardSigs.values().next().value);
+    try { sessionStorage.setItem(APPROVED_SIGS_KEY, JSON.stringify([...approvedCardSigs])); } catch (_) {}
+  }
 
   function sendServerDiag(kind, severity, fields, cooldownKey = '', cooldownMs = 0) {
     if (!serverState.active || !chrome.runtime?.id) return;
@@ -91,11 +113,45 @@
     return label || null;
   }
 
+  function syncSidenavBackoff(st) {
+    if (!st || typeof st !== 'object') return;
+    const fc = Number(st.failCount || 0);
+    const until = Number(st.backoffUntilTs || 0);
+    if (fc === 0 && until === 0) {
+      sidenavFailCount = 0;
+      sidenavBackoffUntilTs = 0;
+      return;
+    }
+    if (fc > sidenavFailCount) sidenavFailCount = fc;
+    if (until > sidenavBackoffUntilTs) sidenavBackoffUntilTs = until;
+  }
+
+  function noteSidenavExpandResult(res) {
+    if (res?.ok) { sidenavFailCount = 0; sidenavBackoffUntilTs = 0; return; }
+    if (res && typeof res.backoffUntilTs === 'number' && res.backoffUntilTs > 0) {
+      syncSidenavBackoff(res);
+      return;
+    }
+    sidenavFailCount += 1;
+    const waitMs = res?.reason === 'not_hub_or_history_tab'
+      ? 600000
+      : Math.min(480000, 30000 * (2 ** Math.min(sidenavFailCount - 1, 4)));
+    sidenavBackoffUntilTs = Date.now() + waitMs;
+  }
+
   function healSidenavIfNeeded() {
     const now = Date.now();
-    if (!isGuardEnabled() || (now - lastSidenavFixTs <= 30000)) return;
+    if (core.isSidenavOpen()) { sidenavFailCount = 0; sidenavBackoffUntilTs = 0; }
+    if (!isGuardEnabled() || now < sidenavBackoffUntilTs || (now - lastSidenavFixTs <= 30000)) return;
     const isHubRoute = HUB_PATH_RE.test((location.pathname || '').replace(/\/+$/, ''));
     if (isHubRoute && hasAuthenticatedShell() && !core.isSidenavOpen()) {
+      const graceLeft = SIDENAV_INIT_GRACE_MS - (now - scriptInitTs);
+      if (graceLeft > 0) {
+        if (!sidenavGraceTimer) {
+          sidenavGraceTimer = addTimer(() => { sidenavGraceTimer = null; pushStateNow(); }, graceLeft + 250);
+        }
+        return;
+      }
       const header = core.findSidenavAnchor();
       core.dispatchHoverReveal(header);
       const btn = core.findSidenavMenuBtn();
@@ -104,14 +160,19 @@
         try { btn.click(); } catch (_) {}
         addTimer(() => {
           if (serverState.active && !core.isSidenavOpen()) {
-            chrome.runtime.sendMessage({ type: 'GAUTO_TRUSTED_EXPAND_SIDENAV' }).then(() => { if (!instanceDestroyed) addTimer(pushStateNow, 220); }).catch(() => {});
+            chrome.runtime.sendMessage({ type: 'GAUTO_TRUSTED_EXPAND_SIDENAV' })
+              .then((res) => { noteSidenavExpandResult(res); if (!instanceDestroyed) addTimer(pushStateNow, 220); })
+              .catch(() => noteSidenavExpandResult(null));
           } else {
+            sidenavFailCount = 0; sidenavBackoffUntilTs = 0;
             pushStateNow();
           }
         }, 240);
       } else if (serverState.active && header) {
         lastSidenavFixTs = now;
-        chrome.runtime.sendMessage({ type: 'GAUTO_TRUSTED_EXPAND_SIDENAV' }).then(() => { if (!instanceDestroyed) addTimer(pushStateNow, 220); }).catch(() => {});
+        chrome.runtime.sendMessage({ type: 'GAUTO_TRUSTED_EXPAND_SIDENAV' })
+          .then((res) => { noteSidenavExpandResult(res); if (!instanceDestroyed) addTimer(pushStateNow, 220); })
+          .catch(() => noteSidenavExpandResult(null));
       }
     }
     const errLink = document.querySelector('[data-test-id="sidenav-error-action-link"]');
@@ -209,7 +270,7 @@
       turnSeq: ts.turnSeq, baselineRespCount: ts.baselineRespCount,
       respCount: responses.length, respLen: lastResp ? (lastResp.textContent || '').length : 0,
       latestResponse: leaseCtl ? leaseCtl.extractLatestResponse(8192) : '',
-      lastMutTs: lastChatMutTs, sidebarLinks: collectSidebarLinks()
+      lastMutTs: lastChatMutTs, sidenavOpen: core.isSidenavOpen(), sidebarLinks: collectSidebarLinks()
     };
   }
 
@@ -220,7 +281,9 @@
     healSidenavIfNeeded();
     const snap = buildSnapshot();
     if (serverState.active) {
-      chrome.runtime.sendMessage({ type: 'GAUTO_STATE_REPORT', report: snap }).catch(() => {});
+      chrome.runtime.sendMessage({ type: 'GAUTO_STATE_REPORT', report: snap })
+        .then((res) => { if (!instanceDestroyed && res?.sidenavBackoff) syncSidenavBackoff(res.sidenavBackoff); })
+        .catch(() => {});
     }
   }
 
@@ -252,6 +315,7 @@
     cooldownMs: 5000, scanDebounceMs: 12, clickAll: true, stateSelector: STATE_SEL,
     isHostStale: () => !chrome.runtime?.id,
     onApproved(ev) {
+      rememberApprovedCard(ev.snippet);
       emitApproved();
       chrome.runtime.sendMessage({
         type: 'GAA_RECORD_CLICK', mode: serverState.active ? 'DOM-Instant' : 'DOM',
@@ -260,21 +324,26 @@
       }).catch(() => {});
     },
     onNeedTrustedClick(ev) {
-      if (reflex.isButtonCleared(ev.pid)) { emitApproved(); return; }
+      const clearApproving = () => {
+        ev.el.removeAttribute('data-gaa-approving');
+        const c = ev.el.closest && ev.el.closest('remy-confirmation-card-v2');
+        if (c) c.removeAttribute('data-gaa-approving');
+      };
+      if (reflex.isButtonCleared(ev.pid)) { clearApproving(); rememberApprovedCard(ev.snippet); reflex.markApproved(ev.el); emitApproved(); return; }
       if (!serverState.active && !settings.useTrustedFallback) {
-        ev.el.setAttribute('data-gaa-exhausted', '1');
+        clearApproving(); ev.el.setAttribute('data-gaa-exhausted', '1');
         emitAttention('自动点击未生效，需要人工确认', ev.snippet);
         return;
       }
       const pt = reflex.prepareTrustedClick(ev.pid, 2);
-      if (!pt) { if (reflex.isButtonCleared(ev.pid)) emitApproved(); return; }
+      if (!pt) { if (reflex.isButtonCleared(ev.pid)) { clearApproving(); rememberApprovedCard(ev.snippet); reflex.markApproved(ev.el); emitApproved(); } return; }
       chrome.runtime.sendMessage(
         { type: 'GAA_TRUSTED_CLICK', pid: ev.pid, buttonText: ev.label, snippet: ev.snippet, detectedEpochMs: ev.detectedEpochMs },
         (res) => {
           void chrome.runtime.lastError;
-          if (res?.ok || reflex.isButtonCleared(ev.pid)) emitApproved();
+          if (res?.ok || reflex.isButtonCleared(ev.pid)) { clearApproving(); rememberApprovedCard(ev.snippet); reflex.markApproved(ev.el); emitApproved(); }
           else if (pt.tries >= 2) {
-            ev.el.setAttribute('data-gaa-exhausted', '1');
+            clearApproving(); ev.el.setAttribute('data-gaa-exhausted', '1');
             if (serverState.active) {
               sendServerDiag('card_click_exhausted', 'error', {
                 url: location.href, title: document.title, button: ev.label || '',
@@ -289,6 +358,8 @@
       );
     },
     onCardSkipped(ev) {
+      const sigKey = cardSigKey(ev.snippet);
+      if (ev.reason === 'button_disabled' && sigKey && approvedCardSigs.has(sigKey)) return;
       const cardSig = (ev.snippet || '').slice(0, 48);
       sendServerDiag('card_skipped', 'warn', {
         url: location.href, title: document.title, reason: ev.reason || 'unknown',

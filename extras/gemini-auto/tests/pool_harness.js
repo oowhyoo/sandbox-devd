@@ -8,14 +8,17 @@ const {
   runHarnessTests
 } = require('./sw_vm_common');
 
-function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [] } = {}) {
+function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true } = {}) {
   const clock = createVirtualClock(1_000_000);
   const tabFake = createFakeChromeTabs({ initialTabs, startId: 100, clock });
   const { tabs, sentMessages, closedTabIds, reloadedTabIds } = tabFake;
   const events = [];
   const diags = [];
   const historyTabIds = new Set();
+  const warmTabIds = new Set();
   const leaseByTabId = new Map();
+  let warmPoolStatus = null;
+  let wsUp = wsConnected;
 
   const sandbox = loadSwModule('bg_pool.js', { clock, chrome: { tabs: tabFake.api } });
 
@@ -26,11 +29,14 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [] } 
     getTabStaggerSec: () => tabStaggerSec,
     getTotalApproved: () => 0,
     getLastActivitySec: () => clock.now() / 1000,
+    isWsConnected: () => wsUp,
     noteActivity: () => {},
     markDirty: () => {},
     emitEvent: (kind, fields = {}) => events.push({ kind, fields, ts: clock.now() }),
     emitDiag: (kind, severity = 'warn', fields = {}) => diags.push({ kind, severity, fields, ts: clock.now() }),
     isLeased: (tabId) => leaseByTabId.has(tabId) || historyTabIds.has(tabId),
+    isWarmTab: (tabId) => warmTabIds.has(tabId),
+    getWarmPoolStatus: () => warmPoolStatus,
     isHistoryTab: (tabId) => historyTabIds.has(tabId),
     getLeaseIdForTab: (tabId) => leaseByTabId.get(tabId) || '',
     getActiveLeaseCount: () => leaseByTabId.size,
@@ -50,7 +56,10 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [] } 
     closedTabIds,
     reloadedTabIds,
     historyTabIds,
+    warmTabIds,
     leaseByTabId,
+    setWarmPoolStatus: (v) => { warmPoolStatus = v; },
+    setWsConnected: (v) => { wsUp = Boolean(v); },
     now: clock.now,
     advance: clock.advance,
     reportHub(sidebarLinks, extra = {}) {
@@ -350,14 +359,30 @@ async function testDeadHubPushChannelReloadsOnNetErrorAndIdleHeartbeat() {
   await h.pool.reconcile();
   assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 1, 'Expected Hub reload on ERR_CONNECTION_CLOSED');
 
-  // Re-report Hub healthy after reload, then keep sidebar motionless for 3+ minutes -> idle heartbeat reload
+  // 2) Healthy idle Hub (ws_connected=true, fresh snapshot) must NOT hard-reload at 185s
   h.advance(1000);
   h.reportHub(idleLinks);
   h.advance(185000);
   h.reportHub(idleLinks);
   await h.pool.reconcile();
-  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 2, 'Expected Hub heartbeat reload after 3min of motionless sidebar');
-  assert(h.events.some((e) => e.kind === 'hub_heartbeat_refreshed'), 'Expected hub_heartbeat_refreshed event');
+  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 1, 'Healthy idle Hub must NOT hard-reload at 185s');
+
+  // 3) Widened 30min safety-net idle heartbeat reload fires when motionless for >= 1800s
+  h.advance(1620000); // total 1805s since last reload
+  h.reportHub(idleLinks);
+  await h.pool.reconcile();
+  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 2, 'Expected widened 30min healthy idle Hub heartbeat reload');
+  assert(h.events.some((e) => e.kind === 'hub_heartbeat_refreshed' && e.fields.reason === 'idle_heartbeat'), 'Expected idle_heartbeat event');
+
+  // 4) Unhealthy Hub (ws_connected=false) still falls back to 180s recovery reload
+  h.advance(1000);
+  h.reportHub(idleLinks);
+  h.setWsConnected(false);
+  h.advance(185000);
+  h.reportHub(idleLinks);
+  await h.pool.reconcile();
+  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 3, 'Expected 180s recovery reload when ws_connected=false');
+  assert(h.events.some((e) => e.kind === 'hub_heartbeat_refreshed' && e.fields.reason === 'unhealthy_idle_heartbeat'), 'Expected unhealthy_idle_heartbeat event');
 }
 
 async function testFlagSyncEscalatesFromSoftSyncToHardReloadToStaleFlagDiag() {
@@ -565,6 +590,123 @@ async function testPersistentCaptchaHaltsAfterBoundedRetry() {
   assert.strictEqual(h.events.filter((e) => e.kind === 'captcha_tab_reopened').length, 1);
 }
 
+async function testReloadBudgetExhaustedLatchesAcrossBuildSummary() {
+  const chatUrl = 'https://gemini.google.com/app/budget00000001';
+  const h = createPoolHarness({
+    maxTabs: 4,
+    initialTabs: [
+      { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+      { id: 2, url: chatUrl, pinned: false }
+    ]
+  });
+  h.reportHub([{ url: chatUrl, label: 'Stuck Chat', rank: 1, icons: ['progress_activity'], priority: 1 }]);
+  for (let i = 0; i < 6; i++) {
+    h.advance(5000);
+    h.reportHub([{ url: chatUrl, label: 'Stuck Chat', rank: 1, icons: ['progress_activity'], priority: 1 }]);
+    h.reportTab(2, { url: chatUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+    h.advance(125000);
+    await h.pool.reconcile();
+  }
+  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 2).length, 6, 'Expected 6 stall reloads before budget exhaustion');
+
+  // 7th stall exhausts budget; repeated buildSummary() + reconcile() ticks must NOT spam reload_budget_exhausted
+  h.advance(5000);
+  h.reportHub([{ url: chatUrl, label: 'Stuck Chat', rank: 1, icons: ['progress_activity'], priority: 1 }]);
+  h.reportTab(2, { url: chatUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+  h.advance(125000);
+  for (let i = 0; i < 5; i++) {
+    await h.pool.reconcile();
+    const sum = await h.pool.buildSummary();
+    const t2 = sum.tabs.find((t) => t.url === chatUrl);
+    assert.strictEqual(t2.state, 'RELOAD_BUDGET_PAUSED', 'buildSummary must preserve RELOAD_BUDGET_PAUSED');
+    h.advance(1500);
+  }
+  const exhausted = h.diags.filter((d) => d.kind === 'reload_budget_exhausted');
+  assert.strictEqual(exhausted.length, 1, `Expected exactly 1 reload_budget_exhausted diag, got ${exhausted.length}`);
+}
+
+async function testRemoteStallRefreshSurvivesUnhydratedNonTaskReport() {
+  const chatUrl = 'https://gemini.google.com/app/stallrace00001';
+  const h = createPoolHarness({
+    maxTabs: 4,
+    initialTabs: [
+      { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+      { id: 2, url: chatUrl, pinned: false }
+    ]
+  });
+  h.reportHub([]);
+  h.reportTab(2, { url: chatUrl, isTaskChat: true, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+  await h.pool.reconcile();
+
+  // Advance 125s -> triggers remote_stall_refreshed
+  h.advance(125000);
+  await h.pool.reconcile();
+  assert(h.events.some((e) => e.kind === 'remote_stall_refreshed'), 'Expected remote_stall_refreshed');
+
+  // 3s later: Angular mounts basic shell before task DOM hydrates -> reports isTaskChat: false
+  h.advance(3000);
+  const t2 = h.tabs.find((t) => t.id === 2);
+  h.pool.onContentReport(t2, 'doc-reloaded-2', {
+    url: chatUrl, title: 'Google Gemini', hasAppShell: true, authRequired: false,
+    isTaskChat: false, isGenerating: false, anyPendingCard: false, domState: 'IDLE'
+  });
+  await h.pool.reconcile();
+  assert.strictEqual(h.closedTabIds.includes(2), false, 'Reloaded task tab must NOT be closed as non_task_tab_closed');
+  assert.strictEqual(h.events.filter((e) => e.kind === 'non_task_tab_closed').length, 0);
+}
+
+async function testOrphanPassiveAppTabClosedAfterGrace() {
+  const h = createPoolHarness({
+    maxTabs: 4,
+    initialTabs: [
+      { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+      { id: 2, url: 'https://gemini.google.com/app', pinned: false }
+    ]
+  });
+  h.reportHub([]);
+  h.reportTab(2, { url: 'https://gemini.google.com/app', isTaskChat: false, isGenerating: false, anyPendingCard: false });
+  await h.pool.reconcile();
+  assert.strictEqual(h.closedTabIds.includes(2), false, 'Orphan /app tab must respect initial grace window');
+
+  h.advance(16000);
+  h.reportHub([]);
+  await h.pool.reconcile();
+  assert(h.closedTabIds.includes(2), 'Orphan PASSIVE /app tab must be closed after grace window');
+  assert(h.events.some((e) => e.kind === 'orphan_hub_tab_closed'), 'Expected orphan_hub_tab_closed event');
+  assert.strictEqual(h.closedTabIds.includes(1), false, 'Pinned HUB tab must remain open');
+}
+
+async function testStaleFlagNotifiedOnceWithoutPeriodicSoftSyncRetry() {
+  const chatUrl = 'https://gemini.google.com/app/stalelatch0001';
+  const h = createPoolHarness({
+    maxTabs: 4,
+    initialTabs: [
+      { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+      { id: 2, url: chatUrl, pinned: false }
+    ]
+  });
+  const links = [{ url: chatUrl, label: 'Orphan Flag', rank: 1, icons: ['flag'], priority: 2 }];
+  h.reportHub(links);
+  h.reportTab(2, { url: chatUrl, isTaskChat: true, isGenerating: false, anyPendingCard: false });
+  // Attempt 1 (soft sync), Attempt 2 (hard reload), Attempt 3 (stale_flag_orphaned_card)
+  await h.pool.reconcile();
+  h.advance(16000);
+  await h.pool.reconcile();
+  h.advance(16000);
+  h.reportTab(2, { url: chatUrl, isTaskChat: true, isGenerating: false, anyPendingCard: false });
+  await h.pool.reconcile();
+
+  const softSyncsAtLatch = h.sentMessages.filter((m) => m.msg.type === 'GAA_SOFT_SYNC_IF_NEEDED').length;
+  // Advance 15 minutes across 3 backoff windows -> must NOT re-emit or keep hammering soft-sync
+  for (let i = 0; i < 3; i++) {
+    h.advance(310000);
+    h.reportHub(links);
+    await h.pool.reconcile();
+  }
+  assert.strictEqual(h.diags.filter((d) => d.kind === 'stale_flag_orphaned_card').length, 1, 'stale_flag_orphaned_card must be emitted once per flag epoch');
+  assert.strictEqual(h.sentMessages.filter((m) => m.msg.type === 'GAA_SOFT_SYNC_IF_NEEDED').length, softSyncsAtLatch, 'No periodic soft-sync retries after stale latch');
+}
+
 runHarnessTests([
   ['soft_sync_bounce_does_not_cool_or_duplicate', testSoftSyncBounceDoesNotCoolOrDuplicate],
   ['real_redirect_bounce_still_cools_after_grace', testRealRedirectBounceStillCoolsAfterGrace],
@@ -579,5 +721,120 @@ runHarnessTests([
   ['signed_in_account_propagates_and_clears_on_auth_required', testSignedInAccountPropagatesAndClearsOnAuthRequired],
   ['unpinned_single_hub_survives_login_to_guard_transition', testUnpinnedSingleHubSurvivesLoginToGuardTransition],
   ['stale_captcha_hub_auto_reopens_once_and_recovers', testStaleCaptchaHubAutoReopensOnceAndRecovers],
-  ['persistent_captcha_halts_after_bounded_retry', testPersistentCaptchaHaltsAfterBoundedRetry]
+  ['persistent_captcha_halts_after_bounded_retry', testPersistentCaptchaHaltsAfterBoundedRetry],
+  ['reload_budget_exhausted_latches_across_build_summary', testReloadBudgetExhaustedLatchesAcrossBuildSummary],
+  ['remote_stall_refresh_survives_unhydrated_non_task_report', testRemoteStallRefreshSurvivesUnhydratedNonTaskReport],
+  ['orphan_passive_app_tab_closed_after_grace', testOrphanPassiveAppTabClosedAfterGrace],
+  ['stale_flag_notified_once_without_periodic_soft_sync_retry', testStaleFlagNotifiedOnceWithoutPeriodicSoftSyncRetry],
+  ['warm_tab_isolated_from_hub_and_orphan_reaping', async function testWarmTabIsolatedFromHubAndOrphanReaping() {
+    const h = createPoolHarness({
+      maxTabs: 4,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+        { id: 2, url: 'https://gemini.google.com/app', pinned: false }
+      ]
+    });
+    h.warmTabIds.add(2);
+    h.setWarmPoolStatus({ target: 1, tab_id: 2, ready: true, hits: 3, misses: 1 });
+    h.reportHub([]);
+    h.reportTab(2, { url: 'https://gemini.google.com/app', isTaskChat: false, isGenerating: false, anyPendingCard: false });
+    await h.pool.reconcile();
+    h.advance(30000);
+    h.reportHub([]);
+    await h.pool.reconcile();
+    assert.strictEqual(h.closedTabIds.includes(2), false, 'WARM /app tab must NEVER be closed as an orphan PASSIVE tab');
+    assert.strictEqual(h.events.some((e) => e.kind === 'orphan_hub_tab_closed'), false);
+    const summary = await h.pool.buildSummary();
+    const warmDto = summary.tabs.find((t) => t.role === 'WARM');
+    const hubDto = summary.tabs.find((t) => t.role === 'HUB');
+    assert(warmDto, 'Expected WARM role in buildSummary().tabs');
+    assert(hubDto && hubDto.is_hub, 'Expected HUB role preserved');
+    assert.strictEqual(summary.warm_pool.tab_id, 2);
+    assert.strictEqual(summary.warm_pool.hits, 3);
+  }],
+  ['hub_heartbeat_not_starved_by_active_leases_or_cold_chats', async function testHubHeartbeatNotStarvedByActiveLeasesOrColdChats() {
+    const h = createPoolHarness({
+      maxTabs: 4,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+        { id: 2, url: 'https://gemini.google.com/app/leased00000001', pinned: false }
+      ]
+    });
+    h.leaseByTabId.set(2, 'ls_active_commander');
+    h.reportHub([{ url: 'https://gemini.google.com/app/cold0000000001', label: 'Cold 1', rank: 1, icons: ['more_vert'], priority: 0 }]);
+    await h.pool.reconcile();
+    // New cold (priority 0) chats mid-window must NOT reset lastSidebarChangeTs
+    h.advance(900000);
+    h.reportHub([
+      { url: 'https://gemini.google.com/app/cold0000000002', label: 'Cold 2', rank: 1, icons: ['more_vert'], priority: 0 },
+      { url: 'https://gemini.google.com/app/cold0000000001', label: 'Cold 1', rank: 2, icons: ['more_vert'], priority: 0 }
+    ]);
+    await h.pool.reconcile();
+    assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 0, 'Hub must not reload early at 15min');
+    // At 30min+ total, Hub MUST reload even while a leased tab is active
+    h.advance(910000);
+    h.reportHub([
+      { url: 'https://gemini.google.com/app/cold0000000003', label: 'Cold 3', rank: 1, icons: ['more_vert'], priority: 0 }
+    ]);
+    await h.pool.reconcile();
+    assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 1, 'Hub must reload at 30min despite active lease and cold chats');
+    assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 2).length, 0, 'Leased tab must remain untouched by Hub heartbeat reload');
+  }],
+  ['leased_tab_recovers_from_remote_stall_and_sidebar_flag', async function testLeasedTabRecoversFromRemoteStallAndSidebarFlag() {
+    const chatUrl = 'https://gemini.google.com/app/3c172f793b2e706c';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true, title: 'Google Gemini' },
+        { id: 2, url: chatUrl, pinned: false, title: 'Personal Agent Portfolio Patrol - Google Gemini' }
+      ]
+    });
+    h.leaseByTabId.set(2, 'ls_b193277bd915');
+    const links = [{ url: chatUrl, label: 'Personal Agent Portfolio Patrol', rank: 3, icons: ['flag', 'more_vert'], priority: 2 }];
+    h.reportHub(links);
+    h.reportTab(2, { url: chatUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING' });
+    await h.pool.reconcile();
+
+    // Advance past REMOTE_STALL_MS (120s) while sidebar shows flag and leased tab is stuck in THINKING
+    h.advance(130000);
+    h.reportHub(links);
+    await h.pool.reconcile();
+
+    const reloaded = h.reloadedTabIds.filter((r) => r.tabId === 2).length;
+    assert(reloaded >= 1, 'Expected stalled LEASED tab in REMOTE_THINKING to be reloaded for recovery');
+    assert(h.events.some((e) => e.kind === 'remote_stall_refreshed' && e.fields.url === chatUrl), 'Expected remote_stall_refreshed event for stalled LEASED tab');
+  }],
+  ['leased_tab_idle_with_sidebar_flag_escalates_soft_sync_and_reload', async function testLeasedTabIdleWithSidebarFlagEscalates() {
+    const chatUrl = 'https://gemini.google.com/app/leasedflag000001';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true, title: 'Google Gemini' },
+        { id: 2, url: chatUrl, pinned: false, title: 'Leased Flag Chat' }
+      ]
+    });
+    h.leaseByTabId.set(2, 'ls_flag_worker');
+    // Simulate warm-claimed tab whose intendedUrl was originally /app
+    h.pool.markNavigating(2, 'https://gemini.google.com/app');
+    const links = [{ url: chatUrl, label: 'Leased Flag Chat', rank: 1, icons: ['flag', 'more_vert'], priority: 2 }];
+    h.reportHub(links);
+    h.reportTab(2, { url: chatUrl, isGenerating: false, anyPendingCard: false, domState: 'IDLE' });
+    await h.pool.reconcile();
+
+    // First escalation: soft-sync via GAA_SOFT_SYNC_IF_NEEDED
+    h.advance(20000);
+    h.reportHub(links);
+    await h.pool.reconcile();
+    assert(
+      h.sentMessages.some((m) => m.tabId === 2 && m.msg.type === 'GAA_SOFT_SYNC_IF_NEEDED' && m.msg.path === '/app/leasedflag000001'),
+      'Expected GAA_SOFT_SYNC_IF_NEEDED for IDLE LEASED tab with sidebar flag'
+    );
+
+    // Second escalation: hard reload if flag still persists with no pending card
+    h.advance(20000);
+    h.reportHub(links);
+    await h.pool.reconcile();
+    assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 2).length, 1, 'Expected hard reload on second flag escalation for LEASED tab');
+    assert.strictEqual(h.closedTabIds.includes(2), false, 'LEASED tab must never be closed during flag escalation');
+  }]
 ]);

@@ -723,6 +723,90 @@ class GtaskSupervisionTests(GtaskCliBase):
         self.assertEqual(halted[0]["halt_reason"], "CAPTCHA_HALT")
         self.assertEqual(halted[0]["vnc_port"], self.accounts["main"].vnc_port)
 
+    def test_ls_shows_live_turn_seq_and_generating_state(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        t_gen = json.loads(self._run_gtask("new", "Generating task", "--json").stdout)
+        t_done = json.loads(self._run_gtask("new", "Done task", "--json").stdout)
+        self.servers["main"].leases[t_gen["lease_id"]].update({
+            "turn_seq": 3,
+            "is_generating": True,
+            "status": "RUNNING",
+            "has_pending_card": False,
+            "approvals": 2,
+        })
+        self.servers["main"].leases[t_done["lease_id"]].update({
+            "turn_seq": 1,
+            "is_generating": False,
+            "status": "TURN_COMPLETED",
+            "has_pending_card": False,
+            "approvals": 0,
+        })
+
+        p_json = self._run_gtask("ls", "--json")
+        self.assertEqual(p_json.returncode, 0, msg=p_json.stderr)
+        by_id = {t["task_id"]: t for t in json.loads(p_json.stdout)}
+        self.assertEqual(by_id[t_gen["task_id"]]["turn_seq"], 3)
+        self.assertTrue(by_id[t_gen["task_id"]]["is_generating"])
+        self.assertEqual(by_id[t_gen["task_id"]]["lease_status"], "RUNNING")
+        self.assertEqual(by_id[t_gen["task_id"]]["approvals"], 2)
+        self.assertEqual(by_id[t_done["task_id"]]["turn_seq"], 1)
+        self.assertFalse(by_id[t_done["task_id"]]["is_generating"])
+        self.assertEqual(by_id[t_done["task_id"]]["lease_status"], "TURN_COMPLETED")
+
+        # Ephemeral is_generating must NOT be persisted in tasks.json, while turn_seq IS synced.
+        stored = TaskStore(root=self.root).get_task(t_gen["task_id"])
+        self.assertEqual(stored["turn_seq"], 3)
+        self.assertNotIn("is_generating", stored)
+
+        p_txt = self._run_gtask("ls")
+        self.assertEqual(p_txt.returncode, 0, msg=p_txt.stderr)
+        self.assertIn("t=3 gen", p_txt.stdout)
+        self.assertIn("t=1 done", p_txt.stdout)
+
+    def test_wait_partial_success_on_timeout_and_halt(self):
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        t1 = json.loads(self._run_gtask("new", "Fast job", "--json").stdout)
+        t2 = json.loads(self._run_gtask("new", "Slow job", "--json").stdout)
+        self.servers["main"].leases[t1["lease_id"]]["status"] = "TURN_COMPLETED"
+        self.servers["main"].leases[t2["lease_id"]]["status"] = "RUNNING"
+
+        # --partial on timeout with 1 completed + 1 running returns exit 0, outcome=PARTIAL
+        p_pt = self._run_gtask("wait", t1["task_id"], t2["task_id"], "--partial", "--timeout", "1s", "--json")
+        self.assertEqual(p_pt.returncode, 0, msg=f"stderr={p_pt.stderr} stdout={p_pt.stdout}")
+        r_pt = json.loads(p_pt.stdout)
+        self.assertTrue(r_pt["ok"])
+        self.assertEqual(r_pt["outcome"], "PARTIAL")
+        self.assertTrue(r_pt["timed_out"])
+        self.assertEqual(r_pt["completed_ids"], [t1["task_id"]])
+        self.assertEqual(r_pt["pending_ids"], [t2["task_id"]])
+        self.assertEqual(r_pt["halted_ids"], [])
+
+        p_pt_txt = self._run_gtask("wait", t1["task_id"], t2["task_id"], "--partial", "--timeout", "1s")
+        self.assertEqual(p_pt_txt.returncode, 0, msg=p_pt_txt.stderr)
+        self.assertIn("Wait PARTIAL (completed=1 halted=0 pending=1):", p_pt_txt.stdout)
+
+        # --partial on halt with 1 completed + 1 halted returns exit 0, outcome=PARTIAL
+        self.servers["main"].leases[t2["lease_id"]]["status"] = "CAPTCHA_HALT"
+        p_ph = self._run_gtask("wait", t1["task_id"], t2["task_id"], "--partial", "--timeout", "2s", "--json")
+        self.assertEqual(p_ph.returncode, 0, msg=f"stderr={p_ph.stderr} stdout={p_ph.stdout}")
+        r_ph = json.loads(p_ph.stdout)
+        self.assertTrue(r_ph["ok"])
+        self.assertEqual(r_ph["outcome"], "PARTIAL")
+        self.assertFalse(r_ph["timed_out"])
+        self.assertEqual(r_ph["completed_ids"], [t1["task_id"]])
+        self.assertEqual(r_ph["halted_ids"], [t2["task_id"]])
+        self.assertEqual(r_ph["pending_ids"], [])
+
+        # --partial with 0 completed still returns non-zero with structured partition lists
+        self.servers["main"].leases[t1["lease_id"]]["status"] = "RUNNING"
+        self.servers["main"].leases[t2["lease_id"]]["status"] = "RUNNING"
+        p_zero = self._run_gtask("wait", t1["task_id"], t2["task_id"], "--partial", "--timeout", "1s", "--json")
+        self.assertNotEqual(p_zero.returncode, 0)
+        r_zero = json.loads(p_zero.stdout)
+        self.assertEqual(r_zero["error"]["code"], "ERR_WAIT_TIMEOUT")
+        self.assertEqual(r_zero["error"]["completed_ids"], [])
+        self.assertEqual(r_zero["error"]["pending_ids"], [t1["task_id"], t2["task_id"]])
+
     def test_prune_reclaims_idle_completed_across_sandboxes_and_skips_active(self):
         self._add_sandbox("alpha", status={"running": True, "auth_state": "OK", "active_leases": 0})
         self._add_sandbox("beta", status={"running": True, "auth_state": "OK", "active_leases": 0})
@@ -864,6 +948,235 @@ class GtaskSupervisionTests(GtaskCliBase):
         p_dir = self._run_gtask("new", "--file", str(src_dir), "Dir", "--json")
         self.assertEqual(p_dir.returncode, 2)
         self.assertEqual(json.loads(p_dir.stdout)["error"]["code"], "ERR_INVALID_FILE")
+
+    def test_requested_title_and_role_immutable_and_reuse_prefers_requested_title(self):
+        from task.service import cmd_new, cmd_read
+        from task.store import TaskStore
+
+        self._add_sandbox("main", status={"running": True, "auth_state": "OK", "active_leases": 0})
+        store = TaskStore(root=self.root)
+        first = cmd_new(
+            store,
+            {"account": "main", "model": "neon", "title": "Daily Audit", "role": "observer", "prompt": "Start"},
+        )
+        tid = first["task_id"]
+        saved = store.get_task(tid)
+        self.assertEqual(saved["requested_title"], "Daily Audit")
+        self.assertEqual(saved["role"], "observer")
+
+        # Simulate Gemini Web tab-title sync overwriting the live lease title
+        self.servers["main"].leases[first["lease_id"]]["title"] = "Auto Renamed Chat - Google Gemini"
+        cmd_read(store, tid, full=False)
+        after_read = store.get_task(tid)
+        self.assertEqual(after_read["title"], "Auto Renamed Chat - Google Gemini")
+        self.assertEqual(after_read["requested_title"], "Daily Audit")
+        self.assertEqual(after_read["role"], "observer")
+
+        # Create a newer legacy record (no requested_title) whose live title also matches "Daily Audit"
+        legacy = store.create_task({
+            "account": "main",
+            "lease_id": first["lease_id"],
+            "chat_url": first["chat_url"],
+            "title": "Daily Audit - Google Gemini",
+            "model": "neon",
+            "status": "ACTIVE",
+            "steer_count": 0,
+            "max_steers": 5,
+            "idle_timeout_sec": 7200,
+        })
+        reused = cmd_new(
+            store,
+            {"account": "main", "model": "neon", "reuse": True, "title": "Daily Audit", "prompt": "Continue"},
+        )
+        self.assertTrue(reused.get("reused"))
+        self.assertEqual(reused["task_id"], tid, "requested_title match must win over legacy title fallback")
+        self.assertNotEqual(reused["task_id"], legacy["task_id"])
+
+        # Legacy fallback still works when no requested_title matches
+        legacy_only = store.create_task({
+            "account": "main",
+            "lease_id": first["lease_id"],
+            "chat_url": first["chat_url"],
+            "title": "Legacy Only - Google Gemini",
+            "model": "neon",
+            "status": "ACTIVE",
+            "steer_count": 0,
+            "max_steers": 5,
+            "idle_timeout_sec": 7200,
+        })
+        reused_legacy = cmd_new(
+            store,
+            {"account": "main", "model": "neon", "reuse": True, "title": "Legacy Only", "prompt": "Ping"},
+        )
+        self.assertTrue(reused_legacy.get("reused"))
+        self.assertEqual(reused_legacy["task_id"], legacy_only["task_id"])
+
+
+class GautoRestartGuardTests(unittest.TestCase):
+    def _load_gauto(self):
+        import importlib.machinery
+        import importlib.util
+        gauto_path = pathlib.Path(__file__).resolve().parent.parent / "gauto"
+        loader = importlib.machinery.SourceFileLoader("gauto_cli_mod", str(gauto_path))
+        spec = importlib.util.spec_from_loader("gauto_cli_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_restart_refuses_when_active_leases_exist_unless_forced(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        gauto = self._load_gauto()
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_dir = root / "accounts" / "pro" / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (root / "accounts" / "pro" / "account.json").write_text(json.dumps({"name": "pro", "vnc_port": 6081}), encoding="utf-8")
+            (root / "config.json").write_text(json.dumps({"default_account": "pro", "accounts": {"pro": {"vnc_port": 6081}}}), encoding="utf-8")
+            status_path = state_dir / "status.json"
+            status_path.write_text(json.dumps({"running": True, "active_leases": 2}), encoding="utf-8")
+
+            restarted = []
+
+            def _fake_run_cmd(cmd, **kwargs):
+                restarted.append(cmd)
+                return None
+
+            with mock.patch.dict(os.environ, {"GAUTO_ROOT": str(root)}), \
+                 mock.patch.object(gauto.gauto_ops, "container_info", return_value={"status": "running"}), \
+                 mock.patch.object(gauto, "run_cmd", side_effect=_fake_run_cmd):
+                parser = gauto.build_parser()
+                args = parser.parse_args(["restart", "-a", "pro"])
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
+                    gauto.cmd_restart(args)
+                self.assertEqual(cm.exception.code, 1)
+                self.assertIn("gauto reload", err_buf.getvalue())
+                self.assertIn("--force", err_buf.getvalue())
+                self.assertEqual(restarted, [])
+
+                # --force overrides guard
+                args_force = parser.parse_args(["restart", "-a", "pro", "--force"])
+                with redirect_stdout(io.StringIO()):
+                    gauto.cmd_restart(args_force)
+                self.assertEqual(len(restarted), 1)
+                self.assertEqual(restarted[0][:2], ["docker", "restart"])
+
+                # 0 active leases allowed without --force
+                restarted.clear()
+                status_path.write_text(json.dumps({"running": True, "active_leases": 0}), encoding="utf-8")
+                with redirect_stdout(io.StringIO()):
+                    gauto.cmd_restart(args)
+                self.assertEqual(len(restarted), 1)
+
+
+class VNextMissionAndExportTest(unittest.TestCase):
+    def test_mission_ls_done_add_and_anti_goodhart(self):
+        from task.mission import DEFAULT_MISSIONS_ARCHIVE_FILE, DEFAULT_MISSIONS_FILE, cmd_mission
+        from task.store import TaskError, TaskStore, write_json_atomic
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store = TaskStore(root=root)
+            mpath = root / DEFAULT_MISSIONS_FILE
+            write_json_atomic(
+                mpath,
+                {
+                    "config": {"enabled": False, "target_concurrency": 3},
+                    "missions": [
+                        {"id": "U-01", "priority": 10, "status": "PENDING", "repo": "~/repo-a", "model": "helium", "title": "User 1"},
+                        {"id": "U-02", "priority": 12, "status": "PENDING", "repo": "~/repo-b", "model": "helium", "title": "User 2"},
+                        {"id": "U-03", "priority": 14, "status": "PENDING", "repo": "~/repo-c", "model": "helium", "title": "User 3"},
+                        {"id": "U-04", "priority": 16, "status": "PENDING", "repo": "~/repo-d", "model": "helium", "title": "User 4"},
+                    ],
+                },
+            )
+            ls_res = cmd_mission(store, action="ls")
+            self.assertTrue(ls_res["ok"])
+            self.assertEqual(len(ls_res["missions"]), 4)
+            self.assertEqual(ls_res["done_ids_count"], 0)
+
+            # Non-P0 META with P < 20 rejected
+            with self.assertRaises(TaskError) as cm_prio:
+                cmd_mission(store, action="add", opts={"id": "META-99", "priority": 10, "title": "Bad prio"})
+            self.assertEqual(cm_prio.exception.code, "ERR_ANTI_GOODHART_PRIORITY")
+
+            # Mark U-01 done -> archives to missions_archive.jsonl, leaves 3 non-DONE
+            done_res = cmd_mission(store, action="done", opts={"id": "U-01", "notes": "verified ok", "verified": True})
+            self.assertTrue(done_res["ok"])
+            self.assertEqual(done_res["archived_count"], 1)
+            self.assertEqual(done_res["done_ids_count"], 1)
+            self.assertTrue((root / DEFAULT_MISSIONS_ARCHIVE_FILE).is_file())
+
+            # Idempotent repeat on archived ID
+            again = cmd_mission(store, action="done", opts={"id": "U-01", "notes": "repeat"})
+            self.assertTrue(again.get("already_done"))
+
+            # With 3 active non-infra missions, adding 1 META = 1/4 (25%) > 20% -> rejected
+            with self.assertRaises(TaskError) as cm_cap:
+                cmd_mission(store, action="add", opts={"id": "META-99", "priority": 25, "title": "Exceeds cap"})
+            self.assertEqual(cm_cap.exception.code, "ERR_ANTI_GOODHART_CAP")
+
+            # P0 outage bypasses cap and floor
+            p0_res = cmd_mission(store, action="add", opts={"id": "META-00", "priority": 5, "severity": "P0", "title": "Outage"})
+            self.assertTrue(p0_res["ok"])
+            self.assertEqual(p0_res["id"], "META-00")
+
+            # ls --all includes archived U-01
+            ls_all = cmd_mission(store, action="list", opts={"show_all": True})
+            ids_all = {m["id"] for m in ls_all["missions"]}
+            self.assertIn("U-01", ids_all)
+            self.assertIn("META-00", ids_all)
+
+    def test_nested_cmd_aliases(self):
+        from task.cli_ux import NESTED_CMD_ALIASES, nested_action_hint
+
+        self.assertIn(("gtask", "mission"), NESTED_CMD_ALIASES)
+        self.assertIn("gtask mission done", nested_action_hint("gtask", "mission", "complete"))
+        self.assertIn("gtask mission add", nested_action_hint("gtask", "mission", "create"))
+        self.assertEqual(nested_action_hint("gtask", "mission", "nonexistent_xyz"), "")
+
+    def test_gtask_export_resolves_chat_id_host_side(self):
+        from unittest import mock
+        from task.service import cmd_export
+        from task.store import TaskStore
+
+        captured = {}
+
+        def _fake_run_export(_client, _hstore, opts):
+            captured.update(opts)
+            return {"ok": True, "exported": ["0123456789abcdef"], "skipped": [], "failed": [], "aborted_reason": None}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "accounts" / "pro").mkdir(parents=True, exist_ok=True)
+            (root / "accounts" / "pro" / "account.json").write_text(
+                json.dumps({"name": "pro", "vnc_port": 6081}), encoding="utf-8"
+            )
+            (root / "config.json").write_text(
+                json.dumps({"default_account": "pro", "accounts": {"pro": {"vnc_port": 6081}}}), encoding="utf-8"
+            )
+            store = TaskStore(root=root)
+            rec = store.create_task({
+                "account": "pro",
+                "lease_id": "ls_001",
+                "chat_url": "https://gemini.google.com/app/0123456789abcdef",
+                "status": "ACTIVE",
+            })
+            with mock.patch("history.runner.run_export", side_effect=_fake_run_export):
+                res = cmd_export(
+                    store,
+                    rec["task_id"],
+                    opts={"include_thoughts": True, "force": True},
+                    history_client_factory=lambda *a: object(),
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["task_id"], rec["task_id"])
+            self.assertEqual(captured["ids"], "0123456789abcdef")
+            self.assertTrue(captured["include_thoughts_md"])
+            self.assertTrue(captured["force"])
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@
   const STALE_SOFT_SYNC_BACKOFF_MS = 300000;
   const HUB_NET_ERR_COOLDOWN_MS = 45000;
   const HUB_IDLE_RELOAD_MS = 180000;
+  const HUB_HEALTHY_IDLE_RELOAD_MS = 1800000;
+  const HUB_SAMPLE_STALE_MS = 60000;
   const HOT_PIN_MS = 600000;
   const REMOTE_STALL_MS = 120000;
   const DEAD_STREAM_MS = 15000;
@@ -66,6 +68,7 @@
 
     function resolveTabRole(tabId, isPinned) {
       if (ctx.getLeaseIdForTab(tabId)) return 'LEASED';
+      if (ctx.isWarmTab && ctx.isWarmTab(tabId)) return 'WARM';
       if (ctx.isHistoryTab && ctx.isHistoryTab(tabId)) return 'HISTORY';
       return isPinned ? 'HUB' : 'PASSIVE';
     }
@@ -133,14 +136,14 @@
         const prev = prevSidebarByChat.get(cid);
         if (prev) {
           if (prev.iconsKey !== iconsKey || prev.priority !== prio) {
-            lastSidebarChangeTs = Date.now();
+            if (prio > 0 || prev.priority > 0) lastSidebarChangeTs = Date.now();
             ctx.emitDiag('sidebar_signal_changed', 'info', {
               chat_id: cid, url: l.url, title: l.label || '', rank,
               prev_icons: prev.icons, icons, prev_priority: prev.priority, priority: prio
             });
           }
         } else if (prio > 0 || icons.length > 0) {
-          lastSidebarChangeTs = Date.now();
+          if (prio > 0) lastSidebarChangeTs = Date.now();
           ctx.emitDiag('sidebar_signal_changed', 'info', {
             chat_id: cid, url: l.url, title: l.label || '', rank,
             prev_icons: [], icons, prev_priority: 0, priority: prio
@@ -164,7 +167,8 @@
           isTaskChat: null, domState: 'IDLE', isGenerating: false, anyPendingCard: false,
           phase: 'IDLE', turnSeq: 0, baselineRespCount: 0, respCount: 0, latestResponse: '',
           sidebarPrio: 0, sidebarLinks: [], activeStreams: new Set(), lastStreamEndTs: 0,
-          attachedTs: now, sampleTs: 0, lastMutTs: now, lastActiveTs: now, lastHotTs: 0,
+          attachedTs: now, navTs: 0, wasTaskChat: false, reloadBudgetExhausted: false, staleFlagNotified: false,
+          sampleTs: 0, lastMutTs: now, lastActiveTs: now, lastHotTs: 0,
           lastClickTs: 0, lastSyncTs: 0, softSyncCount: 0, hubLandedTs: 0, reloadTimes: [], stateLabel: 'INIT'
         };
         byTabId.set(tabId, r);
@@ -174,15 +178,21 @@
 
     function markNavigating(tabId, newUrl) {
       const r = ensureRec(tabId, newUrl);
+      const now = Date.now();
       const prevTarget = normUrl(r.intendedUrl || r.url);
-      const sameTarget = Boolean(newUrl && prevTarget && normUrl(newUrl) === prevTarget);
+      const sameTarget = Boolean(newUrl && ((prevTarget && normUrl(newUrl) === prevTarget) || (r.url && normUrl(newUrl) === normUrl(r.url))));
       r.awaitingNewDocFrom = r.docId || '__nav__';
-      r.docInvalidTs = Date.now();
+      r.docInvalidTs = r.navTs = now;
       if (newUrl) r.url = r.intendedUrl = newUrl;
       r.activeStreams.clear();
       r.hasAppShell = false;
       r.hubLandedTs = 0;
-      if (!sameTarget) r.softSyncCount = 0;
+      if (sameTarget) {
+        r.wasTaskChat = Boolean(r.wasTaskChat || r.isTaskChat);
+      } else {
+        r.softSyncCount = 0; r.staleFlagNotified = false;
+        r.wasTaskChat = false; r.isTaskChat = null; r.reloadBudgetExhausted = false;
+      }
       r.authRequired = isAuthUrl(newUrl);
       r.captchaChallenge = isCaptchaUrl(newUrl);
     }
@@ -221,14 +231,22 @@
         r.awaitingNewDocFrom = '';
       }
       if (docId) r.docId = docId;
+      const prevUrlNorm = normUrl(r.url);
       r.sampleTs = now;
       r.url = report.url || tab.url || r.url;
+      const nextUrlNorm = normUrl(r.url);
+      if (prevUrlNorm && nextUrlNorm && prevUrlNorm !== nextUrlNorm) {
+        r.wasTaskChat = false;
+        r.navTs = now;
+      }
       r.title = report.title || tab.title || r.title;
       r.authRequired = Boolean(report.authRequired) || isAuthUrl(r.url);
       r.hasAppShell = Boolean(report.hasAppShell) && !r.authRequired;
       r.captchaChallenge = Boolean(report.captchaChallenge) || isCaptchaUrl(r.url);
       if (report.isTaskChat !== undefined && r.hasAppShell) {
-        r.isTaskChat = Boolean(report.isTaskChat) || Boolean(report.anyPendingCard) || r.sidebarPrio > 0;
+        const detectedTask = Boolean(report.isTaskChat) || Boolean(report.anyPendingCard) || r.sidebarPrio > 0;
+        if (detectedTask) { r.isTaskChat = true; r.wasTaskChat = true; }
+        else if (!r.wasTaskChat) r.isTaskChat = false;
       }
       r.domState = report.domState || 'IDLE';
       r.isGenerating = Boolean(report.isGenerating);
@@ -294,6 +312,7 @@
       if (r.sidebarPrio >= 2 && (now - r.lastClickTs) >= 25000) {
         return isStaleFlag(r) ? 'STALE_FLAG' : 'WAITING_APPROVAL';
       }
+      if (r.reloadBudgetExhausted) return 'RELOAD_BUDGET_PAUSED';
       if (!r.isGenerating) return 'WATCHING';
       const idleSec = Math.max(0, Math.round((now - r.lastMutTs) / 1000));
       return r.activeStreams.size > 0 ? `STREAMING (${idleSec}s)` : `REMOTE_THINKING (idle ${idleSec}s/120s)`;
@@ -394,17 +413,23 @@
     }
 
     async function checkStallAndReload(tab, r, now) {
-      if (!r.isGenerating || r.anyPendingCard || (now - r.lastClickTs) < 25000) return;
+      r.reloadTimes = r.reloadTimes.filter((ts) => (now - ts) < 3600000);
+      if (r.reloadTimes.length < MAX_RELOADS_PER_HOUR) r.reloadBudgetExhausted = false;
+      if (!r.isGenerating || r.anyPendingCard || (now - r.lastClickTs) < 25000) {
+        if (!r.isGenerating || r.anyPendingCard) r.reloadBudgetExhausted = false;
+        return;
+      }
       const deadStream = r.activeStreams.size === 0 && r.lastStreamEndTs > 0 && (now - r.lastStreamEndTs) >= DEAD_STREAM_MS && (now - r.lastMutTs) >= DEAD_STREAM_MS;
       const ceiling = r.domState === 'TOOL_RUNNING' ? 600000 : REMOTE_STALL_MS;
       const remoteStall = (now - r.lastMutTs) >= ceiling;
       if (!deadStream && !remoteStall) return;
-      r.reloadTimes = r.reloadTimes.filter((ts) => (now - ts) < 3600000);
       if (r.reloadTimes.length >= MAX_RELOADS_PER_HOUR) {
-        if (r.stateLabel !== 'RELOAD_BUDGET_PAUSED') {
-          ctx.emitDiag('reload_budget_exhausted', 'warn', {
+        if (!r.reloadBudgetExhausted) {
+          r.reloadBudgetExhausted = true;
+          const cid = chatIdOf(r.url) || String(tab.id);
+          emitDiagThrottled('reload_budget_exhausted', 'warn', {
             url: r.url, title: r.title, reason: 'max_reloads_per_hour', snapshot: buildIncidentSnapshot(now)
-          });
+          }, `reload_budget:${cid}`, 600000);
         }
         r.stateLabel = 'RELOAD_BUDGET_PAUSED';
         return;
@@ -448,7 +473,7 @@
       return closedIds;
     }
 
-    async function syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now) {
+    async function syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now, leasedWorkers = []) {
       const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
       const hubId = hubTab?.id ?? null;
       const isHubTab = (t) => Boolean(t.pinned || (hubId !== null && t.id === hubId));
@@ -460,7 +485,7 @@
       const passive = activeNonLeased.filter((t) => !isHubTab(t));
       const prioByUrl = new Map(links.map((l) => [normUrl(l.url), Number(l.priority) || 0]));
 
-      for (const t of passive) {
+      for (const t of [...passive, ...leasedWorkers]) {
         const r = ensureRec(t.id, t.url);
         const effUrl = (r.intendedUrl && normUrl(r.intendedUrl) !== hubNorm) ? r.intendedUrl : r.url;
         if (hubReady) {
@@ -469,6 +494,7 @@
           const inSyncGrace = (now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS;
           if (!inSyncGrace && (raw < 2 || r.anyPendingCard || r.isGenerating || r.activeStreams.size > 0)) {
             r.softSyncCount = 0;
+            r.staleFlagNotified = false;
           }
           const syncInterval = r.softSyncCount >= MAX_STALE_SOFT_SYNCS ? STALE_SOFT_SYNC_BACKOFF_MS : FLAG_ESCALATE_MS;
           const canEscalate = (
@@ -478,18 +504,22 @@
           if (canEscalate) {
             r.lastSyncTs = now;
             r.softSyncCount += 1;
-            if (r.softSyncCount === 1) {
+            const cid = chatIdOf(effUrl) || String(t.id);
+            const canSoftSync = r.softSyncCount === 1 && r.hasAppShell && normUrl(t.url || r.url) === normUrl(effUrl);
+            if (canSoftSync) {
               chrome.tabs.sendMessage(t.id, { type: 'GAA_SOFT_SYNC_IF_NEEDED', path: new URL(effUrl).pathname, force: true })
                 .then((res) => {
                   if (res && !res.ok && res.reason !== 'cooldown' && res.reason !== 'already_active') {
-                    ctx.emitDiag('soft_sync_failed', 'warn', { url: effUrl, title: r.title, reason: String(res.reason || 'unknown') });
+                    const reason = String(res.reason || 'unknown');
+                    emitDiagThrottled('soft_sync_failed', 'warn', { url: effUrl, title: r.title, reason }, `soft_sync:${cid}:${reason}`, 300000);
                   }
                 })
                 .catch(() => {
-                  ctx.emitDiag('soft_sync_failed', 'warn', { url: effUrl, title: r.title, reason: 'send_message_failed' });
+                  emitDiagThrottled('soft_sync_failed', 'warn', { url: effUrl, title: r.title, reason: 'send_message_failed' }, `soft_sync:${cid}:send_message_failed`, 300000);
                 });
               ctx.emitEvent('sidebar_flag_soft_synced', { url: effUrl, title: r.title });
-            } else if (r.softSyncCount === 2) {
+            } else if (r.softSyncCount <= 2) {
+              r.softSyncCount = 2;
               markNavigating(t.id, effUrl);
               if (normUrl(t.url || r.url) !== normUrl(effUrl)) {
                 await chrome.tabs.update(t.id, { url: effUrl }).catch(() => {});
@@ -497,11 +527,8 @@
                 await chrome.tabs.reload(t.id).catch(() => {});
               }
               ctx.emitEvent('sidebar_flag_hard_reloaded', { url: effUrl, title: r.title });
-            } else {
-              if (r.softSyncCount > MAX_STALE_SOFT_SYNCS && normUrl(r.url) !== hubNorm) {
-                chrome.tabs.sendMessage(t.id, { type: 'GAA_SOFT_SYNC_IF_NEEDED', path: new URL(effUrl).pathname, force: true }).catch(() => {});
-              }
-              const cid = chatIdOf(effUrl);
+            } else if (!r.staleFlagNotified) {
+              r.staleFlagNotified = true;
               emitDiagThrottled('stale_flag_orphaned_card', 'warn', {
                 chat_id: cid, url: effUrl, title: r.title, soft_sync_count: r.softSyncCount,
                 reason: 'flag_persisted_after_hard_reload',
@@ -510,7 +537,7 @@
             }
           }
         }
-        await checkStallAndReload(t, r, now);
+        if (normUrl(effUrl) !== hubNorm || !ctx.getLeaseIdForTab(t.id)) await checkStallAndReload(t, r, now);
       }
       if (!hubReady) return;
 
@@ -607,7 +634,14 @@
           ctx.emitEvent('stale_auth_tab_closed', { url: r.url, title: r.title });
           return;
         }
-        if (r.isTaskChat === false && r.hasAppShell && !r.isGenerating && !r.anyPendingCard && r.sidebarPrio === 0 && normUrl(r.url) !== hubNorm && !desiredSet.has(normUrl(r.url)) && (now - r.attachedTs) >= NON_TASK_GRACE_MS) {
+        const tabAgeMs = now - Math.max(r.attachedTs, r.navTs || 0);
+        if (hubId !== null && normUrl(r.url) === hubNorm && (!r.intendedUrl || normUrl(r.intendedUrl) === hubNorm) && !r.isGenerating && !r.anyPendingCard && r.activeStreams.size === 0 && tabAgeMs >= NON_TASK_GRACE_MS) {
+          await chrome.tabs.remove(t.id).catch(() => {});
+          byTabId.delete(t.id);
+          ctx.emitEvent('orphan_hub_tab_closed', { url: r.url, title: r.title });
+          return;
+        }
+        if (r.isTaskChat === false && !r.wasTaskChat && r.hasAppShell && !r.isGenerating && !r.anyPendingCard && r.sidebarPrio === 0 && normUrl(r.url) !== hubNorm && !desiredSet.has(normUrl(r.url)) && tabAgeMs >= NON_TASK_GRACE_MS) {
           await chrome.tabs.remove(t.id).catch(() => {});
           byTabId.delete(t.id);
           ctx.emitEvent('non_task_tab_closed', { url: r.url, title: r.title });
@@ -674,21 +708,26 @@
           return;
         }
         if (ctx.getMode() === 'guard' && !captchaHalt) {
-          const nonLeased = managed.filter((t) => !ctx.isLeased(t.id));
+          const nonLeased = managed.filter((t) => !ctx.isLeased(t.id) && !(ctx.isWarmTab && ctx.isWarmTab(t.id)));
           const passiveBudget = Math.max(4, ctx.getMaxTabs());
           const staggerMs = Math.max(200, ctx.getTabStaggerSec() * 1000);
           const hubUrl = `${origin}/app`, hubNorm = normUrl(hubUrl);
           const hubTab = await ensurePinnedHub(nonLeased, hubUrl, hubNorm, passiveBudget, staggerMs, now);
-          if (hubTab?.id && authState === 'OK' && ctx.getActiveLeaseCount() === 0) {
+          if (hubTab?.id && authState === 'OK') {
+            const hubRec = ensureRec(hubTab.id, hubTab.url);
+            const wsOk = ctx.isWsConnected ? Boolean(ctx.isWsConnected()) : true;
+            const hubHealthy = wsOk && hubRec.hasAppShell && hubRec.sampleTs > 0 && (now - hubRec.sampleTs) < HUB_SAMPLE_STALE_MS;
+            const idleLimitMs = hubHealthy ? HUB_HEALTHY_IDLE_RELOAD_MS : HUB_IDLE_RELOAD_MS;
             const netErrDue = hubNetErrorTs > lastHubReloadTs && (now - lastHubReloadTs) >= HUB_NET_ERR_COOLDOWN_MS;
-            const idleDue = (now - lastSidebarChangeTs) >= HUB_IDLE_RELOAD_MS && (now - lastHubReloadTs) >= HUB_IDLE_RELOAD_MS;
+            const idleDue = (now - lastSidebarChangeTs) >= idleLimitMs && (now - lastHubReloadTs) >= idleLimitMs;
             if (netErrDue || idleDue) {
               lastHubReloadTs = now;
               lastSidebarChangeTs = now;
               hubNetErrorTs = 0;
               markNavigating(hubTab.id, hubUrl);
               await chrome.tabs.reload(hubTab.id).catch(() => {});
-              ctx.emitEvent('hub_heartbeat_refreshed', { url: hubUrl, reason: netErrDue ? 'network_error' : 'idle_heartbeat' });
+              const reason = netErrDue ? 'network_error' : (hubHealthy ? 'idle_heartbeat' : 'unhealthy_idle_heartbeat');
+              ctx.emitEvent('hub_heartbeat_refreshed', { url: hubUrl, reason });
             }
           }
           if (hubTab?.id && (now - Math.max(ensureRec(hubTab.id, hubTab.url).sampleTs, lastHubNudgeTs)) >= 8000) {
@@ -698,7 +737,8 @@
               .catch(() => ctx.ensureTabInjected(hubTab.id));
           }
           if (authState === 'OK') {
-            await syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now);
+            const leasedWorkers = managed.filter((t) => Boolean(ctx.getLeaseIdForTab(t.id)));
+            await syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now, leasedWorkers);
           }
         }
       } finally {
@@ -738,6 +778,7 @@
         total_approved: ctx.getTotalApproved(),
         total_refreshes: totalRefreshes,
         usage: ctx.getCachedUsage ? ctx.getCachedUsage() : null,
+        warm_pool: ctx.getWarmPoolStatus ? ctx.getWarmPoolStatus() : null,
         tabs: tabsDto
       };
     }

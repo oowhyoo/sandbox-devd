@@ -1,0 +1,305 @@
+import datetime
+import json
+import pathlib
+import tempfile
+import unittest
+
+from task.dag_kernel import _efficiency_alert_active
+from task.meta_audit import (
+    CRITIC_ROLE,
+    _build_meta_prompt,
+    cmd_meta_audit,
+    compute_system_efficiency_metrics,
+    run_trajectory_audit,
+    should_trigger_critic,
+    summarize_devd_audit,
+    trigger_critic,
+)
+from task.store import TaskStore
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _write_state(root: pathlib.Path, rows: list, missions: list) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "patrol_log.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + ("\n" if rows else ""),
+        encoding="utf-8",
+    )
+    (root / "missions.json").write_text(
+        json.dumps({"missions": missions}),
+        encoding="utf-8",
+    )
+
+
+class TestMetaAuditEfficiency(unittest.TestCase):
+    def test_single_repo_serialized_wave_does_not_alert_at_concurrency_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            ts = _now_iso()
+            rows = [
+                {"ts": ts, "runnable_demand": 2, "active_tasks": [{"task_id": "t_1", "status": "RUNNING"}], "accounts": [{"name": "pro", "turns_5h": 10}]},
+                {"ts": ts, "runnable_demand": 2, "active_tasks": [{"task_id": "t_1", "status": "RUNNING"}], "accounts": [{"name": "pro", "turns_5h": 11}]},
+                {"ts": ts, "runnable_demand": 1, "active_tasks": [{"task_id": "t_2", "status": "RUNNING"}], "accounts": [{"name": "pro", "turns_5h": 12}]},
+            ]
+            missions = [
+                {"id": "M1", "status": "IN_PROGRESS", "repo": "~/projects/app", "lock_key": "repo:~/projects/app"},
+                {"id": "M2", "status": "PENDING", "repo": "~/projects/app/"},
+            ]
+            _write_state(root, rows, missions)
+            metrics = compute_system_efficiency_metrics(root)
+            self.assertEqual(metrics["distinct_runnable_repos"], 1)
+            self.assertEqual(metrics["effective_min_concurrency"], 1.0)
+            self.assertEqual(metrics["demand_avg_concurrency"], 1.0)
+            self.assertEqual(metrics["demand_idle_ratio"], 0.0)
+            self.assertEqual(metrics["unknown_samples"], 0)
+            self.assertFalse(metrics["efficiency_alert"])
+            self.assertFalse(_efficiency_alert_active(metrics, has_demand=True))
+            prompt = _build_meta_prompt(root, 15, metrics=metrics)
+            self.assertIn("target>=1.0, distinct_repos=1", prompt)
+            self.assertIn("unknown_samples=0", prompt)
+
+    def test_single_repo_serialized_wave_still_alerts_when_idle(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            ts = _now_iso()
+            rows = [
+                {"ts": ts, "runnable_demand": 1, "active_tasks": [{"task_id": "t_1", "status": "RUNNING"}], "accounts": []},
+                {"ts": ts, "runnable_demand": 1, "active_tasks": [], "accounts": []},
+                {"ts": ts, "runnable_demand": 1, "active_tasks": [], "accounts": []},
+            ]
+            missions = [{"id": "M1", "status": "PENDING", "repo": "~/projects/app"}]
+            _write_state(root, rows, missions)
+            metrics = compute_system_efficiency_metrics(root)
+            self.assertEqual(metrics["effective_min_concurrency"], 1.0)
+            self.assertLess(metrics["demand_avg_concurrency"], 1.0)
+            self.assertTrue(metrics["efficiency_alert"])
+            self.assertTrue(_efficiency_alert_active(metrics, has_demand=True))
+
+    def test_multi_repo_wave_uses_static_target_floor(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            ts = _now_iso()
+            rows = [
+                {"ts": ts, "runnable_demand": 2, "active_tasks": [{"task_id": "t_1", "status": "RUNNING"}], "accounts": []},
+                {"ts": ts, "runnable_demand": 2, "active_tasks": [{"task_id": "t_1", "status": "RUNNING"}], "accounts": []},
+                {"ts": ts, "runnable_demand": 2, "active_tasks": [{"task_id": "t_1", "status": "RUNNING"}], "accounts": []},
+            ]
+            missions = [
+                {"id": "M1", "status": "IN_PROGRESS", "repo": "~/projects/repo-a"},
+                {"id": "M2", "status": "PENDING", "repo": "~/projects/repo-b"},
+            ]
+            _write_state(root, rows, missions)
+            metrics = compute_system_efficiency_metrics(root)
+            self.assertEqual(metrics["distinct_runnable_repos"], 2)
+            self.assertEqual(metrics["effective_min_concurrency"], 1.5)
+            self.assertEqual(metrics["demand_avg_concurrency"], 1.0)
+            self.assertTrue(metrics["efficiency_alert"])
+
+    def test_legacy_rows_without_runnable_demand_are_excluded_as_unknown(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            ts = _now_iso()
+            rows = [
+                {"ts": ts, "active_tasks": [], "accounts": []},
+                {"ts": ts, "active_tasks": [], "accounts": []},
+                {"ts": ts, "active_tasks": [{"task_id": "t_0", "status": "RUNNING"}], "accounts": []},
+            ]
+            missions = [{"id": "M1", "status": "PENDING", "repo": "~/projects/app"}]
+            _write_state(root, rows, missions)
+            metrics = compute_system_efficiency_metrics(root)
+            self.assertEqual(metrics["samples"], 3)
+            self.assertEqual(metrics["unknown_samples"], 3)
+            self.assertEqual(metrics["demand_samples"], 0)
+            self.assertEqual(metrics["drained_samples"], 0)
+            self.assertEqual(metrics["demand_idle_ratio"], 0.0)
+            self.assertEqual(metrics["drained_idle_ratio"], 0.0)
+            self.assertFalse(metrics["efficiency_alert"])
+
+    def test_mixed_legacy_drained_and_demand_rows_partition_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            ts = _now_iso()
+            rows = [
+                {"ts": ts, "active_tasks": [], "accounts": []},
+                {"ts": ts, "runnable_demand": 0, "active_tasks": [], "accounts": []},
+                {"ts": ts, "runnable_demand": 1, "active_tasks": [{"task_id": "t_1", "status": "RUNNING"}], "accounts": []},
+                {"ts": ts, "queue_demand": {"runnable_nodes": 1}, "active_tasks": [{"task_id": "t_1", "status": "RUNNING"}], "accounts": []},
+                {"ts": ts, "runnable_demand": 1, "active_tasks": [{"task_id": "t_2", "status": "RUNNING"}], "accounts": []},
+            ]
+            missions = [{"id": "M1", "status": "IN_PROGRESS", "repo": "~/projects/app"}]
+            _write_state(root, rows, missions)
+            metrics = compute_system_efficiency_metrics(root)
+            self.assertEqual(metrics["samples"], 5)
+            self.assertEqual(metrics["unknown_samples"], 1)
+            self.assertEqual(metrics["drained_samples"], 1)
+            self.assertEqual(metrics["demand_samples"], 3)
+            self.assertEqual(metrics["demand_avg_concurrency"], 1.0)
+            self.assertEqual(metrics["demand_idle_ratio"], 0.0)
+            self.assertEqual(metrics["drained_idle_ratio"], 0.2)
+            self.assertFalse(metrics["efficiency_alert"])
+
+    def test_empty_patrol_rows_return_zeroed_lock_aware_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            missions = [{"id": "M1", "status": "PENDING", "repo": "~/projects/app"}]
+            _write_state(root, [], missions)
+            metrics = compute_system_efficiency_metrics(root)
+            self.assertEqual(metrics["samples"], 0)
+            self.assertEqual(metrics["unknown_samples"], 0)
+            self.assertEqual(metrics["distinct_runnable_repos"], 1)
+            self.assertEqual(metrics["effective_min_concurrency"], 1.0)
+            self.assertFalse(metrics["efficiency_alert"])
+
+
+from tests.test_gtask_quota_patrol import _AcctStub, _FakeClient, _setup_accounts
+
+
+class TestL2CriticAndL3TrajectoryMiner(unittest.TestCase):
+    def test_l2_critic_triggers_on_verify_pending_and_attempt_gte_2_and_skips_critic_skip(self):
+        self.assertEqual(should_trigger_critic({"id": "M1", "status": "VERIFY_PENDING"}), (True, "verify_pending"))
+        self.assertEqual(should_trigger_critic({"id": "M2", "status": "HALTED", "attempts": 2}), (True, "attempt_gte_2"))
+        self.assertEqual(should_trigger_critic({"id": "M3", "status": "VERIFY_PENDING", "critic_skip": True}), (False, "critic_skip"))
+        self.assertEqual(should_trigger_critic({"id": "M4", "status": "PENDING", "attempts": 1}), (False, "not_eligible"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            root.mkdir(parents=True)
+            _setup_accounts(root, names=("pro",))
+            store = TaskStore(root=root)
+            stubs = {"pro": _AcctStub("pro")}
+            cf = _FakeClient(stubs)
+
+            # 1. critic_skip=True bypasses L2 Critic even on VERIFY_PENDING
+            skipped = trigger_critic(
+                store,
+                {"id": "DOC-1", "status": "VERIFY_PENDING", "critic_skip": True, "repo": "~/repo"},
+                client_factory=cf,
+            )
+            self.assertTrue(skipped["skipped"])
+            self.assertEqual(skipped["reason"], "critic_skip")
+            self.assertEqual(len(stubs["pro"].created), 0)
+
+            # 2. VERIFY_PENDING triggers read-only helium Critic with PASS|REJECT|PARK
+            res_vp = trigger_critic(
+                store,
+                {"id": "FEAT-1", "status": "VERIFY_PENDING", "attempts": 1, "repo": "~/repo", "last_task_id": "t_abc123"},
+                client_factory=cf,
+            )
+            self.assertTrue(res_vp["triggered"])
+            self.assertEqual(res_vp["model"], "helium")
+            self.assertEqual(res_vp["role"], CRITIC_ROLE)
+            self.assertEqual(res_vp["verdicts"], ["PASS", "REJECT", "PARK"])
+            prompt_vp = stubs["pro"].created[0][1]
+            self.assertIn("git diff", prompt_vp)
+            self.assertIn("gtask read t_abc123", prompt_vp)
+            self.assertIn("PASS | REJECT | PARK", prompt_vp)
+            self.assertIn("gtask mission done FEAT-1 --verified", prompt_vp)
+
+            # 3. Duplicate call for same mission/attempt/reason is deduplicated
+            dup = trigger_critic(
+                store,
+                {"id": "FEAT-1", "status": "VERIFY_PENDING", "attempts": 1, "repo": "~/repo", "last_task_id": "t_abc123"},
+                client_factory=cf,
+            )
+            self.assertTrue(dup["skipped"])
+            self.assertEqual(dup["reason"], "critic_already_dispatched")
+
+            # 4. attempt>=2 failure triggers L2 Critic
+            res_retry = trigger_critic(
+                store,
+                {"id": "FEAT-2", "status": "HALTED", "attempts": 2, "repo": "~/repo", "last_task_id": "t_def456"},
+                client_factory=cf,
+            )
+            self.assertTrue(res_retry["triggered"])
+            self.assertEqual(res_retry["reason"], "attempt_gte_2")
+            self.assertEqual(len(stubs["pro"].created), 2)
+
+    def test_l3_trajectory_miner_never_fires_on_idle_or_wall_clock_ticks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            root.mkdir(parents=True)
+            _setup_accounts(root, names=("pro",))
+            # 9 completed user missions + 5 completed META self-infra missions (below N=10 user batch)
+            missions = [{"id": f"USR-{i}", "status": "DONE", "attempts": 1} for i in range(1, 10)]
+            missions.extend({"id": f"META-{i}", "status": "DONE", "attempts": 1} for i in range(1, 6))
+            _write_state(root, [], missions)
+            store = TaskStore(root=root)
+            stubs = {"pro": _AcctStub("pro")}
+            cf = _FakeClient(stubs)
+
+            # Idle / wall-clock tick with last_run_ts=0 and far-future now_ts must NOT fire
+            res = run_trajectory_audit(store, opts={"now_ts": 9999999999}, client_factory=cf)
+            self.assertFalse(res["triggered"])
+            self.assertTrue(res["skipped"])
+            self.assertEqual(res["reason"], "batch_threshold_not_met")
+            self.assertEqual(len(stubs["pro"].created), 0)
+
+            res_cmd = cmd_meta_audit(store, force=False, client_factory=cf)
+            self.assertTrue(res_cmd["skipped"])
+            self.assertEqual(len(stubs["pro"].created), 0)
+
+    def test_l3_trajectory_miner_fires_on_batch_10_and_excludes_client_timing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            root.mkdir(parents=True)
+            _setup_accounts(root, names=("pro",))
+            missions = [{"id": f"USR-{i}", "status": "DONE", "attempts": 1, "last_task_id": f"t_{i:06x}"} for i in range(1, 11)]
+            _write_state(root, [], missions)
+            audit_path = root / "devd_audit.jsonl"
+            audit_rows = [
+                {"record_kind": "client_timing", "duration_ms": 12},
+                {"record_kind": "client_timing", "duration_ms": 25},
+                {"record_kind": "exec", "decision": "POLICY_DECISION_DENY", "exit_code": 1},
+                {"record_kind": "tool", "tool": "edit_file", "exit_code": 1},
+                {"record_kind": "tool", "tool": "read_file", "exit_code": 0},
+            ]
+            audit_path.write_text("\n".join(json.dumps(r) for r in audit_rows) + "\n", encoding="utf-8")
+            parsed = summarize_devd_audit(audit_path)
+            self.assertEqual(parsed["excluded_client_timing"], 2)
+            self.assertEqual(parsed["records_analyzed"], 3)
+            self.assertEqual(parsed["policy_denies"], 1)
+            self.assertEqual(parsed["edit_failures"], 1)
+
+            store = TaskStore(root=root)
+            stubs = {"pro": _AcctStub("pro")}
+            cf = _FakeClient(stubs)
+            res = run_trajectory_audit(store, opts={"devd_audit_path": str(audit_path)}, client_factory=cf)
+            self.assertTrue(res["triggered"])
+            self.assertEqual(res["trigger"], "batch_10_user_missions")
+            self.assertEqual(res["devd_audit"]["excluded_client_timing"], 2)
+            prompt = stubs["pro"].created[0][1]
+            self.assertIn("gtask snapshot --json", prompt)
+            self.assertIn("gtask export", prompt)
+            self.assertIn("client_timing", prompt)
+            self.assertNotIn("PARADIGM-QUESTIONING MANDATE", prompt)
+
+            # Second tick with same 10 completed missions must NOT fire again
+            res2 = run_trajectory_audit(store, opts={"devd_audit_path": str(audit_path)}, client_factory=cf)
+            self.assertTrue(res2["skipped"])
+            self.assertEqual(res2["reason"], "batch_threshold_not_met")
+
+    def test_l3_trajectory_miner_fires_when_first_pass_rate_below_70pct(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            root.mkdir(parents=True)
+            _setup_accounts(root, names=("pro",))
+            missions = [
+                {"id": "USR-1", "status": "DONE", "attempts": 1},
+                {"id": "USR-2", "status": "DONE", "attempts": 2},
+                {"id": "USR-3", "status": "HALTED", "attempts": 2},
+            ]
+            _write_state(root, [], missions)
+            store = TaskStore(root=root)
+            stubs = {"pro": _AcctStub("pro")}
+            cf = _FakeClient(stubs)
+            res = run_trajectory_audit(store, client_factory=cf)
+            self.assertTrue(res["triggered"])
+            self.assertEqual(res["trigger"], "first_pass_rate_below_threshold")
+            self.assertLess(res["l3_metrics"]["first_pass_rate"], 0.70)
+
+
+if __name__ == "__main__":
+    unittest.main()

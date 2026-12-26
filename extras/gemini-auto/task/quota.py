@@ -6,15 +6,81 @@ import time
 from typing import Optional
 
 from account_ctx import resolve_root
-from task.store import _FileLock, write_json_atomic
+from task.store import TaskStore, _FileLock, write_json_atomic
 
 QUOTA_VERSION = 1
+CONTROL_PLANE_ROLES = frozenset({"meta_audit", "critic", "exception_wake", "commander"})
+
+
+def is_control_plane_role(role: object) -> bool:
+    norm = str(role or "").strip().lower()
+    return norm in CONTROL_PLANE_ROLES or norm.startswith("brain:")
+
+
+def classify_account_leases(tasks: list, account: str = "") -> dict:
+    want = str(account or "").strip()
+    grouped: dict = {}
+    for rec in tasks or []:
+        if not isinstance(rec, dict) or rec.get("status") != "ACTIVE":
+            continue
+        acct = str(rec.get("account") or "").strip()
+        if not acct or (want and acct != want):
+            continue
+        bucket = grouped.setdefault(acct, {"worker": [], "control": []})
+        model = str(rec.get("model") or "neon").strip().lower()
+        key = "control" if is_control_plane_role(rec.get("role")) else "worker"
+        bucket[key].append(model)
+    out = {}
+    for acct, b in grouped.items():
+        w, c = tuple(b["worker"]), tuple(b["control"])
+        out[acct] = {
+            "active_worker_leases": len(w),
+            "active_control_leases": len(c),
+            "worker_models": w,
+            "control_models": c,
+            "all_models": w + c,
+        }
+    return out
 WINDOW_5H_SEC = 5 * 3600
 DEFAULT_COOLDOWN_MINUTES = 30
+ROI_DOWNSHIFT_5H_PCT = 60.0
+ROI_DOWNSHIFT_WEEKLY_PCT = 75.0
+WEEKLY_RESET_IMMINENT_HOURS = 24.0
+RESET_5H_IMMINENT_MINUTES = 90.0
+MAX_MISSION_ROI_RECORDS = 100
+DEFAULT_MODEL_5H_COST = {"neon": 12.0, "helium": 6.0, "carbon": 18.0}
+MIN_MODEL_5H_COST = 3.0
+MAX_MODEL_5H_COST = 35.0
+
 _QUOTA_SIGNAL_RE = re.compile(
     r"(?:reached your (?:usage |)limit|usage limit|rate limit|quota exceeded|"
     r"too many requests|try again (?:later|in \d+)|limit resets|"
     r"达到.*上限|已达限额|配额已满|超出限制)",
+    re.IGNORECASE,
+)
+_EN_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_EN_MD_TIME_RE = re.compile(
+    r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2})"
+    r"(?:\s*(?:at|,)\s*|\s+)(\d{1,2}):(\d{2})(?:\s*(AM|PM))?",
+    re.IGNORECASE,
+)
+_ZH_MD_TIME_RE = re.compile(
+    r"(\d{1,2})月(\d{1,2})日\s*(上午|下午|晚上)?\s*(\d{1,2}):(\d{2})"
+)
+_REL_HOURS_RE = re.compile(
+    r"(?:in\s+)?(\d+)\s*(?:h|hr|hrs|hour|hours|小时)"
+    r"(?:\s*(\d+)\s*(?:m|min|mins|minute|minutes|分钟))?",
+    re.IGNORECASE,
+)
+_REL_MINS_RE = re.compile(
+    r"(?:in\s+)?(\d+)\s*(?:mins?|minutes?|m\b|分钟)",
+    re.IGNORECASE,
+)
+_TIME_ONLY_RE = re.compile(
+    r"(上午|下午|晚上)?\s*(\d{1,2}):(\d{2})(?:\s*(AM|PM))?",
     re.IGNORECASE,
 )
 
@@ -35,18 +101,212 @@ def detect_quota_signal(text: str) -> str:
     return match.group(0) if match else ""
 
 
+def extract_usage_pct(usage: Optional[dict], key: str) -> Optional[float]:
+    if not isinstance(usage, dict):
+        return None
+    raw = usage.get(key)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return max(0.0, min(100.0, float(raw)))
+
+
+def _parse_clock_hm(hour_s: str, min_s: str, meridiem: str = "") -> Optional[tuple]:
+    hour, minute = int(hour_s), int(min_s)
+    mer = str(meridiem or "").strip().lower()
+    if mer in ("pm", "下午", "晚上") and 1 <= hour <= 11:
+        hour += 12
+    elif mer in ("am", "上午") and hour == 12:
+        hour = 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour, minute
+
+
+def _resolve_month_day_dt(
+    now_dt: datetime.datetime,
+    month: int,
+    day: int,
+    hm: tuple,
+) -> Optional[datetime.datetime]:
+    hour, minute = hm
+    best = None
+    best_abs = None
+    for year in (now_dt.year - 1, now_dt.year, now_dt.year + 1):
+        try:
+            cand = datetime.datetime(year, month, day, hour, minute)
+        except ValueError:
+            continue
+        diff = abs((cand - now_dt).total_seconds())
+        if best_abs is None or diff < best_abs:
+            best_abs = diff
+            best = cand
+    return best
+
+
+def _parse_md_reset(raw: str, now_dt: datetime.datetime) -> Optional[datetime.datetime]:
+    m_en = _EN_MD_TIME_RE.search(raw)
+    if m_en:
+        hm = _parse_clock_hm(m_en.group(3), m_en.group(4), m_en.group(5) or "")
+        return _resolve_month_day_dt(now_dt, _EN_MONTHS[m_en.group(1).lower()[:3]], int(m_en.group(2)), hm) if hm else None
+    m_zh = _ZH_MD_TIME_RE.search(raw)
+    if m_zh:
+        hm = _parse_clock_hm(m_zh.group(4), m_zh.group(5), m_zh.group(3) or "")
+        return _resolve_month_day_dt(now_dt, int(m_zh.group(1)), int(m_zh.group(2)), hm) if hm else None
+    return None
+
+
+def _parse_time_only_reset(raw: str, now_dt: datetime.datetime) -> Optional[datetime.datetime]:
+    m_tm = _TIME_ONLY_RE.search(raw)
+    if not m_tm:
+        return None
+    hm = _parse_clock_hm(m_tm.group(2), m_tm.group(3), m_tm.group(4) or m_tm.group(1) or "")
+    if not hm:
+        return None
+    cand = now_dt.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+    if (cand - now_dt).total_seconds() < -900:
+        cand += datetime.timedelta(days=1)
+    return cand
+
+
+def _parse_reset_datetime(text: str, now_dt: datetime.datetime) -> Optional[datetime.datetime]:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    md_dt = _parse_md_reset(raw, now_dt)
+    if md_dt is not None:
+        return md_dt
+    m_rel = _REL_HOURS_RE.search(raw)
+    if m_rel:
+        return now_dt + datetime.timedelta(hours=int(m_rel.group(1)), minutes=int(m_rel.group(2) or 0))
+    m_min = _REL_MINS_RE.search(raw)
+    if m_min:
+        return now_dt + datetime.timedelta(minutes=int(m_min.group(1)))
+    return _parse_time_only_reset(raw, now_dt)
+
+
+def iso_from_ts(ts: float) -> str:
+    return _iso_from_ts(ts)
+
+
+def minutes_until_5h_reset(usage: Optional[dict], now_ts: Optional[float] = None) -> Optional[float]:
+    if not isinstance(usage, dict):
+        return None
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    raw_ts = usage.get("current_reset_ts")
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        return round((float(raw_ts) - ts_now) / 60.0, 1)
+    now_dt = datetime.datetime.fromtimestamp(ts_now)
+    target = _parse_reset_datetime(str(usage.get("current_reset") or ""), now_dt)
+    if target is None:
+        return None
+    return round((target - now_dt).total_seconds() / 60.0, 1)
+
+
+def next_5h_reset_ts(usage: Optional[dict], now_ts: Optional[float] = None) -> Optional[float]:
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    mins = minutes_until_5h_reset(usage, now_ts=ts_now)
+    if mins is None or mins <= 0:
+        return None
+    return round(ts_now + mins * 60.0, 1)
+
+
+def is_5h_reset_imminent(
+    usage: Optional[dict],
+    now_ts: Optional[float] = None,
+    window_minutes: float = RESET_5H_IMMINENT_MINUTES,
+) -> bool:
+    mins = minutes_until_5h_reset(usage, now_ts=now_ts)
+    return mins is not None and -5.0 <= mins <= float(window_minutes)
+
+
+def hours_until_weekly_reset(usage: Optional[dict], now_ts: Optional[float] = None) -> Optional[float]:
+    if not isinstance(usage, dict):
+        return None
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    raw_ts = usage.get("weekly_reset_ts")
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        return round((float(raw_ts) - ts_now) / 3600.0, 2)
+    now_dt = datetime.datetime.fromtimestamp(ts_now)
+    target = _parse_reset_datetime(str(usage.get("weekly_reset") or ""), now_dt)
+    if target is None:
+        return None
+    return round((target - now_dt).total_seconds() / 3600.0, 2)
+
+
+def is_weekly_reset_imminent(
+    usage: Optional[dict],
+    now_ts: Optional[float] = None,
+    window_hours: float = WEEKLY_RESET_IMMINENT_HOURS,
+) -> bool:
+    hrs = hours_until_weekly_reset(usage, now_ts=now_ts)
+    return hrs is not None and -0.25 <= hrs <= float(window_hours)
+
+
+def should_downshift_model(
+    usage: Optional[dict],
+    model: str,
+    now_ts: Optional[float] = None,
+) -> tuple:
+    """ADR-010: quota-driven silent model downshifting is disabled."""
+    _ = usage, now_ts
+    return str(model or "").strip().lower(), ""
+
+
+def _extract_cost_delta(row: object) -> Optional[tuple]:
+    if not isinstance(row, dict) or row.get("reset_crossed_5h"):
+        return None
+    if row.get("saturated_100pct") or row.get("cache_stale"):
+        return None
+    raw = row.get("attributed_delta_5h_pct")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raw = row.get("delta_5h_pct")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+        return None
+    model = str(row.get("model") or "").strip().lower()
+    return (model, float(raw)) if model else None
+
+
+def estimate_model_5h_costs(mission_roi_rows: list) -> dict:
+    costs = dict(DEFAULT_MODEL_5H_COST)
+    buckets: dict = {}
+    for row in mission_roi_rows or []:
+        item = _extract_cost_delta(row)
+        if item is not None:
+            buckets.setdefault(item[0], []).append(item[1])
+    for model, vals in buckets.items():
+        avg = sum(vals) / len(vals)
+        costs[model] = round(max(MIN_MODEL_5H_COST, min(MAX_MODEL_5H_COST, avg)), 2)
+    return costs
+
+
+def _calc_pct_delta(start_pct: Optional[float], end_pct: Optional[float]) -> tuple:
+    if start_pct is None or end_pct is None:
+        return None, False
+    if end_pct < start_pct:
+        return None, True
+    return round(end_pct - start_pct, 2), False
+
+
+def _empty_quota_doc() -> dict:
+    return {"version": QUOTA_VERSION, "dispatches": [], "cooldowns": {}, "mission_starts": {}, "mission_roi": []}
+
+
 def _read_quota_doc(path: pathlib.Path) -> dict:
     if not path.exists():
-        return {"version": QUOTA_VERSION, "dispatches": [], "cooldowns": {}}
+        return _empty_quota_doc()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {"version": QUOTA_VERSION, "dispatches": [], "cooldowns": {}}
+        return _empty_quota_doc()
     if not isinstance(data, dict):
-        return {"version": QUOTA_VERSION, "dispatches": [], "cooldowns": {}}
-    dispatches = data.get("dispatches") if isinstance(data.get("dispatches"), list) else []
-    cooldowns = data.get("cooldowns") if isinstance(data.get("cooldowns"), dict) else {}
-    return {"version": QUOTA_VERSION, "dispatches": dispatches, "cooldowns": cooldowns}
+        return _empty_quota_doc()
+    return {
+        "version": QUOTA_VERSION,
+        "dispatches": data.get("dispatches") if isinstance(data.get("dispatches"), list) else [],
+        "cooldowns": data.get("cooldowns") if isinstance(data.get("cooldowns"), dict) else {},
+        "mission_starts": data.get("mission_starts") if isinstance(data.get("mission_starts"), dict) else {},
+        "mission_roi": data.get("mission_roi") if isinstance(data.get("mission_roi"), list) else [],
+    }
 
 
 def _prune_doc(doc: dict, now_ts: float) -> None:
@@ -59,6 +319,7 @@ def _prune_doc(doc: dict, now_ts: float) -> None:
         k: v for k, v in doc["cooldowns"].items()
         if isinstance(v, dict) and float(v.get("until_ts") or 0) > now_ts
     }
+    doc["mission_roi"] = [r for r in doc["mission_roi"] if isinstance(r, dict)][-MAX_MISSION_ROI_RECORDS:]
 
 
 def _active_cooldown(cooldowns: dict, account: str, model: str, now_ts: float) -> Optional[dict]:
@@ -67,6 +328,173 @@ def _active_cooldown(cooldowns: dict, account: str, model: str, now_ts: float) -
         if isinstance(entry, dict) and float(entry.get("until_ts") or 0) > now_ts:
             return dict(entry, key=key, remaining_min=max(1, int((float(entry["until_ts"]) - now_ts) / 60) + 1))
     return None
+
+
+def _avg_or_none(vals: list) -> Optional[float]:
+    return round(sum(vals) / len(vals), 2) if vals else None
+
+
+def _has_roi_record(rows: list, mission_id: str, attempt: int) -> bool:
+    return any(r.get("mission_id") == mission_id and int(r.get("attempt") or 1) == attempt for r in rows)
+
+
+def _extract_start_pct(started: dict, primary_key: str, fallback_key: str) -> Optional[float]:
+    val = extract_usage_pct(started, primary_key)
+    return val if val is not None else extract_usage_pct(started, fallback_key)
+
+
+def _classify_roi_flags(
+    start_5h: Optional[float],
+    end_5h: Optional[float],
+    d5: Optional[float],
+    r5: bool,
+    end_usage: Optional[dict],
+) -> tuple:
+    sat = (start_5h is not None and start_5h >= 100.0) or (end_5h is not None and end_5h >= 100.0)
+    stale_hint = isinstance(end_usage, dict) and end_usage.get("stale") is True
+    missing = start_5h is None or end_5h is None
+    zero_unsat = d5 == 0.0 and not sat and not r5
+    cache_stale = bool(missing or stale_hint or zero_unsat)
+    return bool(sat), cache_stale
+
+
+def _build_mission_roi_record(
+    mission_id: str,
+    account: str,
+    started: dict,
+    end_usage: Optional[dict],
+    meta: dict,
+) -> dict:
+    start_5h = _extract_start_pct(started, "start_5h_pct", "current_pct")
+    start_wk = _extract_start_pct(started, "start_weekly_pct", "weekly_pct")
+    end_5h = extract_usage_pct(end_usage, "current_pct")
+    end_wk = extract_usage_pct(end_usage, "weekly_pct")
+    d5, r5 = _calc_pct_delta(start_5h, end_5h)
+    dwk, rwk = _calc_pct_delta(start_wk, end_wk)
+    ts = float(meta["ts"])
+    sat, cache_stale = _classify_roi_flags(start_5h, end_5h, d5, r5, end_usage)
+    return {
+        "mission_id": mission_id,
+        "attempt": int(meta["attempt"]),
+        "account": str(account or started.get("account") or ""),
+        "model": str(meta.get("model") or started.get("model") or ""),
+        "start_ts": int(started.get("start_ts") or ts),
+        "completed_at": _iso_from_ts(ts),
+        "completed_ts": int(ts),
+        "start_5h_pct": start_5h,
+        "end_5h_pct": end_5h,
+        "delta_5h_pct": d5,
+        "attributed_delta_5h_pct": None if (d5 is None or cache_stale) else d5,
+        "saturated_100pct": sat,
+        "cache_stale": cache_stale,
+        "overlap_ids": list(meta.get("overlap_ids") or []),
+        "reset_crossed_5h": r5,
+        "start_weekly_pct": start_wk,
+        "end_weekly_pct": end_wk,
+        "delta_weekly_pct": dwk,
+        "reset_crossed_weekly": rwk,
+    }
+
+
+def _is_normalizable_roi_row(row: dict, account: str) -> bool:
+    if not isinstance(row, dict) or str(row.get("account") or "") != account:
+        return False
+    if row.get("reset_crossed_5h") or row.get("cache_stale"):
+        return False
+    s5, e5 = row.get("start_5h_pct"), row.get("end_5h_pct")
+    return isinstance(s5, (int, float)) and isinstance(e5, (int, float))
+
+
+def _row_time_bounds(rec: dict) -> tuple:
+    end_ts = float(rec.get("completed_ts") or 0)
+    start_ts = float(rec.get("start_ts") or end_ts)
+    return start_ts, end_ts
+
+
+def _peer_linked(rec_a: dict, rec_b: dict) -> bool:
+    mid_a = str(rec_a.get("mission_id") or "")
+    mid_b = str(rec_b.get("mission_id") or "")
+    return (bool(mid_b) and mid_b in (rec_a.get("overlap_ids") or ())) or (
+        bool(mid_a) and mid_a in (rec_b.get("overlap_ids") or ())
+    )
+
+
+def _roi_rows_overlap(rec_a: dict, rec_b: dict) -> bool:
+    if _peer_linked(rec_a, rec_b):
+        return True
+    a0, a1 = _row_time_bounds(rec_a)
+    b0, b1 = _row_time_bounds(rec_b)
+    return a0 < b1 and b0 < a1
+
+
+def _roi_weight(rec: dict, fallback_end_ts: Optional[float] = None) -> float:
+    s = float(rec.get("start_ts") or rec.get("completed_ts") or 0)
+    e = float(rec.get("completed_ts") if rec.get("completed_ts") is not None else (fallback_end_ts or s))
+    dur = max(1.0, e - s)
+    model = str(rec.get("model") or "neon").strip().lower()
+    return dur * float(DEFAULT_MODEL_5H_COST.get(model, 12.0))
+
+
+def _collect_overlap_clusters(rows: list, account: str) -> list:
+    idxs = [i for i, r in enumerate(rows) if _is_normalizable_roi_row(r, account)]
+    visited = set()
+    clusters = []
+    for start_i in idxs:
+        if start_i in visited:
+            continue
+        stack = [start_i]
+        comp = []
+        visited.add(start_i)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nxt in idxs:
+                if nxt not in visited and _roi_rows_overlap(rows[cur], rows[nxt]):
+                    visited.add(nxt)
+                    stack.append(nxt)
+        clusters.append(sorted(comp))
+    return clusters
+
+
+def _active_peer_weight(active_peers: list, c_end: float) -> float:
+    total = 0.0
+    for peer in active_peers:
+        p_start = float(peer.get("start_ts") or 0)
+        if p_start <= c_end:
+            total += _roi_weight(peer, fallback_end_ts=max(c_end, p_start))
+    return total
+
+
+def _apply_cluster_attribution(rows: list, cluster: list, active_peers: list) -> None:
+    min_start = min(float(rows[i]["start_5h_pct"]) for i in cluster)
+    max_end = max(float(rows[i]["end_5h_pct"]) for i in cluster)
+    acct_delta = max(0.0, round(max_end - min_start, 2))
+    c_end = max(float(rows[i]["completed_ts"]) for i in cluster)
+    weights = {i: _roi_weight(rows[i]) for i in cluster}
+    active_w = _active_peer_weight(active_peers, c_end)
+    total_w = sum(weights.values()) + active_w
+    if total_w <= 0:
+        return
+    running_sum = 0.0
+    last_pos = len(cluster) - 1
+    for pos, idx in enumerate(cluster):
+        is_tail = active_w == 0.0 and last_pos > 0 and pos == last_pos
+        share = max(0.0, round(acct_delta - running_sum, 2)) if is_tail else round(acct_delta * (weights[idx] / total_w), 2)
+        running_sum += share
+        rows[idx]["attributed_delta_5h_pct"] = share
+
+
+def _normalize_account_roi_overlaps(doc: dict, account: str) -> None:
+    if not account:
+        return
+    rows = doc.get("mission_roi") or []
+    starts = doc.get("mission_starts") or {}
+    active_peers = [
+        v for v in starts.values()
+        if isinstance(v, dict) and str(v.get("account") or "") == account
+    ]
+    for cluster in _collect_overlap_clusters(rows, account):
+        _apply_cluster_attribution(rows, cluster, active_peers)
 
 
 class QuotaStore:
@@ -88,6 +516,101 @@ class QuotaStore:
             _prune_doc(doc, ts)
             doc["dispatches"].append({"ts": int(ts), "account": str(account), "model": str(model or "neon")})
             write_json_atomic(self.path, doc)
+
+    def record_mission_start(
+        self,
+        mission_id: str,
+        account: str,
+        model: str,
+        usage: Optional[dict] = None,
+        now_ts: Optional[float] = None,
+    ) -> dict:
+        ts = time.time() if now_ts is None else float(now_ts)
+        mid = str(mission_id or "").strip()
+        entry = {
+            "mission_id": mid,
+            "account": str(account or ""),
+            "model": str(model or "helium"),
+            "started_at": _iso_from_ts(ts),
+            "start_ts": int(ts),
+            "start_5h_pct": extract_usage_pct(usage, "current_pct"),
+            "start_weekly_pct": extract_usage_pct(usage, "weekly_pct"),
+        }
+        if not mid:
+            return entry
+        with _FileLock(self.lock_path):
+            doc = _read_quota_doc(self.path)
+            _prune_doc(doc, ts)
+            doc["mission_starts"][mid] = entry
+            write_json_atomic(self.path, doc)
+        return entry
+
+    def record_mission_done(
+        self,
+        mission_id: str,
+        account: str,
+        end_usage: Optional[dict] = None,
+        opts: Optional[dict] = None,
+    ) -> Optional[dict]:
+        cfg = opts if isinstance(opts, dict) else {}
+        ts = time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"])
+        mid = str(mission_id or "").strip()
+        attempt = int(cfg.get("attempt") or 1)
+        if not mid:
+            return None
+        with _FileLock(self.lock_path):
+            doc = _read_quota_doc(self.path)
+            _prune_doc(doc, ts)
+            if _has_roi_record(doc["mission_roi"], mid, attempt):
+                doc["mission_starts"].pop(mid, None)
+                write_json_atomic(self.path, doc)
+                return None
+            started = _resolve_started_entry(doc["mission_starts"].pop(mid, None), cfg)
+            eff_acct = str(account or started.get("account") or "")
+            meta = {
+                "attempt": attempt,
+                "model": cfg.get("model"),
+                "ts": ts,
+                "overlap_ids": _collect_active_overlap_ids(doc["mission_starts"], eff_acct),
+            }
+            rec = _build_mission_roi_record(mid, eff_acct, started, end_usage, meta)
+            doc["mission_roi"].append(rec)
+            _normalize_account_roi_overlaps(doc, eff_acct)
+            doc["mission_roi"] = doc["mission_roi"][-MAX_MISSION_ROI_RECORDS:]
+            write_json_atomic(self.path, doc)
+            return rec
+
+    def record_mission_roi(
+        self,
+        mission_id: str,
+        account: str,
+        end_usage: Optional[dict] = None,
+        opts: Optional[dict] = None,
+    ) -> Optional[dict]:
+        return self.record_mission_done(mission_id, account, end_usage=end_usage, opts=opts)
+
+    def estimate_model_5h_costs(self, now_ts: Optional[float] = None) -> dict:
+        doc = self.load(now_ts)
+        return estimate_model_5h_costs(doc["mission_roi"])
+
+    def summarize_mission_roi(self, account: str = "", now_ts: Optional[float] = None) -> dict:
+        doc = self.load(now_ts)
+        rows = [r for r in doc["mission_roi"] if not account or r.get("account") == account]
+        d5_vals = _numeric_field_values(rows, "delta_5h_pct")
+        attr_vals = _numeric_field_values(rows, "attributed_delta_5h_pct")
+        dwk_vals = _numeric_field_values(rows, "delta_weekly_pct")
+        return {
+            "completed": len(rows),
+            "avg_delta_5h_pct": _avg_or_none(d5_vals),
+            "avg_attributed_delta_5h_pct": _avg_or_none(attr_vals),
+            "avg_delta_weekly_pct": _avg_or_none(dwk_vals),
+            "total_delta_5h_pct": round(sum(d5_vals), 2) if d5_vals else 0.0,
+            "total_attributed_delta_5h_pct": round(sum(attr_vals), 2) if attr_vals else 0.0,
+            "total_delta_weekly_pct": round(sum(dwk_vals), 2) if dwk_vals else 0.0,
+            "saturated_count": sum(1 for r in rows if r.get("saturated_100pct")),
+            "cache_stale_count": sum(1 for r in rows if r.get("cache_stale")),
+            "recent": rows[-10:],
+        }
 
     def mark_cooldown(self, account: str, model: str, minutes: int = DEFAULT_COOLDOWN_MINUTES, reason: str = "quota_5h") -> dict:
         ts = time.time()
@@ -146,4 +669,50 @@ class QuotaStore:
             for k, v in doc["cooldowns"].items()
             if k.startswith(prefix)
         ]
-        return {"turns_5h": counts, "cooldowns": active_cds}
+        roi = self.summarize_mission_roi(account, now_ts=ts)
+        try:
+            lease_map = classify_account_leases(TaskStore(root=self.root).list_tasks(), account=account)
+        except Exception:
+            lease_map = {}
+        lm = lease_map.get(account) or {}
+        return {
+            "turns_5h": counts,
+            "cooldowns": active_cds,
+            "mission_roi": roi,
+            "active_worker_leases": int(lm.get("active_worker_leases", 0)),
+            "active_control_leases": int(lm.get("active_control_leases", 0)),
+        }
+
+
+def _resolve_started_entry(popped: object, cfg: dict) -> dict:
+    if isinstance(popped, dict):
+        return popped
+    fallback = cfg.get("start_usage")
+    return fallback if isinstance(fallback, dict) else {}
+
+
+def _collect_active_overlap_ids(starts: dict, account: str) -> list:
+    return [
+        str(k) for k, v in starts.items()
+        if isinstance(v, dict) and str(v.get("account") or "") == account
+    ]
+
+
+def _numeric_field_values(rows: list, key: str) -> list:
+    out = []
+    for r in rows:
+        val = r.get(key)
+        if not isinstance(val, bool) and isinstance(val, (int, float)):
+            out.append(float(val))
+    return out
+
+
+def record_mission_roi(
+    store_or_root: object,
+    mission_id: str,
+    account: str,
+    end_usage: Optional[dict] = None,
+    opts: Optional[dict] = None,
+) -> Optional[dict]:
+    qstore = store_or_root if isinstance(store_or_root, QuotaStore) else QuotaStore(root=store_or_root)
+    return qstore.record_mission_roi(mission_id, account, end_usage=end_usage, opts=opts)

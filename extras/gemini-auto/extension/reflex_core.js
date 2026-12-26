@@ -94,14 +94,17 @@
     const targets = [], skips = [];
     for (let i = 0; i < cards.length; i++) {
       const card = cards[i];
+      if (card.getAttribute(`data-${attrPrefix}-approved`) === '1' || card.getAttribute(`data-${attrPrefix}-approving`) === '1') continue;
       if (onlyCommandCards && !isCommandCard(card)) continue;
       const anyBtn = card.querySelector('gem-button.primary-button button') || card.querySelector('gem-button:not(.secondary-button) button');
+      if (anyBtn && (anyBtn.getAttribute(`data-${attrPrefix}-approved`) === '1' || anyBtn.getAttribute(`data-${attrPrefix}-approving`) === '1')) continue;
       const rawBtn = findRawPrimaryButton(card, attrPrefix);
       if (!rawBtn) {
-        if (includeSkips) {
-          const reason = !anyBtn ? 'no_primary_button'
-            : (anyBtn.getAttribute(`data-${attrPrefix}-exhausted`) === '1' ? 'already_exhausted' : 'button_disabled');
-          skips.push({ card, el: anyBtn || null, reason, label: extractText(anyBtn, 40), snippet: extractText(card, 160) });
+        if (includeSkips && anyBtn) {
+          const clickedTs = Number(anyBtn.getAttribute(`data-${attrPrefix}-clicked-ts`) || '0');
+          if (clickedTs > 0 && (now - clickedTs) <= cooldownMs) continue;
+          const reason = anyBtn.getAttribute(`data-${attrPrefix}-exhausted`) === '1' ? 'already_exhausted' : 'button_disabled';
+          skips.push({ card, el: anyBtn, reason, label: extractText(anyBtn, 40), snippet: extractText(card, 160) });
         }
         continue;
       }
@@ -368,12 +371,17 @@
         if (!state.enabled || !isButtonReady(el)) return;
         const clickTs = Date.now();
         state.localClicks.push(clickTs); el.setAttribute(`data-${ns}-clicked-ts`, String(clickTs));
+        el.setAttribute(`data-${ns}-approving`, '1');
+        if (cand.card) cand.card.setAttribute(`data-${ns}-approving`, '1');
         const t0 = performance.now();
         dispatchSyntheticClick(el);
         const latencyMs = Math.max(1, Math.round(performance.now() - t0));
         addTimer(() => {
           const checkEl = document.querySelector(`[data-${ns}-pid="${pid}"]`);
           if (!checkEl || !checkEl.isConnected || !isButtonReady(checkEl)) {
+            el.removeAttribute(`data-${ns}-approving`);
+            if (cand.card) cand.card.removeAttribute(`data-${ns}-approving`);
+            markCardApproved(checkEl || el);
             if (typeof config.onApproved === 'function') config.onApproved({ pid, el, label: cand.label, snippet: cand.snippet, latencyMs });
           } else if (typeof config.onNeedTrustedClick === 'function') {
             config.onNeedTrustedClick({ pid, el: checkEl, label: cand.label, snippet: cand.snippet, detectedEpochMs: clickTs });
@@ -468,8 +476,15 @@
       state.observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'aria-disabled', 'class', 'style', 'hidden', 'fonticon', 'data-mat-icon-name'] });
     }
 
+    function markCardApproved(targetEl) {
+      if (!targetEl || typeof targetEl.setAttribute !== 'function') return;
+      targetEl.setAttribute(`data-${ns}-approved`, '1');
+      const card = typeof targetEl.closest === 'function' ? targetEl.closest(CARD_SEL) : null;
+      if (card && typeof card.setAttribute === 'function') card.setAttribute(`data-${ns}-approved`, '1');
+    }
+
     return {
-      scanNow, scheduleCardScan, syncStyles, isStale, destroy,
+      scanNow, scheduleCardScan, syncStyles, isStale, destroy, markApproved: markCardApproved,
       setConfig(patch = {}) {
         if (typeof patch.enabled === 'boolean') state.enabled = patch.enabled;
         if (typeof patch.onlyCommandCards === 'boolean') state.onlyCommandCards = patch.onlyCommandCards;

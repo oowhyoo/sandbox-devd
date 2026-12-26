@@ -121,14 +121,29 @@
       if (hub) await sendTabMsg(hub.id, { type: 'LEASE_RESTORE_MODE', modeId: baseline }, 2500).catch(() => {});
     }
 
-    async function awaitChatUrl(tabId, isNewTab) {
-      const deadline = Date.now() + (isNewTab ? 6000 : 1200);
+    function isCanonicalChatUrl(url) {
+      return /\/app\/[A-Za-z0-9_-]+(?:\/?$|\?|#)/.test(String(url || ''));
+    }
+
+    function mergeChatUrl(cur, next) {
+      const a = String(cur || '').trim(), b = String(next || '').trim();
+      if (isCanonicalChatUrl(b)) return b;
+      if (isCanonicalChatUrl(a)) return a;
+      return b || a;
+    }
+
+    async function awaitChatUrl(tabId, isNewTab, rpcDeadlineMs = 0) {
+      let deadline = Date.now() + (isNewTab ? 15000 : 1200);
+      if (rpcDeadlineMs > 0) deadline = Math.min(deadline, Math.max(Date.now() + 500, rpcDeadlineMs - 1500));
       let lastUrl = '';
       while (Date.now() < deadline) {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (tab?.url) lastUrl = mergeChatUrl(lastUrl, tab.url);
+        if (isCanonicalChatUrl(lastUrl)) return lastUrl;
         const snap = await sendTabMsg(tabId, { type: 'LEASE_GET_SNAPSHOT' }, 1200);
         if (snap?.report) ctx.onContentReport({ id: tabId, url: snap.report.url, title: snap.report.title }, '', snap.report);
-        lastUrl = String(snap?.report?.url || lastUrl);
-        if (!isNewTab || lastUrl.includes('/app/')) return lastUrl;
+        lastUrl = mergeChatUrl(lastUrl, snap?.report?.url);
+        if (!isNewTab || isCanonicalChatUrl(lastUrl)) return lastUrl;
         await sleep(180);
       }
       return lastUrl;
@@ -263,7 +278,7 @@
       if (!lid) return;
       const lease = leases.get(lid);
       if (!lease || lease.dispatching) return;
-      if (rec.url) lease.chatUrl = rec.url;
+      if (rec.url) lease.chatUrl = mergeChatUrl(lease.chatUrl, rec.url);
       if (rec.title) lease.title = rec.title;
       if (!rec.awaitingNewDocFrom && rec.turnSeq === 0 && lease.turnSeq > 0) {
         chrome.tabs.sendMessage(tabId, { type: 'LEASE_SYNC_TURN', turnSeq: lease.turnSeq, baselineRespCount: lease.baselineRespCount }).catch(() => {});
@@ -337,9 +352,36 @@
       const leaseId = randomLeaseId();
       pendingCreates.add(leaseId);
       const hubUrl = `${ctx.getAppOrigin()}/app`;
+      const dispatchStartMs = Date.now();
       let tab = null;
+      let warmHit = false;
+      let claimedTabId = 0;
+      const normRoot = (raw) => String(raw || '').split('#')[0].split('?')[0].replace(/\/+$/, '');
       try {
-        tab = await chrome.tabs.create({ url: hubUrl, active: false, pinned: false });
+        const claimed = ctx.claimWarmTab ? ctx.claimWarmTab() : null;
+        if (claimed?.tabId) {
+          claimedTabId = claimed.tabId;
+          tabToLease.set(claimedTabId, leaseId);
+          const liveTab = await chrome.tabs.get(claimedTabId).catch(() => null);
+          if (liveTab?.id && !liveTab.pinned && normRoot(liveTab.url) === normRoot(hubUrl)) {
+            const fastReady = await sendTabMsg(liveTab.id, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: true, timeoutMs: 2000 }, 2500).catch(() => null);
+            if (fastReady?.ok) {
+              tab = liveTab;
+              warmHit = true;
+            } else {
+              tabToLease.delete(claimedTabId);
+              await chrome.tabs.remove(liveTab.id).catch(() => {});
+              claimedTabId = 0;
+            }
+          } else {
+            tabToLease.delete(claimedTabId);
+            if (liveTab?.id && !liveTab.pinned) await chrome.tabs.remove(liveTab.id).catch(() => {});
+            claimedTabId = 0;
+          }
+        }
+        if (!tab) {
+          tab = await chrome.tabs.create({ url: hubUrl, active: false, pinned: false });
+        }
         const now = Date.now();
         const rec = {
           leaseId, tabId: tab.id, chatUrl: hubUrl, title: '', desiredTitle: '',
@@ -349,8 +391,10 @@
         };
         leases.set(leaseId, rec); tabToLease.set(tab.id, leaseId); pendingCreates.delete(leaseId); await persistLeases();
 
-        const ready = await sendTabMsg(tab.id, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: true, timeoutMs: 12000 }, 13000);
-        if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');
+        if (!warmHit) {
+          const ready = await sendTabMsg(tab.id, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: true, timeoutMs: 12000 }, 13000);
+          if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');
+        }
         checkDeadline(deadlineMs);
 
         const modeId = MODEL_MODE_IDS[model];
@@ -373,16 +417,19 @@
         if (!act?.ok) throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
 
         rec.baselineRespCount = Number(act.respCountBefore) || 0; rec.pendingTurnSeq = 0; rec.turnStartedAt = Date.now(); rec.lastActivityAt = rec.turnStartedAt; rec.dispatching = false;
-        const landedUrl = await awaitChatUrl(tab.id, true).catch(() => '');
-        if (landedUrl) rec.chatUrl = landedUrl;
+        const landedUrl = await awaitChatUrl(tab.id, true, deadlineMs).catch(() => '');
+        if (landedUrl) rec.chatUrl = mergeChatUrl(rec.chatUrl, landedUrl);
         if (payload.title) scheduleAsyncRename(leaseId, payload.title);
         await persistLeases();
+        if (ctx.scheduleWarmReplenish) ctx.scheduleWarmReplenish();
         ctx.markDirty();
-        return { httpStatus: 201, data: { ok: true, lease_id: leaseId, target_id: String(tab.id), chat_url: rec.chatUrl, model, turn_seq: 1, desired_title: rec.desiredTitle } };
+        return { httpStatus: 201, data: { ok: true, lease_id: leaseId, target_id: String(tab.id), chat_url: rec.chatUrl, model, turn_seq: 1, desired_title: rec.desiredTitle, warm_hit: warmHit, dispatch_ms: Math.max(0, Date.now() - dispatchStartMs) } };
       } catch (err) {
         pendingCreates.delete(leaseId); leases.delete(leaseId);
+        if (claimedTabId && (!tab || tab.id !== claimedTabId)) tabToLease.delete(claimedTabId);
         if (tab?.id) { tabToLease.delete(tab.id); await chrome.tabs.remove(tab.id).catch(() => {}); }
         await persistLeases();
+        if (ctx.scheduleWarmReplenish) ctx.scheduleWarmReplenish();
         if (err.httpStatus) throw err;
         throw makeRpcError(502, 'ERR_ACTUATION_FAILED', String(err?.message || err));
       }
@@ -391,7 +438,7 @@
     async function findPassiveTabByUrl(normUrl) {
       const allTabs = await chrome.tabs.query({}).catch(() => []);
       for (const t of allTabs) {
-        if (!t?.id || t.pinned || tabToLease.has(t.id)) continue;
+        if (!t?.id || t.pinned || tabToLease.has(t.id) || (ctx.isWarmTab && ctx.isWarmTab(t.id))) continue;
         try {
           if (normalizeChatUrl(t.url) === normUrl) return t;
         } catch (_) {}
@@ -506,7 +553,7 @@
         } finally { lease.pendingTurnSeq = 0; lease.dispatching = false; }
         if (payload.title) scheduleAsyncRename(leaseId, payload.title);
         await persistLeases(); ctx.markDirty();
-        return { httpStatus: 200, data: { ok: true, lease_id: leaseId, turn_seq: lease.turnSeq, model: lease.model, desired_title: lease.desiredTitle } };
+        return { httpStatus: 200, data: { ok: true, lease_id: leaseId, chat_url: lease.chatUrl || '', turn_seq: lease.turnSeq, model: lease.model, desired_title: lease.desiredTitle } };
       });
     }
 
@@ -527,8 +574,9 @@
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${leaseId}`);
         leases.delete(leaseId); tabToLease.delete(lease.tabId); perLeaseChain.delete(leaseId);
         await chrome.tabs.remove(lease.tabId).catch(() => {}); await persistLeases();
+        if (ctx.scheduleWarmReplenish) ctx.scheduleWarmReplenish();
         ctx.emitEvent('lease_released', { lease_id: leaseId, url: lease.chatUrl || '' }); ctx.markDirty();
-        return { httpStatus: 200, data: { ok: true, lease_id: leaseId } };
+        return { httpStatus: 200, data: { ok: true, lease_id: leaseId, chat_url: lease.chatUrl || '' } };
       });
     }
 
@@ -582,6 +630,13 @@
           lease.approvals = (lease.approvals || 0) + 1;
           lease.lastActivityAt = Date.now();
         }
+      },
+      onTabUrlChanged: (tabId, url) => {
+        const lid = tabToLease.get(tabId);
+        const lease = lid ? leases.get(lid) : null;
+        if (!lease || !url) return;
+        const merged = mergeChatUrl(lease.chatUrl, url);
+        if (merged && merged !== lease.chatUrl) { lease.chatUrl = merged; persistLeases(); ctx.markDirty(); }
       },
       onTabRemoved: (tabId) => {
         const lid = tabToLease.get(tabId);

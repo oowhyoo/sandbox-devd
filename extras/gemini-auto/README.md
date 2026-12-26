@@ -19,14 +19,18 @@ cd extras/gemini-auto
 ./gauto start
 ./gauto start --ttl 4h --max-tabs 6
 
-# 4. Inspect status, logs, or hot-reload supervisor.py without dropping the Chromium session
+# 4. Inspect status, live tabs, capabilities, or hot-reload bridge.py without dropping Chromium
 ./gauto status
+./gauto tabs
+./gtask snapshot --json
+./gauto capabilities --json
+./gtask capabilities --json
 ./gauto logs
 ./gauto reload
 
 # 5. Pause (standby) or stop the container
 ./gauto stop
-./gauto stop --kill
+./gauto stop --down
 ```
 
 ## Verify

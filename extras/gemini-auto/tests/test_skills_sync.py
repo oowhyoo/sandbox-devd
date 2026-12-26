@@ -1,0 +1,221 @@
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from task.skills_sync import (
+    DEFAULT_SYNC_MODEL,
+    build_sync_prompt,
+    cmd_sync_skills,
+    format_skills_sync_text,
+    pack_skills_bundle,
+)
+from task.store import TaskError, TaskStore
+
+
+def _write_skill(base: pathlib.Path, name: str, files: dict) -> None:
+    sdir = base / name
+    sdir.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        fpath = sdir / rel
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        fpath.write_text(content, encoding="utf-8")
+
+
+class TestSkillsSync(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.store = TaskStore(root=self.root)
+        self.mirror = self.root / "skills-mirror"
+        _write_skill(
+            self.mirror,
+            "devctl",
+            {
+                "SKILL.md": "---\nname: devctl\n---\n# devctl\n",
+                "templates/AGENTS.md.tmpl": "# template\n",
+                "facets/linux.md": "# linux\n",
+            },
+        )
+        _write_skill(
+            self.mirror,
+            "gtask",
+            {
+                "SKILL.md": "---\nname: gtask\n---\n# gtask\n",
+                "references/control-plane.md": "# cp\n",
+            },
+        )
+        self.fake_accounts = [
+            {"name": "main", "running": False, "auth_state": "UNKNOWN", "free_slots": 0},
+            {"name": "pro", "running": True, "auth_state": "OK", "free_slots": 5},
+            {"name": "pro01", "running": True, "auth_state": "OK", "free_slots": 4},
+            {"name": "ultra", "running": True, "auth_state": "OK", "free_slots": 5},
+        ]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_pack_sanitizes_tmpl_and_writes_manifest(self):
+        res = pack_skills_bundle(self.mirror)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["skill_count"], 2)
+        self.assertEqual(res["file_count"], 5)
+        self.assertEqual(
+            res["sanitized_files"],
+            [{"from": "devctl/templates/AGENTS.md.tmpl", "to": "devctl/templates/AGENTS.md"}],
+        )
+        # Source file on disk remains untouched
+        self.assertTrue((self.mirror / "devctl/templates/AGENTS.md.tmpl").is_file())
+        # Tarball contains sanitized path, not .tmpl
+        with tarfile.open(res["bundle_path"], "r:gz") as tar:
+            names = sorted(tar.getnames())
+        self.assertIn("devctl/templates/AGENTS.md", names)
+        self.assertNotIn("devctl/templates/AGENTS.md.tmpl", names)
+        self.assertIn("gtask/references/control-plane.md", names)
+        manifest = json.loads((self.mirror / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["count"], 2)
+        self.assertIn("sha256", manifest["skills"]["gtask"]["SKILL.md"])
+
+    def test_pack_sync_local_and_subset_filter(self):
+        repo = self.root / "fake-repo"
+        _write_skill(repo, "skill", {"SKILL.md": "# devctl-git\n", "templates/AGENTS.md.tmpl": "# git-tmpl\n"})
+        _write_skill(repo / "extras/gemini-auto", "skill", {"SKILL.md": "# gswarm-git\n"})
+        _write_skill(
+            repo / "extras/gemini-auto/skill",
+            "gtask",
+            {"SKILL.md": "# gtask-git\n", "references/topology.md": "# topo\n"},
+        )
+        res = pack_skills_bundle(self.mirror, {"sync_local": True, "repo_root": str(repo), "skills": "devctl,gswarm"})
+        self.assertEqual(res["synced_local"], ["devctl", "gswarm", "gtask"])
+        self.assertEqual(res["skills"], ["devctl", "gswarm"])
+        with tarfile.open(res["bundle_path"], "r:gz") as tar:
+            names = sorted(tar.getnames())
+        self.assertEqual(names, ["devctl/SKILL.md", "devctl/templates/AGENTS.md", "gswarm/SKILL.md"])
+
+    def test_pack_missing_skill_raises(self):
+        with self.assertRaises(TaskError) as ctx:
+            pack_skills_bundle(self.mirror, {"skills": "devctl,nonexistent"})
+        self.assertEqual(ctx.exception.code, "ERR_SKILL_NOT_FOUND")
+        self.assertEqual(ctx.exception.exit_code, 2)
+
+    def test_status_reports_manifest_and_online_accounts(self):
+        with mock.patch("task.skills_sync.list_account_snapshots", return_value=self.fake_accounts):
+            before = cmd_sync_skills(self.store, {"action": "status"})
+            self.assertFalse(before["manifest_synced"])
+            self.assertEqual(before["online_accounts"], ["pro", "pro01", "ultra"])
+            cmd_sync_skills(self.store, {"action": "pack"})
+            after = cmd_sync_skills(self.store, {"action": "status"})
+            self.assertTrue(after["manifest_synced"])
+            self.assertIn("online targets: pro, pro01, ultra", format_skills_sync_text(after))
+
+    def test_push_dry_run_all_online_with_exclude(self):
+        with mock.patch("task.skills_sync.list_account_snapshots", return_value=self.fake_accounts):
+            res = cmd_sync_skills(
+                self.store,
+                {"action": "push", "all_online": True, "exclude": "pro01", "dry_run": True},
+            )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["dry_run"])
+        self.assertEqual(res["model"], DEFAULT_SYNC_MODEL)
+        self.assertEqual(res["targets"], ["pro", "ultra"])
+        self.assertIn("system:skill-creator", res["prompt"])
+        self.assertIn("system:skill-updater", res["prompt"])
+        self.assertIn("skill_dir=", res["prompt"])
+
+    def test_push_rejects_offline_explicit_target(self):
+        with mock.patch("task.skills_sync.list_account_snapshots", return_value=self.fake_accounts):
+            with self.assertRaises(TaskError) as ctx:
+                cmd_sync_skills(self.store, {"action": "push", "to": "main"})
+        self.assertEqual(ctx.exception.code, "ERR_SANDBOX_OFFLINE")
+
+    def test_push_sync_waits_reads_and_releases_completed_only(self):
+        spawned_calls = []
+
+        def _fake_new(store, opts, client_factory=None):
+            spawned_calls.append(opts)
+            idx = len(spawned_calls)
+            return {
+                "ok": True,
+                "task_id": f"t_00000{idx}",
+                "account": opts["account"],
+                "chat_url": f"https://gemini.google.com/app/chat{idx}",
+            }
+
+        def _fake_read(store, tid, full=False, client_factory=None):
+            if tid == "t_000001":
+                return {"task_id": tid, "lease_status": "TURN_COMPLETED", "chat_url": "https://gemini.google.com/app/chat1", "latest_response": "all synced"}
+            return {"task_id": tid, "lease_status": "HALTED", "chat_url": "https://gemini.google.com/app/chat2", "latest_response": "blocked"}
+
+        rm_calls = []
+        with (
+            mock.patch("task.skills_sync.list_account_snapshots", return_value=self.fake_accounts),
+            mock.patch("task.skills_sync.cmd_new", side_effect=_fake_new),
+            mock.patch("task.skills_sync.cmd_wait", return_value={"ok": False, "outcome": "PARTIAL"}),
+            mock.patch("task.skills_sync.cmd_read", side_effect=_fake_read),
+            mock.patch("task.skills_sync.cmd_rm", side_effect=lambda s, tid, **kw: rm_calls.append(tid)),
+        ):
+            res = cmd_sync_skills(self.store, {"action": "push", "to": "pro,ultra"})
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(spawned_calls), 2)
+        self.assertEqual(spawned_calls[0]["model"], "helium")
+        self.assertFalse(spawned_calls[0]["fallback"])
+        # Completed lease released, HALTED lease kept for noVNC inspection
+        self.assertEqual(rm_calls, ["t_000001"])
+        self.assertTrue(res["results"][0]["released"])
+        self.assertFalse(res["results"][1]["released"])
+
+    def test_push_async_returns_immediately(self):
+        with (
+            mock.patch("task.skills_sync.list_account_snapshots", return_value=self.fake_accounts),
+            mock.patch(
+                "task.skills_sync.cmd_new",
+                return_value={"ok": True, "task_id": "t_abcdef", "account": "ultra", "chat_url": "https://gemini.google.com/app/x"},
+            ),
+        ):
+            res = cmd_sync_skills(self.store, {"action": "push", "to": "ultra", "async_mode": True})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["async"])
+        self.assertEqual(res["tasks"][0]["task_id"], "t_abcdef")
+        self.assertIn("spawned 1 sync task(s)", format_skills_sync_text(res))
+
+    def test_build_sync_prompt_no_update_mode(self):
+        prompt = build_sync_prompt(["devctl"], "bundle.tar.gz", update_existing=False)
+        self.assertIn("leave it untouched", prompt)
+
+    def test_cli_roundtrip_and_capabilities(self):
+        env = dict(os.environ, GEMINI_AUTO_ROOT=str(self.root))
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "gtask"), "sync-skills", "pack", "--mirror-dir", str(self.mirror), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["skill_count"], 2)
+
+        caps = subprocess.run(
+            [sys.executable, str(ROOT / "gtask"), "capabilities", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(caps.returncode, 0, caps.stderr)
+        caps_doc = json.loads(caps.stdout)
+        self.assertIn("sync-skills", caps_doc.get("commands") or {})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,4 +1,4 @@
-importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usage.js');
+importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history.js', 'bg_usage.js');
 
 (() => {
   'use strict';
@@ -35,7 +35,9 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
   let dynOriginRegistered = '';
 
   const ui = self.GautoUI.createForegroundUI();
+  const sidenavBackoff = self.GautoUI.createSidenavBackoff();
   let pool = null;
+  let warmCtl = null;
   let leaseCtl = null;
   let historyCtl = null;
   let usageCtl = null;
@@ -47,6 +49,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
     getTabStaggerSec: () => tabStaggerSec,
     getTotalApproved: () => totalApproved,
     getLastActivitySec: () => lastActivitySec,
+    isWsConnected: () => Boolean(ws && ws.readyState === WebSocket.OPEN),
     noteActivity: () => { lastActivitySec = Date.now() / 1000; },
     markDirty: () => { statusDirty = true; scheduleStatusPush(); },
     emitEvent: (kind, fields = {}) => sendBridgeFrame({ type: 'EVENT', kind, fields }),
@@ -54,6 +57,10 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
       if (serverRole) sendBridgeFrame({ type: 'DIAG', kind, severity, fields });
     },
     isLeased: (tabId) => Boolean((leaseCtl && leaseCtl.isLeased(tabId)) || (historyCtl && historyCtl.isHistoryTab(tabId)) || (usageCtl && usageCtl.isUsageTab(tabId))),
+    isWarmTab: (tabId) => Boolean(warmCtl && warmCtl.isWarmTab(tabId)),
+    claimWarmTab: () => (warmCtl ? warmCtl.claimTab() : null),
+    scheduleWarmReplenish: () => { if (warmCtl) warmCtl.scheduleReplenish(); },
+    getWarmPoolStatus: () => (warmCtl ? warmCtl.getStatus() : null),
     isHistoryTab: (tabId) => Boolean((historyCtl && historyCtl.isHistoryTab(tabId)) || (usageCtl && usageCtl.isUsageTab(tabId))),
     getCachedUsage: () => (usageCtl ? usageCtl.getCachedUsage() : null),
     getLeaseIdForTab: (tabId) => (leaseCtl ? leaseCtl.getLeaseIdForTab(tabId) : ''),
@@ -77,6 +84,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
   };
 
   pool = self.GautoPool.createPoolController(ctx);
+  warmCtl = self.GautoWarm ? self.GautoWarm.createWarmController(ctx) : null;
   leaseCtl = self.GautoLease.createLeaseController(ctx, ui);
   historyCtl = self.GautoHistory.createHistoryController(ctx, ui);
   usageCtl = self.GautoUsage ? self.GautoUsage.createUsageController(ctx) : null;
@@ -94,7 +102,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
       while (statusDirty && ws && ws.readyState === WebSocket.OPEN) {
         statusDirty = false;
         const summary = await pool.buildSummary();
-        sendBridgeFrame({ type: 'STATUS_PUSH', summary });
+        sendBridgeFrame({ type: 'STATUS_PUSH', summary: { ...summary, ext_version: EXT_VERSION } });
       }
     } finally {
       statusPushBusy = false;
@@ -164,7 +172,9 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
             ? await historyCtl.handleRpc(act, msg.payload || {}, rpcCtx)
             : (act === 'get_usage' && usageCtl
               ? await usageCtl.handleRpc(act, msg.payload || {}, rpcCtx)
-              : await leaseCtl.handleRpc(act, msg.payload || {}, rpcCtx));
+              : ((act === 'warm_status' || act === 'replenish_warm') && warmCtl
+                ? await warmCtl.handleRpc(act, msg.payload || {}, rpcCtx)
+                : await leaseCtl.handleRpc(act, msg.payload || {}, rpcCtx)));
           sendOnSock({ reply_to: msg.id, gen: msg.gen, ok: true, http_status: out.httpStatus || 200, data: out.data });
         } catch (err) {
           const error = { code: err.code || 'ERR_RPC_FAILED', message: String(err.message || err) };
@@ -522,8 +532,13 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
       if (changeInfo.status === 'complete' && url.startsWith(appOrigin) && appOrigin !== 'https://gemini.google.com') {
         await ctx.ensureTabInjected(tabId);
       }
+      if (changeInfo.url) {
+        leaseCtl.onTabUrlChanged(tabId, changeInfo.url);
+        if (warmCtl) warmCtl.onTabUrlChanged(tabId, changeInfo.url);
+      }
       if (changeInfo.status === 'complete' || changeInfo.url) {
         await pool.reconcile();
+        if (warmCtl) await warmCtl.reconcile();
         ctx.markDirty();
       }
       return;
@@ -540,13 +555,13 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
   });
 
   chrome.tabs.onRemoved.addListener((tabId) => {
-    if (serverRole) { leaseCtl.onTabRemoved(tabId); historyCtl.onTabRemoved(tabId); pool.reconcile(); ctx.markDirty(); }
+    if (serverRole) { leaseCtl.onTabRemoved(tabId); historyCtl.onTabRemoved(tabId); if (warmCtl) warmCtl.onTabRemoved(tabId); pool.reconcile(); ctx.markDirty(); }
     else resetDesktopTab(tabId, true);
   });
 
   chrome.alarms.onAlarm.addListener(async (a) => {
     if (a.name !== 'gaa-heartbeat') return;
-    if (serverRole) { connectBridge(); await pool.reconcile(); scheduleStatusPush(); }
+    if (serverRole) { connectBridge(); await pool.reconcile(); if (warmCtl) await warmCtl.reconcile(); scheduleStatusPush(); }
     else { const { settings } = await getDesktopState(); if (settings.enabled) await broadcastDesktopScan('alarm'); }
   });
 
@@ -555,7 +570,9 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
       const tab = sender?.tab;
       if (msg?.type === 'GAUTO_STATE_REPORT' && serverRole) {
         pool.onContentReport(tab, sender?.documentId || '', msg.report || {});
-        sendResponse({ ok: true });
+        const sKey = pool.normUrl(tab?.url || '') || (tab?.id ? `tab:${tab.id}` : '');
+        if (msg.report?.sidenavOpen === true) sidenavBackoff.reset(sKey);
+        sendResponse({ ok: true, sidenavBackoff: sidenavBackoff.getState(sKey) });
         return;
       }
       if (msg?.type === 'GAUTO_DIAG') {
@@ -651,15 +668,23 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
         return;
       }
       if (msg?.type === 'GAUTO_TRUSTED_EXPAND_SIDENAV' && serverRole) {
+        await sidenavBackoff.rehydrate();
         const tid = tab?.id;
+        const sKey = pool.normUrl(tab?.url || '') || (tid ? `tab:${tid}` : '');
+        const prevBackoff = sidenavBackoff.getState(sKey);
+        if (prevBackoff.active) {
+          sendResponse({ ok: false, reason: 'backoff_active', ...prevBackoff });
+          return;
+        }
         const allowed = Boolean(tid && (tab?.pinned || tid === pool.getHubTabId() || historyCtl.isHistoryTab(tid)));
         const res = allowed
           ? await ui.performTrustedSidenavExpand(tid, () => serverRole && serverMode === 'guard')
           : { ok: false, reason: 'not_hub_or_history_tab' };
-        if (!res?.ok) {
-          ctx.emitDiag('sidenav_expand_failed', 'warn', { url: tab?.url || '', reason: res?.reason || 'unknown' });
+        const nextBackoff = sidenavBackoff.recordResult(sKey, res);
+        if (!res?.ok && res?.reason !== 'not_hub_or_history_tab') {
+          ctx.emitDiag('sidenav_expand_failed', 'warn', { url: tab?.url || '', reason: res?.reason || 'unknown', fail_count: nextBackoff.failCount });
         }
-        sendResponse(res);
+        sendResponse({ ...res, ...nextBackoff });
         return;
       }
       if (msg?.type === 'GAA_DESKTOP_ACTIVITY') { onDesktopActivity(tab, msg); sendResponse({ ok: true }); return; }
@@ -699,10 +724,12 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usag
       serverLoopStarted = true;
       await chrome.storage.local.set({ gaaServerState: { active: true, mode: 'standby', appOrigin } });
       await leaseCtl.rehydrate();
+      if (warmCtl) await warmCtl.rehydrate();
+      await sidenavBackoff.rehydrate();
       setInterval(() => {
         sendBridgeFrame({ type: 'ping', ts: Date.now() });
         leaseCtl.sweepIdleLeases().catch(() => {});
-        pool.reconcile().then(() => scheduleStatusPush()).catch(() => {});
+        pool.reconcile().then(() => (warmCtl ? warmCtl.reconcile() : null)).then(() => scheduleStatusPush()).catch(() => {});
       }, 1500);
     }
     connectBridge();
