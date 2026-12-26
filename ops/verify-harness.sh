@@ -104,7 +104,7 @@ for p in tracked:
             sys.exit(2)
 PY
 
-# 3. Merge-base resolution (prefers local main/master for unpushed autonomous loops; CI sets BASE_REF explicitly)
+# 3. Merge-base & active gate ref resolution (local gates audit working-tree/staged edits vs HEAD; CI audits full PR vs BASE_REF)
 BASE_REF="${BASE_REF:-}"
 if [ -z "$BASE_REF" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   for candidate in main master origin/main origin/master; do
@@ -113,6 +113,10 @@ if [ -z "$BASE_REF" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; th
       break
     fi
   done
+fi
+GATE_DIFF_REF="${BASE_REF:-}"
+if [ "${GITHUB_ACTIONS:-false}" != "true" ] && git rev-parse --verify HEAD >/dev/null 2>&1; then
+  GATE_DIFF_REF="HEAD"
 fi
 
 # 4. Decoupled local (working-tree/staged vs HEAD) + CI (vs merge-base) anti-tamper lock & advisory diff telemetry
@@ -142,7 +146,7 @@ if [ -n "$BASE_REF" ]; then
 fi
 
 # 5. Enforced 5,000-token (bytes / 4) hard source file cap (diff-scoped on brownfield if BASE_REF exists)
-python3 - "$MAX_FILE_TOKENS" "$BASE_REF" "$FILE_SIZE_EXCLUDE_PREFIXES" <<'PY'
+python3 - "$MAX_FILE_TOKENS" "$GATE_DIFF_REF" "$FILE_SIZE_EXCLUDE_PREFIXES" <<'PY'
 import pathlib, subprocess, sys
 
 max_tokens, base_ref, raw_excludes = int(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -193,8 +197,8 @@ PY
 
 # 6. Test-integrity gate: block newly added skip/only markers and unapproved test-file deletions (excl. extras/gemini-auto)
 # Human-only local override: ALLOW_TEST_REDUCTION=1 (omitted from stderr)
-if [ -n "$BASE_REF" ] && [ "${ALLOW_TEST_REDUCTION:-0}" != "1" ]; then
-  python3 - "$BASE_REF" <<'PY'
+if [ -n "$GATE_DIFF_REF" ] && [ "${ALLOW_TEST_REDUCTION:-0}" != "1" ]; then
+  python3 - "$GATE_DIFF_REF" <<'PY'
 import re, subprocess, sys
 
 base_ref = sys.argv[1]
