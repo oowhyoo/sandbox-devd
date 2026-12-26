@@ -7,10 +7,11 @@ Default-trust design:
 Protocol (under <root>/spool/):
   1. Caller atomically writes <root>/spool/inbox/<id>.json with {id, cwd, argv, timeout_sec?}.
   2. Host (gtask-spool.path / patrol / dispatcher) atomically claims inbox/<id>.json -> running/<id>.json.
-  3. Host validates request, executes directly (shell=False), writes result to outbox/<id>.json,
-     and removes running/<id>.json.
+  3. Host validates request, executes concurrently (no head-of-line blocking, shell=False),
+     writes result to outbox/<id>.json, and removes running/<id>.json.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
@@ -26,6 +27,7 @@ DEFAULT_TIMEOUT_SEC = 120
 MAX_TIMEOUT_SEC = 300
 MAX_OUTPUT_BYTES = 32768
 DEFAULT_OUTBOX_TTL_SEC = 86400
+MAX_CONCURRENT_WORKERS = 8
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 BLOCKED_PRIVILEGE_COMMANDS = frozenset({"sudo", "su", "doas", "pkexec"})
@@ -198,6 +200,34 @@ def _process_single_file(
     return result
 
 
+def _execute_and_cleanup(
+    running_path: pathlib.Path,
+    outbox_dir: pathlib.Path,
+    allowed_sudo_prefixes: Sequence[Sequence[str]],
+) -> dict:
+    try:
+        res = _process_single_file(running_path, outbox_dir, allowed_sudo_prefixes=allowed_sudo_prefixes)
+        return {"id": res["id"], "status": res["status"], "exit_code": res["exit_code"]}
+    finally:
+        try:
+            running_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _claim_available_batch(dirs: dict, limit: int) -> list:
+    claimed = []
+    for inbox_path in sorted(dirs["inbox"].glob("*.json")):
+        if len(claimed) >= limit:
+            break
+        if inbox_path.name.startswith("."):
+            continue
+        running_path = _claim_request_file(inbox_path, dirs["running"])
+        if running_path is not None:
+            claimed.append(running_path)
+    return claimed
+
+
 def prune_spool_outbox(root: pathlib.Path, max_age_sec: int = DEFAULT_OUTBOX_TTL_SEC, now_ts: Optional[float] = None) -> int:
     dirs = ensure_spool_dirs(root)
     cutoff = (time.time() if now_ts is None else float(now_ts)) - max(60, int(max_age_sec))
@@ -212,34 +242,51 @@ def prune_spool_outbox(root: pathlib.Path, max_age_sec: int = DEFAULT_OUTBOX_TTL
     return removed
 
 
+def _partition_done_futures(in_flight: list, processed: list) -> list:
+    still_running = []
+    for fut in in_flight:
+        if fut.done():
+            processed.append(fut.result())
+        else:
+            still_running.append(fut)
+    return still_running
+
+
+def _submit_available(pool: ThreadPoolExecutor, dirs: dict, budget: int, allowed_sudo_prefixes: Sequence[Sequence[str]]) -> tuple:
+    if budget <= 0:
+        return [], 0
+    claimed = _claim_available_batch(dirs, budget)
+    futs = [pool.submit(_execute_and_cleanup, rp, dirs["outbox"], allowed_sudo_prefixes) for rp in claimed]
+    return futs, budget - len(claimed)
+
+
 def process_spool_inbox(
     root: pathlib.Path,
     allowed_sudo_prefixes: Sequence[Sequence[str]] = ALLOWED_SUDO_PREFIXES,
     max_items: int = 16,
+    poll_interval_sec: float = 0.15,
 ) -> dict:
     dirs = ensure_spool_dirs(root)
     processed = []
-    for inbox_path in sorted(dirs["inbox"].glob("*.json"))[: max(1, int(max_items))]:
-        if inbox_path.name.startswith("."):
-            continue
-        running_path = _claim_request_file(inbox_path, dirs["running"])
-        if running_path is None:
-            continue
-        try:
-            res = _process_single_file(running_path, dirs["outbox"], allowed_sudo_prefixes=allowed_sudo_prefixes)
-            processed.append({"id": res["id"], "status": res["status"], "exit_code": res["exit_code"]})
-        finally:
-            try:
-                running_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    budget = max(1, int(max_items))
+    in_flight = []
+    delay = max(0.05, float(poll_interval_sec))
+    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_WORKERS) as pool:
+        while True:
+            new_futs, budget = _submit_available(pool, dirs, budget, allowed_sudo_prefixes)
+            in_flight.extend(new_futs)
+            if not in_flight:
+                break
+            in_flight = _partition_done_futures(in_flight, processed)
+            if in_flight:
+                time.sleep(delay)
     pruned = prune_spool_outbox(root)
     return {"processed": processed, "count": len(processed), "pruned": pruned}
 
 
 def _cli_main() -> int:
     default_root = pathlib.Path.home() / ".local" / "share" / "gemini-auto"
-    res = process_spool_inbox(default_root)
+    res = process_spool_inbox(default_root, max_items=64)
     print(json.dumps(res, ensure_ascii=False))
     return 0
 
