@@ -166,20 +166,30 @@ def inspect_repo_state(repo_raw: str) -> dict:
     }
 
 
+def _parse_worktree_flag(raw: object) -> bool:
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("", "false", "0", "no")
+    return bool(raw)
+
+
 def should_use_worktree(
     state: dict,
     cfg: Optional[dict] = None,
     mission: Optional[dict] = None,
 ) -> bool:
+    if not state.get("is_git"):
+        return False
     m = mission if isinstance(mission, dict) else {}
     c = cfg if isinstance(cfg, dict) else {}
     if "worktree" in m and m.get("worktree") is not None:
-        return bool(m.get("worktree"))
+        return _parse_worktree_flag(m.get("worktree"))
     if "use_worktrees" in c and c.get("use_worktrees") is not None:
-        return bool(c.get("use_worktrees"))
+        return _parse_worktree_flag(c.get("use_worktrees"))
+    if m.get("read_only"):
+        return False
     if m.get("expected_branch") or c.get("expected_branch"):
         return False
-    return bool(state.get("is_git") and not state.get("dirty") and not state.get("commit_blocked"))
+    return bool(not state.get("dirty") and not state.get("commit_blocked"))
 
 
 def prepare_mission_worktree(
@@ -203,6 +213,7 @@ def prepare_mission_worktree(
         "worktree_path": str(wt_dir),
         "target_path": str(target_path),
         "branch": branch,
+        "dirty_main_checkout": bool(state.get("dirty")),
     }
 
 

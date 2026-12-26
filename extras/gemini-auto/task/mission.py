@@ -238,6 +238,29 @@ def _check_anti_goodhart(doc: dict, mid: str, priority: int, severity: str) -> N
         )
 
 
+def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Optional[dict]) -> list:
+    notes = []
+    if repo_state and repo_state.get("commit_deferred"):
+        base_ref = repo_state.get("merge_base_ref") or "origin/main"
+        notes.append(
+            f"[commit_deferred: pre-commit hook blocks commits due to historical harness drift vs {base_ref}; "
+            "do NOT bypass hooks or edit guarded harness files—implement, verify full tests/harness gates, "
+            "and leave verified changes ready for human commit]"
+        )
+    dirty_main = bool(
+        (worktree and worktree.get("dirty_main_checkout"))
+        or (repo_state and repo_state.get("dirty") and (worktree or mission.get("read_only")))
+    )
+    if dirty_main:
+        notes.append(
+            "[dirty_main_checkout: user main checkout has uncommitted dirty files; "
+            "operate strictly read-only or inside your isolated worktree branched from HEAD and never mutate the main checkout]"
+        )
+    elif repo_state and repo_state.get("dirty") and not worktree:
+        notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
+    return notes
+
+
 def _build_worker_prompt(
     mission: dict,
     root: pathlib.Path,
@@ -251,16 +274,7 @@ def _build_worker_prompt(
     wt_note = f" [isolated worktree branch: {worktree['branch']}; edit only inside this worktree]" if worktree else ""
     obj = mission.get("objective", "")
     criteria = mission.get("done_criteria", "")
-    notes = []
-    if repo_state and repo_state.get("commit_deferred"):
-        base_ref = repo_state.get("merge_base_ref") or "origin/main"
-        notes.append(
-            f"[commit_deferred: pre-commit hook blocks commits due to historical harness drift vs {base_ref}; "
-            "do NOT bypass hooks or edit guarded harness files—implement, verify full tests/harness gates, "
-            "and leave verified changes ready for human commit]"
-        )
-    if repo_state and repo_state.get("dirty") and not worktree:
-        notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
+    notes = _repo_advisory_notes(mission, worktree, repo_state)
     if memory_block:
         notes.append(str(memory_block).strip())
     parts = [
@@ -319,6 +333,10 @@ def _guard_shared_checkout(doc: dict, mission: dict, state: dict) -> Optional[di
     expected_branch = str(mission.get("expected_branch") or "").strip()
     if expected_branch and state.get("branch") != expected_branch:
         return _skip_repo_outcome(mid, "repo_branch_mismatch", state, {"expected_branch": expected_branch})
+    if bool(mission.get("read_only")):
+        if state.get("dirty"):
+            state["dirty_main_checkout"] = True
+        return None
     allow_dirty = bool(mission.get("allow_dirty") or cfg.get("allow_dirty") or state.get("commit_deferred"))
     if state.get("dirty") and not allow_dirty:
         return _skip_repo_outcome(mid, "repo_dirty", state)
@@ -336,6 +354,8 @@ def check_worker_repo_readonly(doc: dict, mission: dict) -> tuple:
     if state.get("commit_blocked") and bool(mission.get("require_clean_commit")):
         return _skip_repo_outcome(mid, "repo_commit_blocked", state), state
     if should_use_worktree(state, cfg, mission):
+        if state.get("dirty"):
+            state["dirty_main_checkout"] = True
         return None, state
     return _guard_shared_checkout(doc, mission, state), state
 

@@ -20,6 +20,7 @@ DEFAULT_HARD_WEEKLY_PCT = 98.0
 DEFAULT_DOWNSHIFT_5H_PCT = 60.0
 DEFAULT_DOWNSHIFT_WEEKLY_PCT = 75.0
 DEFAULT_5H_IMMINENT_MINS = 90.0
+DEFAULT_ELASTIC_5H_MAX_PCT = 50.0
 DEFAULT_MODEL_5H_COSTS = (("neon", 12.0), ("helium", 6.0), ("carbon", 18.0))
 DEFAULT_DEFER_REFRESH_SEC = 900
 IN_FLIGHT_REFRESH_SEC = 300
@@ -215,13 +216,7 @@ def _norm_str_tuple(items: object, dedup_sort: bool = False) -> tuple:
 
 
 def _norm_cd_until(items: object) -> tuple:
-    out = []
-    for k, v in items or ():
-        key = str(k).strip().lower()
-        num = _opt_num(v)
-        if key and num is not None:
-            out.append((key, num))
-    return tuple(out)
+    return tuple((str(k).strip().lower(), num) for k, v in (items or ()) if str(k).strip() and (num := _opt_num(v)) is not None)
 
 
 def account_from_dict(raw: Mapping) -> AccountBudget:
@@ -476,6 +471,16 @@ def is_5h_imminent(acct: AccountBudget, policy: Optional[BudgetPolicy] = None) -
     return acct.mins_to_5h_reset is not None and -5.0 <= acct.mins_to_5h_reset <= pol.imminent_5h_mins
 
 
+def is_expiring_5h_elastic(acct: AccountBudget, policy: Optional[BudgetPolicy] = None) -> bool:
+    pol = policy or BudgetPolicy()
+    if not _acct_online_and_weekly_ok(acct, pol) or not is_5h_imminent(acct, pol):
+        return False
+    if acct.current_pct is None or acct.current_pct >= DEFAULT_ELASTIC_5H_MAX_PCT:
+        return False
+    proj = compute_projected_5h_pct(acct, pol)
+    return proj is None or proj < pol.soft_5h_pct
+
+
 def _acct_online_and_weekly_ok(acct: AccountBudget, policy: BudgetPolicy) -> bool:
     if not acct.running or acct.auth_state in _HALT_STATES or acct.free_slots <= 0:
         return False
@@ -545,6 +550,11 @@ def _acct_is_admittable(acct: AccountBudget, policy: BudgetPolicy) -> bool:
     return proj is None or proj < policy.hard_5h_pct
 
 
+def _elastic_boosted_cap(admittable: Sequence[AccountBudget], base_cap: int, pol: BudgetPolicy) -> int:
+    bonus = sum(1 for a in admittable if is_expiring_5h_elastic(a, pol))
+    return min(base_cap + bonus, sum(a.max_leases for a in admittable)) if bonus > 0 else 0
+
+
 def compute_pacing_state(accounts: Sequence[AccountBudget], policy: Optional[BudgetPolicy] = None) -> PacingSummary:
     pol = policy or BudgetPolicy()
     base_cap = max(1, min(pol.target_concurrency, pol.max_concurrency))
@@ -554,6 +564,9 @@ def compute_pacing_state(accounts: Sequence[AccountBudget], policy: Optional[Bud
     admittable = [a for a in online if _acct_is_admittable(a, pol)]
     if not admittable:
         return PacingSummary("deferred", 0, base_cap, "projected_headroom_exhausted")
+    boosted = _elastic_boosted_cap(admittable, base_cap, pol)
+    if boosted > 0:
+        return PacingSummary("elastic_burn", boosted, base_cap, "expiring_5h_elastic_boost")
     if any(_acct_is_cool(a, pol) for a in admittable):
         return PacingSummary("normal", base_cap, base_cap, "healthy_headroom")
     if any(_acct_is_moderate(a, pol) for a in admittable):
@@ -663,17 +676,19 @@ def _deadlock_mission_ids(nodes: Sequence[MissionNode], cycles: Sequence[tuple],
     return tuple(sorted(ids))
 
 
+def _critic_model_for_node(node: MissionNode) -> str:
+    scope = node.lock_scope
+    is_doc = node.read_only or scope.startswith(("docs", "doc")) or scope.endswith(".md") or node.id.upper().startswith(("DOC-", "AUDIT-"))
+    return "helium" if is_doc else "neon"
+
+
 def evaluate_wake_triggers(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, efficiency: Optional[Mapping] = None, stalled_queue: bool = False) -> list:
     events = []
     decomp = tuple(sorted(n.id for n in nodes if n.status == "PENDING" and n.needs_decomposition))
     if decomp:
         events.append(WakeEvent(WakeTrigger.DAG_DECOMPOSITION, decomp, "neon", "missions require DAG decomposition"))
-    verify = tuple(sorted(
-        n.id for n in nodes
-        if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)
-    ))
-    if verify:
-        events.append(WakeEvent(WakeTrigger.ANTI_LAZINESS_VERIFICATION, verify, "neon", "completed work requires structural verification"))
+    for node in sorted((n for n in nodes if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)), key=lambda n: (n.priority, n.id)):
+        events.append(WakeEvent(WakeTrigger.ANTI_LAZINESS_VERIFICATION, (node.id,), _critic_model_for_node(node), f"completed work {node.id} requires 1:1 verification"))
     deadlocked = _deadlock_mission_ids(nodes, cycles, missing_deps, stalled_queue)
     if deadlocked:
         events.append(WakeEvent(WakeTrigger.DEADLOCK_EXCEPTION, deadlocked, "neon", "cycle, missing dependency, exception, or stalled queue"))
@@ -777,13 +792,4 @@ def plan_dispatch(missions: Sequence[MissionNode], accounts: Sequence[AccountBud
     skipped.extend(batch_skipped)
     stalled = _is_queue_stalled(missions, ready, skipped, len(running_nodes) + len(dispatches))
     wakes = evaluate_wake_triggers(missions, cycles, missing_deps, efficiency=efficiency, stalled_queue=stalled)
-    return SchedulePlan(
-        dispatches=tuple(dispatches),
-        skipped=tuple(skipped),
-        wake_events=tuple(wakes),
-        cycles=tuple(cycles),
-        missing_deps=missing_deps,
-        active_locks=tuple(sorted(set(held_locks))),
-        projected_concurrency=len(running_nodes) + len(dispatches),
-        pacing=pacing,
-    )
+    return SchedulePlan(tuple(dispatches), tuple(skipped), tuple(wakes), tuple(cycles), missing_deps, tuple(sorted(set(held_locks))), len(running_nodes) + len(dispatches), pacing)

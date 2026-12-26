@@ -443,7 +443,7 @@ def _live_lease_ids_by_account(root: pathlib.Path, client_factory: Callable) -> 
 
 def _control_role_of_task(rec: dict, tracked_ids: dict) -> str:
     role = str(rec.get("role") or "").strip().lower()
-    if role in ("meta_audit", EXCEPTION_WAKE_ROLE) or role.startswith("brain:"):
+    if role in ("meta_audit", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE) or role.startswith("brain:"):
         return "brain" if role.startswith("brain:") else role
     tid = str(rec.get("task_id") or "")
     for r, title in _CONTROL_ROLE_TITLES:
@@ -493,13 +493,13 @@ def _halted_lease_anomaly(rec: dict) -> dict:
 
 
 def _is_superseded_control(role: str, tid: str, current_ids: dict) -> bool:
-    if role in ("brain", EXCEPTION_WAKE_ROLE):
+    if role in ("brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE):
         return True
     return role == "meta_audit" and bool(current_ids.get(role)) and tid != current_ids.get(role)
 
 
 def _should_reclaim_completed_control(role: str, rec: dict, ctx: dict) -> bool:
-    return role in ("meta_audit", "brain", EXCEPTION_WAKE_ROLE)
+    return role in ("meta_audit", "brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE)
 
 
 def _reclaim_completed_control_leases(store: TaskStore, all_tasks: list, ctx: dict, client_factory: Callable) -> list:

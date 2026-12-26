@@ -288,6 +288,19 @@ def should_trigger_critic(mission: dict) -> tuple:
     return False, "not_eligible"
 
 
+def select_critic_model(mission: dict) -> str:
+    if not isinstance(mission, dict):
+        return "neon"
+    if bool(mission.get("read_only")):
+        return "helium"
+    scope = str(mission.get("lock_scope") or "").strip().lower()
+    mid = str(mission.get("id") or "").strip().upper()
+    tags = {str(t).strip().lower() for t in (mission.get("tags") or []) if str(t).strip()}
+    if scope.startswith(("docs", "doc")) or scope.endswith(".md") or mid.startswith(("DOC-", "AUDIT-")) or bool(tags & {"doc", "docs", "artifact", "read_only", "readonly"}):
+        return "helium"
+    return "neon"
+
+
 def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
     """Build fresh-context read-only helium L2 Critic prompt."""
     _ = root
@@ -314,14 +327,16 @@ def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify
     return " ".join(parts)
 
 
-def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool) -> Optional[dict]:
+def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: Optional[float] = None, cooldown_sec: int = 0) -> Optional[dict]:
     if force:
         return None
-    state = _read_state(spath)
-    history = state.get("critic_history")
-    if isinstance(history, dict) and dedup_key in history:
-        return history[dedup_key]
-    return None
+    history = _read_state(spath).get("critic_history")
+    entry = history.get(dedup_key) if isinstance(history, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    if cooldown_sec > 0 and now_ts is not None and (now_ts - float(entry.get("ts") or 0)) >= cooldown_sec:
+        return None
+    return entry
 
 
 def _record_critic_dispatch(spath: pathlib.Path, dedup_key: str, entry: dict) -> None:
@@ -351,20 +366,17 @@ def trigger_critic(
         return {"ok": True, "triggered": False, "skipped": True, "reason": reason, "mission_id": mid}
     attempt = int(mission.get("attempts") or mission.get("attempt") or 1)
     dedup_key = f"{mid}:{attempt}:{reason}"
+    now_ts = int(time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"]))
     spath = store.root / META_STATE_FILE
-    prior = _critic_dedup_hit(spath, dedup_key, bool(cfg.get("force")))
+    prior = _critic_dedup_hit(spath, dedup_key, bool(cfg.get("force")), now_ts=now_ts, cooldown_sec=int(cfg.get("cooldown_sec") or 0))
     if prior is not None:
-        return {
-            "ok": True,
-            "triggered": False,
-            "skipped": True,
-            "reason": "critic_already_dispatched",
-            "mission_id": mid,
-            "task_id": prior.get("task_id", ""),
-        }
+        return {"ok": True, "triggered": False, "skipped": True, "reason": "critic_already_dispatched", "mission_id": mid, "task_id": prior.get("task_id", "")}
+    eff_model = str(cfg.get("model") or (select_critic_model(mission) if cfg.get("auto_model") else "helium")).strip().lower()
+    acct = str(cfg.get("account") or "").strip()
     task_opts = {
-        "auto": True,
-        "model": "helium",
+        "account": acct or None,
+        "auto": not bool(acct),
+        "model": eff_model,
         "fallback": False,
         "reuse": False,
         "title": f"{CRITIC_TITLE}: {mid}",
@@ -377,21 +389,8 @@ def trigger_critic(
         res = cmd_new(store, task_opts, client_factory=client_factory)
     except TaskError as exc:
         return {"ok": False, "triggered": False, "error": exc.code, "message": exc.message, "mission_id": mid}
-    now_ts = int(time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"]))
-    _record_critic_dispatch(spath, dedup_key, {"task_id": res.get("task_id", ""), "ts": now_ts, "reason": reason})
-    return {
-        "ok": True,
-        "triggered": True,
-        "skipped": False,
-        "reason": reason,
-        "mission_id": mid,
-        "attempt": attempt,
-        "task_id": res.get("task_id", ""),
-        "account": res.get("account", ""),
-        "model": "helium",
-        "role": CRITIC_ROLE,
-        "verdicts": list(CRITIC_VERDICTS),
-    }
+    _record_critic_dispatch(spath, dedup_key, {"task_id": res.get("task_id", ""), "ts": now_ts, "reason": reason, "model": eff_model})
+    return {"ok": True, "triggered": True, "skipped": False, "reason": reason, "mission_id": mid, "attempt": attempt, "task_id": res.get("task_id", ""), "account": res.get("account", acct), "model": eff_model, "role": CRITIC_ROLE, "verdicts": list(CRITIC_VERDICTS)}
 
 
 def _is_policy_deny_record(rec: dict) -> bool:
@@ -590,7 +589,7 @@ def _build_meta_prompt(
         metric_line,
         "STAGE 1 (Read-Only Snapshot): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`) to inspect sandboxes, idle/expiring quota, TURN_COMPLETED lease bloat, VERIFY_PENDING queues, and patrol/dispatcher health.",
         "STAGE 2 (Silent-Friction & Drift Audit): (a) Compare recent DONE/retried worker traces (`~/.local/bin/devctl -- gtask export <task_id>`) against ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\") to flag POLICY_DECISION_DENY, cold-start path/warmup waste, and high-churn retries; (b) inspect `git log`, normalized quota ROI in quota_state.json, idle account headroom, and systemd vs. control-plane.md drift; (c) flag bloated/drifting SKILL.md or AGENTS.md (changelogs, --help caches, no-ops).",
-        f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20, respecting the hard <=20% self-infra queue cap; never P5-P15) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic (modularity/logic reduction, dead-code removal, scheduler/quota/token tuning, drift fixes, telemetry/spool observability); (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
+        f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20, respecting the hard <=20% self-infra queue cap; NEVER auto-inject P5-P15) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic (modularity/logic reduction, dead-code removal, scheduler/quota/token tuning, drift fixes, telemetry/spool observability); (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
         "Guardrails: never touch live devd; never restart containers; never bypass hooks or CAPTCHA/login; never delete user data.",
     ])
 
