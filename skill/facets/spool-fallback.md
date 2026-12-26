@@ -11,8 +11,9 @@ Drop the JSON request inline via `--content` and immediately wait for the result
 ~/.local/bin/devctl -C ~/.local/share/gemini-auto/spool/outbox read_file <id>.json --wait 120
 ```
 
+- **Parallel batch (`steps`):** When running multiple independent commands (e.g. multiple `gtask rm` or checks), batch them into **one** request with `"steps": [["cmd1", ...], ["cmd2", ...]], "parallel": true` instead of issuing serial calls.
 - **Default-trust (`shell=False`):** Any non-privileged executable (`rsync`, `cp`, `gtask`, `git`, `uv`, `python3`, `ssh`, etc.) runs directly via `argv`; only `sudo`/`su`/`doas`/`pkexec` are blocked by default.
-- **Instant wake-up:** Host `gtask-spool.path` executes inbox drops immediately (<1s) and writes `{status, exit_code, stdout, stderr, dur_ms}` to `outbox/<id>.json`.
+- **Instant wake-up:** Host `gtask-spool.path` executes inbox drops immediately (<1s) and writes `{status, exit_code, stdout, stderr, dur_ms}` (or `{status, exit_code, results: [...]}` for `steps`) to `outbox/<id>.json`.
 
 ## Level 3 (Last Resort)
 

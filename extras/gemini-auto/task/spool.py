@@ -5,7 +5,9 @@ Default-trust design:
   - Privilege-escalation binaries (sudo, su, doas, pkexec) are blocked by default,
     with an explicit ALLOWED_SUDO_PREFIXES hook for future selective exemptions.
 Protocol (under <root>/spool/):
-  1. Caller atomically writes <root>/spool/inbox/<id>.json with {id, cwd, argv, timeout_sec?}.
+  1. Caller atomically writes <root>/spool/inbox/<id>.json with either:
+     - Single command: {id, cwd, argv, timeout_sec?}
+     - Batch commands: {id, cwd, steps: [[...], ...], parallel?: true, timeout_sec?}
   2. Host (gtask-spool.path / patrol / dispatcher) atomically claims inbox/<id>.json -> running/<id>.json.
   3. Host validates request, executes concurrently (no head-of-line blocking, shell=False),
      writes result to outbox/<id>.json, and removes running/<id>.json.
@@ -29,6 +31,7 @@ MAX_OUTPUT_BYTES = 32768
 DEFAULT_OUTBOX_TTL_SEC = 30 * 86400
 DEFAULT_OUTBOX_MAX_BYTES = 100 * 1024 * 1024
 MAX_CONCURRENT_WORKERS = 8
+MAX_BATCH_STEPS = 32
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 BLOCKED_PRIVILEGE_COMMANDS = frozenset({"sudo", "su", "doas", "pkexec"})
@@ -71,6 +74,21 @@ def _validate_argv(
     return None
 
 
+def _validate_steps(
+    raw_steps: object,
+    allowed_sudo_prefixes: Sequence[Sequence[str]] = ALLOWED_SUDO_PREFIXES,
+) -> tuple:
+    if not isinstance(raw_steps, list) or not raw_steps or len(raw_steps) > MAX_BATCH_STEPS:
+        return None, "invalid_steps"
+    validated = []
+    for step in raw_steps:
+        err = _validate_argv(step, allowed_sudo_prefixes=allowed_sudo_prefixes)
+        if err:
+            return None, err
+        validated.append(list(step))
+    return validated, None
+
+
 def _validate_cwd(raw_cwd: str) -> tuple:
     text = str(raw_cwd or "").strip()
     target = pathlib.Path(text).expanduser().resolve() if text else pathlib.Path.home().resolve()
@@ -97,13 +115,19 @@ def validate_spool_request(
     req_id = str(req.get("id") or fallback_id).strip()
     if not _SAFE_ID_RE.match(req_id):
         return None, "invalid_request_id"
-    argv_err = _validate_argv(req.get("argv"), allowed_sudo_prefixes=allowed_sudo_prefixes)
-    if argv_err:
-        return None, argv_err
     cwd, cwd_err = _validate_cwd(req.get("cwd") or "")
     if cwd_err:
         return None, cwd_err
     timeout_sec = _parse_timeout(req.get("timeout_sec"))
+    if "steps" in req:
+        steps, steps_err = _validate_steps(req.get("steps"), allowed_sudo_prefixes=allowed_sudo_prefixes)
+        if steps_err:
+            return None, steps_err
+        parallel = bool(req.get("parallel", True))
+        return {"id": req_id, "cwd": cwd, "steps": steps, "parallel": parallel, "timeout_sec": timeout_sec}, None
+    argv_err = _validate_argv(req.get("argv"), allowed_sudo_prefixes=allowed_sudo_prefixes)
+    if argv_err:
+        return None, argv_err
     return {"id": req_id, "cwd": cwd, "argv": list(req["argv"]), "timeout_sec": timeout_sec}, None
 
 
@@ -113,16 +137,16 @@ def _truncate_text(raw: bytes) -> tuple:
     return clipped.decode("utf-8", errors="replace"), truncated
 
 
-def _run_validated_request(spec: dict) -> dict:
+def _run_argv(argv: Sequence[str], cwd: pathlib.Path, timeout_sec: int) -> dict:
     started_at = utc_now_iso()
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
-            spec["argv"],
-            cwd=str(spec["cwd"]),
+            list(argv),
+            cwd=str(cwd),
             shell=False,
             capture_output=True,
-            timeout=spec["timeout_sec"],
+            timeout=timeout_sec,
             check=False,
         )
         stdout, out_trunc = _truncate_text(proc.stdout or b"")
@@ -141,11 +165,9 @@ def _run_validated_request(spec: dict) -> dict:
         exit_code = 127
     dur_ms = int((time.monotonic() - t0) * 1000)
     return {
-        "id": spec["id"],
         "status": status,
         "exit_code": exit_code,
-        "cwd": str(spec["cwd"]),
-        "argv": spec["argv"],
+        "argv": list(argv),
         "stdout": stdout,
         "stderr": stderr,
         "stdout_truncated": out_trunc,
@@ -154,6 +176,49 @@ def _run_validated_request(spec: dict) -> dict:
         "started_at": started_at,
         "finished_at": utc_now_iso(),
     }
+
+
+def _summarize_batch_status(results: Sequence[dict]) -> tuple:
+    if any(r["status"] == "timeout" for r in results):
+        return "timeout", 124
+    for r in results:
+        if r["exit_code"] != 0:
+            return "error", int(r["exit_code"])
+    return "ok", 0
+
+
+def _run_batch_request(spec: dict) -> dict:
+    started_at = utc_now_iso()
+    t0 = time.monotonic()
+    steps = spec["steps"]
+    cwd = spec["cwd"]
+    timeout_sec = spec["timeout_sec"]
+    if spec["parallel"] and len(steps) > 1:
+        workers = min(MAX_CONCURRENT_WORKERS, len(steps))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda av: _run_argv(av, cwd, timeout_sec), steps))
+    else:
+        results = [_run_argv(av, cwd, timeout_sec) for av in steps]
+    status, exit_code = _summarize_batch_status(results)
+    return {
+        "id": spec["id"],
+        "status": status,
+        "exit_code": exit_code,
+        "cwd": str(cwd),
+        "parallel": spec["parallel"],
+        "count": len(results),
+        "results": results,
+        "dur_ms": int((time.monotonic() - t0) * 1000),
+        "started_at": started_at,
+        "finished_at": utc_now_iso(),
+    }
+
+
+def _run_validated_request(spec: dict) -> dict:
+    if "steps" in spec:
+        return _run_batch_request(spec)
+    res = _run_argv(spec["argv"], spec["cwd"], spec["timeout_sec"])
+    return {"id": spec["id"], "cwd": str(spec["cwd"]), **res}
 
 
 def _claim_request_file(inbox_path: pathlib.Path, running_dir: pathlib.Path) -> Optional[pathlib.Path]:

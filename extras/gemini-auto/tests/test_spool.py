@@ -107,5 +107,38 @@ class TestFileSpool(unittest.TestCase):
         self.assertIn(ensure_spool_dirs(self.root)["inbox"], watch_dirs)
 
 
+    def test_parallel_batch_steps_execute_concurrently_and_preserve_order(self):
+        import time as _time
+        self._drop(
+            "req_batch",
+            {
+                "id": "req_batch",
+                "cwd": str(self.work),
+                "parallel": True,
+                "steps": [
+                    ["python3", "-c", "import time; time.sleep(0.25); print('one')"],
+                    ["python3", "-c", "import time; time.sleep(0.25); print('two')"],
+                    ["python3", "-c", "import time; time.sleep(0.25); print('three')"],
+                ],
+            },
+        )
+        t0 = _time.monotonic()
+        res = process_spool_inbox(self.root)
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(res["count"], 1)
+        doc = json.loads((ensure_spool_dirs(self.root)["outbox"] / "req_batch.json").read_text(encoding="utf-8"))
+        self.assertEqual(doc["status"], "ok")
+        self.assertEqual(doc["exit_code"], 0)
+        self.assertEqual([r["stdout"].strip() for r in doc["results"]], ["one", "two", "three"])
+        self.assertLess(elapsed, 0.70)
+
+    def test_batch_steps_reject_privilege_escalation(self):
+        spec, err = validate_spool_request(
+            {"id": "bad_batch", "cwd": str(self.work), "steps": [["ls"], ["sudo", "id"]]},
+            "bad_batch",
+        )
+        self.assertIsNone(spec)
+        self.assertEqual(err, "privilege_command_blocked:sudo")
+
 if __name__ == "__main__":
     unittest.main()
