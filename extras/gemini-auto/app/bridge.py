@@ -166,7 +166,7 @@ class ExtensionBridge:
                 approved, refreshes = int(prev.get("total_approved") or 0), int(prev.get("total_dead_stream_refreshes") or 0)
             except Exception:
                 pass
-        return {"auth_state": "CHECKING", "captcha_halt": False, "signed_in_account": None, "active_leases": 0, "last_activity_ts": now, "total_approved": approved, "total_refreshes": refreshes, "tabs": []}
+        return {"auth_state": "CHECKING", "captcha_halt": False, "signed_in_account": None, "active_leases": 0, "last_activity_ts": now, "total_approved": approved, "total_refreshes": refreshes, "usage": None, "tabs": []}
 
     def log_event(self, kind: str, **fields) -> None:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
@@ -198,6 +198,7 @@ class ExtensionBridge:
             "ws_connected": bool(self.ws_ready.is_set()),
             "auth_state": self.summary["auth_state"], "signed_in_account": self.summary["signed_in_account"], "active_leases": int(self.summary["active_leases"]),
             "total_approved": int(self.summary["total_approved"]), "total_dead_stream_refreshes": int(self.summary["total_refreshes"]),
+            "usage": self.summary.get("usage"),
             "tabs": list(self.summary["tabs"]),
         }
         try:
@@ -234,6 +235,8 @@ class ExtensionBridge:
         self.ttl_sec, self.idle_sec = int(cfg.get("ttl_sec", self.ttl_sec)), int(cfg.get("idle_sec", self.idle_sec))
         self.max_tabs = max(2, int(cfg.get("max_tabs", self.max_tabs)))
         self.mode_started_ts, self.standby_reason, self.dirty = float(cfg.get("started_at") or now), None, True
+        if self.mode == "guard":
+            self.summary["last_activity_ts"] = max(float(self.summary["last_activity_ts"]), now)
         if self.summary["auth_state"] == "AUTH_REQUIRED" and self.mode == "guard":
             self.auth_required_since = now
         if push:
@@ -276,11 +279,12 @@ class ExtensionBridge:
             signed_in = _normalize_signed_in_account(snap.get("signed_in_account"))
         else:
             signed_in = self.summary.get("signed_in_account")
+        usage_val = snap.get("usage") if isinstance(snap.get("usage"), dict) else self.summary.get("usage")
         self.summary.update({
             "auth_state": new_auth, "captcha_halt": bool(snap.get("captcha_halt")), "signed_in_account": signed_in, "active_leases": int(snap.get("active_leases", 0)),
             "last_activity_ts": max(float(self.summary["last_activity_ts"]), float(snap.get("last_activity_ts") or 0.0)),
             "total_approved": int(snap.get("total_approved", self.summary["total_approved"])),
-            "total_refreshes": int(snap.get("total_refreshes", self.summary["total_refreshes"])), "tabs": list(snap.get("tabs") or []),
+            "total_refreshes": int(snap.get("total_refreshes", self.summary["total_refreshes"])), "usage": usage_val, "tabs": list(snap.get("tabs") or []),
         })
         self.dirty = True
 
@@ -349,7 +353,7 @@ class ExtensionBridge:
             if not self.stopping:
                 writer.close()
 
-    async def _require_ws_and_env(self, wake: bool) -> bool:
+    async def _require_ws_and_env(self, wake: bool, renew: bool = False) -> bool:
         if not self.ws_ready.is_set():
             try:
                 await asyncio.wait_for(self.ws_ready.wait(), timeout=self.cfg.ws_wait_sec)
@@ -359,13 +363,20 @@ class ExtensionBridge:
             raise BridgeHTTPError(503, "ERR_CAPTCHA_HALT", "captcha challenge active")
         if self.summary["auth_state"] == "AUTH_REQUIRED":
             raise BridgeHTTPError(503, "ERR_AUTH_REQUIRED", "Google session signed out")
-        if not (wake and self.mode == "standby"):
-            return False
-        self.mode, self.mode_started_ts, self.standby_reason, self.dirty = "guard", time.time(), None, True
-        self.log_event("rpc_auto_woke_guard")
-        await self._send_ws_json(self._mode_frame())
-        self.write_status(running=True)
-        return True
+        now = time.time()
+        if wake and self.mode == "standby":
+            self.mode, self.mode_started_ts, self.standby_reason, self.dirty = "guard", now, None, True
+            self.summary["last_activity_ts"] = max(float(self.summary["last_activity_ts"]), now)
+            self.log_event("rpc_auto_woke_guard")
+            await self._send_ws_json(self._mode_frame())
+            self.write_status(running=True)
+            return True
+        if renew and self.mode == "guard":
+            self.mode_started_ts = now
+            self.summary["last_activity_ts"] = max(float(self.summary["last_activity_ts"]), now)
+            self.dirty = True
+            self.write_status(running=True)
+        return False
 
     async def _call_ext_rpc(self, action: str, payload: dict, timeout: float = 45.0) -> tuple:
         self.rpc_seq += 1
@@ -439,8 +450,16 @@ class ExtensionBridge:
 
     async def _dispatch_root(self, method: str, path: str, body: dict) -> Optional[tuple]:
         if (method, path) in (("GET", "/v1/health"), ("POST", "/v1/wake")):
-            woke = await self._require_ws_and_env(wake=(method == "POST"))
-            return 200, {"ok": True, "mode": self.mode, "woke": woke, "auth_state": self.summary["auth_state"], "active_leases": self.summary["active_leases"]}
+            is_wake = method == "POST"
+            woke = await self._require_ws_and_env(wake=is_wake, renew=is_wake)
+            return 200, {"ok": True, "mode": self.mode, "woke": woke, "renewed": bool(is_wake and self.mode == "guard"), "auth_state": self.summary["auth_state"], "active_leases": self.summary["active_leases"]}
+        if (method, path) in (("GET", "/v1/usage"), ("POST", "/v1/usage")):
+            await self._require_ws_and_env(wake=False)
+            st, doc = await self._call_ext_rpc("get_usage", body, timeout=35.0)
+            if isinstance(doc.get("usage"), dict):
+                self.summary["usage"] = doc["usage"]
+                self.write_status(running=True)
+            return st, doc
         if (method, path) == ("GET", "/v1/leases"):
             await self._require_ws_and_env(wake=False)
             return await self._call_ext_rpc("list_leases", {})

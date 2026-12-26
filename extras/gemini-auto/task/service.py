@@ -10,7 +10,8 @@ from typing import Callable
 from account_ctx import AccountError, list_accounts, load_account
 from app.diag_store import DIAG_FILENAME, extract_chat_id
 from swarm.lease_client import UnixLeaseClient
-from task.router import list_account_snapshots, select_target
+from task.quota import QuotaStore
+from task.router import list_account_snapshots, select_target, select_target_with_quota
 from task.store import TaskError, TaskStore, parse_duration, utc_now_iso
 from task.uploads import cleanup_staged_uploads, stage_upload_files, validate_upload_paths
 
@@ -56,30 +57,33 @@ def cmd_accounts(root=None, client_factory: Callable = UnixLeaseClient) -> dict:
     return {"ok": True, "accounts": list_account_snapshots(root=root, client_factory=client_factory)}
 
 
-def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
-    prompt, model, max_steers, idle_sec = _validate_new_opts(opts)
-    upload_paths = validate_upload_paths(opts.get("files"))
-    title = str(opts.get("title") or "").strip()
-    ctx = select_target(
-        root=store.root,
-        account=str(opts.get("account") or "").strip(),
-        auto=bool(opts.get("auto")),
-        client_factory=client_factory,
-    )
-    client = client_factory(ctx.sock_path)
+def _find_reusable_task(store: TaskStore, title: str, account: str) -> dict:
+    if not title:
+        return {}
+    for rec in reversed(store.list_tasks()):
+        if rec.get("status") != "ACTIVE":
+            continue
+        if account and rec.get("account") != account:
+            continue
+        raw_t = str(rec.get("title") or "").removesuffix(" - Google Gemini").strip()
+        if raw_t == title and int(rec.get("steer_count") or 0) < int(rec.get("max_steers") or DEFAULT_MAX_STEERS):
+            return rec
+    return {}
+
+
+def _create_remote_lease(client, state_dir, spec: dict) -> dict:
     wake_st, wake_doc = client.wake_supervisor()
     if wake_st >= 400 or not wake_doc.get("ok"):
         code, msg = _extract_error(wake_doc, "ERR_SUPERVISOR_OFFLINE")
         raise TaskError(code, msg, 1)
-    request_id = str(opts.get("request_id") or uuid.uuid4())
-    container_files, stage_dir = stage_upload_files(ctx.state_dir, request_id, upload_paths)
+    container_files, stage_dir = stage_upload_files(state_dir, spec["request_id"], spec["upload_paths"])
     try:
         cr_st, cr_doc = client.create_lease(
-            model,
-            prompt,
-            title=title,
-            request_id=request_id,
-            idle_timeout_sec=idle_sec,
+            spec["model"],
+            spec["prompt"],
+            title=spec["title"],
+            request_id=spec["request_id"],
+            idle_timeout_sec=spec["idle_sec"],
             files=container_files or None,
         )
     finally:
@@ -87,6 +91,43 @@ def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseCl
     if cr_st >= 400 or not cr_doc.get("ok"):
         code, msg = _extract_error(cr_doc, "ERR_LEASE_CREATE_FAILED")
         raise TaskError(code, msg, 1)
+    return cr_doc
+
+
+def _try_reuse_session(store: TaskStore, opts: dict, title: str, client_factory: Callable) -> dict:
+    if not opts.get("reuse") or not title:
+        return {}
+    reusable = _find_reusable_task(store, title, str(opts.get("account") or "").strip())
+    if not reusable:
+        return {}
+    try:
+        sent = cmd_send(
+            store,
+            reusable["task_id"],
+            {"message": opts["prompt"], "model": opts["model"], "files": opts.get("files") or []},
+            client_factory=client_factory,
+        )
+        return dict(sent, reused=True)
+    except TaskError:
+        return {}
+
+
+def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
+    prompt, model, max_steers, idle_sec = _validate_new_opts(opts)
+    upload_paths = validate_upload_paths(opts.get("files"))
+    title = str(opts.get("title") or "").strip()
+    reused = _try_reuse_session(store, {"reuse": opts.get("reuse"), "account": opts.get("account"), "prompt": prompt, "model": model, "files": opts.get("files")}, title, client_factory)
+    if reused:
+        return reused
+    route_opts = {"account": opts.get("account"), "auto": bool(opts.get("auto")), "model": model, "fallback": bool(opts.get("fallback"))}
+    ctx, chosen_model = select_target_with_quota(root=store.root, opts=route_opts, client_factory=client_factory)
+    fallback_from = model if chosen_model and chosen_model != model else ""
+    model = chosen_model or model
+    cr_doc = _create_remote_lease(
+        client_factory(ctx.sock_path),
+        ctx.state_dir,
+        {"model": model, "prompt": prompt, "title": title, "idle_sec": idle_sec, "request_id": str(opts.get("request_id") or uuid.uuid4()), "upload_paths": upload_paths},
+    )
     record = store.create_task(
         {
             "account": ctx.name,
@@ -100,7 +141,9 @@ def cmd_new(store: TaskStore, opts: dict, client_factory: Callable = UnixLeaseCl
             "idle_timeout_sec": idle_sec,
         }
     )
-    return dict(record, ok=True)
+    QuotaStore(root=store.root).record_dispatch(ctx.name, model)
+    extra = {"fallback_from": fallback_from} if fallback_from else {}
+    return dict(record, ok=True, **extra)
 
 
 def normalize_chat_url(raw: str) -> str:
@@ -332,10 +375,11 @@ def _find_halt_anomaly(ctx, chat_url: str, lease=None) -> dict:
     return {}
 
 
-def _truncate_response(text: str, full: bool) -> tuple:
-    if full or len(text) <= LATEST_RESPONSE_PREVIEW_CHARS:
+def _truncate_response(text: str, full: bool, max_chars: int = LATEST_RESPONSE_PREVIEW_CHARS) -> tuple:
+    limit = max(1, int(max_chars or LATEST_RESPONSE_PREVIEW_CHARS))
+    if full or len(text) <= limit:
         return text, False
-    return text[:LATEST_RESPONSE_PREVIEW_CHARS], True
+    return text[:limit], True
 
 
 def _require_task(store: TaskStore, task_id: str) -> tuple:
@@ -387,12 +431,16 @@ def _resolve_halt_state(raw_status: str, anomaly: dict) -> tuple:
     return ("HALTED" if halt_reason else raw_status), halt_reason
 
 
-def _build_read_payload(updated: dict, lease: dict, ctx, full: bool, anomaly: dict) -> dict:
+def _build_read_payload(updated: dict, lease: dict, ctx, read_opts: dict, anomaly: dict) -> dict:
     eff_status, halt_reason = _resolve_halt_state(
         str(lease.get("status") or updated.get("status") or "ACTIVE"),
         anomaly,
     )
-    preview, truncated = _truncate_response(str(lease.get("latest_response") or ""), full)
+    preview, truncated = _truncate_response(
+        str(lease.get("latest_response") or ""),
+        bool(read_opts.get("full")),
+        int(read_opts.get("max_chars") or LATEST_RESPONSE_PREVIEW_CHARS),
+    )
     return {
         "ok": True,
         "task_id": str(updated.get("task_id") or ""),
@@ -417,6 +465,7 @@ def cmd_read(
     task_id: str,
     full: bool = False,
     client_factory: Callable = UnixLeaseClient,
+    max_chars: int = LATEST_RESPONSE_PREVIEW_CHARS,
 ) -> dict:
     tid, record = _require_task(store, task_id)
     ctx = load_account(record["account"], root=store.root)
@@ -431,7 +480,7 @@ def cmd_read(
         anomaly,
     )
     updated = store.update_task(tid, lambda item: _apply_lease_update(item, lease, eff_status, halt_reason)) or record
-    return _build_read_payload(updated, lease, ctx, full, anomaly)
+    return _build_read_payload(updated, lease, ctx, {"full": full, "max_chars": max_chars}, anomaly)
 
 
 def _validate_send_opts(opts: dict) -> tuple:
@@ -541,6 +590,7 @@ def cmd_send(
     if st >= 400 or not doc.get("ok"):
         _raise_send_error(store, record, ctx, (st, doc))
     updated = store.update_task(tid, lambda item: _apply_send_metadata(item, doc, model, title)) or record
+    QuotaStore(root=store.root).record_dispatch(ctx.name, str(updated.get("model") or model or "neon"))
     return _build_send_payload(updated, ctx, doc)
 
 
@@ -581,6 +631,11 @@ def _wait_is_done(snapshots: list, wait_any: bool) -> bool:
     return any(flags) if wait_any else all(flags)
 
 
+def _wait_backoff(poll_sec: float, remaining: float, timeout_sec: int) -> float:
+    time.sleep(min(poll_sec, remaining))
+    return min(5.0, poll_sec * 1.5) if timeout_sec > 5 else poll_sec
+
+
 def _format_halt_summary(halted: list) -> str:
     parts = [
         f"{s['task_id']}({s['halt_reason']} vnc_port={s['vnc_port']} url={s['chat_url']})"
@@ -601,6 +656,7 @@ def cmd_wait(
         raise TaskError("ERR_INVALID_ARGS", "At least one task_id is required", 2)
     timeout_sec = parse_duration(timeout_spec or DEFAULT_WAIT_TIMEOUT)
     deadline = time.monotonic() + timeout_sec
+    poll_sec = DEFAULT_WAIT_POLL_SEC if timeout_sec <= 5 else 1.0
     snapshots = []
     while True:
         snapshots = _poll_wait_once(store, ids, client_factory)
@@ -614,7 +670,7 @@ def cmd_wait(
                 1,
                 extra={"sessions": snapshots},
             )
-        time.sleep(min(DEFAULT_WAIT_POLL_SEC, remaining))
+        poll_sec = _wait_backoff(poll_sec, remaining, timeout_sec)
     halted = [s for s in snapshots if s.get("status") == "HALTED"]
     if halted:
         raise TaskError(

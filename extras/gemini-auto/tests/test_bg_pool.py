@@ -13,7 +13,7 @@ class BgPoolTest(unittest.TestCase):
         harness = tests_dir / "pool_harness.js"
         proc = subprocess.run(["node", str(harness)], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
-        self.assertIn("Summary: 12/12 passed", proc.stdout)
+        self.assertIn("Summary: 14/14 passed", proc.stdout)
 
 
 if __name__ == "__main__":

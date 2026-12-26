@@ -27,8 +27,16 @@ A host-tracked handle binding a short task ID to a target **Account Sandbox**, i
 _Avoid_: job, thread handle, proxy session
 
 **Supervisor Session**:
-A short-lived, independent **Task Session** triggered by a host script to inspect or steer another **Task Session** without self-attachment, then released once the check completes.
+A lightweight **Task Session** (defaulting to `helium` and reused by title when active) triggered by the **Patrol Loop** to inspect, steer, or advance another **Task Session** without self-attachment or sidebar pollution.
 _Avoid_: monitor loop, self-watcher, watchdog tab
+
+**Quota Cooldown**:
+A per-(**Account Sandbox**, model) temporary backoff window recorded on the host when a model hits its 5-hour rolling quota or a sandbox halts on CAPTCHA/auth, steering `--auto` dispatch to fail over to another healthy **Account Sandbox** or downgrade from `neon` to `helium`.
+_Avoid_: rate-limit flag, ban timer, throttle cache
+
+**Patrol Loop**:
+A host-side scheduled check (`gtask patrol`) that reconciles live **Worker Lease** states, reclaims idle leases, records **Quota Cooldown** transitions, and optionally triggers a **Supervisor Session** for queued missions.
+_Avoid_: cron poller, infinite watcher, daemon loop
 
 **History Worker Tab**:
 A dedicated, single-concurrency background Gemini Web tab managed by the extension to execute structural DOM sidebar pagination, conversation export, and cloud deletion without disrupting the **Pinned `/app` Hub**, **Passive Guard Tab** pool, or active **Worker Lease** slots.

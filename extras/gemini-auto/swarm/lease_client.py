@@ -44,6 +44,9 @@ class UnixLeaseClient:
     def wake_supervisor(self) -> tuple:
         return self._request("POST", "/v1/wake", {})
 
+    def get_usage(self, force: bool = False, max_age_sec: int = 60) -> tuple:
+        return self._request("POST", "/v1/usage", {"force": bool(force), "max_age_sec": int(max_age_sec)})
+
     def create_lease(
         self,
         model: str,

@@ -1,4 +1,4 @@
-importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
+importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js', 'bg_usage.js');
 
 (() => {
   'use strict';
@@ -38,6 +38,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   let pool = null;
   let leaseCtl = null;
   let historyCtl = null;
+  let usageCtl = null;
 
   const ctx = {
     getMode: () => serverMode,
@@ -52,8 +53,9 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
     emitDiag: (kind, severity = 'warn', fields = {}) => {
       if (serverRole) sendBridgeFrame({ type: 'DIAG', kind, severity, fields });
     },
-    isLeased: (tabId) => Boolean((leaseCtl && leaseCtl.isLeased(tabId)) || (historyCtl && historyCtl.isHistoryTab(tabId))),
-    isHistoryTab: (tabId) => Boolean(historyCtl && historyCtl.isHistoryTab(tabId)),
+    isLeased: (tabId) => Boolean((leaseCtl && leaseCtl.isLeased(tabId)) || (historyCtl && historyCtl.isHistoryTab(tabId)) || (usageCtl && usageCtl.isUsageTab(tabId))),
+    isHistoryTab: (tabId) => Boolean((historyCtl && historyCtl.isHistoryTab(tabId)) || (usageCtl && usageCtl.isUsageTab(tabId))),
+    getCachedUsage: () => (usageCtl ? usageCtl.getCachedUsage() : null),
     getLeaseIdForTab: (tabId) => (leaseCtl ? leaseCtl.getLeaseIdForTab(tabId) : ''),
     getActiveLeaseCount: () => (leaseCtl ? leaseCtl.getActiveCount() : 0),
     getLeasedNormUrls: () => (leaseCtl ? leaseCtl.getLeasedNormUrls(self.GautoPool.normUrl) : []),
@@ -77,6 +79,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
   pool = self.GautoPool.createPoolController(ctx);
   leaseCtl = self.GautoLease.createLeaseController(ctx, ui);
   historyCtl = self.GautoHistory.createHistoryController(ctx, ui);
+  usageCtl = self.GautoUsage ? self.GautoUsage.createUsageController(ctx) : null;
 
   function sendBridgeFrame(doc) {
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -155,10 +158,13 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_lease.js', 'bg_history.js');
         await applyServerModeFrame(msg);
       } else if (msg.type === 'RPC' && msg.id) {
         try {
-          const isHist = String(msg.action || '').startsWith('history_');
-          const out = isHist
-            ? await historyCtl.handleRpc(msg.action, msg.payload || {}, { deadlineMs: Number(msg.deadline_ms) || 0 })
-            : await leaseCtl.handleRpc(msg.action, msg.payload || {}, { deadlineMs: Number(msg.deadline_ms) || 0 });
+          const act = String(msg.action || '');
+          const rpcCtx = { deadlineMs: Number(msg.deadline_ms) || 0 };
+          const out = act.startsWith('history_')
+            ? await historyCtl.handleRpc(act, msg.payload || {}, rpcCtx)
+            : (act === 'get_usage' && usageCtl
+              ? await usageCtl.handleRpc(act, msg.payload || {}, rpcCtx)
+              : await leaseCtl.handleRpc(act, msg.payload || {}, rpcCtx));
           sendOnSock({ reply_to: msg.id, gen: msg.gen, ok: true, http_status: out.httpStatus || 200, data: out.data });
         } catch (err) {
           const error = { code: err.code || 'ERR_RPC_FAILED', message: String(err.message || err) };

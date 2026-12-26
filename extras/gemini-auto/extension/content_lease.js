@@ -203,23 +203,63 @@
     return { ok: false, code: (requireTaskToggle && sawComposer) ? 'ERR_TASK_TOGGLE_MISSING' : 'ERR_COMPOSER_NOT_READY' };
   }
 
+  function _compactText(s) {
+    return String(s || '').replace(/\s+/g, '');
+  }
+
+  function _dispatchComposerInput(ce, text, inputType) {
+    const Ev = typeof InputEvent === 'function' ? InputEvent : Event;
+    const init = Ev === InputEvent
+      ? { bubbles: true, data: text, inputType }
+      : { bubbles: true };
+    ce.dispatchEvent(new Ev('input', init));
+  }
+
+  function _setParagraphLines(ce, text) {
+    const lines = String(text || '').split(/\r?\n/);
+    const frag = document.createDocumentFragment();
+    for (const line of lines) {
+      const p = document.createElement('p');
+      if (line.length === 0) {
+        p.appendChild(document.createElement('br'));
+      } else {
+        p.textContent = line;
+      }
+      frag.appendChild(p);
+    }
+    ce.replaceChildren(frag);
+    if (ce.classList) ce.classList.remove('ql-blank');
+    _dispatchComposerInput(ce, text, 'insertFromPaste');
+  }
+
   function fillComposerText(text) {
     const ce = document.querySelector('rich-textarea [contenteditable="true"]');
     if (!ce) return { ok: false, respCount: 0 };
     const respCount = document.querySelectorAll('model-response').length;
+    const raw = String(text || '');
+    const expected = _compactText(raw);
+    if (!expected) return { ok: false, respCount };
+    const hasNewline = /[\r\n]/.test(raw);
     ce.focus();
     try {
       document.execCommand('selectAll', false, null);
       document.execCommand('delete', false, null);
     } catch (_) {}
     if ((ce.textContent || '').trim()) ce.textContent = '';
-    let inserted = false;
-    try { inserted = document.execCommand('insertText', false, text); } catch (_) {}
-    if (!inserted || !(ce.textContent || '').trim()) {
-      ce.textContent = text;
-      ce.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+    if (hasNewline) {
+      _setParagraphLines(ce, raw);
+    } else {
+      let inserted = false;
+      try { inserted = document.execCommand('insertText', false, raw); } catch (_) {}
+      if (!inserted || _compactText(ce.textContent) !== expected) {
+        _setParagraphLines(ce, raw);
+      }
     }
-    return { ok: Boolean((ce.textContent || '').trim()), respCount };
+    if (_compactText(ce.textContent) !== expected) {
+      ce.textContent = raw;
+      _dispatchComposerInput(ce, raw, 'insertText');
+    }
+    return { ok: _compactText(ce.textContent) === expected, respCount };
   }
 
   function stopGeneration() {
@@ -351,6 +391,7 @@
     waitAttachmentsReady,
     readBaselineMode,
     selectModeId,
+    fillComposerText,
     actuateTurn,
     stopGeneration,
     renameChat

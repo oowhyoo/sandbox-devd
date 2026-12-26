@@ -8,6 +8,7 @@ from account_ctx import (
     resolve_account,
 )
 from swarm.lease_client import UnixLeaseClient
+from task.quota import QuotaStore
 from task.store import TaskError
 
 MAX_WORKER_LEASES = 5
@@ -60,6 +61,8 @@ def inspect_account(ctx: AccountContext, client_factory: Callable = _default_cli
     st_code, doc = client.health()
     _merge_health(snap, st_code, doc)
     snap["free_slots"] = max(0, MAX_WORKER_LEASES - snap["active_leases"])
+    qstore = QuotaStore(root=ctx.root)
+    snap["quota"] = qstore.summarize_account(ctx.name)
     return snap
 
 
@@ -67,7 +70,7 @@ def list_account_snapshots(root=None, client_factory: Callable = _default_client
     return [inspect_account(ctx, client_factory=client_factory) for ctx in list_accounts(root)]
 
 
-def _is_eligible(snap: dict) -> bool:
+def _is_eligible(snap: dict, model: str = "", qstore: Optional[QuotaStore] = None) -> bool:
     if not snap.get("running"):
         return False
     if snap.get("auth_state") != "OK":
@@ -77,7 +80,14 @@ def _is_eligible(snap: dict) -> bool:
     reason = str(snap.get("recent_halt_reason") or "").upper()
     if reason in _HALT_STATES:
         return False
+    if model and qstore is not None and qstore.is_cooled_down(snap["name"], model):
+        return False
     return True
+
+
+def _rank_sandbox(snap: dict, model: str) -> tuple:
+    turns = ((snap.get("quota") or {}).get("turns_5h") or {}).get(model, 0)
+    return (snap["active_leases"], turns, snap["name"])
 
 
 def select_target(
@@ -87,19 +97,45 @@ def select_target(
     env: Optional[dict] = None,
     client_factory: Callable = _default_client,
 ) -> AccountContext:
-    if account and auto:
-        raise TaskError("ERR_INVALID_ARGS", "Cannot specify both -a/--account and --auto", 2)
-    if account:
-        return resolve_account(explicit=account, root=root, env=env)
-    if not auto:
-        return resolve_account(explicit=None, root=root, env=env)
+    ctx, _ = select_target_with_quota(
+        root=root,
+        opts={"account": account, "auto": auto, "env": env},
+        client_factory=client_factory,
+    )
+    return ctx
+
+
+def _select_auto_sandbox(root, model: str, fallback: bool, client_factory: Callable) -> tuple:
+    qstore = QuotaStore(root=root)
     snaps = list_account_snapshots(root=root, client_factory=client_factory)
-    eligible = [s for s in snaps if _is_eligible(s)]
+    eligible = [s for s in snaps if _is_eligible(s, model=model, qstore=qstore)]
+    chosen_model = model
+    if not eligible and fallback and model in ("neon", "carbon"):
+        eligible = [s for s in snaps if _is_eligible(s, model="helium", qstore=qstore)]
+        chosen_model = "helium" if eligible else model
     if not eligible:
         raise TaskError(
             "ERR_NO_ELIGIBLE_SANDBOX",
-            "No online account sandbox with auth_state=OK and free lease slots",
+            "No online account sandbox with auth_state=OK, free lease slots, and available quota",
             1,
         )
-    chosen = sorted(eligible, key=lambda s: (s["active_leases"], s["name"]))[0]
-    return resolve_account(explicit=chosen["name"], root=root, env=env)
+    chosen = sorted(eligible, key=lambda s: _rank_sandbox(s, chosen_model or "neon"))[0]
+    return chosen["name"], chosen_model
+
+
+def select_target_with_quota(
+    root=None,
+    opts: Optional[dict] = None,
+    client_factory: Callable = _default_client,
+) -> tuple:
+    cfg = opts if isinstance(opts, dict) else {}
+    account = str(cfg.get("account") or "").strip()
+    auto = bool(cfg.get("auto"))
+    model = str(cfg.get("model") or "").strip().lower()
+    env = cfg.get("env")
+    if account and auto:
+        raise TaskError("ERR_INVALID_ARGS", "Cannot specify both -a/--account and --auto", 2)
+    if account or not auto:
+        return resolve_account(explicit=account or None, root=root, env=env), model
+    chosen_name, chosen_model = _select_auto_sandbox(root, model, bool(cfg.get("fallback")), client_factory)
+    return resolve_account(explicit=chosen_name, root=root, env=env), chosen_model

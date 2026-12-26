@@ -523,6 +523,48 @@ async function testUnpinnedSingleHubSurvivesLoginToGuardTransition() {
   );
 }
 
+async function testStaleCaptchaHubAutoReopensOnceAndRecovers() {
+  const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=stale';
+  const h = createPoolHarness({
+    maxTabs: 6,
+    initialTabs: [
+      { id: 1, url: sorryUrl, pinned: true, title: 'https://gemini.google.com/app' },
+      { id: 2, url: 'https://gemini.google.com/app', pinned: false, title: 'Google Gemini' }
+    ]
+  });
+  h.reportTab(2, { url: 'https://gemini.google.com/app', hasAppShell: true });
+  await h.pool.reconcile();
+  assert.strictEqual(h.pool.isCaptchaHalt(), false, 'First stale /sorry hub tab should auto-reopen and clear captchaHalt');
+  assert(h.closedTabIds.includes(1), 'Stale /sorry hub tab should be closed');
+  const newHub = h.tabs.find((t) => t.pinned && t.url === 'https://gemini.google.com/app');
+  assert(newHub, 'Replacement pinned /app hub tab should be created');
+  assert(
+    h.events.some((e) => e.kind === 'captcha_tab_reopened' && e.fields.role === 'HUB' && e.fields.attempt === 1),
+    'Expected captcha_tab_reopened event for HUB'
+  );
+}
+
+async function testPersistentCaptchaHaltsAfterBoundedRetry() {
+  const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=live';
+  const h = createPoolHarness({
+    maxTabs: 6,
+    initialTabs: [
+      { id: 1, url: sorryUrl, pinned: true, title: 'https://gemini.google.com/app' }
+    ]
+  });
+  // Attempt 1 closes and reopens
+  await h.pool.reconcile();
+  assert.strictEqual(h.pool.isCaptchaHalt(), false);
+  const reopenTab = h.tabs.find((t) => t.pinned);
+  assert(reopenTab);
+  // Immediately lands on /sorry again -> within cooldown, must halt without infinite reopen loop
+  h.advance(3000);
+  h.reportTab(reopenTab.id, { url: sorryUrl, hasAppShell: false, captchaChallenge: true });
+  await h.pool.reconcile();
+  assert.strictEqual(h.pool.isCaptchaHalt(), true, 'Immediate /sorry bounce after reopen must trigger captchaHalt');
+  assert.strictEqual(h.events.filter((e) => e.kind === 'captcha_tab_reopened').length, 1);
+}
+
 runHarnessTests([
   ['soft_sync_bounce_does_not_cool_or_duplicate', testSoftSyncBounceDoesNotCoolOrDuplicate],
   ['real_redirect_bounce_still_cools_after_grace', testRealRedirectBounceStillCoolsAfterGrace],
@@ -535,5 +577,7 @@ runHarnessTests([
   ['flag_sync_escalates_from_soft_sync_to_hard_reload_to_stale_flag_diag', testFlagSyncEscalatesFromSoftSyncToHardReloadToStaleFlagDiag],
   ['stranded_app_soft_sync_escalates_to_hard_navigate_without_bounce_cool', testStrandedAppSoftSyncEscalatesToHardNavigateWithoutBounceCool],
   ['signed_in_account_propagates_and_clears_on_auth_required', testSignedInAccountPropagatesAndClearsOnAuthRequired],
-  ['unpinned_single_hub_survives_login_to_guard_transition', testUnpinnedSingleHubSurvivesLoginToGuardTransition]
+  ['unpinned_single_hub_survives_login_to_guard_transition', testUnpinnedSingleHubSurvivesLoginToGuardTransition],
+  ['stale_captcha_hub_auto_reopens_once_and_recovers', testStaleCaptchaHubAutoReopensOnceAndRecovers],
+  ['persistent_captcha_halts_after_bounded_retry', testPersistentCaptchaHaltsAfterBoundedRetry]
 ]);

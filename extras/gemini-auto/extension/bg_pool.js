@@ -14,6 +14,9 @@
   const REMOTE_STALL_MS = 120000;
   const DEAD_STREAM_MS = 15000;
   const MAX_RELOADS_PER_HOUR = 6;
+  const CAPTCHA_RECOVER_MAX_ATTEMPTS = 2;
+  const CAPTCHA_RECOVER_WINDOW_MS = 600000;
+  const CAPTCHA_RECOVER_COOLDOWN_MS = 15000;
   const KNOWN_SIDEBAR_ICONS = new Set([
     'flag', 'progress_activity', 'keep', 'keep_off', 'push_pin', 'push_pin_off',
     'more_vert', 'chat_bubble_outline', 'edit', 'delete', 'share', 'drive_file_rename_outline'
@@ -50,6 +53,7 @@
     let authState = 'CHECKING';
     let authOkSince = 0;
     let captchaHalt = false;
+    let captchaRecoverTimes = [];
     let lastTabOpenTs = 0;
     let totalRefreshes = 0;
     let lastHubTabId = 0;
@@ -612,6 +616,45 @@
       }
     }
 
+    async function tryRecoverCaptchaTabs(managed, origin, now) {
+      const capTabs = managed.filter((t) => {
+        const r = ensureRec(t.id, t.url, t.title);
+        return isCaptchaUrl(t.url || '') || r.captchaChallenge;
+      });
+      if (capTabs.length === 0) return false;
+      if (capTabs.some((t) => ctx.isLeased(t.id))) return false;
+      captchaRecoverTimes = captchaRecoverTimes.filter((ts) => (now - ts) < CAPTCHA_RECOVER_WINDOW_MS);
+      const lastAttempt = captchaRecoverTimes[captchaRecoverTimes.length - 1] || 0;
+      if (captchaRecoverTimes.length >= CAPTCHA_RECOVER_MAX_ATTEMPTS || (lastAttempt > 0 && (now - lastAttempt) < CAPTCHA_RECOVER_COOLDOWN_MS)) {
+        return false;
+      }
+      captchaRecoverTimes.push(now);
+      const attempt = captchaRecoverTimes.length;
+      const hubUrl = `${origin}/app`;
+      let reopenedAny = false;
+      for (const t of capTabs) {
+        const r = ensureRec(t.id, t.url, t.title);
+        const role = resolveTabRole(t.id, t.pinned);
+        const rawInt = r.intendedUrl || '';
+        const reopenUrl = (role === 'PASSIVE' && rawInt.startsWith(origin) && !isCaptchaUrl(rawInt) && !isAuthUrl(rawInt)) ? rawInt : hubUrl;
+        const created = await chrome.tabs.create({ url: reopenUrl, pinned: Boolean(t.pinned), active: false }).catch(() => null);
+        if (!created?.id) continue;
+        if (t.pinned) lastHubTabId = created.id;
+        ensureRec(created.id, reopenUrl);
+        await chrome.tabs.remove(t.id).catch(() => {});
+        byTabId.delete(t.id);
+        reopenedAny = true;
+        ctx.emitEvent('captcha_tab_reopened', {
+          url: t.url || r.url, reopen_url: reopenUrl, role, attempt, max_attempts: CAPTCHA_RECOVER_MAX_ATTEMPTS
+        });
+      }
+      if (reopenedAny) {
+        lastTabOpenTs = now;
+        ctx.markDirty();
+      }
+      return reopenedAny;
+    }
+
     async function reconcile() {
       if (reconciling) return;
       reconciling = true;
@@ -626,6 +669,10 @@
           ensureRec(t.id, t.url, t.title);
         }
         updateAuthVerdict(managed, now);
+        if (ctx.getMode() === 'guard' && captchaHalt && await tryRecoverCaptchaTabs(managed, origin, now)) {
+          captchaHalt = false;
+          return;
+        }
         if (ctx.getMode() === 'guard' && !captchaHalt) {
           const nonLeased = managed.filter((t) => !ctx.isLeased(t.id));
           const passiveBudget = Math.max(4, ctx.getMaxTabs());
@@ -690,6 +737,7 @@
         last_activity_ts: ctx.getLastActivitySec(),
         total_approved: ctx.getTotalApproved(),
         total_refreshes: totalRefreshes,
+        usage: ctx.getCachedUsage ? ctx.getCachedUsage() : null,
         tabs: tabsDto
       };
     }

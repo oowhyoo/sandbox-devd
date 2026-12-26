@@ -340,7 +340,54 @@
     return { scannedCards: res.anyPending ? Math.max(1, res.triggered) : 0, triggered: res.triggered, flaggedPaths };
   }
 
+  function parseUsageCard(li) {
+    if (!li) return null;
+    const strongs = Array.from(li.querySelectorAll('strong')).map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const pctRaw = strongs.find((s) => /\d{1,3}\s*%/.test(s)) || (li.innerText || '');
+    const pctM = /(\d{1,3})\s*%/.exec(pctRaw);
+    if (!pctM) return null;
+    const pct = Math.max(0, Math.min(100, Number(pctM[1])));
+    const label = strongs.find((s) => !/\d{1,3}\s*%/.test(s)) || '';
+    const resetSpan = Array.from(li.querySelectorAll('span')).find((sp) => {
+      if (sp.children.length > 0 || sp.closest('button')) return false;
+      const t = (sp.textContent || '').replace(/\s+/g, ' ').trim();
+      return t.length >= 4 && !/\d{1,3}\s*%/.test(t) && t !== label;
+    });
+    const resetText = resetSpan ? (resetSpan.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+    return { label: label.slice(0, 60), pct, reset_text: resetText };
+  }
+
+  function extractUsagePage() {
+    const path = (location.pathname || '').replace(/\/+$/, '');
+    if (path !== '/usage') return { ok: false, ready: false, reason: 'not_usage_page' };
+    const root = document.querySelector('declared-route-island-page');
+    if (!root) return { ok: true, ready: false, usage: null };
+    const planEl = root.querySelector('header span > span');
+    const plan = planEl ? (planEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 32) : '';
+    const cards = Array.from(root.querySelectorAll('section ul > li')).map(parseUsageCard).filter(Boolean);
+    if (cards.length === 0) return { ok: true, ready: false, usage: null };
+    const cur = cards[0];
+    const wk = cards[1] || null;
+    return {
+      ok: true,
+      ready: true,
+      usage: {
+        plan,
+        current_pct: cur.pct,
+        current_reset: cur.reset_text,
+        current_label: cur.label,
+        weekly_pct: wk ? wk.pct : null,
+        weekly_reset: wk ? wk.reset_text : '',
+        weekly_label: wk ? wk.label : ''
+      }
+    };
+  }
+
   const onMessage = (msg, _sender, sendResponse) => {
+    if (msg?.type === 'GAUTO_EXTRACT_USAGE') {
+      sendResponse(extractUsagePage());
+      return false;
+    }
     const ctl = window.__gautoLeaseCtl;
     if (msg?.type === 'GAUTO_LOCATE_SIDENAV_TARGET') {
       sendResponse(core.locateSidenavTarget(msg.phase || 'hover'));

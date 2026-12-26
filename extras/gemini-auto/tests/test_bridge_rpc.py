@@ -123,6 +123,17 @@ class FakeExtensionPeer:
         elif action == "release_lease":
             self.leases.pop(p["lease_id"], None)
             self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "lease_id": p["lease_id"]}})
+        elif action == "get_usage":
+            usage = {
+                "fetched_at": int(time.time()),
+                "url": "https://gemini.google.com/usage",
+                "plan": "PRO",
+                "current_pct": 12,
+                "current_reset": "Resets at 1:44 PM",
+                "weekly_pct": 65,
+                "weekly_reset": "Resets Dec 26 at 10:44 PM",
+            }
+            self.send_json({"reply_to": rid, "ok": True, "http_status": 200, "data": {"ok": True, "cached": False, "usage": usage}})
 
     def _loop(self) -> None:
         try:
@@ -454,7 +465,7 @@ class BridgeRPCTests(unittest.TestCase):
                     hits.append(f"{path.relative_to(root)}:{idx}: {line.strip()}")
         self.assertEqual(hits, [], msg="Unexpected authuser / /u/N references:\n" + "\n".join(hits))
         manifest = json.loads((root / "extension" / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "4.0.13")
+        self.assertEqual(manifest["version"], "4.0.14")
 
     def test_attach_lease_wakes_coalesces_and_forwards_errors(self):
         _td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
@@ -543,6 +554,42 @@ class BridgeRPCTests(unittest.TestCase):
             )
             self.assertEqual(st_err, 400)
             self.assertEqual(d_err["error"]["code"], expected_code)
+
+    def test_idle_timeout_wake_renewal_and_usage_rpc(self):
+        td, cfg, bridge = self._start_bridge(ws_wait_sec=0.2)
+        peer = FakeExtensionPeer(bridge.ws_port_bound)
+        self.addCleanup(peer.close)
+        stale_ts = time.time() - 3600
+        bridge.ttl_sec, bridge.idle_sec = 7200, 120
+        bridge.mode_started_ts = stale_ts
+        bridge.summary["last_activity_ts"] = stale_ts
+        peer.send_json({"type": "STATUS_PUSH", "summary": {"auth_state": "OK", "active_leases": 0, "last_activity_ts": stale_ts}})
+        time.sleep(0.1)
+        self.assertEqual((bridge.mode, bridge.standby_reason), ("standby", "idle_timeout"))
+
+        # Waking from idle_timeout must refresh last_activity_ts so it does NOT re-enter standby
+        st_w, d_w = self._unix_req(cfg.sock_path, "POST", "/v1/wake", json_body={})
+        self.assertEqual(st_w, 200)
+        self.assertTrue(d_w["woke"])
+        self.assertTrue(d_w["renewed"])
+        time.sleep(0.45)
+        self.assertEqual((bridge.mode, bridge.standby_reason), ("guard", None))
+
+        # Proactive POST /v1/wake while already in guard renews mode_started_ts without flipping woke
+        bridge.mode_started_ts = time.time() - 7000
+        st_r, d_r = self._unix_req(cfg.sock_path, "POST", "/v1/wake", json_body={})
+        self.assertEqual(st_r, 200)
+        self.assertFalse(d_r["woke"])
+        self.assertTrue(d_r["renewed"])
+        self.assertLess(time.time() - bridge.mode_started_ts, 5.0)
+
+        # POST /v1/usage forwards RPC and persists usage into status.json
+        st_u, d_u = self._unix_req(cfg.sock_path, "POST", "/v1/usage", json_body={"force": True})
+        self.assertEqual(st_u, 200)
+        self.assertEqual(d_u["usage"]["current_pct"], 12)
+        st_disk = json.loads((td / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_disk["usage"]["current_pct"], 12)
+        self.assertEqual(st_disk["usage"]["weekly_pct"], 65)
 
 
 if __name__ == "__main__":
