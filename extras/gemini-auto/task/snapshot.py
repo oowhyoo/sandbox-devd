@@ -9,6 +9,7 @@ from task.blocker_routing import collect_needs_human_action
 from task.dispatcher import DISPATCHER_STATE_FILE
 from task.meta_audit import META_STATE_FILE, compute_system_efficiency_metrics
 from task.mission import DEFAULT_MISSIONS_FILE, read_done_ids, read_missions
+from task.parity import is_dormant_sandbox
 from task.schedule import is_time_deferred
 from task.router import inspect_account
 from task.service import cmd_ls
@@ -135,24 +136,28 @@ def _compact_quota(raw) -> dict:
 def _inspect_snapshot_sandbox(ctx: AccountContext, refresh_usage: bool, client_factory=UnixLeaseClient, vnc_state: dict = None) -> tuple:
     snap = inspect_account(ctx, client_factory=client_factory)
     st = read_account_status(ctx)
+    running = bool(snap.get("running"))
+    dormant = is_dormant_sandbox(snap)
     usage = _maybe_refresh_usage(ctx, snap, refresh_usage, client_factory)
-    tabs = _extract_normalized_tabs(st)
+    tabs = [] if dormant else _extract_normalized_tabs(st)
     merged_doc = {**st, **snap, "stop_reason": st.get("stop_reason") or snap.get("recent_halt_reason")}
-    human = describe_human_action(ctx.name, ctx.vnc_port, merged_doc, vnc_state=vnc_state)
+    human = {"needs_human_action": False, "vnc_url": None} if dormant else describe_human_action(ctx.name, ctx.vnc_port, merged_doc, vnc_state=vnc_state)
+    mode = "dormant" if dormant else (str(st.get("mode") or "guard") if running else "stopped")
     row = {
         "name": ctx.name,
         "vnc_port": ctx.vnc_port,
         "vnc_url": human["vnc_url"],
         "needs_human_action": human["needs_human_action"],
-        "running": bool(snap.get("running")),
-        "mode": str(st.get("mode") or ("guard" if snap.get("running") else "stopped")),
+        "running": running,
+        "dormant": dormant,
+        "mode": mode,
         "ws_connected": st.get("ws_connected"),
         "auth_state": str(snap.get("auth_state") or "UNKNOWN"),
         "stop_reason": st.get("stop_reason"),
         "signed_in_account": snap.get("signed_in_account") or "",
         "ext_version": snap.get("ext_version") or st.get("ext_version"),
         "active_leases": int(snap.get("active_leases") or 0),
-        "free_slots": int(snap.get("free_slots") or 0),
+        "free_slots": int(snap.get("free_slots") or 0) if running else 0,
         "recent_halt_reason": snap.get("recent_halt_reason") or "",
         "usage": _compact_usage(usage),
         "quota": _compact_quota(snap.get("quota")),
@@ -365,11 +370,12 @@ def _build_snapshot_summary(sandboxes: list, flat_tabs: list, active_tasks: list
     return {
         "sandboxes_total": len(sandboxes),
         "sandboxes_running": sum(1 for s in sandboxes if s["running"]),
+        "sandboxes_dormant": sum(1 for s in sandboxes if s.get("dormant")),
         "needs_human_action": len(needs_human),
         "needs_human_action_count": len(needs_human),
         "tabs_total": len(flat_tabs),
         "leases_active": sum(s["active_leases"] for s in sandboxes),
-        "free_slots_total": sum(s["free_slots"] for s in sandboxes),
+        "free_slots_total": sum(s["free_slots"] for s in sandboxes if s["running"]),
         "active_tasks": len(active_tasks),
         "missions_total": missions["total"],
         "missions_done": missions["counts"]["DONE"],
@@ -479,7 +485,7 @@ def _fmt_snapshot_sandboxes(sandboxes: list, tabs: list) -> list:
     for sb in sandboxes:
         ws = _ws_label(sb.get("ws_connected"))
         ext = sb.get("ext_version") or "?"
-        state = "running" if sb["running"] else "stopped"
+        state = "running" if sb["running"] else ("dormant" if sb.get("dormant") else "stopped")
         human_tag = f" | NEEDS_HUMAN_ACTION: {sb['vnc_url']}" if sb.get("needs_human_action") and sb.get("vnc_url") else ""
         lines.append(
             f"  - {sb['name']} | {state} ws={ws} auth={sb['auth_state']} "

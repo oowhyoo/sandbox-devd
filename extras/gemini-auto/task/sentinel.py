@@ -297,8 +297,8 @@ def build_mini_observer_prompt(root: pathlib.Path) -> str:
     _ = root
     return " ".join([
         "[GTask L2.5 Mini-Observer] Ultra-lightweight 4h health scan (strict budget: 1-3 RPCs, <=2% 5h quota).",
-        "STEP 1: Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (do NOT run gtask export or deep git diffs).",
-        "STEP 2: Check for silent friction: idle expiring quota, concurrency starvation, repeated failures/reopens, policy denies, or control-plane drift.",
+        "STEP 1: Read `/home/ffmx_debian/.local/share/gemini-auto/snapshot.json` and `/home/ffmx_debian/.local/share/gemini-auto/meta_audit_state.json` via `~/.local/bin/devctl read_file` first (do NOT run gtask export, deep git diffs, nonexistent CLI status flags, or temporary python scripts).",
+        "STEP 2: Check for silent friction: idle expiring quota, concurrency starvation, repeated failures/reopens, policy denies, or control-plane drift; if POLICY_DECISION_DENY occurs, use atomic File-Spool (`~/.local/bin/devctl write_file /home/ffmx_debian/.local/share/gemini-auto/spool/inbox/<id>.json` + `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/spool/outbox/<id>.json`).",
         "STEP 3: Output strictly one verdict line: `ALL_CLEAR` if healthy, or `ESCALATE: <concise 1-line reason>` if L3 deep neon trajectory audit is needed.",
     ])
 

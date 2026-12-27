@@ -188,6 +188,8 @@ def _collect_from_sandboxes(bucket: dict, items: Sequence) -> None:
     for item in items or ():
         if not isinstance(item, Mapping):
             continue
+        if item.get("running") is False and int(item.get("active_leases") or 0) == 0:
+            continue
         btype = classify_human_authority_blocker(item.get("recent_halt_reason") or item.get("reason"), item.get("auth_state"))
         if not btype:
             continue

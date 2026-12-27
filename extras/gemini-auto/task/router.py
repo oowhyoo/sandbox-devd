@@ -1,3 +1,5 @@
+import json
+import pathlib
 import time
 from typing import Callable, Optional
 
@@ -46,6 +48,9 @@ HARD_WEEKLY_PCT = 98.0
 _HALT_STATES = {"AUTH_REQUIRED", "CAPTCHA_HALT"}
 
 
+_EXT_MANIFEST_PATH = pathlib.Path(__file__).resolve().parent.parent / "extension" / "manifest.json"
+
+
 def parse_ext_version(ver: object) -> tuple:
     raw = str(ver or "").strip().lstrip("vV")
     parts = raw.split(".") if raw else []
@@ -54,8 +59,26 @@ def parse_ext_version(ver: object) -> tuple:
     return tuple(int(p) for p in parts)
 
 
-def latest_ext_version(snaps: list) -> tuple:
-    parsed = [parse_ext_version(s.get("ext_version")) for s in snaps if isinstance(s, dict)]
+def read_disk_ext_version(manifest_path: Optional[pathlib.Path] = None) -> tuple:
+    path = _EXT_MANIFEST_PATH if manifest_path is None else pathlib.Path(manifest_path)
+    if not path.is_file():
+        return ()
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ()
+    return parse_ext_version(doc.get("version")) if isinstance(doc, dict) else ()
+
+
+def latest_ext_version(snaps: list, disk_version: Optional[tuple] = None) -> tuple:
+    parsed = [
+        parse_ext_version(s.get("ext_version"))
+        for s in (snaps or [])
+        if isinstance(s, dict) and s.get("running", True)
+    ]
+    disk_ver = read_disk_ext_version() if disk_version is None else disk_version
+    if disk_ver:
+        parsed.append(disk_ver)
     valid = [p for p in parsed if p]
     return max(valid) if valid else ()
 
@@ -348,7 +371,7 @@ def _select_auto_sandbox(
     ts_now = time.time() if now_ts is None else float(now_ts)
     snaps = list_account_snapshots(root=root, client_factory=client_factory)
     in_flight = collect_in_flight_leases(root)
-    latest_ext = latest_ext_version(snaps)
+    latest_ext = latest_ext_version(snaps, disk_version=())
     policy = build_budget_policy(root=root, now_ts=ts_now)
     budgets = [
         build_account_budget(s, latest_ext=latest_ext, now_ts=ts_now, in_flight_meta=in_flight.get(s["name"]))

@@ -29,7 +29,7 @@ from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_audit import META_STATE_FILE, META_TITLE, _count_mission_demand, maybe_trigger_reactive_meta_audit
 from task.sentinel import MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, evaluate_l05_sentinel, run_escalation_ladder
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_with_archive, run_mission_tick
-from task.parity import build_parity_readiness_map, format_patrol_account_row, run_idle_parity_gate
+from task.parity import build_parity_readiness_map, format_patrol_account_row, is_dormant_sandbox, run_idle_parity_gate
 from task.policy_recovery import handle_patrol_policy_taint
 from task.portfolio_patrol import run_portfolio_patrol
 from task.quota import QuotaStore, detect_quota_signal
@@ -324,6 +324,8 @@ def _record_sandbox_halts(snaps: list, qstore: QuotaStore, vnc_by_acct: Optional
     clear_recovered_captcha_cooldowns(qstore, snaps)
     alerts = []
     for s in snaps:
+        if is_dormant_sandbox(s):
+            continue
         challenged, fallback = is_account_challenged(s)
         if challenged:
             reason = str(s.get("recent_halt_reason") or "").lower() or fallback
@@ -601,7 +603,8 @@ def _maybe_run_portfolio(store: TaskStore, snaps: list, cfg: dict) -> Optional[d
 def _collect_patrol_human_actions(root: pathlib.Path, snaps: list, sandbox_alerts: list, health_anomalies: list, supervised: Optional[dict]) -> list:
     mdoc = read_missions(root / DEFAULT_MISSIONS_FILE) or {}
     blocked = supervised.get("repo_blocked") if isinstance(supervised, dict) else []
-    return collect_needs_human_action({"sandboxes": snaps, "sandbox_alerts": sandbox_alerts, "health_anomalies": health_anomalies, "repo_blocked": blocked or [], "missions": mdoc.get("missions") or []})
+    active_snaps = [s for s in snaps if not is_dormant_sandbox(s)]
+    return collect_needs_human_action({"sandboxes": active_snaps, "sandbox_alerts": sandbox_alerts, "health_anomalies": health_anomalies, "repo_blocked": blocked or [], "missions": mdoc.get("missions") or []})
 
 
 def _append_dispatcher_stale(root: pathlib.Path, anomalies: list) -> None:
@@ -672,6 +675,14 @@ def _refresh_snap_quotas(snaps: list, qstore: QuotaStore, quota_hits: list) -> N
         for s in snaps:
             s["quota"] = qstore.summarize_account(s["name"])
 
+
+def _resolve_parity_opts(cfg: dict, client_factory: Callable) -> dict:
+    parity_opts = dict(cfg.get("parity_opts") or {})
+    if client_factory is not UnixLeaseClient and "auto_reload" not in parity_opts and "restart_fn" not in parity_opts:
+        parity_opts["auto_reload"] = False
+    return parity_opts
+
+
 def cmd_patrol(
     store: TaskStore,
     opts: Optional[dict] = None,
@@ -715,7 +726,7 @@ def cmd_patrol(
     _append_dispatcher_stale(store.root, health_anomalies)
     spool_summary = process_spool_inbox(store.root)
     readiness_map = build_parity_readiness_map(snaps)
-    parity = run_idle_parity_gate(store.root, snaps, opts=cfg.get("parity_opts"))
+    parity = run_idle_parity_gate(store.root, snaps, opts=_resolve_parity_opts(cfg, client_factory))
     skills_sync = auto_sync_idle_sandboxes(store, snaps, opts=cfg.get("skills_sync_opts"), client_factory=client_factory)
     acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps, active_tasks=tasks)
     portfolio_patrol = _maybe_run_portfolio(store, snaps, cfg)

@@ -10,6 +10,7 @@ from typing import Callable, Optional
 
 from task.router import latest_ext_version, parse_ext_version
 from task.store import write_json_atomic
+from task.vnc_ux import is_account_challenged
 
 PARITY_STATE_FILE = "parity_state.json"
 PARITY_COOLDOWN_SEC = 1800
@@ -43,12 +44,19 @@ def detect_self_sandbox(explicit: str = "", env: Optional[dict] = None) -> str:
     return ""
 
 
+def is_dormant_sandbox(snap: object) -> bool:
+    """True when a sandbox is intentionally stopped with zero active leases."""
+    return isinstance(snap, dict) and not bool(snap.get("running")) and int(snap.get("active_leases") or 0) == 0
+
+
 def _readiness_reasons(snap: dict, ext_ver: str, ext_lagging: bool, warm: Optional[dict]) -> list:
     if not snap.get("running"):
-        return ["offline"]
+        return ["dormant"] if is_dormant_sandbox(snap) else ["offline"]
     reasons = []
     if str(snap.get("auth_state") or "").upper() != "OK":
         reasons.append("auth_not_ok")
+    if is_account_challenged(snap)[0]:
+        reasons.append("challenged")
     if not parse_ext_version(ext_ver):
         reasons.append("ext_version_missing")
     elif ext_lagging:
@@ -60,38 +68,47 @@ def _readiness_reasons(snap: dict, ext_ver: str, ext_lagging: bool, warm: Option
     return reasons
 
 
+def _warm_pool_fields(raw_warm: object) -> tuple:
+    warm = raw_warm if isinstance(raw_warm, dict) else None
+    if warm is None:
+        return None, {
+            "warm_pool_present": False,
+            "warm_pool_ready": False,
+            "warm_pool_hits": None,
+            "warm_pool_misses": None,
+        }
+    return warm, {
+        "warm_pool_present": True,
+        "warm_pool_ready": bool(warm.get("ready")),
+        "warm_pool_hits": int(warm.get("hits") or 0),
+        "warm_pool_misses": int(warm.get("misses") or 0),
+    }
+
+
 def evaluate_sandbox_readiness(snap: dict, latest_ext: tuple = ()) -> dict:
     ext_ver = str(snap.get("ext_version") or "").strip()
-    parsed = parse_ext_version(ext_ver)
-    ext_lagging = bool(latest_ext and parsed < latest_ext)
-    raw_warm = snap.get("warm_pool")
-    warm = raw_warm if isinstance(raw_warm, dict) else None
-    warm_present = warm is not None
-    warm_ready = bool(warm.get("ready")) if warm is not None else False
-    reasons = _readiness_reasons(snap, ext_ver, ext_lagging, warm)
     running = bool(snap.get("running"))
-    auth_ok = str(snap.get("auth_state") or "").upper() == "OK"
-    parity_ready = bool(running and auth_ok and not ext_lagging and warm_present)
+    ext_lagging = bool(running and latest_ext and parse_ext_version(ext_ver) < latest_ext)
+    warm, warm_fields = _warm_pool_fields(snap.get("warm_pool"))
+    reasons = _readiness_reasons(snap, ext_ver, ext_lagging, warm)
+    auth_ok = str(snap.get("auth_state") or "").upper() == "OK" and not is_account_challenged(snap)[0]
     return {
         "ext_version": ext_ver or "unknown",
         "ext_lagging": ext_lagging,
-        "warm_pool_present": warm_present,
-        "warm_pool_ready": warm_ready,
-        "warm_pool_hits": int(warm.get("hits") or 0) if warm is not None else None,
-        "warm_pool_misses": int(warm.get("misses") or 0) if warm is not None else None,
-        "parity_ready": parity_ready,
+        **warm_fields,
+        "parity_ready": bool(running and auth_ok and not ext_lagging and warm is not None),
         "readiness_reason": ",".join(reasons) if reasons else "ok",
         "readiness_reasons": reasons,
     }
 
 
-def _latest_ext_label(snaps: list) -> str:
-    latest_t = latest_ext_version(snaps)
+def _latest_ext_label(snaps: list, disk_version: Optional[tuple] = None) -> str:
+    latest_t = latest_ext_version(snaps, disk_version=disk_version)
     return ".".join(str(p) for p in latest_t) if latest_t else ""
 
 
-def build_parity_readiness_map(snaps: list) -> dict:
-    latest_t = latest_ext_version(snaps)
+def build_parity_readiness_map(snaps: list, disk_version: Optional[tuple] = None) -> dict:
+    latest_t = latest_ext_version(snaps, disk_version=disk_version)
     return {
         str(s.get("name") or ""): evaluate_sandbox_readiness(s, latest_ext=latest_t)
         for s in snaps
@@ -106,6 +123,7 @@ def format_patrol_account_row(snap: dict, acct_quota: dict, readiness_map: Optio
     return {
         "name": name,
         "running": snap["running"],
+        "dormant": is_dormant_sandbox(snap),
         "auth_state": snap["auth_state"],
         "needs_human_action": bool(snap.get("needs_human_action")),
         "vnc_url": snap.get("vnc_url"),
@@ -120,7 +138,7 @@ def format_patrol_account_row(snap: dict, acct_quota: dict, readiness_map: Optio
         "active_leases": snap["active_leases"],
         "active_worker_leases": q.get("active_worker_leases", snap["active_leases"]),
         "active_control_leases": q.get("active_control_leases", 0),
-        "free_slots": snap["free_slots"],
+        "free_slots": snap["free_slots"] if snap.get("running") else 0,
         "turns_5h": ((snap.get("quota") or {}).get("turns_5h") or {}).get("total", 0),
         "cooldowns": len((snap.get("quota") or {}).get("cooldowns") or []),
         "current_pct": q.get("current_pct"),
@@ -171,6 +189,18 @@ def _default_restart_account(account_name: str) -> tuple:
     return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
 
 
+def _parity_ineligible_decision(snap: dict, rd: dict) -> Optional[tuple]:
+    if not snap.get("running"):
+        return "skip", ("dormant" if is_dormant_sandbox(snap) else "offline")
+    if str(snap.get("auth_state") or "").upper() != "OK":
+        return "skip", "auth_not_ok"
+    if is_account_challenged(snap)[0]:
+        return "skip", "challenged"
+    if rd["parity_ready"]:
+        return "none", "ready"
+    return None
+
+
 def _parity_action_for(snap: dict, rd: dict, ctx: dict) -> dict:
     name = str(snap.get("name") or "")
     leases = int(snap.get("active_leases") or 0)
@@ -182,12 +212,9 @@ def _parity_action_for(snap: dict, rd: dict, ctx: dict) -> dict:
         "active_leases": leases,
         "readiness_reason": rd["readiness_reason"],
     }
-    if not snap.get("running"):
-        return {**base, "eligible": False, "action": "skip", "reason": "offline"}
-    if str(snap.get("auth_state") or "").upper() != "OK":
-        return {**base, "eligible": False, "action": "skip", "reason": "auth_not_ok"}
-    if rd["parity_ready"]:
-        return {**base, "eligible": False, "action": "none", "reason": "ready"}
+    ineligible = _parity_ineligible_decision(snap, rd)
+    if ineligible is not None:
+        return {**base, "eligible": False, "action": ineligible[0], "reason": ineligible[1]}
     if ctx["self_sandbox"] and name == ctx["self_sandbox"]:
         return {**base, "eligible": False, "action": "deferred_self_container", "reason": "self_container_protected"}
     if leases > 0:
@@ -214,6 +241,7 @@ def _maybe_trigger_restart(item: dict, opts: dict, ctx: dict) -> Optional[dict]:
 
 def _eval_parity_snaps(snaps: list, readiness: dict, eff_opts: dict, ctx: dict) -> tuple:
     candidates, deferred, triggered = [], [], []
+    max_reloads = max(1, int(eff_opts.get("max_reloads_per_tick", 1)))
     for snap in snaps:
         name = str(snap.get("name") or "")
         if not name:
@@ -221,9 +249,10 @@ def _eval_parity_snaps(snaps: list, readiness: dict, eff_opts: dict, ctx: dict) 
         item = _parity_action_for(snap, readiness[name], ctx)
         if item["eligible"]:
             candidates.append(item)
-            hit = _maybe_trigger_restart(item, eff_opts, ctx)
-            if hit is not None:
-                triggered.append(hit)
+            if len(triggered) < max_reloads:
+                hit = _maybe_trigger_restart(item, eff_opts, ctx)
+                if hit is not None:
+                    triggered.append(hit)
         elif item["action"].startswith("deferred_"):
             deferred.append(item)
     return candidates, deferred, triggered
@@ -233,20 +262,21 @@ def run_idle_parity_gate(root: pathlib.Path, snaps: list, opts: Optional[dict] =
     cfg = opts if isinstance(opts, dict) else {}
     state = _read_parity_state(root)
     raw_last = state.get("last_attempts")
-    auto_reload = bool(cfg.get("auto_reload", state.get("auto_reload", False)))
+    auto_reload = bool(cfg.get("auto_reload", state.get("auto_reload", True)))
+    disk_version = cfg.get("disk_version")
     ctx = {
         "self_sandbox": detect_self_sandbox(str(cfg.get("self_account") or "")),
         "cooldown_sec": max(0, int(cfg.get("cooldown_sec", PARITY_COOLDOWN_SEC))),
         "now_ts": time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"]),
         "last_attempts": dict(raw_last) if isinstance(raw_last, dict) else {},
     }
-    readiness = build_parity_readiness_map(snaps)
+    readiness = build_parity_readiness_map(snaps, disk_version=disk_version)
     candidates, deferred, triggered = _eval_parity_snaps(snaps, readiness, {**cfg, "auto_reload": auto_reload}, ctx)
     if triggered:
         state["last_attempts"] = ctx["last_attempts"]
         write_json_atomic(pathlib.Path(root) / PARITY_STATE_FILE, state)
     return {
-        "latest_ext_version": _latest_ext_label(snaps),
+        "latest_ext_version": _latest_ext_label(snaps, disk_version=disk_version),
         "self_sandbox": ctx["self_sandbox"],
         "auto_reload": auto_reload,
         "candidates": candidates,
