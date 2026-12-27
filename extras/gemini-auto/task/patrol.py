@@ -20,6 +20,7 @@ from task.exception_wake import (
     prepare_supervision_anomalies,
     wake_exception_handler,
 )
+from task.blocker_routing import collect_needs_human_action
 from task.dag_kernel import compute_pacing_state
 from task.dispatcher import DISPATCHER_STATE_FILE, detect_dispatcher_stale_anomaly
 from task.lease_gc import TERMINAL_MISSION_STATES, reclaim_halted_terminal_tasks, reconcile_live_leases, release_task_lease_quietly
@@ -47,6 +48,7 @@ from task.vnc_ux import clear_recovered_captcha_cooldowns, is_account_challenged
 PATROL_LOG_MAX_LINES = 200
 STALE_TMP_AGE_SEC = 3600
 DEFAULT_PATROL_IDLE = "10m"
+
 
 
 def _refresh_account_usage(acct, client_factory: Callable, force: bool = False, max_age_sec: int = 300) -> Optional[dict]:
@@ -647,6 +649,12 @@ def _maybe_run_portfolio(store: TaskStore, snaps: list, cfg: dict) -> Optional[d
     return run_portfolio_patrol(store, snaps, opts=p_opts)
 
 
+def _collect_patrol_human_actions(root: pathlib.Path, snaps: list, sandbox_alerts: list, health_anomalies: list, supervised: Optional[dict]) -> list:
+    mdoc = read_missions(root / DEFAULT_MISSIONS_FILE) or {}
+    blocked = supervised.get("repo_blocked") if isinstance(supervised, dict) else []
+    return collect_needs_human_action({"sandboxes": snaps, "sandbox_alerts": sandbox_alerts, "health_anomalies": health_anomalies, "repo_blocked": blocked or [], "missions": mdoc.get("missions") or []})
+
+
 def _append_dispatcher_stale(root: pathlib.Path, anomalies: list) -> None:
     hit = detect_dispatcher_stale_anomaly(root)
     if hit is not None:
@@ -709,13 +717,7 @@ def cmd_patrol(
     pruned = cmd_prune(store, idle_spec=idle_spec, client_factory=client_factory)
     pruned_ids = list(pruned.get("reclaimed_ids") or [])
     stuck_worker_ids = {str(a.get("task_id") or "") for a in stuck_worker_tabs if a.get("task_id")}
-    mission_reclaimed = _reclaim_finished_mission_leases(
-        store,
-        tasks,
-        set(pruned_ids),
-        client_factory,
-        stuck_worker_ids=stuck_worker_ids,
-    )
+    mission_reclaimed = _reclaim_finished_mission_leases(store, tasks, set(pruned_ids), client_factory, stuck_worker_ids=stuck_worker_ids)
     control_reclaimed, halted_anomalies = _reclaim_control_and_audit_halted_leases(
         store, tasks, set(pruned_ids) | set(mission_reclaimed), client_factory, cfg=cfg,
     )
@@ -743,6 +745,7 @@ def cmd_patrol(
             exc_ctx = {"health_anomalies": wake_anoms[:5], "pacing": pacing_summary, "quota_alerts": quota_hits}
             exception_wake = wake_exception_handler(store, exc_triggers, opts={"context": exc_ctx}, client_factory=client_factory)
         reactive_meta = maybe_trigger_reactive_meta_audit(store, supervised, wake_anoms, client_factory=client_factory)
+    needs_human = _collect_patrol_human_actions(store.root, snaps, sandbox_alerts, health_anomalies, supervised)
     entry = {
         "ok": True,
         "ts": utc_now_iso(),
@@ -751,7 +754,7 @@ def cmd_patrol(
         "pacing": pacing_summary,
         "routing_deferrals": routing_deferrals,
         "sandbox_alerts": sandbox_alerts,
-        "needs_human_action": vnc_ux["needs_human_action"],
+        "needs_human_action": needs_human or vnc_ux["needs_human_action"],
         "vnc_actions": vnc_ux["actions"],
         "health_anomalies": health_anomalies,
         "stuck_worker_tabs": stuck_worker_tabs,

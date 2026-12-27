@@ -4,6 +4,7 @@ import time
 from typing import Callable, Optional
 
 from swarm.lease_client import UnixLeaseClient
+from task.blocker_routing import all_repo_blocks_human_authority, is_human_authority_blocker
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.mission import _is_self_infra_card, read_missions_with_archive
 from task.schedule import is_time_deferred
@@ -47,7 +48,7 @@ _REACTIVE_SUPERVISED_REASONS = (
     "repo_harness_tampered",
     "dead_stream_stall_rotation_budget_exhausted",
 )
-_REACTIVE_ANOMALY_KINDS = ("bridge_ws_disconnected", "auth_required_detected", "reload_budget_exhausted")
+_REACTIVE_ANOMALY_KINDS = ("bridge_ws_disconnected", "reload_budget_exhausted")
 
 
 def _default_state() -> dict:
@@ -594,19 +595,26 @@ def _build_meta_prompt(
     ])
 
 
+def _supervised_reactive_trigger(supervised: Optional[dict]) -> str:
+    if not isinstance(supervised, dict):
+        return ""
+    if supervised.get("ok") is False:
+        return f"supervised_error:{supervised.get('error') or 'unknown'}"
+    reason = str(supervised.get("reason") or "")
+    if reason == "all_missions_repo_blocked" and all_repo_blocks_human_authority(supervised):
+        return ""
+    return f"supervised_{reason}" if reason in _REACTIVE_SUPERVISED_REASONS else ""
+
+
 def _detect_reactive_trigger(supervised: Optional[dict], health_anomalies: Optional[list]) -> str:
-    if isinstance(supervised, dict):
-        if supervised.get("ok") is False:
-            return f"supervised_error:{supervised.get('error') or 'unknown'}"
-        reason = str(supervised.get("reason") or "")
-        if reason in _REACTIVE_SUPERVISED_REASONS:
-            return f"supervised_{reason}"
+    sup = _supervised_reactive_trigger(supervised)
+    if sup:
+        return sup
     for item in health_anomalies or []:
-        if not isinstance(item, dict):
-            continue
-        kind = str(item.get("kind") or "")
-        if kind in _REACTIVE_ANOMALY_KINDS:
-            return f"anomaly_{kind}"
+        if isinstance(item, dict):
+            kind = str(item.get("kind") or "")
+            if kind in _REACTIVE_ANOMALY_KINDS and not is_human_authority_blocker(kind):
+                return f"anomaly_{kind}"
     return ""
 
 
