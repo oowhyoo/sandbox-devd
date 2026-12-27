@@ -24,6 +24,7 @@ LOCK_FILE = ".memory.lock"
 PLAYBOOK_SCHEMA_VERSION = 1
 
 DEFAULT_TOP_K = 3
+MAX_ACTIVE_PLAYBOOKS = 12
 DEFAULT_MAX_INJECT_CHARS = 900
 DEFAULT_MAX_EPISODES = 250
 DEFAULT_PRUNE_MIN_HITS = 5
@@ -58,13 +59,6 @@ _KNOWN_DISTILLERS = (
         "Zero-Deny Atomic devctl Commands",
         "Avoid &&-chained devctl calls and /tmp/ script execution; use single atomic devctl commands, devctl edit_file/write_file, and explicit test entrypoints.",
         ("devctl", "policy", "atomic"),
-    ),
-    (
-        ("--no-verify", "harness_drift", "commit_deferred", "guardrail"),
-        "harness_guard",
-        "Respect commit_deferred Without Hook Bypass",
-        "Never bypass pre-commit hooks (--no-verify) or edit guarded harness files; verify tests/harness gates and leave changes ready under commit_deferred.",
-        ("git", "harness", "commit_deferred", "policy"),
     ),
     (
         ("gauto restart", "own container", "active_leases", "self-host"),
@@ -436,6 +430,41 @@ def _rehab_reason(pb: dict, cfg: dict) -> str:
     return ""
 
 
+def _cap_eviction_key(pb: dict) -> tuple:
+    ts = parse_iso_ts(pb.get("last_helped_at"))
+    if ts is None:
+        ts = parse_iso_ts(pb.get("created_at"))
+    return (_playbook_utility(pb), float(ts) if ts is not None else 0.0, str(pb.get("id") or ""))
+
+
+def _select_cap_eviction_pool(active: list, overflow: int, protected: set) -> list:
+    unpinned = [pb for pb in active if not pb.get("pinned") and str(pb.get("id") or "") not in protected]
+    if len(unpinned) >= overflow:
+        return unpinned
+    fallback = [pb for pb in active if str(pb.get("id") or "") not in protected]
+    return fallback if fallback else active
+
+
+def _enforce_active_playbook_cap(
+    doc: dict,
+    now_iso: str,
+    exclude_ids: Optional[set] = None,
+    cap: int = MAX_ACTIVE_PLAYBOOKS,
+    dry_run: bool = False,
+) -> list:
+    active = [pb for pb in doc["playbooks"] if pb.get("active", True)]
+    overflow = len(active) - max(1, int(cap))
+    if overflow <= 0:
+        return []
+    pool = sorted(_select_cap_eviction_pool(active, overflow, exclude_ids or set()), key=_cap_eviction_key)
+    evicted_ids = []
+    for victim in pool[:overflow]:
+        evicted_ids.append(str(victim.get("id") or ""))
+        if not dry_run:
+            victim.update({"active": False, "pruned_reason": "cap_evicted", "pruned_at": now_iso, "updated_at": now_iso})
+    return evicted_ids
+
+
 def _apply_rehab_to_doc(doc: dict, cfg: dict, now_iso: str) -> tuple:
     dry_run = bool(cfg.get("dry_run", False))
     rehab_ids = []
@@ -579,8 +608,7 @@ class MemoryStore:
         )
         if external_halt:
             episode["external_infra_halt"] = True
-        promoted_id = ""
-        created = False
+        promoted_id, created, cap_evicted = "", False, []
         should_promote = (
             bool(promote)
             and not external_halt
@@ -593,9 +621,10 @@ class MemoryStore:
             if should_promote:
                 doc = _read_playbooks_doc(self.playbooks_path)
                 promoted_id, created = _upsert_distilled_playbook(doc, distilled, event, now_iso)
+                cap_evicted = _enforce_active_playbook_cap(doc, now_iso, exclude_ids={promoted_id} if created else None)
                 doc["updated_at"] = now_iso
                 write_json_atomic(self.playbooks_path, doc)
-        return {"episode": episode, "promoted_playbook_id": promoted_id, "created": created}
+        return {"episode": episode, "promoted_playbook_id": promoted_id, "created": created, "cap_evicted_ids": cap_evicted}
 
     def compact_summaries(self, dry_run: bool = False) -> dict:
         with _FileLock(self.lock_path):
@@ -616,7 +645,8 @@ class MemoryStore:
             checked = len(doc["playbooks"])
             rehab_ids, rehab_reasons = _apply_rehab_to_doc(doc, cfg, now_iso)
             pruned_ids, reasons = _apply_prune_to_doc(doc, now_ts, cfg, now_iso)
-            if (pruned_ids or rehab_ids) and not dry_run:
+            cap_evicted = _enforce_active_playbook_cap(doc, now_iso, exclude_ids=set(rehab_ids), dry_run=dry_run)
+            if (pruned_ids or rehab_ids or cap_evicted) and not dry_run:
                 doc["updated_at"] = now_iso
                 write_json_atomic(self.playbooks_path, doc)
             active_remaining = sum(1 for pb in doc["playbooks"] if pb.get("active", True))
@@ -626,6 +656,7 @@ class MemoryStore:
             "reasons": reasons,
             "rehabilitated_ids": rehab_ids,
             "rehabilitated_reasons": rehab_reasons,
+            "cap_evicted_ids": cap_evicted,
             "active_remaining": active_remaining,
             "dry_run": dry_run,
         }
@@ -753,6 +784,8 @@ def get_memory_summary(root: Optional[pathlib.Path] = None) -> dict:
         "playbooks_total": len(doc["playbooks"]),
         "playbooks_active": len(active),
         "playbooks_inactive": len(inactive),
+        "playbooks_cap": MAX_ACTIVE_PLAYBOOKS,
+        "cap_evictions": sum(1 for pb in inactive if str(pb.get("pruned_reason") or "") == "cap_evicted"),
         "episodes_total": len(episodes),
         "updated_at": doc.get("updated_at") or "",
     }

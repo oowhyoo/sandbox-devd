@@ -39,6 +39,7 @@ from task.silent_friction import (
 from task.store import (
     TaskError, TaskStore, _FileLock, find_active_task_by_role, parse_iso_ts, utc_now_iso, write_json_atomic,
 )
+from task.trace_bundle import write_raw_failure_trace_bundle
 
 META_STATE_FILE = "meta_audit_state.json"
 META_AUDIT_DIR_REL = "~/.local/share/gemini-auto/audits"
@@ -519,7 +520,7 @@ def _build_meta_prompt_bundle(root: pathlib.Path, run_no: int, reason: str, bund
     return " ".join([
         f"You are the L3 Batch Trajectory Miner & System Auditor (Run #{run_no}, trigger={reason}). Audit systemic friction across workers, scheduling, and quota ROI—not individual PR reviews.",
         metric_line,
-        "STAGE 1 (Read-Only Static State): First read `/home/ffmx_debian/.local/share/gemini-auto/snapshot.json` and `/home/ffmx_debian/.local/share/gemini-auto/meta_audit_state.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`) to inspect sandboxes, idle/expiring quota, TURN_COMPLETED lease bloat, VERIFY_PENDING queues, and patrol/dispatcher health; never invent nonexistent CLI status flags or write temporary python helper scripts.",
+        "STAGE 1 (Read-Only Static State): First read `/home/ffmx_debian/.local/share/gemini-auto/snapshot.json`, `/home/ffmx_debian/.local/share/gemini-auto/meta_audit_state.json`, and `/home/ffmx_debian/.local/share/gemini-auto/audits/latest_raw_traces.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`) to inspect sandboxes, verbatim raw failure traces, idle/expiring quota, TURN_COMPLETED lease bloat, VERIFY_PENDING queues, and patrol/dispatcher health; never invent nonexistent CLI status flags or write temporary python helper scripts.",
         "STAGE 2 (Silent-Friction, DONE-Task Sampling & Drift Audit): (a) Mine ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\") and sample 1-2 recent DONE tasks (first 3 turns) directly via atomic File-Spool for `gtask export` (write `{\"id\":\"l3-exp-<task_id>\",\"cwd\":\"/home/ffmx_debian\",\"argv\":[\"gtask\",\"export\",\"<task_id>\"]}` to `/home/ffmx_debian/.local/share/gemini-auto/spool/inbox/l3-exp-<task_id>.json` via `~/.local/bin/devctl write_file`, then read `/home/ffmx_debian/.local/share/gemini-auto/spool/outbox/l3-exp-<task_id>.json` via `~/.local/bin/devctl read_file`; never invoke `devctl -- gtask export` directly) to flag POLICY_DECISION_DENY, sandbox-vs-host telemetry gaps, cold-start path/warmup waste, and high-churn retries; (b) inspect `git log`, normalized quota ROI in quota_state.json, idle account headroom, and systemd vs. control-plane.md drift; (c) flag bloated/drifting SKILL.md or AGENTS.md (changelogs, --help caches, no-ops).",
         f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, propose minimal concise SKILL.md / bootstrap fixes for recurring warmup waste (no verbose instruction bloat), then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20 so user tasks P1-P19 always preempt; never P5-P15; ONLY whitelisted P0_CONTROL_PLANE_SIGNALS [{p0_list}] may use severity=P0 / P1 fast lane with no run_at and single-flight <=1) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic, deduplicating or appending concise `l3_evidence` notes onto matching PENDING infra cards instead of duplicating work; (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
         "Zero-Deny Recovery & Guardrails: if POLICY_DECISION_DENY occurs, use atomic File-Spool (`~/.local/bin/devctl write_file /home/ffmx_debian/.local/share/gemini-auto/spool/inbox/<id>.json` + `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/spool/outbox/<id>.json`); never touch live devd, restart containers, bypass hooks or CAPTCHA/login, or delete user data.",
@@ -745,6 +746,7 @@ def run_trajectory_audit(
     devd_audit = summarize_devd_audit(audit_path)
     efficacy = evaluate_post_merge_efficacy(store.root, now_ts=now_ts, devd_audit_path=audit_path)
     prompt_health = summarize_prompt_health(store.root)
+    raw_traces = write_raw_failure_trace_bundle(store.root, devd_audit_path=audit_path)
     p0_fast_lane = bool(cfg.get("p0_fast_lane"))
     prompt_bundle = {
         "metrics": metrics, "memory_summary": mem_summary, "p0_fast_lane": p0_fast_lane,
@@ -776,7 +778,7 @@ def run_trajectory_audit(
         "trigger": reason, "task_id": res.get("task_id"), "account": res.get("account"), "model": res.get("model"),
         "reused": bool(res.get("reused")), "rotated": rotated, "metrics": metrics, "l3_metrics": l3_metrics,
         "devd_audit": devd_audit, "silent_friction": silent_friction, "prompt_health": prompt_health,
-        "efficacy": efficacy, "memory": mem_summary, "memory_maintenance": mem_maint, "p0_fast_lane": p0_fast_lane,
+        "efficacy": efficacy, "memory": mem_summary, "memory_maintenance": mem_maint, "raw_traces": raw_traces, "p0_fast_lane": p0_fast_lane,
     }
 
 
