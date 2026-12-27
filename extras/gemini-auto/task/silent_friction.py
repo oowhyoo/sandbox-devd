@@ -136,12 +136,44 @@ def _is_spool_outbox_404_poll(rec: dict) -> bool:
     return "spool/outbox/" in path_blob or path_blob.endswith("spool/outbox")
 
 
-def _accumulate_audit_record(summary: dict, rec: dict) -> None:
+def _norm_sid(raw: object) -> str:
+    s = str(raw or "").strip().lower()
+    return s[2:] if s.startswith("c_") and len(s) > 2 else s
+
+
+def collect_known_norn_sids(root: pathlib.Path) -> set:
+    """Collect normalized Norn task session IDs (sids) from TaskStore and missions."""
+    sids = set()
+    base = pathlib.Path(root)
+    try:
+        tasks = TaskStore(root=base).list_tasks()
+    except Exception:
+        tasks = []
+    for rec in tasks:
+        sid = _norm_sid(rec.get("sid")) if isinstance(rec, dict) else ""
+        if sid:
+            sids.add(sid)
+    for mission in read_missions_with_archive(base):
+        if not isinstance(mission, dict):
+            continue
+        for key in ("sid", "last_sid"):
+            sid = _norm_sid(mission.get(key))
+            if sid:
+                sids.add(sid)
+    return sids
+
+
+def _accumulate_audit_record(summary: dict, rec: dict, allowed_sids: Optional[set] = None) -> None:
     if str(rec.get("record_kind") or "").strip() == "client_timing":
         summary["excluded_client_timing"] += 1
         return
     if _is_spool_outbox_404_poll(rec):
         summary["spool_poll_404_count"] += 1
+        return
+    if allowed_sids is not None and _norm_sid(rec.get("sid")) not in allowed_sids:
+        summary["external_records"] += 1
+        if _is_nonzero_exit(rec):
+            summary["external_nonzero_exits"] += 1
         return
     summary["records_analyzed"] += 1
     if _is_policy_deny_record(rec):
@@ -154,16 +186,23 @@ def _accumulate_audit_record(summary: dict, rec: dict) -> None:
         summary["edit_failures"] += 1
 
 
-def summarize_devd_audit(audit_path: pathlib.Path = DEFAULT_DEVD_AUDIT_PATH, max_lines: int = 500) -> dict:
-    """Summarize devd audit.jsonl excluding noisy client_timing and spool/outbox 404 polls."""
+def summarize_devd_audit(
+    audit_path: pathlib.Path = DEFAULT_DEVD_AUDIT_PATH,
+    max_lines: int = 500,
+    norn_sids: Optional[set] = None,
+) -> dict:
+    """Summarize devd audit.jsonl excluding client_timing, spool 404 polls, and optional non-Norn sids."""
     summary = {
         "path": str(audit_path),
         "records_analyzed": 0,
         "excluded_client_timing": 0,
         "spool_poll_404_count": 0,
+        "external_records": 0,
+        "external_nonzero_exits": 0,
         "policy_denies": 0,
         "nonzero_exits": 0,
         "edit_failures": 0,
+        "devd_error_rate": 0.0,
     }
     if not audit_path.is_file() or max_lines <= 0:
         return summary
@@ -171,10 +210,13 @@ def summarize_devd_audit(audit_path: pathlib.Path = DEFAULT_DEVD_AUDIT_PATH, max
         lines = audit_path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
     except OSError:
         return summary
+    allowed = {_norm_sid(s) for s in norn_sids if _norm_sid(s)} if norn_sids is not None else None
     for line in lines:
         rec = _parse_audit_line(line)
         if rec is not None:
-            _accumulate_audit_record(summary, rec)
+            _accumulate_audit_record(summary, rec, allowed_sids=allowed)
+    analyzed = summary["records_analyzed"]
+    summary["devd_error_rate"] = round(summary["nonzero_exits"] / analyzed, 4) if analyzed > 0 else 0.0
     return summary
 
 

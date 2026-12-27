@@ -8,6 +8,7 @@ from app.diag_store import LogQuery, query_logs
 from gauto_ops import reap_idle_vnc
 from swarm.lease_client import UnixLeaseClient
 from task.anomalies import (
+    append_routine_yield_anomaly,
     build_task_tab_index,
     detect_dead_stream_stall_anomalies,
     detect_task_dead_stream_stall,
@@ -54,7 +55,6 @@ from task.vnc_ux import clear_recovered_captcha_cooldowns, is_account_challenged
 PATROL_LOG_MAX_LINES = 200
 STALE_TMP_AGE_SEC = 3600
 DEFAULT_PATROL_IDLE = "10m"
-
 
 
 def _refresh_account_usage(acct, client_factory: Callable, force: bool = False, max_age_sec: int = 300) -> Optional[dict]:
@@ -735,6 +735,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     gc_tids = list(lease_gc.get("reaped_task_ids") or [])
     all_reclaimed = list(dict.fromkeys(gc_tids + pruned_ids + mission_reclaimed + control_reclaimed + saturated_reclaimed))
     _append_dispatcher_stale(store.root, health_anomalies)
+    routine_pool_yield = append_routine_yield_anomaly(store.root, health_anomalies)
     spool_summary = process_spool_inbox(store.root)
     readiness_map = build_parity_readiness_map(snaps)
     parity = run_idle_parity_gate(store.root, snaps, opts=_resolve_parity_opts(cfg, client_factory))
@@ -763,6 +764,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
         "vnc_actions": vnc_ux["actions"],
         "challenge_missions_recovered": challenge_recovered,
         "health_anomalies": health_anomalies,
+        "routine_pool_yield": routine_pool_yield,
         "stuck_worker_tabs": stuck_worker_tabs,
         "repo_health": repo_health,
         "guards_woken": woken,

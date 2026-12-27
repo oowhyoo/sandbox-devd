@@ -20,10 +20,13 @@ MAX_EFFICACY_RECORDS = 50
 EFFICACY_IDLE_DEADBAND = 0.02
 EFFICACY_ERR_DEADBAND = 0.005
 P0_MAX_ATTEMPTS = 2
+MAX_SELF_INFRA_ENQUEUED_PER_2H = 2
+SELF_INFRA_THROTTLE_WINDOW_SEC = 7200
 _DISPATCHER_STATE_FILE = "dispatcher_state.json"
 _SELF_INFRA_MISSION_PREFIXES = ("META-", "ARCH-", "NORN-", "POL-")
 _SELF_INFRA_REPO_NAMES = frozenset({"gemini-auto", "sandbox-devd"})
 _ACTIVE_P0_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING"})
+_OPEN_INFRA_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING", "NEEDS_MERGE"})
 _REPEATED_P0_SIGNALS = frozenset({"deadlock_exception", "dispatch_stalled", "needs_merge_integration_loop"})
 P0_CONTROL_PLANE_SIGNALS = frozenset({
     "verify_pending_critic_deadlock",
@@ -197,7 +200,7 @@ def _iter_pending_infra_cards(missions: list) -> list:
     out = []
     for card in missions:
         if isinstance(card, dict) and str(card.get("status") or "").upper() == "PENDING":
-            if is_self_infra_mission(card):
+            if is_self_infra_mission(card) and not is_p0_self_infra_mission(card):
                 out.append((str(card.get("id") or "").strip(), card))
     return out
 
@@ -406,6 +409,98 @@ def _normalize_p0_card_opts(card_opts: dict) -> tuple:
     return opts, False
 
 
+def _recent_self_infra_enqueues(root: pathlib.Path, ts_now: float) -> list:
+    from task.meta_audit import META_STATE_FILE, _read_state
+
+    raw = _read_state(pathlib.Path(root) / META_STATE_FILE).get("self_infra_enqueue_timestamps")
+    return prune_window_timestamps(raw, ts_now, SELF_INFRA_THROTTLE_WINDOW_SEC)
+
+
+def _record_self_infra_enqueue(root: pathlib.Path, ts_now: float) -> list:
+    from task.meta_audit import META_STATE_FILE, _update_meta_state
+
+    def _updater(fresh: dict) -> None:
+        recent = prune_window_timestamps(fresh.get("self_infra_enqueue_timestamps"), ts_now, SELF_INFRA_THROTTLE_WINDOW_SEC)
+        recent.append(int(ts_now))
+        fresh["self_infra_enqueue_timestamps"] = recent
+
+    updated = _update_meta_state(pathlib.Path(root) / META_STATE_FILE, _updater)
+    return list(updated.get("self_infra_enqueue_timestamps") or [])
+
+
+def _iter_open_infra_cards(missions: list) -> list:
+    out = []
+    for card in missions:
+        if not isinstance(card, dict) or str(card.get("status") or "").upper() not in _OPEN_INFRA_STATES:
+            continue
+        if is_self_infra_mission(card) and not is_p0_self_infra_mission(card):
+            out.append((str(card.get("id") or "").strip(), card))
+    return out
+
+
+def _find_best_open_infra_card(missions: list, finding: dict) -> Optional[dict]:
+    target_id = str(finding.get("target_id") or "").strip()
+    finding_repo = normalize_repo_path(finding.get("repo") or "")
+    tokens = _finding_tokens(finding)
+    best_card = None
+    best_key = (-1, -1, -1, -1, "")
+    for cid, card in _iter_open_infra_cards(missions):
+        if target_id and cid == target_id:
+            return card
+        score, token_hits, repo_hit = _score_pending_infra_candidate(card, finding_repo, tokens)
+        key = (1 if cid.upper().startswith("NORN-") else 0, score, token_hits, repo_hit, cid)
+        if key > best_key:
+            best_key = key
+            best_card = card
+    return best_card
+
+
+def _enrich_open_infra_on_throttle(root: pathlib.Path, finding: dict, now_iso: str, recent_count: int) -> dict:
+    mpath = pathlib.Path(root) / DEFAULT_MISSIONS_FILE
+    ts_iso = now_iso or utc_now_iso()
+    base = {
+        "ok": True,
+        "capped": True,
+        "throttled": True,
+        "reason": "self_infra_2h_throttle",
+        "enqueued_in_2h": recent_count,
+        "max_per_2h": MAX_SELF_INFRA_ENQUEUED_PER_2H,
+    }
+    with _FileLock(mpath.with_name(".missions.lock")):
+        doc = read_missions(mpath)
+        best = _find_best_open_infra_card(doc.get("missions") or [], finding) if doc else None
+        if best is None:
+            return {**base, "action": "throttled", "enriched": False, "enriched_mission_id": ""}
+        entry = _build_evidence_entry(finding, ts_iso)
+        changed, deduped, count = _append_l3_evidence(best, entry)
+        if changed:
+            write_missions_compacted(mpath, doc)
+        return {
+            **base,
+            "action": "enriched",
+            "enriched": True,
+            "deduped": deduped,
+            "enriched_mission_id": str(best.get("id") or ""),
+            "l3_evidence_count": count,
+            "note": entry["note"],
+        }
+
+
+def _enqueue_p0_finding(root: pathlib.Path, opts: dict, now_iso: str, now_ts: Optional[float], dispatch_fn) -> dict:
+    sf_hit = _enrich_active_p0_card(root, opts, now_iso=now_iso)
+    if sf_hit is not None:
+        return {**sf_hit, "enriched": True}
+    sig = _extract_p0_signal_fields(opts)[0]
+    soak_aborted = abort_observation_soak_for_p0(root, str(opts.get("id") or ""), signal=sig, now_ts=now_ts)
+    res = _cmd_mission_add(pathlib.Path(root) / DEFAULT_MISSIONS_FILE, opts)
+    out = {"ok": True, "action": "enqueued", "enriched": False, "capped": False, "id": res["id"], "mission": res["mission"]}
+    if soak_aborted.get("aborted"):
+        out["soak_aborted"] = soak_aborted
+    if callable(dispatch_fn):
+        out["immediate_dispatch"] = dispatch_fn()
+    return out
+
+
 def enqueue_or_enrich_infra_finding(
     root: pathlib.Path,
     card_opts: dict,
@@ -413,26 +508,20 @@ def enqueue_or_enrich_infra_finding(
     now_ts: Optional[float] = None,
     dispatch_fn=None,
 ) -> dict:
-    """Enrich a matching PENDING infra card via dedup; enforce P0 whitelist, single-flight, and soak-abort."""
+    """Enrich matching infra card via dedup; enforce P0 fast-lane and 2h non-P0 self-infra throttle."""
     opts, is_p0 = _normalize_p0_card_opts(card_opts)
     if is_p0:
-        sf_hit = _enrich_active_p0_card(root, opts, now_iso=now_iso)
-        if sf_hit is not None:
-            return sf_hit
-        sig = _extract_p0_signal_fields(opts)[0]
-        soak_aborted = abort_observation_soak_for_p0(root, str(opts.get("id") or ""), signal=sig, now_ts=now_ts)
-        res = _cmd_mission_add(pathlib.Path(root) / DEFAULT_MISSIONS_FILE, opts)
-        out = {"ok": True, "action": "enqueued", "capped": False, "id": res["id"], "mission": res["mission"]}
-        if soak_aborted.get("aborted"):
-            out["soak_aborted"] = soak_aborted
-        if callable(dispatch_fn):
-            out["immediate_dispatch"] = dispatch_fn()
-        return out
+        return _enqueue_p0_finding(root, opts, now_iso, now_ts, dispatch_fn)
     enriched = enrich_pending_infra_card(root, opts, now_iso=now_iso)
     if enriched.get("action") == "enriched":
-        return enriched
+        return {**enriched, "enriched": True}
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    recent = _recent_self_infra_enqueues(root, ts_now)
+    if len(recent) >= MAX_SELF_INFRA_ENQUEUED_PER_2H:
+        return _enrich_open_infra_on_throttle(root, opts, now_iso=now_iso, recent_count=len(recent))
     res = _cmd_mission_add(pathlib.Path(root) / DEFAULT_MISSIONS_FILE, opts)
-    return {"ok": True, "action": "enqueued", "capped": False, "id": res["id"], "mission": res["mission"]}
+    _record_self_infra_enqueue(root, ts_now)
+    return {"ok": True, "action": "enqueued", "enriched": False, "capped": False, "id": res["id"], "mission": res["mission"]}
 
 
 def _read_json_file(path: pathlib.Path) -> dict:
@@ -467,12 +556,15 @@ def capture_friction_snapshot(
     now_ts: Optional[float] = None,
     devd_audit_path: Optional[pathlib.Path] = None,
     window_sec: int = EFFICACY_VERIFY_DELAY_SEC,
+    norn_sids: Optional[set] = None,
 ) -> dict:
     from task.meta_audit import DEFAULT_DEVD_AUDIT_PATH, compute_system_efficiency_metrics, summarize_devd_audit
+    from task.silent_friction import collect_known_norn_sids
 
     ts_now = time.time() if now_ts is None else float(now_ts)
     audit_path = pathlib.Path(devd_audit_path) if devd_audit_path else DEFAULT_DEVD_AUDIT_PATH
-    audit = summarize_devd_audit(audit_path)
+    scoped_sids = norn_sids if norn_sids is not None else (collect_known_norn_sids(pathlib.Path(root)) or None)
+    audit = summarize_devd_audit(audit_path, norn_sids=scoped_sids)
     analyzed = int(audit.get("records_analyzed") or 0)
     err_cnt = int(audit.get("error_records") if audit.get("error_records") is not None else audit.get("nonzero_exits") or 0)
     err_rate = round(err_cnt / analyzed, 4) if analyzed > 0 else 0.0
@@ -486,6 +578,7 @@ def capture_friction_snapshot(
         "devd_records_analyzed": analyzed,
         "devd_policy_denies": int(audit.get("policy_denies") or 0),
         "devd_nonzero_exits": int(audit.get("nonzero_exits") or 0),
+        "devd_external_nonzero_exits": int(audit.get("external_nonzero_exits") or 0),
         "devd_spool_poll_404_count": int(audit.get("spool_poll_404_count") or 0),
         "wake_count": wakes,
         "demand_idle_ratio": float(eff.get("demand_idle_ratio") or 0.0),

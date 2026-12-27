@@ -7,9 +7,12 @@ import time
 from typing import Optional
 
 DIAG_FILENAME = "diagnostics.jsonl"
+DIAG_ALERTS_FILENAME = "diagnostics_alerts.jsonl"
 EVENTS_FILENAME = "events.jsonl"
 MAX_DIAG_BYTES = 2_000_000
 COMPACT_TARGET_BYTES = 1_000_000
+MAX_ALERT_DIAG_BYTES = 512_000
+COMPACT_ALERT_TARGET_BYTES = 256_000
 RETENTION_SEC = 7 * 86400
 ANOMALY_GUARD_KINDS = frozenset({
     "entered_standby",
@@ -161,6 +164,22 @@ def compact_diag_file(
     tmp = diag_file.with_suffix(".tmp")
     tmp.write_bytes(payload)
     os.replace(tmp, diag_file)
+    if diag_file.name == DIAG_FILENAME:
+        alerts_file = diag_file.with_name(DIAG_ALERTS_FILENAME)
+        if alerts_file.is_file():
+            compact_diag_file(
+                alerts_file,
+                now,
+                retention_sec=retention_sec,
+                target_bytes=COMPACT_ALERT_TARGET_BYTES,
+            )
+
+
+def _append_diag_line(path: pathlib.Path, line: str, max_bytes: int, target_bytes: int, ts_now: float) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        f.write(line)
+    if path.stat().st_size > max_bytes:
+        compact_diag_file(path, ts_now, target_bytes=target_bytes)
 
 
 def append_diag(
@@ -182,13 +201,18 @@ def append_diag(
         "kind": str(kind),
         **sanitize_diag_fields(fields),
     }
+    line = json.dumps(rec, ensure_ascii=False) + "\n"
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
-        diag_file = state_dir / DIAG_FILENAME
-        with diag_file.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        if diag_file.stat().st_size > MAX_DIAG_BYTES:
-            compact_diag_file(diag_file, ts_now)
+        _append_diag_line(state_dir / DIAG_FILENAME, line, MAX_DIAG_BYTES, COMPACT_TARGET_BYTES, ts_now)
+        if sev in ("warn", "error"):
+            _append_diag_line(
+                state_dir / DIAG_ALERTS_FILENAME,
+                line,
+                MAX_ALERT_DIAG_BYTES,
+                COMPACT_ALERT_TARGET_BYTES,
+                ts_now,
+            )
     except OSError:
         pass
 
@@ -234,11 +258,29 @@ def _log_sort_key(rec: dict) -> tuple:
     return (float(rec.get("epoch") or 0.0), stream_ord, int(rec.get("_seq") or 0))
 
 
+def _dedup_diag_rows(primary_rows: list, alert_rows: list) -> list:
+    if not alert_rows:
+        return primary_rows
+    seen = set()
+    merged = []
+    for rec in primary_rows + alert_rows:
+        sig = json.dumps({k: v for k, v in rec.items() if k != "_seq"}, sort_keys=True, ensure_ascii=False)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        merged.append(rec)
+    return merged
+
+
 def query_logs(state_dir: pathlib.Path, query: Optional[LogQuery] = None, now: Optional[float] = None) -> list:
     q = query or LogQuery()
     ts_now = time.time() if now is None else float(now)
     cutoff = (ts_now - q.since_sec) if q.since_sec > 0 else 0.0
-    rows = _read_jsonl(state_dir / EVENTS_FILENAME, "guard") + _read_jsonl(state_dir / DIAG_FILENAME, "diag")
+    diag_rows = _dedup_diag_rows(
+        _read_jsonl(state_dir / DIAG_FILENAME, "diag"),
+        _read_jsonl(state_dir / DIAG_ALERTS_FILENAME, "diag"),
+    )
+    rows = _read_jsonl(state_dir / EVENTS_FILENAME, "guard") + diag_rows
     out = [rec for rec in rows if _matches_query(rec, q, cutoff)]
     out.sort(key=_log_sort_key)
     for rec in out:

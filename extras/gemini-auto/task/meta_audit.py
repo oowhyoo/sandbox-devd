@@ -34,7 +34,7 @@ from task.silent_friction import (
     DEFAULT_DEVD_AUDIT_PATH, DONE_SAMPLE_COUNT, DONE_SAMPLE_MAX_TURNS,
     build_silent_friction_state_snapshot, detect_sandbox_devd_gap, detect_silent_scope_drops,
     extract_opening_turn_signals, format_prompt_health_summary, format_silent_friction_summary,
-    load_devd_audit_records, sample_recent_done_tasks, summarize_devd_audit, summarize_prompt_health,
+    collect_known_norn_sids, load_devd_audit_records, sample_recent_done_tasks, summarize_devd_audit, summarize_prompt_health,
 )
 from task.store import (
     TaskError, TaskStore, _FileLock, find_active_task_by_role, parse_iso_ts, utc_now_iso, write_json_atomic,
@@ -743,7 +743,7 @@ def run_trajectory_audit(
     metrics = compute_system_efficiency_metrics(store.root, now_ts=now_ts)
     mem_maint = run_memory_maintenance(root=store.root, now_ts=now_ts)
     mem_summary = get_memory_summary(root=store.root)
-    devd_audit = summarize_devd_audit(audit_path)
+    devd_audit = summarize_devd_audit(audit_path, norn_sids=collect_known_norn_sids(store.root) or None)
     efficacy = evaluate_post_merge_efficacy(store.root, now_ts=now_ts, devd_audit_path=audit_path)
     prompt_health = summarize_prompt_health(store.root)
     raw_traces = write_raw_failure_trace_bundle(store.root, devd_audit_path=audit_path)

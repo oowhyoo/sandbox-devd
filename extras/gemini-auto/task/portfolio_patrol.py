@@ -17,6 +17,7 @@ import re
 import time
 from typing import Callable, Optional
 
+from task.anomalies import compute_routine_pool_yield
 from task.mission import (
     DEFAULT_MISSIONS_FILE,
     build_harvester_prompt,
@@ -439,6 +440,13 @@ def run_portfolio_patrol(
             "ok": True, "triggered": False, "quiet": False, "status": "STAGNATION_PAUSED",
             "eligibility": elig, "guards": guards,
         }
+    yield_info = compute_routine_pool_yield(store.root)
+    if yield_info["alert"]:
+        return {
+            "ok": True, "triggered": False, "quiet": False, "status": "ROUTINE_YIELD_PAUSED",
+            "reason": "routine_yield_degraded", "eligibility": elig, "guards": guards,
+            "routine_pool_yield": yield_info,
+        }
 
     signals = scan_portfolio_repos(
         projects_root=cfg.get("projects_root"),
@@ -551,6 +559,9 @@ def maybe_wake_quota_harvester(
     guards = evaluate_stagnation_guards(state)
     if guards["stagnated"]:
         return {"ok": True, "triggered": False, "skipped": True, "reason": "stagnation_paused", "expiring_accounts": expiring}
+    yield_info = compute_routine_pool_yield(store.root)
+    if yield_info["alert"]:
+        return {"ok": True, "triggered": False, "skipped": True, "reason": "routine_yield_degraded", "routine_pool_yield": yield_info, "expiring_accounts": expiring}
     cooldown = max(0, int(cfg.get("cooldown_sec") if cfg.get("cooldown_sec") is not None else HARVESTER_COOLDOWN_SEC))
     last_ts = float(state.get("last_harvester_ts") or 0.0)
     if not cfg.get("force") and (now_ts - last_ts) < cooldown:

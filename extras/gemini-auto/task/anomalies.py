@@ -5,7 +5,7 @@ import time
 from typing import Optional
 
 from account_ctx import read_account_status, resolve_account
-from app.diag_store import DIAG_FILENAME, extract_chat_id
+from app.diag_store import DIAG_ALERTS_FILENAME, DIAG_FILENAME, extract_chat_id
 from task.quota import CONTROL_PLANE_ROLES
 from task.store import parse_iso_ts
 
@@ -247,8 +247,9 @@ def _find_halt_anomaly(ctx, chat_url: str, lease=None, task_created_at=None) -> 
     status = _read_ctx_status(ctx)
     status_halted = _status_reflects_halt(status)
     cutoff_epoch = max(_coerce_epoch(task_created_at), _latest_guard_recovery_epoch(status, events_rows))
+    alert_rows = _read_jsonl_tail(ctx.state_dir / DIAG_ALERTS_FILENAME)
     diag_rows = _read_jsonl_tail(ctx.state_dir / DIAG_FILENAME)
-    for rows in (diag_rows, events_rows[-200:]):
+    for rows in (alert_rows, diag_rows, events_rows[-200:]):
         for row in reversed(rows):
             hit = _match_anomaly_row(row, chat_id)
             if not hit:
@@ -472,3 +473,77 @@ def detect_policy_tainted(text: object) -> Optional[dict]:
         "blocked_command": blocked_cmd,
         "signature": signature,
     }
+
+
+MISSIONS_ARCHIVE_FILENAME = "missions_archive.jsonl"
+ROUTINE_YIELD_WINDOW = 10
+ROUTINE_YIELD_MIN_SAMPLES = 5
+ROUTINE_YIELD_ALERT_THRESHOLD = 0.60
+ROUTINE_YIELD_MIN_PRIORITY = 15
+
+
+def _routine_yield_outcome(row: dict) -> str:
+    status = str(row.get("status") or "").strip().upper()
+    if status not in ("DONE", "AUTO_DROPPED"):
+        return ""
+    if str(row.get("severity") or "").strip().upper() == "P0":
+        return ""
+    raw_pri = row.get("priority")
+    try:
+        priority = 50 if raw_pri is None else int(raw_pri)
+    except (TypeError, ValueError):
+        priority = 50
+    return status if priority >= ROUTINE_YIELD_MIN_PRIORITY else ""
+
+
+def compute_routine_pool_yield(
+    root: pathlib.Path,
+    window: int = ROUTINE_YIELD_WINDOW,
+    min_samples: int = ROUTINE_YIELD_MIN_SAMPLES,
+    threshold: float = ROUTINE_YIELD_ALERT_THRESHOLD,
+) -> dict:
+    """Compute rolling routine (priority >= 15) merge yield over missions_archive.jsonl."""
+    win = max(1, int(window))
+    min_req = max(1, int(min_samples))
+    rows = _read_jsonl_tail(pathlib.Path(root) / MISSIONS_ARCHIVE_FILENAME, max_lines=max(200, win * 20))
+    outcomes = [out for row in rows if (out := _routine_yield_outcome(row))]
+    recent = outcomes[-win:]
+    merged = sum(1 for st in recent if st == "DONE")
+    auto_dropped = sum(1 for st in recent if st == "AUTO_DROPPED")
+    sample_count = merged + auto_dropped
+    yield_ratio = round(merged / sample_count, 4) if sample_count > 0 else 1.0
+    alert = sample_count >= min_req and yield_ratio < float(threshold)
+    return {
+        "window": win,
+        "sample_count": sample_count,
+        "merged": merged,
+        "auto_dropped": auto_dropped,
+        "yield_ratio": yield_ratio,
+        "alert": alert,
+    }
+
+
+def build_routine_yield_anomaly(summary: dict) -> Optional[dict]:
+    """Return routine_yield_degraded anomaly payload when routine_pool_yield alert is active."""
+    if not isinstance(summary, dict) or not summary.get("alert"):
+        return None
+    return {
+        "account": "host",
+        "kind": "routine_yield_degraded",
+        "count": int(summary.get("auto_dropped") or 0),
+        "window_sec": 0,
+        "window": int(summary.get("window") or ROUTINE_YIELD_WINDOW),
+        "sample_count": int(summary.get("sample_count") or 0),
+        "merged": int(summary.get("merged") or 0),
+        "auto_dropped": int(summary.get("auto_dropped") or 0),
+        "yield_ratio": float(summary.get("yield_ratio") or 0.0),
+    }
+
+
+def append_routine_yield_anomaly(root: pathlib.Path, anomalies: list) -> dict:
+    """Compute routine_pool_yield and append routine_yield_degraded anomaly when degraded."""
+    summary = compute_routine_pool_yield(root)
+    anom = build_routine_yield_anomaly(summary)
+    if anom is not None:
+        anomalies.append(anom)
+    return summary
