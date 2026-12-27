@@ -14,7 +14,10 @@ from task.meta_audit import (
     cmd_meta_audit,
     compute_system_efficiency_metrics,
     detect_modified_agent_docs,
+    detect_sandbox_devd_gap,
+    extract_opening_turn_signals,
     run_trajectory_audit,
+    sample_recent_done_tasks,
     should_trigger_critic,
     summarize_devd_audit,
     trigger_critic,
@@ -380,6 +383,208 @@ class TestL2CriticAndL3TrajectoryMiner(unittest.TestCase):
         s2 = {"reactive_cooldown_sec": 900, "last_reactive_trigger": "supervised_all_missions_repo_blocked", "reactive_repeat_count": 2}
         self.assertEqual(_compute_reactive_cooldown(s2, "supervised_all_missions_repo_blocked"), 14400)
         self.assertEqual(_compute_reactive_cooldown(s2, "anomaly_auth_required_detected"), 900)
+
+
+class TestSilentFrictionAndDoneSampling(unittest.TestCase):
+    def test_detect_sandbox_devd_gap_flags_hidden_early_exits_and_excludes_client_timing(self):
+        chat = {
+            "chat_id": "abc123def4560001",
+            "sid": "be29348840439d99",
+            "turns": [
+                {"turn_index": 0, "role": "user", "markdown": "Execute Mission USR-1"},
+                {
+                    "turn_index": 1,
+                    "role": "model",
+                    "markdown": "Probing devctl path in /working_dir/c_be29348840439d99",
+                    "tool_calls": [
+                        {"tool": "execute_bash", "command": "devctl -- git status", "exit_code": 127, "stderr": "devctl: command not found"},
+                        {"tool": "execute_bash", "command": "which devctl", "exit_code": 1, "stderr": ""},
+                        {"tool": "execute_bash", "command": "ls ~/.local/bin", "exit_code": 0, "output": "devctl"},
+                        {"tool": "execute_bash", "command": "~/.local/bin/devctl -- git status", "exit_code": 0},
+                    ],
+                },
+            ],
+        }
+        audit_records = [
+            {"sid": "be29348840439d99", "record_kind": "client_timing", "op": "run-argv", "exit_code": 0},
+            {"sid": "be29348840439d99", "record_kind": "client_timing", "op": "run-argv", "exit_code": 0},
+            {"sid": "be29348840439d99", "op": "run-argv", "cmd_head": "git status", "exit_code": 0},
+            {"sid": "other000000000000", "op": "run-argv", "cmd_head": "git status", "exit_code": 0},
+        ]
+        gap = detect_sandbox_devd_gap(chat, audit_records)
+        self.assertTrue(gap["flagged"])
+        self.assertEqual(gap["sandbox_tool_calls"], 4)
+        self.assertEqual(gap["devd_hits"], 1)
+        self.assertEqual(gap["telemetry_gap"], 3)
+        self.assertGreaterEqual(gap["gap_ratio"], 2.0)
+        self.assertEqual(gap["early_nonzero_exits"], 2)
+        self.assertIn("missing_path_devctl", gap["warmup_patterns"])
+        self.assertIn("early_nonzero_exits_hidden_from_devd", gap["reasons"])
+        self.assertIn("tool_calls_exceed_devd_hits", gap["reasons"])
+
+    def test_detect_sandbox_devd_gap_clean_session_is_not_flagged_and_respects_max_turns(self):
+        chat = {
+            "chat_id": "clean00000000001",
+            "sid": "1111222233334444",
+            "turns": [
+                {"turn_index": 0, "role": "user", "markdown": "Run tests"},
+                {
+                    "turn_index": 1,
+                    "role": "model",
+                    "markdown": "Running tests via devctl",
+                    "tool_calls": [
+                        {"tool": "execute_bash", "command": "~/.local/bin/devctl read_file AGENTS.md", "exit_code": 0},
+                        {"tool": "execute_bash", "command": "~/.local/bin/devctl -- python3 -m unittest", "exit_code": 0},
+                    ],
+                },
+                {"turn_index": 2, "role": "model", "markdown": "All tests passed."},
+                # Turn 4 (index 3) is outside the first 3 opening turns and must be ignored
+                {
+                    "turn_index": 3,
+                    "role": "model",
+                    "tool_calls": [
+                        {"tool": "execute_bash", "command": "devctl --help", "exit_code": 127},
+                        {"tool": "execute_bash", "command": "which devctl", "exit_code": 1},
+                    ],
+                },
+            ],
+        }
+        audit_records = [
+            {"sid": "1111222233334444", "op": "read_file", "exit_code": 0},
+            {"sid": "1111222233334444", "op": "run-argv", "exit_code": 0},
+        ]
+        signals = extract_opening_turn_signals(chat, max_turns=3)
+        self.assertEqual(signals["turns_inspected"], 3)
+        self.assertEqual(signals["early_nonzero_exits"], 0)
+        gap = detect_sandbox_devd_gap(chat, audit_records)
+        self.assertFalse(gap["flagged"])
+        self.assertEqual(gap["reasons"], [])
+        self.assertEqual(gap["telemetry_gap"], 0)
+
+    def test_markdown_only_export_extracts_sid_and_flags_text_friction(self):
+        chat = {
+            "chat_id": "mdonly0000000001",
+            "turns": [
+                {"turn_index": 0, "role": "user", "markdown": "Execute Mission USR-9"},
+                {
+                    "turn_index": 1,
+                    "role": "model",
+                    "markdown": (
+                        "In /working_dir/c_deadbeef12345678 I ran execute_bash `devctl -- git status` "
+                        "which exited with code 127 (devctl: command not found), then `which devctl` "
+                        "exited with code 1, then `devctl --help` before running ~/.local/bin/devctl."
+                    ),
+                },
+            ],
+        }
+        audit_records = [
+            {"sid": "deadbeef12345678", "op": "run-argv", "exit_code": 0},
+        ]
+        gap = detect_sandbox_devd_gap(chat, audit_records)
+        self.assertEqual(gap["detected_sid"], "deadbeef12345678")
+        self.assertEqual(gap["devd_hits"], 1)
+        self.assertTrue(gap["flagged"])
+        self.assertIn("missing_path_devctl", gap["warmup_patterns"])
+        self.assertIn("help_or_version_probe", gap["warmup_patterns"])
+
+    def test_l3_done_task_sampling_detects_recurring_warmup_and_deduplicates_across_ticks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            root.mkdir(parents=True)
+            _setup_accounts(root, names=("pro",))
+            store = TaskStore(root=root)
+
+            # Seed 2 DONE user tasks + 1 DONE META task (META must be ignored)
+            t1_chat_id = "aaaa1111bbbb2222"
+            t2_chat_id = "cccc3333dddd4444"
+            (root / "tasks.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "tasks": {
+                        "t_done01": {
+                            "task_id": "t_done01",
+                            "account": "pro",
+                            "chat_url": f"https://gemini.google.com/app/{t1_chat_id}",
+                            "status": "RELEASED",
+                            "created_at": "2026-12-27T01:00:00Z",
+                            "updated_at": "2026-12-27T01:05:00Z",
+                        },
+                        "t_done02": {
+                            "task_id": "t_done02",
+                            "account": "pro",
+                            "chat_url": f"https://gemini.google.com/app/{t2_chat_id}",
+                            "status": "RELEASED",
+                            "created_at": "2026-12-27T02:00:00Z",
+                            "updated_at": "2026-12-27T02:05:00Z",
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            chats_dir = root / "accounts" / "pro" / "history" / "chats"
+            chats_dir.mkdir(parents=True, exist_ok=True)
+            for cid, sid in ((t1_chat_id, "aa11bb22cc33dd44"), (t2_chat_id, "ee55ff66aa77bb88")):
+                (chats_dir / f"{cid}.json").write_text(
+                    json.dumps({
+                        "chat_id": cid,
+                        "sid": sid,
+                        "turns": [
+                            {"turn_index": 0, "role": "user", "markdown": "Execute mission"},
+                            {
+                                "turn_index": 1,
+                                "role": "model",
+                                "markdown": "Cold-start warmup",
+                                "tool_calls": [
+                                    {"tool": "execute_bash", "command": "devctl -- git status", "exit_code": 127, "stderr": "devctl: command not found"},
+                                    {"tool": "execute_bash", "command": "which devctl", "exit_code": 1},
+                                    {"tool": "execute_bash", "command": "ls ~/.local/bin", "exit_code": 0},
+                                    {"tool": "execute_bash", "command": "~/.local/bin/devctl -- git status", "exit_code": 0},
+                                ],
+                            },
+                        ],
+                    }),
+                    encoding="utf-8",
+                )
+
+            missions = [
+                {"id": "USR-1", "status": "DONE", "attempts": 1, "last_task_id": "t_done01", "completed_at": "2026-12-27T01:05:00Z"},
+                {"id": "USR-2", "status": "DONE", "attempts": 1, "last_task_id": "t_done02", "completed_at": "2026-12-27T02:05:00Z"},
+                {"id": "META-9", "status": "DONE", "attempts": 1, "last_task_id": "t_meta09", "completed_at": "2026-12-27T02:10:00Z"},
+            ]
+            _write_state(root, [], missions)
+            audit_path = root / "devd_audit.jsonl"
+            audit_path.write_text(
+                "\n".join([
+                    json.dumps({"sid": "aa11bb22cc33dd44", "op": "run-argv", "exit_code": 0}),
+                    json.dumps({"sid": "ee55ff66aa77bb88", "op": "run-argv", "exit_code": 0}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            sample = sample_recent_done_tasks(root, opts={"devd_audit_path": str(audit_path)})
+            self.assertEqual(sample["sampled_count"], 2)
+            self.assertEqual(sample["flagged_count"], 2)
+            self.assertTrue(sample["silent_friction_alert"])
+            self.assertIn("missing_path_devctl", sample["recurring_warmup_patterns"])
+            self.assertTrue(sample["proposed_fixes"])
+            self.assertTrue(all(len(f) <= 120 for f in sample["proposed_fixes"]))
+
+            # L3 fires on silent_friction_detected even with only 2 DONE missions (below batch=10, 100% first-pass)
+            stubs = {"pro": _AcctStub("pro")}
+            cf = _FakeClient(stubs)
+            res = run_trajectory_audit(store, opts={"devd_audit_path": str(audit_path)}, client_factory=cf)
+            self.assertTrue(res["triggered"])
+            self.assertEqual(res["trigger"], "silent_friction_detected")
+            self.assertEqual(res["silent_friction"]["flagged_count"], 2)
+            prompt = stubs["pro"].created[0][1]
+            self.assertIn("SILENT_FRICTION_DONE_SAMPLE", prompt)
+            self.assertIn("sample 1-2 recent DONE tasks (first 3 turns)", prompt)
+            self.assertIn("minimal concise SKILL.md / bootstrap fixes", prompt)
+
+            # Next tick must NOT re-trigger on the already-sampled DONE tasks
+            res2 = run_trajectory_audit(store, opts={"devd_audit_path": str(audit_path)}, client_factory=cf)
+            self.assertTrue(res2["skipped"])
+            self.assertEqual(res2["reason"], "batch_threshold_not_met")
 
 if __name__ == "__main__":
     unittest.main()
