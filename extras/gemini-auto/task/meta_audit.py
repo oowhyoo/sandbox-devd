@@ -6,7 +6,7 @@ from typing import Callable, Optional
 from swarm.lease_client import UnixLeaseClient
 from task.blocker_routing import all_repo_blocks_human_authority, is_human_authority_blocker
 from task.memory import get_memory_summary, run_memory_maintenance
-from task.mission import _is_self_infra_card, read_missions_with_archive
+from task.mission import _is_self_infra_card, build_critic_prompt as _mission_build_critic_prompt, read_missions_with_archive
 from task.schedule import is_time_deferred
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.store import (
@@ -302,29 +302,8 @@ def select_critic_model(mission: dict) -> str:
 
 
 def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
-    """Build fresh-context read-only helium L2 Critic prompt."""
-    _ = root
-    mid = str(mission.get("id") or "M?").strip()
-    repo = str(mission.get("repo") or "").strip() or "(target repo)"
-    task_id = str(mission.get("last_task_id") or "").strip()
-    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
-    criteria = str(mission.get("done_criteria") or "").strip()
-    read_cmd = f"`~/.local/bin/devctl -- gtask read {task_id}`" if task_id else "`~/.local/bin/devctl -- gtask ls`"
-    parts = [
-        f"[GTask L2 Critic] Fresh-context read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
-        f"STAGE 1 (Primary Evidence): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`), inspect `git status`/`git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}. If the mission worktree has 0 commits and no diff, REJECT immediately.",
-        "STAGE 2 (Two-Axis Check): Verify (a) Standards Axis (repo REVIEW.md/AGENTS.md invariants, test integrity, and writing-for-agents conciseness if SKILL.md/AGENTS.md changed) and (b) Spec Axis (full faithfulness to objective and Done Criteria).",
-    ]
-    if criteria:
-        parts.append(f"Done Criteria: {criteria}")
-    parts.extend([
-        f"STAGE 3 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
-        f"(a) PASS (both axes pass): run `~/.local/bin/devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
-        f"(b) REJECT: state failing axis + 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
-        f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION.",
-        "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
-    ])
-    return " ".join(parts)
+    """Delegate fresh-context read-only helium L2 Critic prompt to task.mission."""
+    return _mission_build_critic_prompt(mission, root, reason=reason)
 
 
 def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: Optional[float] = None, cooldown_sec: int = 0) -> Optional[dict]:

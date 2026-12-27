@@ -12,8 +12,8 @@ from task.blocker_routing import compute_blocker_fingerprint, compute_deadlock_f
 from task.schedule import is_time_deferred
 
 MAX_WORKER_LEASES = 5
-DEFAULT_TARGET_CONCURRENCY = 3
-DEFAULT_MAX_CONCURRENCY = 3
+DEFAULT_TARGET_CONCURRENCY = 0
+DEFAULT_MAX_CONCURRENCY = 0
 DEFAULT_PACING_5H_PCT = 65.0
 DEFAULT_SOFT_5H_PCT = 85.0
 DEFAULT_HARD_5H_PCT = 95.0
@@ -34,6 +34,7 @@ _HALT_STATES = frozenset({"AUTH_REQUIRED", "CAPTCHA_HALT"})
 _FAILED_UPSTREAM_STATES = frozenset({"FAILED", "BLOCKED", "HALTED", "DEADLOCKED", "PARKED_NEEDS_DECISION", "NEEDS_MERGE"})
 _EXCEPTION_STATES = frozenset({"HALTED", "DEADLOCKED", "FAILED"})
 _DEMAND_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING"})
+_MERGE_STEP_KINDS = frozenset({"merge", "integrate", "shared_checkout"})
 
 class WakeTrigger(str, Enum):
     """Exact 4 semantic-brain wake triggers authorized by ADR-009."""
@@ -63,6 +64,7 @@ class MissionNode:
     recur: str = ""
     halt_reason: str = ""
     avoid_account: str = ""
+    merge_step: bool = False
 
 @dataclass(frozen=True)
 class AccountBudget:
@@ -86,6 +88,7 @@ class AccountBudget:
     active_worker_leases: Optional[int] = None
     active_control_leases: int = 0
     control_in_flight_models: tuple = ()
+    recently_challenged: bool = False
 
     @property
     def free_slots(self) -> int:
@@ -118,6 +121,7 @@ class PacingSummary:
     effective_concurrency: int
     target_concurrency: int
     reason: str
+    account_limits: tuple = ()
 
 @dataclass(frozen=True)
 class DispatchDecision:
@@ -158,57 +162,37 @@ class SchedulePlan:
 
 
 def _opt_float(val: object) -> Optional[float]:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    return max(0.0, min(100.0, float(val)))
-
-
+    return None if (isinstance(val, bool) or not isinstance(val, (int, float))) else max(0.0, min(100.0, float(val)))
 def _norm_worktree(val: object, mission_id: str) -> str:
-    if val is True:
-        return f"auto:{mission_id}"
-    if val is False or val is None:
-        return ""
-    return str(val).strip()
-
-
+    return f"auto:{mission_id}" if val is True else ("" if (val is False or val is None) else str(val).strip())
 def normalize_lock_scope(raw: str) -> str:
     cleaned = str(raw or "").strip().replace("\\", "/").lower()
-    if not cleaned:
-        return ""
-    if cleaned == "none":
-        return "none"
-    parts = [p for p in cleaned.split("/") if p and p != "."]
-    return "/".join(parts)
-
-
+    return cleaned if (not cleaned or cleaned == "none") else "/".join(p for p in cleaned.split("/") if p and p != ".")
+def _sf(raw: Mapping, key: str, default: str = "") -> str:
+    val = raw.get(key)
+    return default if val is None else (str(val).strip() or default)
 def mission_from_dict(raw: Mapping) -> MissionNode:
-    mid = str(raw.get("id") or "").strip()
+    mid = _sf(raw, "id")
     deps = tuple(str(d).strip() for d in (raw.get("depends_on") or ()) if str(d).strip())
+    raw_wt = raw.get("worktree") if raw.get("worktree") not in (None, "") else raw.get("worktree_path")
+    step_kind = (_sf(raw, "step_kind") or _sf(raw, "phase")).lower()
+    merge_step = bool(raw.get("merge_step") or raw.get("shared_checkout") or step_kind in _MERGE_STEP_KINDS)
     return MissionNode(
-        id=mid, priority=int(raw.get("priority", 50)), repo=str(raw.get("repo") or "").strip(),
-        status=str(raw.get("status") or "PENDING").strip().upper(), model=str(raw.get("model") or "neon").strip().lower(),
-        depends_on=deps, worktree=_norm_worktree(raw.get("worktree"), mid),
-        lock_scope=normalize_lock_scope(str(raw.get("lock_scope") or "")), read_only=bool(raw.get("read_only", False)),
-        attempts=max(0, int(raw.get("attempts", 0))), max_attempts=max(1, int(raw.get("max_attempts", 3))),
-        pin_model=bool(raw.get("pin_model", False)), needs_verification=bool(raw.get("needs_verification", False)),
-        needs_decomposition=bool(raw.get("needs_decomposition", False)),
-        run_at=str(raw.get("run_at") or "").strip(), recur=str(raw.get("recur") or "").strip(),
-        halt_reason=str(raw.get("last_halt_reason") or raw.get("halt_reason") or "").strip(),
-        avoid_account=str(raw.get("avoid_account") or "").strip(),
+        id=mid, priority=int(raw.get("priority", 50)), repo=_sf(raw, "repo"),
+        status=_sf(raw, "status", "PENDING").upper(), model=_sf(raw, "model", "neon").lower(),
+        depends_on=deps, worktree=_norm_worktree(raw_wt, mid), lock_scope=normalize_lock_scope(_sf(raw, "lock_scope")),
+        read_only=bool(raw.get("read_only", False)), attempts=max(0, int(raw.get("attempts", 0))),
+        max_attempts=max(1, int(raw.get("max_attempts", 3))), pin_model=bool(raw.get("pin_model", False)),
+        needs_verification=bool(raw.get("needs_verification", False)), needs_decomposition=bool(raw.get("needs_decomposition", False)),
+        run_at=_sf(raw, "run_at"), recur=_sf(raw, "recur"),
+        halt_reason=_sf(raw, "last_halt_reason") or _sf(raw, "halt_reason"),
+        avoid_account=_sf(raw, "avoid_account"), merge_step=merge_step,
     )
-
-
 def _opt_num(val: object) -> Optional[float]:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    return float(val)
-
-
+    return None if (isinstance(val, bool) or not isinstance(val, (int, float))) else float(val)
 def _norm_str_tuple(items: object, dedup_sort: bool = False) -> tuple:
     vals = [str(x).strip().lower() for x in (items or ()) if str(x).strip()]
     return tuple(sorted(set(vals))) if dedup_sort else tuple(vals)
-
-
 def _norm_cd_until(items: object) -> tuple:
     return tuple((str(k).strip().lower(), num) for k, v in (items or ()) if str(k).strip() and (num := _opt_num(v)) is not None)
 def account_from_dict(raw: Mapping) -> AccountBudget:
@@ -237,6 +221,7 @@ def account_from_dict(raw: Mapping) -> AccountBudget:
         cooldown_until=_norm_cd_until(raw.get("cooldown_until")),
         active_worker_leases=worker_leases, active_control_leases=ctrl_leases,
         control_in_flight_models=ctrl_models,
+        recently_challenged=bool(raw.get("recently_challenged", False)),
     )
 
 
@@ -250,7 +235,7 @@ def derive_lock_key(node: MissionNode) -> str:
     scope = normalize_lock_scope(node.lock_scope)
     if node.read_only or scope == "none":
         return ""
-    if node.worktree:
+    if node.worktree and not node.merge_step:
         wt_val = f"auto:{node.id}" if node.worktree.strip().lower() == "true" else node.worktree
         return f"wt:{normalize_repo_key(wt_val)}"
     repo_key = normalize_repo_key(node.repo)
@@ -287,8 +272,6 @@ def _canonical_cycle(loop: Sequence[str]) -> tuple:
         return ()
     min_idx = min(range(len(loop)), key=lambda i: loop[i])
     return tuple(loop[min_idx:]) + tuple(loop[:min_idx])
-
-
 def _dfs_cycles(node_id: str, dep_map: Mapping, state: dict, stack: list, found: set) -> None:
     state[node_id] = 1
     stack.append(node_id)
@@ -471,6 +454,8 @@ def _acct_online_and_weekly_ok(acct: AccountBudget, policy: BudgetPolicy) -> boo
 def has_projected_headroom(acct: AccountBudget, model: str, policy: BudgetPolicy) -> bool:
     if not _acct_online_and_weekly_ok(acct, policy):
         return False
+    if acct.worker_leases >= compute_account_slot_limit(acct, policy):
+        return False
     norm = str(model or "neon").strip().lower()
     if "*" in acct.cooldown_models or norm in acct.cooldown_models:
         return False
@@ -508,24 +493,19 @@ def routing_reason_for_account(acct: AccountBudget, policy: BudgetPolicy) -> str
     return "ready_dispatched"
 
 
-def _acct_is_cool(acct: AccountBudget, policy: BudgetPolicy) -> bool:
-    proj = compute_worker_projected_5h_pct(acct, policy)
-    wk_ok = acct.weekly_pct is None or acct.weekly_pct < policy.soft_weekly_pct or acct.weekly_reset_imminent
-    if not wk_ok:
+def _slot_tier_for_pct(cur: Optional[float]) -> int:
+    if cur is None or cur < 35.0:
+        return 5
+    for thresh, slots in ((50.0, 4), (65.0, 3), (75.0, 2)):
+        if cur < thresh:
+            return slots
+    return 1
+
+
+def _acct_healthy_quota(acct: AccountBudget, policy: BudgetPolicy) -> bool:
+    if not acct.running or acct.auth_state in _HALT_STATES:
         return False
-    if proj is None or proj < policy.pacing_5h_pct:
-        return True
-    return is_5h_imminent(acct, policy) and proj < policy.soft_5h_pct
-
-
-def _acct_is_moderate(acct: AccountBudget, policy: BudgetPolicy) -> bool:
-    proj = compute_worker_projected_5h_pct(acct, policy)
-    wk_ok = acct.weekly_pct is None or acct.weekly_pct < policy.soft_weekly_pct or acct.weekly_reset_imminent
-    return wk_ok and (proj is None or proj < policy.soft_5h_pct)
-
-
-def _acct_is_admittable(acct: AccountBudget, policy: BudgetPolicy) -> bool:
-    if not _acct_online_and_weekly_ok(acct, policy):
+    if acct.weekly_pct is not None and acct.weekly_pct >= policy.hard_weekly_pct:
         return False
     proj = compute_projected_5h_pct(acct, policy)
     return proj is None or proj < policy.hard_5h_pct
@@ -535,24 +515,45 @@ def _elastic_boosted_cap(admittable: Sequence[AccountBudget], base_cap: int, pol
     bonus = sum(1 for a in admittable if is_expiring_5h_elastic(a, pol))
     return min(base_cap + bonus, sum(a.max_leases for a in admittable)) if bonus > 0 else 0
 
+def compute_account_slot_limit(acct: AccountBudget, policy: Optional[BudgetPolicy] = None) -> int:
+    pol = policy or BudgetPolicy()
+    if not _acct_healthy_quota(acct, pol):
+        return 0
+    hw_max = max(1, min(acct.max_leases, MAX_WORKER_LEASES))
+    wk_tight = acct.weekly_pct is not None and acct.weekly_pct >= pol.soft_weekly_pct and not acct.weekly_reset_imminent
+    return 1 if (acct.recently_challenged or wk_tight) else min(_slot_tier_for_pct(acct.current_pct), hw_max)
+
+def _explicit_concurrency_cap(policy: BudgetPolicy) -> int:
+    caps = [c for c in (policy.target_concurrency, policy.max_concurrency) if c and c > 0]
+    return min(caps) if caps else 0
+
+def _resolve_pacing_tier(dyn_total: int, max_lim: int, target: int, explicit_cap: int, limits: tuple) -> PacingSummary:
+    if max_lim >= 4:
+        return PacingSummary("normal", min(dyn_total, explicit_cap) if explicit_cap else dyn_total, target, "healthy_headroom", limits)
+    if max_lim >= 2:
+        return PacingSummary("paced", min(dyn_total, max(1, explicit_cap - 1)) if explicit_cap else dyn_total, target, "quota_pacing_5h_moderate", limits)
+    return PacingSummary("tight", min(dyn_total, 1) if explicit_cap else dyn_total, target, "quota_pacing_tight_single_flight", limits)
+
+def _fleet_target_cap(online: Sequence[AccountBudget], explicit_cap: int) -> int:
+    fleet_max = sum(max(1, min(a.max_leases, MAX_WORKER_LEASES)) for a in online)
+    return min(fleet_max, explicit_cap) if (explicit_cap and fleet_max) else (explicit_cap or fleet_max or MAX_WORKER_LEASES)
 
 def compute_pacing_state(accounts: Sequence[AccountBudget], policy: Optional[BudgetPolicy] = None) -> PacingSummary:
     pol = policy or BudgetPolicy()
-    base_cap = max(1, min(pol.target_concurrency, pol.max_concurrency))
+    explicit_cap = _explicit_concurrency_cap(pol)
     online = [a for a in accounts if a.running and a.auth_state not in _HALT_STATES]
+    target = _fleet_target_cap(online, explicit_cap)
     if not online:
-        return PacingSummary("deferred", 0, base_cap, "no_online_accounts")
-    admittable = [a for a in online if _acct_is_admittable(a, pol)]
+        return PacingSummary("deferred", 0, target, "no_online_accounts")
+    limits = tuple((a.name, compute_account_slot_limit(a, pol)) for a in online)
+    admittable_accts = [a for a, (_, lim) in zip(online, limits) if lim > 0]
+    admittable = [lim for _, lim in limits if lim > 0]
     if not admittable:
-        return PacingSummary("deferred", 0, base_cap, "projected_headroom_exhausted")
-    boosted = _elastic_boosted_cap(admittable, base_cap, pol)
+        return PacingSummary("deferred", 0, target, "projected_headroom_exhausted", limits)
+    boosted = _elastic_boosted_cap(admittable_accts, target, pol)
     if boosted > 0:
-        return PacingSummary("elastic_burn", boosted, base_cap, "expiring_5h_elastic_boost")
-    if any(_acct_is_cool(a, pol) for a in admittable):
-        return PacingSummary("normal", base_cap, base_cap, "healthy_headroom")
-    if any(_acct_is_moderate(a, pol) for a in admittable):
-        return PacingSummary("paced", max(1, base_cap - 1), base_cap, "quota_pacing_5h_moderate")
-    return PacingSummary("tight", 1, base_cap, "quota_pacing_tight_single_flight")
+        return PacingSummary("elastic_burn", boosted, target, "expiring_5h_elastic_boost", limits)
+    return _resolve_pacing_tier(sum(admittable), max(admittable), target, explicit_cap, limits)
 
 
 def _cooldown_refresh_times(acct: AccountBudget, model: str) -> tuple:
@@ -623,7 +624,7 @@ def select_account_and_model(node: MissionNode, accounts: Sequence[AccountBudget
 def _consume_account_slot(accounts: list, acct_name: str, model: str = "neon") -> list:
     norm = str(model or "neon").strip().lower()
     return [
-        replace(acct, active_leases=acct.active_leases + 1, turns_5h=acct.turns_5h + 1, in_flight_models=acct.in_flight_models + (norm,))
+        replace(acct, active_leases=acct.active_leases + 1, active_worker_leases=acct.worker_leases + 1, turns_5h=acct.turns_5h + 1, in_flight_models=acct.in_flight_models + (norm,))
         if acct.name == acct_name else acct
         for acct in accounts
     ]

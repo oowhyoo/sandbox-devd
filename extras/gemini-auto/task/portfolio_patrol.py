@@ -21,6 +21,7 @@ from task.mission import (
     DEFAULT_MISSIONS_FILE,
     SELF_INFRA_CAP_RATIO,
     _is_self_infra_card,
+    build_harvester_prompt,
     cmd_mission,
     read_missions,
 )
@@ -341,11 +342,7 @@ def _build_patrol_mission_opts(signal: dict, trigger_kind: str) -> dict:
     is_infra = bool(signal.get("is_self_infra"))
     mid = f"META-PATROL-{rname}-{short_hash}" if is_infra else f"PATROL-{rname}-{short_hash}"
     protected = ", ".join(FORBIDDEN_CORE_PATHS)
-    objective = (
-        f"[Portfolio Patrol ({trigger_kind}) | signal={signal['signal_id']}] {signal['summary']}. "
-        f"Keep changes tightly bounded to this signal; NEVER edit protected harness/eval files ({protected}); "
-        "verify with the repository's existing test/harness suite and report the user-visible outcome."
-    )
+    objective = build_harvester_prompt(signal, trigger_kind, protected)
     return {
         "id": mid,
         "priority": 70 if is_infra else 60,
