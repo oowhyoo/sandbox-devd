@@ -16,7 +16,7 @@ from task.tier_quota import (
 )
 
 QUOTA_VERSION = 1
-CONTROL_PLANE_ROLES = frozenset({"meta_audit", "mini_observer", "critic", "exception_wake", "commander", "quota_harvester"})
+CONTROL_PLANE_ROLES = frozenset({"meta_audit", "mini_observer", "observer", "brain", "critic", "exception_wake", "commander", "quota_harvester", "commit_worker"})
 
 def is_captcha_cooldown_reason(reason: object) -> bool:
     return "captcha" in str(reason or "").strip().lower()
@@ -69,26 +69,45 @@ def _is_active_burning_record(rec: object, live_map: dict) -> bool:
     return is_burning_lease({**rec, "lease_status": live_st} if live_st else rec)
 
 
+_NON_BURNING_CONTROL_LEASE_STATUSES = frozenset({"TURN_COMPLETED", "POLICY_TAINTED"})
+
+
+def _is_non_burning_control_record(rec: object, live_map: dict) -> bool:
+    if not isinstance(rec, dict) or not is_control_plane_role(rec.get("role")):
+        return False
+    if str(rec.get("status") or "").strip().upper() != "ACTIVE":
+        return False
+    live_st = live_map.get(str(rec.get("task_id") or "")) or live_map.get(str(rec.get("lease_id") or "")) or rec.get("lease_status")
+    return str(live_st or "").strip().upper() in _NON_BURNING_CONTROL_LEASE_STATUSES
+
+
+def _record_lease_classification(grouped: dict, rec: dict, live_map: dict) -> None:
+    acct = str(rec.get("account") or "").strip()
+    if not acct:
+        return
+    if _is_active_burning_record(rec, live_map):
+        bucket = grouped.setdefault(acct, {"worker": [], "control": [], "nb_control": 0})
+        key = "control" if is_control_plane_role(rec.get("role")) else "worker"
+        bucket[key].append(str(rec.get("model") or "neon").strip().lower())
+    elif _is_non_burning_control_record(rec, live_map):
+        bucket = grouped.setdefault(acct, {"worker": [], "control": [], "nb_control": 0})
+        bucket["nb_control"] += 1
+
+
 def classify_account_leases(tasks: list, account: str = "", live_statuses: Optional[dict] = None) -> dict:
     want = str(account or "").strip()
     live_map = live_statuses if isinstance(live_statuses, dict) else {}
     grouped: dict = {}
     for rec in tasks or []:
-        if not _is_active_burning_record(rec, live_map):
-            continue
-        acct = str(rec.get("account") or "").strip()
-        if not acct or (want and acct != want):
-            continue
-        bucket = grouped.setdefault(acct, {"worker": [], "control": []})
-        model = str(rec.get("model") or "neon").strip().lower()
-        key = "control" if is_control_plane_role(rec.get("role")) else "worker"
-        bucket[key].append(model)
+        if isinstance(rec, dict) and (not want or str(rec.get("account") or "").strip() == want):
+            _record_lease_classification(grouped, rec, live_map)
     out = {}
     for acct, b in grouped.items():
         w, c = tuple(b["worker"]), tuple(b["control"])
         out[acct] = {
             "active_worker_leases": len(w),
             "active_control_leases": len(c),
+            "non_burning_control_leases": b["nb_control"],
             "worker_models": w,
             "control_models": c,
             "all_models": w + c,

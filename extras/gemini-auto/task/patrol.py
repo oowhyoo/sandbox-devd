@@ -35,7 +35,8 @@ from task.policy_recovery import handle_patrol_policy_taint
 from task.portfolio_patrol import run_portfolio_patrol
 from task.quota import QuotaStore, detect_quota_signal
 from task.reclamation import (
-    collect_in_progress_worker_ids, reclaim_mission_leases, reclaim_saturated_sandbox_leases,
+    RECLAIMABLE_COMPLETED_STATUSES, collect_in_progress_worker_ids, is_control_reclaim_in_grace,
+    reclaim_mission_leases, reclaim_saturated_sandbox_leases,
     safe_reclaim_completed_task, safe_reclaim_terminal_mission_task,
 )
 from task.snapshot import write_snapshot_file
@@ -398,7 +399,7 @@ def _control_role_of_task(rec: dict, tracked_ids: dict) -> str:
     role = str(rec.get("role") or "").strip().lower()
     if role in ("oneshot", "sync_skills"):
         return "oneshot"
-    if role in ("meta_audit", MINI_OBSERVER_ROLE, "observer", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE, "commit_worker") or role.startswith("brain:"):
+    if role in ("meta_audit", MINI_OBSERVER_ROLE, "observer", "brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE, "commit_worker") or role.startswith("brain:"):
         return "brain" if role.startswith("brain:") else role
     title_lc = str(rec.get("title") or rec.get("requested_title") or "").strip().lower()
     if title_lc.startswith(("sync-skills", "skill sync", "skill archive synchronization")):
@@ -460,9 +461,12 @@ def _reclaim_completed_control_leases(store: TaskStore, all_tasks: list, ctx: di
     reclaimed = []
     for rec in all_tasks:
         tid = str(rec.get("task_id") or "")
-        if not tid or tid in ctx["done"] or rec.get("status") != "ACTIVE" or ctx["live_status"].get(tid) != "TURN_COMPLETED":
+        live_st = str(ctx["live_status"].get(tid) or "").strip().upper()
+        if not tid or tid in ctx["done"] or rec.get("status") != "ACTIVE" or live_st not in RECLAIMABLE_COMPLETED_STATUSES:
             continue
         role = _control_role_of_task(rec, ctx["tracked"])
+        if is_control_reclaim_in_grace(role, {"status": live_st}, rec, now_ts=ctx.get("now_ts")):
+            continue
         if _should_reclaim_completed_control(role, rec, ctx) and _safe_reclaim_completed_task(store, tid, client_factory):
             reclaimed.append(tid)
             ctx["done"].add(tid)

@@ -57,7 +57,7 @@ _FAILED_UPSTREAM_STATES = frozenset({"FAILED", "BLOCKED", "HALTED", "DEADLOCKED"
 _EXCEPTION_STATES = frozenset({"HALTED", "DEADLOCKED", "FAILED"})
 _DEMAND_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING"})
 _MERGE_STEP_KINDS = frozenset({"merge", "integrate", "shared_checkout"})
-_NON_BURNING_LEASE_STATUSES = frozenset({"TURN_COMPLETED", "COMPLETED", "RELEASED", "HALTED", "ERROR"})
+_NON_BURNING_LEASE_STATUSES = frozenset({"TURN_COMPLETED", "COMPLETED", "RELEASED", "HALTED", "ERROR", "POLICY_TAINTED"})
 _BURNING_TASK_STATUSES = frozenset({"ACTIVE", "RUNNING", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL"})
 def is_burning_lease(rec: Mapping) -> bool:
     return str(rec.get("status") or "").strip().upper() in _BURNING_TASK_STATUSES and str(rec.get("lease_status") or "").strip().upper() not in _NON_BURNING_LEASE_STATUSES

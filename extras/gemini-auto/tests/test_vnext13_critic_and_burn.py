@@ -166,6 +166,9 @@ class VNext13ZeroPhantomBurnTest(unittest.TestCase):
                 "model": "helium",
                 "role": "critic",
                 "status": "ACTIVE",
+                "turn_seq": 1,
+                "turn_completed_at": "2020-01-01T00:00:00Z",
+                "last_activity_at": "2020-01-01T00:00:00Z",
             })
             pro_leases = state["leases"].setdefault("pro", {})
             pro_leases["ls_w1"] = {"lease_id": "ls_w1", "status": "TURN_COMPLETED", "turn_seq": 2}

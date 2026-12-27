@@ -14,6 +14,9 @@ from task.store import TaskError, TaskStore, parse_iso_ts
 
 TERMINAL_MISSION_STATUSES = frozenset({"DONE", "HALTED", "PARKED_NEEDS_DECISION", "VERIFY_PENDING", "FAILED"})
 _RECLAIMABLE_SUPERSEDED_STATUSES = frozenset({"TURN_COMPLETED", "HALTED"})
+RECLAIMABLE_COMPLETED_STATUSES = frozenset({"TURN_COMPLETED", "POLICY_TAINTED"})
+CONTROL_RECLAIM_GRACE_SEC = 180
+_GRACE_PROTECTED_CONTROL_ROLES = frozenset({"critic", "meta_audit", "brain"})
 WORKER_SUBAGENT_PARK_GRACE_SEC = 480
 WORKER_ACTIVE_WORKTREE_GRACE_SEC = 300
 _SUBAGENT_PARK_RE = re.compile(
@@ -228,7 +231,39 @@ def reclaim_completed_mission_leases(store: TaskStore, doc: dict, client_factory
     return [tid for tid in _dedup_task_ids(candidates) if release_superseded_task_quietly(store, tid, client_factory)]
 
 
-def safe_reclaim_completed_task(store: TaskStore, tid: str, client_factory: Callable) -> bool:
+def is_control_reclaim_in_grace(
+    role: str,
+    snap: dict,
+    rec: Optional[dict] = None,
+    now_ts: Optional[float] = None,
+    grace_sec: int = CONTROL_RECLAIM_GRACE_SEC,
+) -> bool:
+    """Return True when a TURN_COMPLETED critic/meta_audit/brain lease is inside its inter-tool grace window."""
+    norm_role = str(role or "").strip().lower()
+    base_role = "brain" if norm_role.startswith("brain:") else norm_role
+    if base_role not in _GRACE_PROTECTED_CONTROL_ROLES:
+        return False
+    if str(snap.get("status") or "").strip().upper() == "POLICY_TAINTED":
+        return False
+    task_rec = rec if isinstance(rec, dict) else {}
+    anchor_ts = (
+        parse_iso_ts(snap.get("turn_completed_at"))
+        or parse_iso_ts(task_rec.get("turn_completed_at"))
+        or parse_iso_ts(snap.get("last_activity_at"))
+        or parse_iso_ts(task_rec.get("last_activity_at"))
+    )
+    if not anchor_ts:
+        return False
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    return (ref_now - anchor_ts) < grace_sec
+
+
+def safe_reclaim_completed_task(
+    store: TaskStore,
+    tid: str,
+    client_factory: Callable,
+    now_ts: Optional[float] = None,
+) -> bool:
     rec = store.get_task(tid)
     if is_lease_protected(rec):
         return False
@@ -236,9 +271,12 @@ def safe_reclaim_completed_task(store: TaskStore, tid: str, client_factory: Call
         fresh = cmd_read(store, tid, full=False, client_factory=client_factory)
     except TaskError:
         return False
-    if str(fresh.get("status") or "") != "TURN_COMPLETED":
+    if str(fresh.get("status") or "").strip().upper() not in RECLAIMABLE_COMPLETED_STATUSES:
         return False
     if not is_lease_safe_to_reclaim(fresh, rec):
+        return False
+    role = str(rec.get("role") or "") if isinstance(rec, dict) else ""
+    if is_control_reclaim_in_grace(role, fresh, rec, now_ts=now_ts):
         return False
     try:
         cmd_rm(store, tid, client_factory=client_factory)

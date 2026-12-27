@@ -283,8 +283,9 @@ def _resolve_lease_breakdown(snap: dict, quota: dict, in_flight_models: tuple, i
     raw_worker = meta.get("active_worker_leases", quota.get("active_worker_leases"))
     raw_all = meta.get("all_models", in_flight_models)
     if has_live_active:
+        nb_ctrl = max(0, int(meta.get("non_burning_control_leases") or 0))
         ctrl_leases = min(ctrl_leases, active)
-        worker_leases = max(0, active - ctrl_leases)
+        worker_leases = max(0, active - min(active, ctrl_leases + nb_ctrl))
         eff_all, eff_ctrl = _reconcile_live_models(active, ctrl_leases, raw_all, ctrl_models)
     else:
         worker_leases = max(0, int(raw_worker or 0))
