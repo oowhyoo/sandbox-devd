@@ -615,4 +615,49 @@ def integrate_verified_mission(
     res["push"] = maybe_auto_push(git_root, repo_raw, mission, primary_branch, opts=push_ctx)
     return res
 
+def cleanup_dropped_mission_worktree(repo_raw: str, worktree_path: str, branch: str) -> dict:
+    """Force-remove a dropped mission's worktree and delete its mission/<id> branch."""
+    out = {"worktree_removed": False, "branch_deleted": False}
+    repo_str = str(repo_raw or "").strip()
+    wt_str = str(worktree_path or "").strip()
+    br_str = str(branch or "").strip()
+    if not repo_str:
+        return out
+    try:
+        git_root = ensure_git_repo(pathlib.Path(repo_str))
+    except SwarmGitError:
+        return out
+    if wt_str:
+        wt_path = pathlib.Path(wt_str)
+        try:
+            prune_worktree(git_root, wt_path)
+            out["worktree_removed"] = not wt_path.exists()
+        except SwarmGitError:
+            out["worktree_removed"] = False
+    if br_str.startswith("mission/"):
+        res = run_git(git_root, ["branch", "-D", br_str], check=False)
+        out["branch_deleted"] = res.returncode == 0
+    return out
+
+
+def apply_routine_auto_drop(mission: dict, reason: str, now_iso: str = "") -> dict:
+    """Silently transition a routine auto-generated mission to AUTO_DROPPED and clean its worktree/branch."""
+    ts = str(now_iso or "").strip() or utc_now_iso()
+    drop_reason = str(reason or "routine_auto_dropped").strip()
+    cleanup = cleanup_dropped_mission_worktree(
+        str(mission.get("repo") or ""),
+        str(mission.get("worktree_path") or ""),
+        str(mission.get("worktree_branch") or ""),
+    )
+    mission.update({
+        "status": "AUTO_DROPPED",
+        "dropped_at": ts,
+        "drop_reason": drop_reason,
+        "last_halt_reason": drop_reason,
+        "needs_verification": False,
+        "auto_dropped_cleanup": cleanup,
+    })
+    return cleanup
+
+
 worktree_is_dirty = _worktree_is_dirty

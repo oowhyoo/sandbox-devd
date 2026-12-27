@@ -240,19 +240,14 @@ def _transition_completed_mission(store: TaskStore, mission: dict, task_id: str,
 
 
 def _transition_non_running_mission(store: TaskStore, mission: dict, task_info: tuple, cfg: DispatcherConfig, client_factory: Callable) -> dict:
+    from task.meta_efficacy import resolve_non_running_mission_status
+
     mid, task_id, status, halt_reason = task_info
-    is_halted = status == "HALTED"
-    exhausted = int(mission.get("attempts") or 0) >= max(1, int(mission.get("max_attempts") or 3))
-    next_st = "HALTED" if (is_halted or exhausted) else "PENDING"
-    mission["status"] = next_st
-    new_reason = halt_reason if is_halted else (f"max_attempts_exhausted:{status}" if next_st == "HALTED" else None)
-    if new_reason is None:
-        mission.pop("last_halt_reason", None)
-    else:
-        mission["last_halt_reason"] = new_reason
+    next_st, new_reason = resolve_non_running_mission_status(mission, status, halt_reason)
     if not cfg.dry_run:
-        if next_st == "HALTED":
-            _record_outcome_once(mission, False, store.root, _build_failure_event(mission, "halt_anomaly" if is_halted else "task_failure", new_reason or f"mission {mid} failed ({status})"))
+        if next_st in ("HALTED", "PARKED_NEEDS_DECISION"):
+            kind = "halt_anomaly" if status == "HALTED" else "task_failure"
+            _record_outcome_once(mission, False, store.root, _build_failure_event(mission, kind, new_reason or f"mission {mid} failed ({status})"))
         release_task_lease_quietly(store, task_id, client_factory)
     return {"mission_id": mid, "task_id": task_id, "from": "IN_PROGRESS", "to": next_st, "lease_status": status}
 

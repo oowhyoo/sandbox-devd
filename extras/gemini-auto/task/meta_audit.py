@@ -21,9 +21,10 @@ from task.critic import (
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_efficacy import (
     DEFAULT_MAX_BATCH_RUNS_24H, DEFAULT_MAX_REACTIVE_RUNS_24H, EFFICACY_VERIFY_DELAY_SEC,
-    L3_ROLLING_WINDOW_SEC, capture_friction_snapshot, check_rolling_budget,
+    L3_ROLLING_WINDOW_SEC, P0_CONTROL_PLANE_SIGNALS, capture_friction_snapshot, check_rolling_budget,
     enrich_pending_infra_card, enqueue_or_enrich_infra_finding, evaluate_post_merge_efficacy,
-    is_self_infra_mission, prune_window_timestamps, record_pre_merge_baseline, record_rolling_run,
+    is_p0_control_plane_signal, is_p0_self_infra_mission, is_self_infra_mission,
+    prune_window_timestamps, record_pre_merge_baseline, record_rolling_run,
 )
 from task.mission import (
     DEFAULT_MISSIONS_ARCHIVE_FILE,

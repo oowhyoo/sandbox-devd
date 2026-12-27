@@ -73,6 +73,27 @@ def _exhausted_mission_id(m: object, exhausted_keys: dict) -> str:
     return mid if _critic_dedup_key(m) == exhausted_keys[mid] else ""
 
 
+def _apply_critic_exhausted_status(m: dict, now_iso: str) -> None:
+    from task.blocker_routing import is_routine_auto_mission
+    from task.integrator import apply_routine_auto_drop
+    from task.meta_efficacy import apply_p0_failure_circuit_breaker
+
+    if is_routine_auto_mission(m):
+        apply_routine_auto_drop(m, reason="critic_exhausted", now_iso=now_iso)
+        m["critic_exhausted"] = True
+        return
+    if apply_p0_failure_circuit_breaker(m, reason="critic_exhausted", now_iso=now_iso) == "PARKED_NEEDS_DECISION":
+        m["critic_exhausted"] = True
+        return
+    m.update({
+        "status": "HALTED",
+        "halt_reason": "critic_exhausted",
+        "last_halt_reason": "critic_exhausted",
+        "critic_exhausted": True,
+        "halted_at": now_iso,
+    })
+
+
 def _halt_exhausted_verify_pending(root, exhausted_keys: dict) -> set:
     mpath = root / DEFAULT_MISSIONS_FILE
     if not exhausted_keys or not mpath.is_file():
@@ -88,13 +109,7 @@ def _halt_exhausted_verify_pending(root, exhausted_keys: dict) -> set:
             mid = _exhausted_mission_id(m, exhausted_keys)
             if not mid:
                 continue
-            m.update({
-                "status": "HALTED",
-                "halt_reason": "critic_exhausted",
-                "last_halt_reason": "critic_exhausted",
-                "critic_exhausted": True,
-                "halted_at": now_iso,
-            })
+            _apply_critic_exhausted_status(m, now_iso)
             halted.add(mid)
         if halted:
             write_missions_compacted(mpath, doc)
@@ -122,7 +137,7 @@ def plan_critic_fanout(
 ) -> list:
     pol = policy or BudgetPolicy()
     candidates = [m for m in missions if is_isolated_verify_pending(m)]
-    candidates.sort(key=lambda m: (int(m.get("priority", 50)), str(m.get("id") or "")))
+    candidates.sort(key=lambda m: (0 if str(m.get("severity") or "").strip().upper() == "P0" else 1, int(m.get("priority", 50)), str(m.get("id") or "")))
     sim_accounts = list(accounts)
     used_accounts: set = set()
     planned: list = []

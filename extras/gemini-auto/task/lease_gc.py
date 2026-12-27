@@ -18,7 +18,7 @@ from task.service import cmd_rm
 from task.store import TaskError, TaskStore, parse_iso_ts
 
 DEFAULT_LEASE_GRACE_SEC = 60.0
-TERMINAL_MISSION_STATES = frozenset({"DONE", "HALTED", "FAILED", "PARKED_NEEDS_DECISION", "PROMOTED"})
+TERMINAL_MISSION_STATES = frozenset({"DONE", "HALTED", "FAILED", "PARKED_NEEDS_DECISION", "PROMOTED", "AUTO_DROPPED"})
 NON_ACTIVE_MISSION_STATES = TERMINAL_MISSION_STATES | frozenset({"VERIFY_PENDING"})
 TERMINAL_TASK_STATES = frozenset({"DONE", "HALTED", "FAILED", "RELEASED"})
 TERMINAL_LIVE_LEASE_STATES = frozenset({"HALTED", "FAILED"})
@@ -47,7 +47,7 @@ def _reconcile_one_terminal_mission(
     if not isinstance(mission, dict):
         return None
     st = str(mission.get("status") or "").upper()
-    if st not in ("DONE", "HALTED", "FAILED"):
+    if st not in ("DONE", "HALTED", "FAILED", "AUTO_DROPPED"):
         return None
     tid = str(mission.get("last_task_id") or "").strip()
     rec = store.get_task(tid) if tid else None

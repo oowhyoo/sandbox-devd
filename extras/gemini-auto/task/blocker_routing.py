@@ -256,6 +256,56 @@ def _needs_merge_context(item: Mapping, status: str) -> tuple:
 
 
 _ACTIVE_MISSION_BLOCKER_STATES = frozenset({"HALTED", "BLOCKED", "NEEDS_MERGE"})
+ROUTINE_AUTO_MIN_PRIORITY = 15
+ROUTINE_AUTO_ORIGINS = frozenset({
+    "patrol",
+    "portfolio_patrol",
+    "quota_harvester",
+    "auto",
+    "l3",
+    "meta_audit",
+    "ci_watch",
+    "policy_recovery",
+    "self_infra_patrol",
+})
+ROUTINE_AUTO_ID_PREFIXES = ("PATROL-", "META-PATROL-", "AUTO-", "HARVEST-", "POL-", "CI-FIX-")
+ROUTINE_AUTO_TAGS = frozenset({
+    "auto_generated",
+    "portfolio_patrol",
+    "quota_harvester",
+    "policy_consolidation",
+    "routine_auto",
+})
+
+
+def _mission_field(mission: object, key: str, default: object = None) -> object:
+    if isinstance(mission, Mapping):
+        return mission.get(key, default)
+    return getattr(mission, key, default)
+
+
+def is_routine_auto_mission(mission: object) -> bool:
+    """True for routine low-priority (P>=15) auto/patrol-originated tasks (excludes P0 & user tasks)."""
+    if mission is None:
+        return False
+    if str(_mission_field(mission, "severity", "") or "").strip().upper() == "P0":
+        return False
+    try:
+        priority = int(_mission_field(mission, "priority", 50))
+    except (TypeError, ValueError):
+        priority = 50
+    if priority < ROUTINE_AUTO_MIN_PRIORITY:
+        return False
+    origin = str(_mission_field(mission, "origin", "") or "").strip().lower()
+    if origin == "user":
+        return False
+    if bool(_mission_field(mission, "auto_generated", False)) or origin in ROUTINE_AUTO_ORIGINS:
+        return True
+    mid = str(_mission_field(mission, "id", "") or "").strip().upper()
+    if mid.startswith(ROUTINE_AUTO_ID_PREFIXES):
+        return True
+    tags = {str(t).strip().lower() for t in (_mission_field(mission, "tags", ()) or ()) if str(t).strip()}
+    return bool(tags & ROUTINE_AUTO_TAGS)
 
 
 def _mission_blocker_detail(item: Mapping, btype: str, status: str, reason: str) -> tuple:
@@ -267,6 +317,8 @@ def _mission_blocker_detail(item: Mapping, btype: str, status: str, reason: str)
 
 
 def _mission_human_action(item: Mapping) -> Optional[tuple]:
+    if is_routine_auto_mission(item):
+        return None
     status = str(item.get("status") or "").strip().upper()
     if status and status not in _ACTIVE_MISSION_BLOCKER_STATES:
         return None

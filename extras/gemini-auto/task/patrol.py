@@ -668,8 +668,12 @@ def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_fa
     if exc_triggers:
         exc_ctx = {"health_anomalies": wake_anoms[:5], "pacing": pacing_summary, "quota_alerts": quota_hits}
         exception_wake = wake_exception_handler(store, exc_triggers, opts={"context": exc_ctx}, client_factory=client_factory)
+    from task.meta_efficacy import has_ready_p0_mission
+
     ladder_ctx = {"sentinel": sentinel_res, "supervised": supervised, "wake_anoms": wake_anoms, "reactive_fn": maybe_trigger_reactive_meta_audit}
     reactive_meta, mini_observer = run_escalation_ladder(store, ladder_ctx, client_factory=client_factory)
+    if has_ready_p0_mission(store.root):
+        supervised = run_mission_tick(store, force=True, client_factory=client_factory)
     return supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit, sentinel_res
 
 def _attach_vnc_state(snaps: list, vnc_ux: dict) -> None:

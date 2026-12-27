@@ -5,21 +5,106 @@ import pathlib
 import time
 from typing import Optional
 
+from task.blocker_routing import is_human_authority_blocker
 from task.memory import extract_tokens, normalize_repo_path
-from task.mission import DEFAULT_MISSIONS_FILE, _cmd_mission_add, read_missions, write_missions_compacted
+from task.mission import DEFAULT_MISSIONS_FILE, SELF_INFRA_MIN_PRIORITY, _cmd_mission_add, read_missions, write_missions_compacted
 from task.store import TaskError, _FileLock, utc_now_iso, write_json_atomic
 
 L3_ROLLING_WINDOW_SEC = 86400
 DEFAULT_MAX_BATCH_RUNS_24H = 0
 DEFAULT_MAX_REACTIVE_RUNS_24H = 0
 EFFICACY_VERIFY_DELAY_SEC = 7200
+DEFAULT_SOAK_WINDOW_SEC = 7200
 MAX_L3_EVIDENCE_ITEMS = 8
 MAX_EFFICACY_RECORDS = 50
 EFFICACY_IDLE_DEADBAND = 0.02
 EFFICACY_ERR_DEADBAND = 0.005
+P0_MAX_ATTEMPTS = 2
 _DISPATCHER_STATE_FILE = "dispatcher_state.json"
 _SELF_INFRA_MISSION_PREFIXES = ("META-", "ARCH-", "NORN-", "POL-")
 _SELF_INFRA_REPO_NAMES = frozenset({"gemini-auto", "sandbox-devd"})
+_ACTIVE_P0_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING"})
+_REPEATED_P0_SIGNALS = frozenset({"deadlock_exception", "dispatch_stalled", "needs_merge_integration_loop"})
+P0_CONTROL_PLANE_SIGNALS = frozenset({
+    "verify_pending_critic_deadlock",
+    "deadlock_exception",
+    "dispatch_stalled",
+    "needs_merge_integration_loop",
+    "patrol_exception",
+    "bridge_ws_disconnected",
+})
+
+
+def is_p0_self_infra_mission(mission: object) -> bool:
+    """Return True iff mission is a severity=P0 self-infra mission."""
+    return isinstance(mission, dict) and str(mission.get("severity") or "").strip().upper() == "P0" and is_self_infra_mission(mission)
+
+
+def apply_p0_failure_circuit_breaker(mission: dict, reason: str = "", now_iso: str = "") -> Optional[str]:
+    """Enforce 2-failure circuit breaker for P0 self-infra missions (attempts>=2 or p0_failures>=2 -> PARKED_NEEDS_DECISION)."""
+    if not is_p0_self_infra_mission(mission):
+        return None
+    failures = int(mission.get("p0_failures") or 0) + 1
+    mission["p0_failures"] = failures
+    attempts = int(mission.get("attempts") or 0)
+    if attempts >= P0_MAX_ATTEMPTS or failures >= P0_MAX_ATTEMPTS:
+        mission.update({
+            "status": "PARKED_NEEDS_DECISION",
+            "last_halt_reason": "p0_circuit_breaker_tripped",
+            "needs_verification": False,
+            "parked_at": now_iso or utc_now_iso(),
+        })
+        if reason:
+            mission["p0_last_failure_reason"] = str(reason)
+        return "PARKED_NEEDS_DECISION"
+    mission["status"] = "PENDING"
+    mission.pop("last_halt_reason", None)
+    return "PENDING"
+
+
+def has_ready_p0_mission(root: pathlib.Path) -> bool:
+    """Return True iff missions.json has a PENDING P0 self-infra mission below the circuit-breaker cap."""
+    doc = read_missions(pathlib.Path(root) / DEFAULT_MISSIONS_FILE)
+    for m in (doc.get("missions") or []) if isinstance(doc, dict) else ():
+        if is_p0_self_infra_mission(m) and str(m.get("status") or "").upper() == "PENDING":
+            if int(m.get("attempts") or 0) < P0_MAX_ATTEMPTS and int(m.get("p0_failures") or 0) < P0_MAX_ATTEMPTS:
+                return True
+    return False
+
+
+def _extract_p0_signal_fields(signal_or_finding: object) -> tuple:
+    if isinstance(signal_or_finding, str):
+        return signal_or_finding.strip().lower(), None, None, ""
+    if not isinstance(signal_or_finding, dict):
+        return "", None, None, ""
+    sig = str(
+        signal_or_finding.get("p0_signal")
+        or signal_or_finding.get("signal")
+        or signal_or_finding.get("trigger")
+        or ""
+    ).strip().lower()
+    raw_cnt = signal_or_finding.get("repeat_count", signal_or_finding.get("count"))
+    cnt = int(raw_cnt) if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool) else None
+    pers = signal_or_finding.get("persistent")
+    reason = str(signal_or_finding.get("reason") or signal_or_finding.get("halt_reason") or "").strip()
+    return sig, cnt, pers, reason
+
+
+def is_p0_control_plane_signal(signal_or_finding: object) -> bool:
+    """Return True iff signal_or_finding matches the deterministic P0 control-plane whitelist."""
+    sig, cnt, pers, reason = _extract_p0_signal_fields(signal_or_finding)
+    if sig not in P0_CONTROL_PLANE_SIGNALS:
+        return False
+    if sig == "needs_merge_integration_loop" and reason and is_human_authority_blocker(reason):
+        return False
+    if sig in _REPEATED_P0_SIGNALS and cnt is not None and cnt < 2:
+        return False
+    if sig == "bridge_ws_disconnected":
+        if pers is False:
+            return False
+        if pers is not True and cnt is not None and cnt < 2:
+            return False
+    return True
 
 
 def is_self_infra_mission(mission: object) -> bool:
@@ -190,13 +275,161 @@ def enrich_pending_infra_card(root: pathlib.Path, finding: dict, now_iso: str = 
         }
 
 
-def enqueue_or_enrich_infra_finding(root: pathlib.Path, card_opts: dict, now_iso: str = "") -> dict:
-    """Enrich a matching PENDING infra card via dedup; otherwise enqueue directly (P>=20)."""
-    enriched = enrich_pending_infra_card(root, card_opts, now_iso=now_iso)
+def _default_soak_doc() -> dict:
+    return {
+        "active": False, "phase": "", "started_ts": 0, "until_ts": 0,
+        "window_sec": 0, "aborted_by_p0": "", "aborted_at": "",
+        "pending_restart": False, "restart_count": 0,
+    }
+
+
+def get_observation_soak(root: pathlib.Path, now_ts: Optional[float] = None) -> dict:
+    from task.meta_audit import META_STATE_FILE, _read_state
+
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    raw = _read_state(pathlib.Path(root) / META_STATE_FILE).get("observation_soak")
+    doc = {**_default_soak_doc(), **(raw if isinstance(raw, dict) else {})}
+    if doc["active"] and int(doc.get("until_ts") or 0) <= int(ts_now):
+        doc["active"] = False
+    return doc
+
+
+def start_observation_soak(root: pathlib.Path, phase: str = "E1", window_sec: int = DEFAULT_SOAK_WINDOW_SEC, now_ts: Optional[float] = None) -> dict:
+    from task.meta_audit import META_STATE_FILE, _update_meta_state
+
+    ts_now = int(time.time() if now_ts is None else float(now_ts))
+    win = max(60, int(window_sec or DEFAULT_SOAK_WINDOW_SEC))
+
+    def _updater(fresh: dict) -> None:
+        prev = fresh.get("observation_soak") if isinstance(fresh.get("observation_soak"), dict) else {}
+        fresh["observation_soak"] = {
+            **_default_soak_doc(),
+            "active": True, "phase": str(phase or "E1").strip().upper(),
+            "started_ts": ts_now, "until_ts": ts_now + win, "window_sec": win,
+            "restart_count": int(prev.get("restart_count") or 0),
+        }
+
+    updated = _update_meta_state(pathlib.Path(root) / META_STATE_FILE, _updater)
+    return dict(updated["observation_soak"])
+
+
+def abort_observation_soak_for_p0(root: pathlib.Path, p0_mission_id: str, signal: str = "", now_ts: Optional[float] = None) -> dict:
+    from task.meta_audit import META_STATE_FILE, _update_meta_state
+
+    ts_now = int(time.time() if now_ts is None else float(now_ts))
+    outcome = {"aborted": False, "phase": "", "window_sec": 0, "p0_mission_id": str(p0_mission_id or "")}
+
+    def _updater(fresh: dict) -> None:
+        raw = fresh.get("observation_soak")
+        if not isinstance(raw, dict) or not raw.get("active") or int(raw.get("until_ts") or 0) <= ts_now:
+            return
+        raw.update({
+            "active": False, "pending_restart": True,
+            "aborted_by_p0": str(p0_mission_id or ""),
+            "aborted_signal": str(signal or ""),
+            "aborted_ts": ts_now, "aborted_at": utc_now_iso(),
+        })
+        outcome.update({"aborted": True, "phase": str(raw.get("phase") or ""), "window_sec": int(raw.get("window_sec") or 0)})
+
+    _update_meta_state(pathlib.Path(root) / META_STATE_FILE, _updater)
+    return outcome
+
+
+def restart_observation_soak_after_p0_merge(root: pathlib.Path, p0_mission_id: str, now_ts: Optional[float] = None) -> dict:
+    from task.meta_audit import META_STATE_FILE, _update_meta_state
+
+    ts_now = int(time.time() if now_ts is None else float(now_ts))
+    outcome = {"restarted": False, "phase": "", "until_ts": 0, "restart_count": 0}
+
+    def _updater(fresh: dict) -> None:
+        raw = fresh.get("observation_soak")
+        if not isinstance(raw, dict) or not raw.get("pending_restart"):
+            return
+        aborted_by = str(raw.get("aborted_by_p0") or "").strip()
+        if aborted_by and p0_mission_id and aborted_by != str(p0_mission_id).strip():
+            return
+        win = max(60, int(raw.get("window_sec") or DEFAULT_SOAK_WINDOW_SEC))
+        restarts = int(raw.get("restart_count") or 0) + 1
+        raw.update({
+            "active": True, "started_ts": ts_now, "until_ts": ts_now + win,
+            "window_sec": win, "pending_restart": False, "aborted_by_p0": "",
+            "last_p0_merged_id": str(p0_mission_id or ""), "restart_count": restarts,
+            "restarted_at": utc_now_iso(),
+        })
+        outcome.update({"restarted": True, "phase": str(raw.get("phase") or ""), "until_ts": ts_now + win, "restart_count": restarts})
+
+    _update_meta_state(pathlib.Path(root) / META_STATE_FILE, _updater)
+    return outcome
+
+
+def _enrich_active_p0_card(root: pathlib.Path, finding: dict, now_iso: str) -> Optional[dict]:
+    mpath = pathlib.Path(root) / DEFAULT_MISSIONS_FILE
+    ts_iso = now_iso or utc_now_iso()
+    with _FileLock(mpath.with_name(".missions.lock")):
+        doc = read_missions(mpath)
+        missions = doc.get("missions") if isinstance(doc, dict) else None
+        active = next(
+            (m for m in (missions or []) if is_p0_self_infra_mission(m) and str(m.get("status") or "").upper() in _ACTIVE_P0_STATES),
+            None,
+        )
+        if active is None:
+            return None
+        entry = _build_evidence_entry(finding, ts_iso)
+        changed, deduped, count = _append_l3_evidence(active, entry)
+        if changed:
+            write_missions_compacted(mpath, doc)
+        return {
+            "ok": True, "action": "enriched", "capped": False, "single_flight": True,
+            "deduped": deduped, "enriched_mission_id": str(active.get("id") or ""),
+            "l3_evidence_count": count, "note": entry["note"],
+        }
+
+
+def _normalize_p0_card_opts(card_opts: dict) -> tuple:
+    opts = dict(card_opts)
+    req_p0 = str(opts.get("severity") or "").strip().upper() == "P0"
+    whitelisted = is_p0_control_plane_signal(opts)
+    if req_p0 and not whitelisted:
+        opts["severity"] = ""
+        opts["priority"] = max(SELF_INFRA_MIN_PRIORITY, int(opts.get("priority") or SELF_INFRA_MIN_PRIORITY))
+        return opts, False
+    if whitelisted:
+        if str(opts.get("run_at") or "").strip():
+            raise TaskError("ERR_P0_RUN_AT_FORBIDDEN", "P0 mission cannot have a run_at delay", 2)
+        opts["severity"] = "P0"
+        opts["priority"] = 1
+        opts.setdefault("max_attempts", P0_MAX_ATTEMPTS)
+        opts.pop("run_at", None)
+        return opts, True
+    return opts, False
+
+
+def enqueue_or_enrich_infra_finding(
+    root: pathlib.Path,
+    card_opts: dict,
+    now_iso: str = "",
+    now_ts: Optional[float] = None,
+    dispatch_fn=None,
+) -> dict:
+    """Enrich a matching PENDING infra card via dedup; enforce P0 whitelist, single-flight, and soak-abort."""
+    opts, is_p0 = _normalize_p0_card_opts(card_opts)
+    if is_p0:
+        sf_hit = _enrich_active_p0_card(root, opts, now_iso=now_iso)
+        if sf_hit is not None:
+            return sf_hit
+        sig = _extract_p0_signal_fields(opts)[0]
+        soak_aborted = abort_observation_soak_for_p0(root, str(opts.get("id") or ""), signal=sig, now_ts=now_ts)
+        res = _cmd_mission_add(pathlib.Path(root) / DEFAULT_MISSIONS_FILE, opts)
+        out = {"ok": True, "action": "enqueued", "capped": False, "id": res["id"], "mission": res["mission"]}
+        if soak_aborted.get("aborted"):
+            out["soak_aborted"] = soak_aborted
+        if callable(dispatch_fn):
+            out["immediate_dispatch"] = dispatch_fn()
+        return out
+    enriched = enrich_pending_infra_card(root, opts, now_iso=now_iso)
     if enriched.get("action") == "enriched":
         return enriched
-    mpath = pathlib.Path(root) / DEFAULT_MISSIONS_FILE
-    res = _cmd_mission_add(mpath, card_opts)
+    res = _cmd_mission_add(pathlib.Path(root) / DEFAULT_MISSIONS_FILE, opts)
     return {"ok": True, "action": "enqueued", "capped": False, "id": res["id"], "mission": res["mission"]}
 
 
@@ -360,3 +593,27 @@ def evaluate_post_merge_efficacy(
     evaluated = []
     updated = _update_meta_state(spath, lambda fresh: _apply_efficacy_eval(fresh, ts_now, post, evaluated))
     return _summarize_efficacy_records(updated.get("efficacy_records"), evaluated)
+
+
+def resolve_non_running_mission_status(mission: dict, status: str, halt_reason: str, now_iso: str = "") -> tuple:
+    """Resolve next mission status when its worker lease is no longer running."""
+    from task.blocker_routing import is_routine_auto_mission
+    from task.integrator import apply_routine_auto_drop
+
+    p0_next = apply_p0_failure_circuit_breaker(mission, reason=halt_reason or status, now_iso=now_iso)
+    if p0_next is not None:
+        return p0_next, mission.get("last_halt_reason")
+    is_halted = status == "HALTED"
+    exhausted = int(mission.get("attempts") or 0) >= max(1, int(mission.get("max_attempts") or 3))
+    if (is_halted or exhausted) and is_routine_auto_mission(mission):
+        reason = halt_reason if is_halted else f"max_attempts_exhausted:{status}"
+        apply_routine_auto_drop(mission, reason=reason, now_iso=now_iso)
+        return "AUTO_DROPPED", reason
+    next_st = "HALTED" if (is_halted or exhausted) else "PENDING"
+    mission["status"] = next_st
+    new_reason = halt_reason if is_halted else (f"max_attempts_exhausted:{status}" if next_st == "HALTED" else None)
+    if new_reason is None:
+        mission.pop("last_halt_reason", None)
+    else:
+        mission["last_halt_reason"] = new_reason
+    return next_st, new_reason

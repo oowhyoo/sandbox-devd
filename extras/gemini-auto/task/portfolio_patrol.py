@@ -344,6 +344,8 @@ def _build_patrol_mission_opts(signal: dict, trigger_kind: str) -> dict:
         "objective": objective,
         "done_criteria": "Bounded change or analysis verified by existing tests and fresh-context Critic without touching protected harness files.",
         "read_only": bool(signal.get("read_only")),
+        "origin": "portfolio_patrol",
+        "auto_generated": True,
     }
 
 

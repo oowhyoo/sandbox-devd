@@ -137,7 +137,7 @@ def _build_rearmed_card(card: dict, now_iso: str) -> Optional[dict]:
 def _partition_done_cards(raw_missions: list) -> tuple:
     done_cards, active_cards = [], []
     for item in raw_missions:
-        if isinstance(item, dict) and str(item.get("status") or "").upper() == "DONE":
+        if isinstance(item, dict) and str(item.get("status") or "").upper() in ("DONE", "AUTO_DROPPED"):
             done_cards.append(item)
         else:
             active_cards.append(item)
@@ -162,7 +162,7 @@ def _maybe_stage_archive_row(card: dict, now: str, seen_keys: tuple, to_append: 
 
 def _apply_done_card_outcome(card: dict, now: str, active_state: tuple, done_state: tuple) -> None:
     mid = str(card.get("id") or "").strip()
-    if not mid:
+    if not mid or str(card.get("status") or "").upper() == "AUTO_DROPPED":
         return
     active_cards, active_ids = active_state
     done_ids, done_seen = done_state
@@ -484,14 +484,31 @@ def _record_verified_done_memory(target: dict, root: pathlib.Path, verified: boo
 
 
 def _record_merge_efficacy_baseline(root: Optional[pathlib.Path], target: dict, int_res: dict, pre_merge: Optional[dict]) -> None:
-    from task.meta_efficacy import is_self_infra_mission, record_pre_merge_baseline
+    from task.meta_efficacy import is_p0_self_infra_mission, is_self_infra_mission, record_pre_merge_baseline, restart_observation_soak_after_p0_merge
 
     if int_res.get("status") != "INTEGRATED" or root is None or not is_self_infra_mission(target):
         return
-    record_pre_merge_baseline(root, str(target.get("id") or ""), integrated_sha=str(int_res.get("integrated_sha") or ""), opts={"pre_merge": pre_merge})
+    mid = str(target.get("id") or "")
+    record_pre_merge_baseline(root, mid, integrated_sha=str(int_res.get("integrated_sha") or ""), opts={"pre_merge": pre_merge})
+    if is_p0_self_infra_mission(target):
+        restart_observation_soak_after_p0_merge(root, mid)
 
 
 def _apply_needs_merge_state(target: dict, int_res: dict, notes: str, now: str) -> dict:
+    from task.blocker_routing import is_routine_auto_mission
+    from task.integrator import apply_routine_auto_drop
+    from task.meta_efficacy import apply_p0_failure_circuit_breaker
+
+    reason = str(int_res.get("reason") or "needs_merge")
+    if is_routine_auto_mission(target):
+        apply_routine_auto_drop(target, reason=reason, now_iso=now)
+        if notes:
+            target["notes"] = notes
+        return int_res
+    if apply_p0_failure_circuit_breaker(target, reason=reason, now_iso=now) == "PARKED_NEEDS_DECISION":
+        if notes:
+            target["notes"] = notes
+        return int_res
     if requeue_epic_conflict(target, int_res, notes, now) or requeue_integration_repair(target, int_res, notes, now):
         return int_res
     target.update({"status": "NEEDS_MERGE", "verified": True, "verified_at": now, "needs_verification": False})
@@ -670,29 +687,38 @@ def _norm_str(cfg_opts: dict, key: str) -> str:
     return str(cfg_opts.get(key) or "").strip()
 
 
-def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
-    if severity:
-        card["severity"] = severity
-    if cfg_opts.get("read_only"):
-        card["read_only"] = True
-    if cfg_opts.get("allow_guarded"):
-        card["allow_guarded"] = True
-    worktree = _norm_str(cfg_opts, "worktree")
-    if worktree:
-        card["worktree"] = worktree
+def _attach_schedule_fields(card: dict, cfg_opts: dict, severity: str) -> None:
     try:
         run_at = normalize_run_at(_norm_str(cfg_opts, "run_at"))
         recur = normalize_recur(_norm_str(cfg_opts, "recur"))
     except ValueError as exc:
         raise TaskError("ERR_INVALID_ARGS", str(exc), 2) from exc
     if run_at:
+        if severity == "P0":
+            raise TaskError("ERR_P0_RUN_AT_FORBIDDEN", "P0 mission cannot have a run_at delay", 2)
         card["run_at"] = run_at
     if recur:
         card["recur"] = recur
-    for epic_key in ("epic_id", "integration_branch", "progress_file"):
-        val = _norm_str(cfg_opts, epic_key)
+
+
+def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
+    if severity:
+        card["severity"] = severity
+    for flag in ("read_only", "allow_guarded"):
+        if cfg_opts.get(flag):
+            card[flag] = True
+    if cfg_opts.get("max_attempts") is not None:
+        card["max_attempts"] = max(1, int(cfg_opts["max_attempts"]))
+    if cfg_opts.get("auto_generated") is not None:
+        card["auto_generated"] = bool(cfg_opts["auto_generated"])
+    tags = [str(t).strip() for t in (cfg_opts.get("tags") or ()) if str(t).strip()] if isinstance(cfg_opts.get("tags"), (list, tuple)) else []
+    if tags:
+        card["tags"] = tags
+    _attach_schedule_fields(card, cfg_opts, severity)
+    for opt_key in ("worktree", "epic_id", "integration_branch", "progress_file", "origin", "p0_signal"):
+        val = _norm_str(cfg_opts, opt_key)
         if val:
-            card[epic_key] = val
+            card[opt_key] = val
 
 
 def _build_new_mission_card(cfg_opts: dict) -> tuple:

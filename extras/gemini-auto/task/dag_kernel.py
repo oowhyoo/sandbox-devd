@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 import posixpath
 from typing import Mapping, Optional, Sequence
-from task.blocker_routing import compute_blocker_fingerprint, compute_deadlock_fingerprint, is_human_authority_blocker
+from task.blocker_routing import compute_blocker_fingerprint, compute_deadlock_fingerprint, is_human_authority_blocker, is_routine_auto_mission
 from task.schedule import is_time_deferred
 
 from task.tier_quota import (
@@ -96,6 +96,10 @@ class MissionNode:
     progress_file: str = ""
     tags: tuple = ()
     critic_model: str = ""
+    severity: str = ""
+    origin: str = ""
+    auto_generated: Optional[bool] = None
+    p0_failures: int = 0
 
 
 @dataclass(frozen=True)
@@ -169,6 +173,10 @@ def mission_from_dict(raw: Mapping) -> MissionNode:
         progress_file=_sf(raw, "progress_file"),
         tags=_norm_str_tuple(raw.get("tags")),
         critic_model=_sf(raw, "critic_model").lower(),
+        severity=_sf(raw, "severity").upper(),
+        origin=_sf(raw, "origin").lower(),
+        auto_generated=raw.get("auto_generated") if isinstance(raw.get("auto_generated"), bool) else None,
+        p0_failures=max(0, int(raw.get("p0_failures", 0))),
     )
 def _opt_num(val: object) -> Optional[float]:
     return None if (isinstance(val, bool) or not isinstance(val, (int, float))) else float(val)
@@ -348,6 +356,31 @@ def _dependency_skip_reason(node: MissionNode, by_id: Mapping, cyclic_ids: set, 
     return None
 
 
+_SELF_INFRA_PREFIXES = ("META-", "ARCH-", "NORN-", "POL-")
+_SELF_INFRA_REPOS = frozenset({"gemini-auto", "sandbox-devd"})
+
+
+def is_p0_self_infra_node(node: MissionNode) -> bool:
+    if str(node.severity or "").upper() != "P0":
+        return False
+    if str(node.id or "").strip().upper().startswith(_SELF_INFRA_PREFIXES):
+        return True
+    parts = {p.lower() for p in normalize_repo_key(node.repo).split("/") if p}
+    return bool(parts & _SELF_INFRA_REPOS)
+
+
+def _pre_dep_skip_reason(node: MissionNode, now_ts: Optional[float]) -> Optional[SkippedMission]:
+    if node.needs_decomposition:
+        return SkippedMission(node.id, "needs_decomposition", "awaiting semantic DAG breakdown")
+    if is_p0_self_infra_node(node) and (node.attempts >= 2 or node.p0_failures >= 2):
+        return SkippedMission(node.id, "p0_circuit_breaker", f"attempts={node.attempts},p0_failures={node.p0_failures}")
+    if node.attempts >= node.max_attempts:
+        return SkippedMission(node.id, "attempts_exhausted", f"{node.attempts}/{node.max_attempts}")
+    if is_time_deferred(node.run_at, now_ts):
+        return SkippedMission(node.id, "scheduled_wait", node.run_at, next_refresh_at=node.run_at)
+    return None
+
+
 def resolve_ready_missions(nodes: Sequence[MissionNode], now_ts: Optional[float] = None) -> tuple:
     cycles, missing_deps = validate_dag(nodes)
     cyclic_ids = _collect_cyclic_ids(cycles)
@@ -357,21 +390,12 @@ def resolve_ready_missions(nodes: Sequence[MissionNode], now_ts: Optional[float]
     for node in nodes:
         if node.status != "PENDING":
             continue
-        if node.needs_decomposition:
-            skipped.append(SkippedMission(node.id, "needs_decomposition", "awaiting semantic DAG breakdown"))
-            continue
-        if node.attempts >= node.max_attempts:
-            skipped.append(SkippedMission(node.id, "attempts_exhausted", f"{node.attempts}/{node.max_attempts}"))
-            continue
-        dep_skip = _dependency_skip_reason(node, by_id, cyclic_ids, missing_deps)
-        if dep_skip is not None:
-            skipped.append(dep_skip)
-            continue
-        if is_time_deferred(node.run_at, now_ts):
-            skipped.append(SkippedMission(node.id, "scheduled_wait", node.run_at, next_refresh_at=node.run_at))
+        skip = _pre_dep_skip_reason(node, now_ts) or _dependency_skip_reason(node, by_id, cyclic_ids, missing_deps)
+        if skip is not None:
+            skipped.append(skip)
             continue
         ready.append(node)
-    ready.sort(key=lambda n: (n.priority, -fanout.get(n.id, 0), n.id))
+    ready.sort(key=lambda n: (0 if is_p0_self_infra_node(n) else 1, n.priority, -fanout.get(n.id, 0), n.id))
     return ready, skipped
 
 
@@ -506,7 +530,7 @@ def _critic_model_for_node(node: MissionNode) -> str:
     })
 
 def _critic_wake_events(nodes: Sequence[MissionNode]) -> list:
-    pending = sorted((n for n in nodes if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)), key=lambda n: (n.priority, n.id))
+    pending = sorted((n for n in nodes if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)), key=lambda n: (0 if is_p0_self_infra_node(n) else 1, n.priority, n.id))
     return [WakeEvent(WakeTrigger.ANTI_LAZINESS_VERIFICATION, (n.id,), _critic_model_for_node(n), f"completed work {n.id} requires 1:1 verification", compute_blocker_fingerprint("anti_laziness_verification", {"mission_ids": [n.id]})) for n in pending]
 
 def _evaluate_wake_triggers(nodes: Sequence[MissionNode], dag_issues: tuple, efficiency: Optional[Mapping], stalled_queue: bool, now_ts: Optional[float]) -> list:
@@ -569,27 +593,102 @@ def evaluate_commander_wake_gate(missions: Sequence[MissionNode], signals: Optio
 def _has_lock_conflict(candidate_lock: str, held_locks: Sequence[str]) -> bool:
     return any(locks_conflict(candidate_lock, held) for held in held_locks)
 
+def _p0_account_eligible(acct: AccountBudget, req: str, policy: BudgetPolicy) -> bool:
+    if not acct.running or acct.auth_state in ("AUTH_REQUIRED", "CAPTCHA_HALT", "HALTED"):
+        return False
+    if acct.weekly_pct is not None and acct.weekly_pct >= policy.hard_weekly_pct:
+        return False
+    if "*" in acct.cooldown_models or req in acct.cooldown_models:
+        return False
+    if acct.worker_leases >= max(1, min(acct.max_leases, MAX_WORKER_LEASES)):
+        return False
+    proj = compute_projected_5h_pct(acct, policy)
+    return proj is None or proj < policy.hard_5h_pct
+
+
+def _select_p0_fast_lane_account(node: MissionNode, accounts: Sequence[AccountBudget], policy: BudgetPolicy) -> Optional[tuple]:
+    req = str(node.model or "neon").strip().lower()
+    avoid = str(node.avoid_account or "").strip()
+    candidates = [
+        ((1 if (avoid and acct.name == avoid) else 0,) + account_rank_key(acct, req, policy), acct.name, req, False)
+        for acct in accounts
+        if _p0_account_eligible(acct, req, policy)
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    _, acct_name, model, downshifted = candidates[0]
+    return acct_name, model, downshifted
+
+
 def _try_admit_mission(node: MissionNode, held_locks: Sequence[str], sim_accounts: Sequence[AccountBudget], policy: BudgetPolicy, now_ts: Optional[float] = None) -> tuple:
     lock_key = derive_lock_key(node)
     if _has_lock_conflict(lock_key, held_locks):
         return None, SkippedMission(node.id, "lock_conflict", lock_key)
     choice = select_account_and_model(node, sim_accounts, policy)
+    if choice is None and is_p0_self_infra_node(node):
+        choice = _select_p0_fast_lane_account(node, sim_accounts, policy)
     if choice is None:
         next_iso, detail = compute_next_refresh_at(sim_accounts, node.model, policy, now_ts=now_ts)
         return None, SkippedMission(node.id, "DEFERRED_QUOTA_WAIT", detail, next_refresh_at=next_iso)
     acct_name, eff_model, downshifted = choice
     chosen_acct = next(a for a in sim_accounts if a.name == acct_name)
-    reason = routing_reason_for_account(chosen_acct, policy)
+    reason = "p0_fast_lane" if is_p0_self_infra_node(node) else routing_reason_for_account(chosen_acct, policy)
     proj = compute_projected_5h_pct(chosen_acct, policy)
     return DispatchDecision(node.id, acct_name, eff_model, downshifted, lock_key, reason, proj, chosen_acct.mins_to_5h_reset), None
 
+
+def _normalize_repo_key(repo: str) -> str:
+    return str(repo or "").strip().rstrip("/")
+
+
+def _attention_firewall_repo_sets(missions: Sequence[MissionNode], now_ts: Optional[float] = None) -> tuple:
+    busy_user_repos: set = set()
+    active_routine_repos: set = set()
+    for m in missions:
+        rkey = _normalize_repo_key(m.repo)
+        if not rkey:
+            continue
+        if is_routine_auto_mission(m):
+            if m.status in ("IN_PROGRESS", "VERIFY_PENDING"):
+                active_routine_repos.add(rkey)
+            continue
+        if m.status in ("IN_PROGRESS", "VERIFY_PENDING") or (m.status == "PENDING" and not is_time_deferred(m.run_at, now_ts)):
+            busy_user_repos.add(rkey)
+    return busy_user_repos, active_routine_repos
+
+
+def _attention_firewall_skip(node: MissionNode, busy_user_repos: set, active_routine_repos: set) -> Optional[SkippedMission]:
+    if not is_routine_auto_mission(node):
+        return None
+    rkey = _normalize_repo_key(node.repo)
+    if not rkey:
+        return None
+    if rkey in busy_user_repos:
+        return SkippedMission(node.id, "attention_firewall_repo_busy", f"repo={rkey}")
+    if rkey in active_routine_repos:
+        return SkippedMission(node.id, "attention_firewall_single_flight", f"repo={rkey}")
+    return None
+
+
+def _batch_pre_skip(node: MissionNode, cap: int, slots_left: int, p0_fast_used: bool, fw_repos: tuple) -> Optional[SkippedMission]:
+    fw_skip = _attention_firewall_skip(node, fw_repos[0], fw_repos[1])
+    if fw_skip is not None:
+        return fw_skip
+    if cap > 0 and slots_left <= 0 and not (is_p0_self_infra_node(node) and not p0_fast_used):
+        return SkippedMission(node.id, "concurrency_cap_reached", f"cap={cap}")
+    return None
+
+
 def _select_ready_batch(ready: Sequence[MissionNode], held_locks: list, sim_accounts: list, policy: BudgetPolicy, cap_slots: tuple) -> tuple:
-    cap, slots_left, now_ts = cap_slots
-    dispatches: list = []
-    skipped: list = []
+    cap, slots_left, now_ts = cap_slots[:3]
+    p0_fast_used = bool(cap_slots[3]) if len(cap_slots) > 3 else False
+    fw_repos = cap_slots[4] if len(cap_slots) > 4 else (set(), set())
+    dispatches, skipped = [], []
     for node in ready:
-        if cap > 0 and slots_left <= 0:
-            skipped.append(SkippedMission(node.id, "concurrency_cap_reached", f"cap={cap}"))
+        pre_skip = _batch_pre_skip(node, cap, slots_left, p0_fast_used, fw_repos)
+        if pre_skip is not None:
+            skipped.append(pre_skip)
             continue
         decision, skip = _try_admit_mission(node, held_locks, sim_accounts, policy, now_ts=now_ts)
         if skip is not None:
@@ -599,6 +698,10 @@ def _select_ready_batch(ready: Sequence[MissionNode], held_locks: list, sim_acco
         if decision.lock_key:
             held_locks.append(decision.lock_key)
         sim_accounts = _consume_account_slot(sim_accounts, decision.account, decision.model)
+        p0_fast_used = p0_fast_used or is_p0_self_infra_node(node)
+        rkey = _normalize_repo_key(node.repo) if is_routine_auto_mission(node) else ""
+        if rkey:
+            fw_repos[1].add(rkey)
         slots_left -= 1
     return dispatches, skipped
 
@@ -616,7 +719,8 @@ def _is_queue_stalled(missions: Sequence[MissionNode], ready: Sequence[MissionNo
     human_ids = {m.id for m in missions if _is_human_blocked_node(m)}
     if not _has_actionable_pending(missions, sched_ids, human_ids, now_ts=now_ts):
         return False
-    deferred_ids = {s.mission_id for s in skipped if s.reason == "DEFERRED_QUOTA_WAIT"}
+    non_stalled = {"DEFERRED_QUOTA_WAIT", "attention_firewall_repo_busy", "attention_firewall_single_flight"}
+    deferred_ids = {s.mission_id for s in skipped if s.reason in non_stalled}
     return not (bool(ready) and all(n.id in deferred_ids for n in ready))
 
 def plan_dispatch(missions: Sequence[MissionNode], accounts: Sequence[AccountBudget], policy: Optional[BudgetPolicy] = None, efficiency: Optional[Mapping] = None, now_ts: Optional[float] = None) -> SchedulePlan:
@@ -629,7 +733,9 @@ def plan_dispatch(missions: Sequence[MissionNode], accounts: Sequence[AccountBud
     pacing = compute_pacing_state(sim_accounts, pol)
     cap = pacing.effective_concurrency
     slots_left = max(0, cap - len(running_nodes))
-    dispatches, batch_skipped = _select_ready_batch(ready, held_locks, sim_accounts, pol, (cap, slots_left, now_ts))
+    p0_running = any(is_p0_self_infra_node(m) for m in running_nodes)
+    fw_repos = _attention_firewall_repo_sets(missions, now_ts=now_ts)
+    dispatches, batch_skipped = _select_ready_batch(ready, held_locks, sim_accounts, pol, (cap, slots_left, now_ts, p0_running, fw_repos))
     skipped.extend(batch_skipped)
     stalled = _is_queue_stalled(missions, ready, skipped, len(running_nodes) + len(dispatches), now_ts=now_ts)
     wakes = _evaluate_wake_triggers(missions, (cycles, missing_deps), efficiency, stalled, now_ts)
