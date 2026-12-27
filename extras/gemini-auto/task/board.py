@@ -9,7 +9,7 @@ from task.snapshot import cmd_snapshot
 from task.store import TaskStore
 
 DEFAULT_RECENT_DONE = 5
-_ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "VERIFY_PENDING", "HALTED", "PARKED_NEEDS_DECISION"})
+_ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "VERIFY_PENDING", "NEEDS_MERGE", "HALTED", "PARKED_NEEDS_DECISION"})
 _BAR_WIDTH = 10
 
 

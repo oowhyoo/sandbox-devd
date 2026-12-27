@@ -12,7 +12,7 @@ from task.router import inspect_account
 from task.service import cmd_ls
 from task.store import TaskStore, find_active_task_by_role, utc_now_iso
 
-_KNOWN_MISSION_STATUSES = ("DONE", "IN_PROGRESS", "PENDING", "VERIFY_PENDING", "PARKED_NEEDS_DECISION", "HALTED")
+_KNOWN_MISSION_STATUSES = ("DONE", "IN_PROGRESS", "PENDING", "VERIFY_PENDING", "NEEDS_MERGE", "PARKED_NEEDS_DECISION", "HALTED")
 _META_SENTINEL_TITLE = "Meta-System Observer"
 _META_SENTINEL_ROLE = "meta_audit"
 _PATROL_STATUS_FILE = "patrol_status.json"
