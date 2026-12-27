@@ -181,6 +181,15 @@ def _parse_opt_bool(raw: object) -> Optional[bool]:
     return bool(raw)
 
 
+_MERGE_STEP_KINDS = frozenset({"merge", "integrate", "shared_checkout"})
+
+
+def is_merge_or_shared_step(mission: Optional[dict] = None) -> bool:
+    m = mission if isinstance(mission, dict) else {}
+    step_kind = str(m.get("step_kind") or m.get("phase") or "").strip().lower()
+    return bool(m.get("merge_step") or m.get("shared_checkout") or step_kind in _MERGE_STEP_KINDS)
+
+
 def should_use_worktree(
     state: dict,
     cfg: Optional[dict] = None,
@@ -190,11 +199,15 @@ def should_use_worktree(
         return False
     m = mission if isinstance(mission, dict) else {}
     c = cfg if isinstance(cfg, dict) else {}
+    if is_merge_or_shared_step(m):
+        return False
     m_wt = _parse_opt_bool(m.get("worktree"))
     if m_wt is not None:
         return m_wt
     if m.get("worktree_path") or m.get("worktree_branch"):
         return True
+    if m.get("read_only"):
+        return False
     c_wt = _parse_opt_bool(c.get("use_worktrees"))
     if c_wt is not None:
         return c_wt
@@ -224,6 +237,7 @@ def prepare_mission_worktree(
         "worktree_path": str(wt_dir),
         "target_path": str(target_path),
         "branch": branch,
+        "dirty_main_checkout": bool(state.get("dirty")),
     }
 
 

@@ -19,27 +19,15 @@ SELF_INFRA_CAP_RATIO = 0.20
 SELF_INFRA_MIN_PRIORITY = 20
 VALID_MISSION_MODELS = ("helium", "neon", "carbon")
 _TRANSIENT_RUN_KEYS = frozenset({
-    "completed_at",
-    "verified",
-    "verified_at",
-    "verification_notes",
-    "notes",
-    "needs_verification",
-    "last_task_id",
-    "last_account",
-    "last_model",
-    "last_run_at",
-    "last_halt_reason",
-    "lock_key",
-    "quota_start",
-    "memory_playbook_ids",
-    "memory_outcome_recorded",
-    "worktree_path",
-    "worktree_branch",
-    "stall_rotations",
-    "last_stall_rotated_at",
-    "archived_at",
+    "completed_at", "verified", "verified_at", "verification_notes", "notes", "needs_verification",
+    "last_task_id", "last_account", "last_model", "last_run_at", "last_halt_reason", "lock_key",
+    "quota_start", "memory_playbook_ids", "memory_outcome_recorded", "worktree_path", "worktree_branch",
+    "stall_rotations", "last_stall_rotated_at", "archived_at",
 })
+SUBAGENT_FANOUT_INSTRUCTION = (
+    "In-slot parallelism: whenever this task spans >=2 independent modules, file groups, or review axes, "
+    "natively fan out parallel read-only exploration/analysis via `invoke_subagent` in the same turn before synthesizing."
+)
 
 
 def read_missions(path: pathlib.Path) -> Optional[dict]:
@@ -325,6 +313,35 @@ def _check_anti_goodhart(doc: dict, mid: str, priority: int, severity: str) -> N
         )
 
 
+def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Optional[dict]) -> list:
+    notes = []
+    if repo_state and repo_state.get("commit_deferred"):
+        base_ref = repo_state.get("merge_base_ref") or "origin/main"
+        notes.append(
+            f"[commit_deferred: pre-commit hook blocks commits due to historical harness drift vs {base_ref}; "
+            "do NOT bypass hooks or edit guarded harness files—implement, verify full tests/harness gates, "
+            "and leave verified changes ready for human commit]"
+        )
+    elif worktree:
+        mid = mission.get("id", "M?")
+        notes.append(
+            f"[commit_contract: before running `devctl -- gtask mission done {mid}`, stage and git commit "
+            f"all verified changes on branch {worktree['branch']} so the worktree is clean (never use --no-verify)]"
+        )
+    dirty_main = bool(
+        (worktree and worktree.get("dirty_main_checkout"))
+        or (repo_state and repo_state.get("dirty") and (worktree or mission.get("read_only")))
+    )
+    if dirty_main:
+        notes.append(
+            "[dirty_main_checkout: user main checkout has uncommitted dirty files; "
+            "operate strictly read-only or inside your isolated worktree branched from HEAD and never mutate the main checkout]"
+        )
+    elif repo_state and repo_state.get("dirty") and not worktree:
+        notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
+    return notes
+
+
 def _build_worker_prompt(
     mission: dict,
     root: pathlib.Path,
@@ -338,34 +355,58 @@ def _build_worker_prompt(
     report_hint = format_report_path_hint(root)
     obj = mission.get("objective", "")
     criteria = mission.get("done_criteria", "")
-    notes = []
-    if repo_state and repo_state.get("commit_deferred"):
-        base_ref = repo_state.get("merge_base_ref") or "origin/main"
-        notes.append(
-            f"[commit_deferred: pre-commit hook blocks commits due to historical harness drift vs {base_ref}; "
-            "do NOT bypass hooks or edit guarded harness files—implement, verify full tests/harness gates, "
-            "and leave verified changes ready for human commit]"
-        )
-    elif worktree:
-        notes.append(
-            f"[commit_contract: before running `devctl -- gtask mission done {mid}`, stage and git commit "
-            f"all verified changes on branch {worktree['branch']} so the worktree is clean (never use --no-verify)]"
-        )
-    if repo_state and repo_state.get("dirty") and not worktree:
-        notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
+    notes = _repo_advisory_notes(mission, worktree, repo_state)
     if memory_block:
         notes.append(str(memory_block).strip())
+    if mission.get("ephemeral_avoid_hint"):
+        notes.append(str(mission["ephemeral_avoid_hint"]).strip())
     parts = [
         f"Execute Mission {mid}: {mission.get('title', '')} (target: {target}{wt_note}).",
         *notes,
         f"Objective: {obj}",
         f"Done Criteria (mandatory primary verification): {criteria}",
         "Engineering bar: optimize the whole chain structurally—NO minimal band-aid patches; fix root causes and clean architectural seams within repo harness gates; read target functions once and batch cohesive multi-hunk edits per file before running one combined verification pass; if you uncover a deeper systemic issue outside this card, add a prioritized structural follow-up card via `devctl -- gtask mission add`.",
-        "Rules: Use in-session subagents for parallel exploration to avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
+        f"Rules: {SUBAGENT_FANOUT_INSTRUCTION} Avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
         f"when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (which automatically appends to the out-of-tree runtime report ledger at {report_hint} without dirtying Git; do not append mission reports to Git-tracked docs).",
         "Guardrails: never touch live devd, never restart your own container, never delete user data/backups, never bypass CAPTCHA/login.",
     ]
     return " ".join(parts)
+
+
+def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
+    """Build fresh-context read-only helium L2 Critic prompt with native subagent fan-out."""
+    _ = root
+    mid = str(mission.get("id") or "M?").strip()
+    repo = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
+    task_id = str(mission.get("last_task_id") or "").strip()
+    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
+    criteria = str(mission.get("done_criteria") or "").strip()
+    read_cmd = f"`~/.local/bin/devctl -- gtask read {task_id}`" if task_id else "`~/.local/bin/devctl -- gtask ls`"
+    parts = [
+        f"[GTask L2 Critic] Fresh-context read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
+        f"STAGE 1 (Primary Evidence): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`), inspect `git status`/`git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}. If the mission worktree has 0 commits and no diff, REJECT immediately.",
+        f"STAGE 2 (Two-Axis Check): Verify (a) Standards Axis (repo REVIEW.md/AGENTS.md invariants, test integrity, and writing-for-agents conciseness if SKILL.md/AGENTS.md changed) and (b) Spec Axis (full faithfulness to objective and Done Criteria). {SUBAGENT_FANOUT_INSTRUCTION}",
+    ]
+    if criteria:
+        parts.append(f"Done Criteria: {criteria}")
+    parts.extend([
+        f"STAGE 3 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
+        f"(a) PASS (both axes pass): run `~/.local/bin/devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
+        f"(b) REJECT: state failing axis + 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
+        f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION.",
+        "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
+    ])
+    return " ".join(parts)
+
+
+def build_harvester_prompt(signal: dict, trigger_kind: str, protected_paths: str) -> str:
+    """Build Portfolio Patrol Harvester mission objective with native subagent fan-out."""
+    return (
+        f"[Portfolio Patrol ({trigger_kind}) | signal={signal['signal_id']}] {signal['summary']}. "
+        f"Keep changes tightly bounded to this signal; NEVER edit protected harness/eval files ({protected_paths}); "
+        f"{SUBAGENT_FANOUT_INSTRUCTION} "
+        "verify with the repository's existing test/harness suite and report the user-visible outcome."
+    )
 
 
 def _skip_repo_outcome(mid: str, reason: str, state: dict, extra: Optional[dict] = None) -> dict:
@@ -411,6 +452,10 @@ def _guard_shared_checkout(doc: dict, mission: dict, state: dict) -> Optional[di
     expected_branch = str(mission.get("expected_branch") or "").strip()
     if expected_branch and state.get("branch") != expected_branch:
         return _skip_repo_outcome(mid, "repo_branch_mismatch", state, {"expected_branch": expected_branch})
+    if bool(mission.get("read_only")):
+        if state.get("dirty"):
+            state["dirty_main_checkout"] = True
+        return None
     allow_dirty = bool(mission.get("allow_dirty") or cfg.get("allow_dirty") or state.get("commit_deferred"))
     if state.get("dirty") and not allow_dirty:
         return _skip_repo_outcome(mid, "repo_dirty", state)
@@ -428,6 +473,8 @@ def check_worker_repo_readonly(doc: dict, mission: dict) -> tuple:
     if state.get("commit_blocked") and bool(mission.get("require_clean_commit")):
         return _skip_repo_outcome(mid, "repo_commit_blocked", state), state
     if should_use_worktree(state, cfg, mission):
+        if state.get("dirty"):
+            state["dirty_main_checkout"] = True
         return None, state
     return _guard_shared_checkout(doc, mission, state), state
 
@@ -460,7 +507,8 @@ def run_mission_tick(
         return None
     from task.dispatcher import DispatcherConfig, dispatch_once
 
-    conc = max(1, int(cfg.get("target_concurrency") or 3))
+    raw_conc = cfg.get("target_concurrency")
+    conc = max(0, int(raw_conc)) if raw_conc is not None else 0
     conf = DispatcherConfig(target_concurrency=conc, max_concurrency=conc, force=force)
     return dispatch_once(store, cfg=conf, client_factory=client_factory)
 
@@ -679,7 +727,7 @@ def _cmd_mission_add(mpath: pathlib.Path, cfg_opts: dict) -> dict:
     with _FileLock(mpath.with_name(".missions.lock")):
         fresh = read_missions(mpath)
         if fresh is None:
-            fresh = {"config": {"enabled": False, "target_concurrency": 3}, "missions": [], "done_ids": []}
+            fresh = {"config": {"enabled": False, "target_concurrency": 0}, "missions": [], "done_ids": []}
         missions = fresh.setdefault("missions", [])
         existing_ids = {
             str(m.get("id") or "").strip() for m in missions if isinstance(m, dict)

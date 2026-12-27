@@ -6,6 +6,7 @@ from swarm.lease_client import UnixLeaseClient
 from task.store import TaskError, TaskStore, parse_duration, parse_iso_ts
 
 DEFAULT_IDLE_SPEC = "10m"
+SATURATED_5H_PCT = 95.0
 _TERMINAL_WAIT_STATUSES = {"TURN_COMPLETED", "HALTED"}
 DEFAULT_WAIT_TIMEOUT = "10m"
 DEFAULT_WAIT_POLL_SEC = 0.25
@@ -21,6 +22,7 @@ def _compact_live_lease(item: dict) -> dict:
         "is_generating": bool(item.get("is_generating")),
         "has_pending_card": bool(item.get("has_pending_card")),
         "active_streams": int(item.get("active_streams") or 0),
+        "turn_completed_at": str(item.get("turn_completed_at") or ""),
     }
 
 
@@ -129,25 +131,72 @@ def wait_for_tasks(
     return _finalize_wait_result(snapshots, timed_out, partial, label)
 
 
-def _is_idle_completed(lease: dict, task: dict, override_sec: int, now_ts: float) -> bool:
-    if str(lease.get("status") or "") != "TURN_COMPLETED":
+def is_lease_protected(task: Optional[dict]) -> bool:
+    return bool(isinstance(task, dict) and (task.get("keep_warm") or task.get("pinned")))
+
+
+def is_lease_safe_to_reclaim(lease: dict, task: Optional[dict] = None) -> bool:
+    if is_lease_protected(task):
         return False
     if lease.get("is_generating") or lease.get("has_pending_card"):
         return False
-    if int(lease.get("active_streams") or 0) > 0:
-        return False
-    threshold = override_sec or int(
-        task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or parse_duration(DEFAULT_IDLE_SPEC)
-    )
-    last_ts = (
-        parse_iso_ts(lease.get("last_activity_at"))
+    return int(lease.get("active_streams") or 0) == 0
+
+
+def resolve_idle_anchor_ts(lease: dict, task: dict) -> float:
+    return (
+        parse_iso_ts(lease.get("turn_completed_at"))
+        or parse_iso_ts(task.get("turn_completed_at"))
+        or parse_iso_ts(task.get("completed_at"))
+        or parse_iso_ts(lease.get("last_activity_at"))
         or parse_iso_ts(task.get("last_activity_at"))
         or parse_iso_ts(task.get("updated_at"))
         or 0.0
     )
-    if last_ts <= 0.0:
+
+
+def _usage_saturation_reason(usage: object) -> str:
+    if not isinstance(usage, dict):
+        return ""
+    cur = usage.get("current_pct")
+    if isinstance(cur, bool) or not isinstance(cur, (int, float)):
+        return ""
+    return f"quota_5h_pct:{int(cur)}" if float(cur) >= SATURATED_5H_PCT else ""
+
+
+def _cooldown_saturation_reason(quota: object, task_model: str) -> str:
+    if not isinstance(quota, dict):
+        return ""
+    want_model = str(task_model or "").strip().lower()
+    for cd in quota.get("cooldowns") or []:
+        if not isinstance(cd, dict):
+            continue
+        cd_model = str(cd.get("model") or "").strip().lower()
+        if cd_model == "*" or (want_model and cd_model == want_model):
+            return f"cooldown:{cd_model}:{cd.get('reason') or 'active'}"
+    return ""
+
+
+def saturated_account_reason(snap: dict, task_model: str = "") -> str:
+    if not snap.get("running") or str(snap.get("auth_state") or "") != "OK":
+        return ""
+    return _usage_saturation_reason(snap.get("usage")) or _cooldown_saturation_reason(snap.get("quota"), task_model)
+
+
+def _is_idle_completed(lease: dict, task: dict, override_sec: int, now_ts: float) -> bool:
+    if str(lease.get("status") or "") != "TURN_COMPLETED":
         return False
-    return (now_ts - last_ts) >= threshold
+    if not is_lease_safe_to_reclaim(lease, task):
+        return False
+    if task.get("auto_release"):
+        return True
+    threshold = override_sec or int(
+        task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or parse_duration(DEFAULT_IDLE_SPEC)
+    )
+    anchor_ts = resolve_idle_anchor_ts(lease, task)
+    if anchor_ts <= 0.0:
+        return False
+    return (now_ts - anchor_ts) >= threshold
 
 
 def _active_tasks_by_lease(store: TaskStore, acct_name: str) -> dict:

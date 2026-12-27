@@ -25,7 +25,25 @@ _HALT_STOP_REASONS = frozenset({
 _APPROVAL_TAIL_LINES = 400
 DEAD_STREAM_STALL_IDLE_SEC = 300
 _REMOTE_THINKING_IDLE_RE = re.compile(r"REMOTE_THINKING\s*\(\s*idle\s+(\d+)s(?:\s*/\s*\d+s)?\s*\)", re.IGNORECASE)
-_CONTROL_NON_WORKER_ROLES = ("meta_audit", "exception_wake")
+_CONTROL_NON_WORKER_ROLES = ("meta_audit", "mini_observer", "exception_wake")
+_ZERO_POLICY_DENY_RE = re.compile(r"\b(?:0|zero|no|without)\s+`?POLICY_DECISION_DENY`?\b", re.IGNORECASE)
+_POLICY_DENY_TOKEN_RE = re.compile(r"\bPOLICY_DECISION_DENY\b", re.IGNORECASE)
+_POLICY_BLOCK_CUE_RE = re.compile(
+    r"\b(?:blocked|denied|circuit[- ]?break(?:er|ing)?|fresh session|run manually|cannot (?:run|execute)|"
+    r"unable to (?:run|execute)|halted|aborted|tainted|stopped|hit|triggered|failed|error|decision)\b",
+    re.IGNORECASE,
+)
+_CIRCUIT_BREAKER_RE = re.compile(r"\bcircuit[- ]?break(?:er|ing)?\b", re.IGNORECASE)
+_CIRCUIT_BREAKER_CTX_RE = re.compile(
+    r"\b(?:policy|denied|blocked|fresh session|run manually|tainted|sandbox)\b",
+    re.IGNORECASE,
+)
+_BACKTICK_CMD_RE = re.compile(r"`([^`\n]{3,180})`")
+_INLINE_CMD_RE = re.compile(
+    r"(?:POLICY_DECISION_DENY\s*(?:on|for|:)\s*|blocked(?:\s+command)?\s*[:\-]\s*|running\s+)([^\n.;]{3,180})",
+    re.IGNORECASE,
+)
+_DEVCTL_WRAP_RE = re.compile(r"^(?:~?/?\.local/bin/)?devctl\s+(?:-(?:C\s+\S+|w)\s+)*--\s*")
 
 
 def _read_jsonl_tail(path: pathlib.Path, max_lines: int = 200) -> list:
@@ -357,3 +375,53 @@ def is_active_reload_budget_diag(rec: dict, st_doc: Optional[dict]) -> bool:
             state = str(tab.get("state") or "").strip().upper()
             return not state or state == "RELOAD_BUDGET_PAUSED"
     return False
+
+
+def _normalize_command_signature(raw_cmd: str) -> str:
+    cleaned = " ".join(str(raw_cmd or "").strip().strip("`'\".,").split())
+    cleaned = _DEVCTL_WRAP_RE.sub("", cleaned).strip()
+    return cleaned[:120]
+
+
+def _looks_like_shell_command(candidate: str) -> bool:
+    txt = candidate.strip()
+    if not txt or _POLICY_DENY_TOKEN_RE.search(txt):
+        return False
+    return any(tok in txt for tok in (" ", "/", "./", "--", "&&", "|", ".py", ".sh"))
+
+
+def extract_blocked_command_signature(text: object) -> tuple:
+    raw = str(text or "")
+    for match in _BACKTICK_CMD_RE.finditer(raw):
+        cand = match.group(1).strip()
+        if _looks_like_shell_command(cand):
+            return cand[:160], _normalize_command_signature(cand)
+    inline = _INLINE_CMD_RE.search(raw)
+    if inline:
+        cand = inline.group(1).strip().strip("`'\".,")
+        if _looks_like_shell_command(cand):
+            return cand[:160], _normalize_command_signature(cand)
+    return "", ""
+
+
+def detect_policy_tainted(text: object) -> Optional[dict]:
+    """Detect outer-sandbox POLICY_DECISION_DENY or circuit-breaker aborts in worker replies."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    cleaned = _ZERO_POLICY_DENY_RE.sub("", raw)
+    reason = ""
+    if _POLICY_DENY_TOKEN_RE.search(cleaned):
+        if _POLICY_BLOCK_CUE_RE.search(cleaned) or len(cleaned.split()) <= 12:
+            reason = "policy_decision_deny"
+    elif _CIRCUIT_BREAKER_RE.search(cleaned) and _CIRCUIT_BREAKER_CTX_RE.search(cleaned):
+        reason = "policy_circuit_breaker"
+    if not reason:
+        return None
+    blocked_cmd, signature = extract_blocked_command_signature(cleaned)
+    return {
+        "kind": "policy_tainted",
+        "reason": reason,
+        "blocked_command": blocked_cmd,
+        "signature": signature,
+    }

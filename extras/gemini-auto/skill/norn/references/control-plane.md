@@ -4,7 +4,8 @@ Load this reference when operating or inspecting the autonomous DAG dispatcher, 
 
 ## Host Runtime State Map (`/home/ffmx_debian/.local/share/gemini-auto/`)
 
-- `patrol_status.json` & `patrol_log.jsonl` — Latest consolidated fleet/patrol snapshot (use instead of nonexistent `snapshot.json`) and rolling patrol telemetry log.
+- `snapshot.json` — Atomic pre-computed fleet snapshot (accounts, quota, active leases, missions) written by `gtask snapshot` / `patrol` / `dispatch` for zero-subprocess reads.
+- `patrol_status.json` & `patrol_log.jsonl` — Latest consolidated patrol telemetry snapshot and rolling patrol log.
 - `missions.json` & `missions_archive.jsonl` — Single source of truth for the autonomous mission backlog (`priority`, `repo`, `model`, `status`, `objective`, `done_criteria`) and compacted `DONE` archive. Always mutate via `gtask mission` or atomic write (`tmp` + `os.replace`).
 - `tasks.json` — `flock`-protected active and historical Task Session lease registry.
 - `dispatcher_state.json` — Event-driven DAG dispatcher cycle telemetry, pacing state (`ADR-010`), blocker fingerprints, and deferred mission records.
@@ -16,6 +17,7 @@ Load this reference when operating or inspecting the autonomous DAG dispatcher, 
 
 ## Host Systemd Units (`~/.config/systemd/user/`)
 
-- **Active (`timers.target.wants`):** `gtask-patrol.timer` (2 min) -> `gtask-patrol.service` (`gtask patrol --idle 90m --supervise`) — Consolidated control-plane loop driving standby recovery, dead-lease GC, quota/memory hygiene, 0-token DAG dispatch ticks, stateless exception wake, and reactive L3 meta-audit.
-- **Active (`default.target.wants`):** `gtask-spool.path` -> `gtask-spool.service` — Watches `spool/inbox/` and executes queued host commands into `spool/outbox/`.
-- **Inactive / retained units:** `gtask-dispatcher.timer` and `gtask-meta-observer.timer` — Unit files remain on disk for manual/standalone use; currently disabled because `gtask-patrol.service --supervise` consolidates them.
+- `gtask-dispatcher.service` (long-running `Type=simple`, template: `ops/systemd/gtask-dispatcher.service`) — Event-driven 0-token DAG kernel dispatcher (`gtask dispatch run --fallback-sec 30`) reacting in `<5s` via Linux `inotify` to lease/mission/spool transitions, dispatching workers and concurrent cross-account read-only `helium` L2 Critics for isolated `VERIFY_PENDING` worktrees. Replaces the legacy 2-min `gtask-dispatcher.timer`.
+- `gtask-patrol.timer` (2 min) -> `gtask-patrol.service` (`gtask patrol --idle 90m --supervise`) — Standby recovery, dead-lease reaper, quota/memory hygiene, idle parity reload, and stateless exception wake.
+- `gtask-spool.path` -> `gtask-spool.service` — Watches `spool/inbox/` and executes queued host commands into `spool/outbox/`.
+- Legacy `gtask-dispatcher.timer` and `gtask-meta-observer.timer` are retired (replaced by event-driven `gtask-dispatcher.service`, L2 Critic fan-out, and batch/reactive L3 Trajectory Miner).

@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import pathlib
+import random
 import select
 import time
 from typing import Callable, Optional, Sequence
@@ -27,6 +28,7 @@ from task.blocker_routing import (
     is_human_authority_blocker,
     record_blocker_fingerprint,
 )
+from task.critic_fanout import dispatch_critic_fanout, filter_wakes_for_critics
 from task.dag_kernel import (
     AccountBudget,
     BudgetPolicy,
@@ -35,13 +37,18 @@ from task.dag_kernel import (
     SchedulePlan,
     WakeEvent,
     WakeTrigger,
+    _consume_account_slot,
     account_from_dict,
     mission_from_dict,
+    normalize_repo_key,
     plan_dispatch,
     resolve_ready_missions,
     select_account_and_model,
 )
+from task.anomalies import detect_policy_tainted
 from task.memory import build_prompt_memory_block, record_mission_outcome
+from task.meta_audit import CRITIC_ROLE, CRITIC_TITLE, build_critic_prompt, select_critic_model
+from task.policy_recovery import recover_policy_tainted_mission
 from task.mission import (
     DEFAULT_MISSIONS_FILE,
     _build_worker_prompt,
@@ -51,8 +58,15 @@ from task.mission import (
     guard_worker_repo,
     write_missions_compacted,
 )
+from task.repo_guard import should_use_worktree
 from task.parity import enrich_dispatch_accounts
+from task.portfolio_patrol import maybe_wake_quota_harvester
 from task.quota import QuotaStore
+from task.reclamation import (
+    reclaim_completed_mission_leases,
+    record_mission_attempt,
+    release_superseded_task_quietly,
+)
 from task.router import (
     build_account_budget,
     build_budget_policy,
@@ -73,9 +87,11 @@ DISPATCHER_STALE_SEC = 300
 PATROL_STATUS_FILE = "patrol_status.json"
 DEFAULT_FALLBACK_TIMEOUT_SEC = 30.0
 DEFAULT_WAKE_COOLDOWN_SEC = 180
-DEFAULT_TARGET_CONCURRENCY = 3
-DEFAULT_MAX_CONCURRENCY = 3
+DEFAULT_TARGET_CONCURRENCY = 0
+DEFAULT_MAX_CONCURRENCY = 0
 DEFAULT_USAGE_STALE_SEC = 1800
+DEFAULT_DISPATCH_STAGGER_SEC = (0.5, 1.5)
+SAME_ACCOUNT_STAGGER_BONUS_SEC = 1.0
 
 _RUNNING_TASK_STATES = frozenset({"RUNNING", "ACTIVE", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL"})
 _AUTHORIZED_WAKE_TRIGGERS = frozenset(WakeTrigger)
@@ -92,6 +108,7 @@ class DispatcherConfig:
     auto_release_completed: bool = True
     dry_run: bool = False
     force: bool = False
+    dispatch_stagger_sec: tuple = DEFAULT_DISPATCH_STAGGER_SEC
 
 def _load_libc():
     try:
@@ -171,17 +188,11 @@ class LeaseEventWatcher:
     def close(self) -> None:
         for fd in (self._wake_r, self._wake_w, self._inotify_fd):
             if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                try: os.close(fd)
+                except OSError: pass
         self._inotify_fd = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self.close()
+    def __enter__(self): return self
+    def __exit__(self, exc_type, exc, tb): self.close()
 
 def _read_json_dict(path: pathlib.Path) -> Optional[dict]:
     if not path.is_file():
@@ -227,10 +238,10 @@ def _build_failure_event(mission: dict, kind: str, summary: str) -> dict:
 
 def _read_lease_status(store: TaskStore, task_id: str, client_factory: Callable) -> tuple:
     try:
-        snap = cmd_read(store, task_id, full=False, client_factory=client_factory)
-        return str(snap.get("status") or "").upper(), str(snap.get("halt_reason") or "")
+        snap = cmd_read(store, task_id, full=True, client_factory=client_factory)
+        return str(snap.get("status") or "").upper(), str(snap.get("halt_reason") or ""), str(snap.get("latest_response") or "")
     except TaskError:
-        return "RELEASED", "task_missing"
+        return "RELEASED", "task_missing", ""
 
 
 def _transition_completed_mission(
@@ -245,16 +256,13 @@ def _transition_completed_mission(
         _record_outcome_once(mission, True, store.root)
         if cfg.auto_release_completed:
             release_task_lease_quietly(store, task_id, client_factory)
+            for prev_tid in mission.get("attempt_task_ids") or []:
+                if prev_tid and prev_tid != task_id:
+                    release_superseded_task_quietly(store, str(prev_tid), client_factory)
     return {"mission_id": str(mission.get("id") or ""), "task_id": task_id, "from": "IN_PROGRESS", "to": "VERIFY_PENDING", "lease_status": "TURN_COMPLETED"}
 
 
-def _transition_non_running_mission(
-    store: TaskStore,
-    mission: dict,
-    task_info: tuple,
-    cfg: DispatcherConfig,
-    client_factory: Callable,
-) -> dict:
+def _transition_non_running_mission(store: TaskStore, mission: dict, task_info: tuple, cfg: DispatcherConfig, client_factory: Callable) -> dict:
     mid, task_id, status, halt_reason = task_info
     is_halted = status == "HALTED"
     attempts = int(mission.get("attempts") or 0)
@@ -271,21 +279,24 @@ def _transition_non_running_mission(
     return {"mission_id": mid, "task_id": task_id, "from": "IN_PROGRESS", "to": next_st, "lease_status": status}
 
 
-def _reconcile_single_mission(
-    store: TaskStore,
-    mission: dict,
-    cfg: DispatcherConfig,
-    client_factory: Callable,
-) -> Optional[dict]:
+def _reconcile_completed_turn(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, ctx: dict) -> dict:
+    taint = detect_policy_tainted(ctx["latest_resp"])
+    if taint:
+        return recover_policy_tainted_mission(store, doc, mission, taint, ctx)
+    return _transition_completed_mission(store, mission, ctx["task_id"], cfg, ctx["client_factory"])
+
+
+def _reconcile_single_mission(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, client_factory: Callable) -> Optional[dict]:
     mid = str(mission.get("id") or "")
     task_id = str(mission.get("last_task_id") or "")
     if not task_id:
         return None
-    status, halt_reason = _read_lease_status(store, task_id, client_factory)
+    status, halt_reason, latest_resp = _read_lease_status(store, task_id, client_factory)
     if status in _RUNNING_TASK_STATES:
         return None
     if status == "TURN_COMPLETED":
-        return _transition_completed_mission(store, mission, task_id, cfg, client_factory)
+        ctx = {"client_factory": client_factory, "dry_run": cfg.dry_run, "task_id": task_id, "latest_resp": latest_resp}
+        return _reconcile_completed_turn(store, doc, mission, cfg, ctx)
     return _transition_non_running_mission(store, mission, (mid, task_id, status, halt_reason), cfg, client_factory)
 
 
@@ -315,10 +326,12 @@ def reconcile_running_missions(
     for mission in doc.get("missions") or []:
         if not isinstance(mission, dict) or str(mission.get("status") or "").upper() != "IN_PROGRESS":
             continue
-        tr = _reconcile_single_mission(store, mission, cfg, client_factory)
+        tr = _reconcile_single_mission(store, doc, mission, cfg, client_factory)
         if tr is not None:
             transitions.append(tr)
     transitions.extend(reconcile_terminal_mission_leases(store, doc, dry_run=cfg.dry_run, client_factory=client_factory))
+    if not cfg.dry_run and cfg.auto_release_completed:
+        reclaim_completed_mission_leases(store, doc, client_factory)
     return transitions
 
 
@@ -338,71 +351,74 @@ def _wake_dedup_key(event: WakeEvent) -> str:
     return f"{event.trigger.value}:{','.join(event.mission_ids)}"
 
 
-def _dispatch_single_wake(
-    store: TaskStore,
-    event: WakeEvent,
-    choice: tuple,
-    cfg: DispatcherConfig,
-    client_factory: Callable,
-) -> dict:
+def _wake_task_opts(event: WakeEvent, choice: tuple, root: pathlib.Path, mission: Optional[dict]) -> dict:
+    acct_name, eff_model, _ = choice
+    is_critic = event.trigger == WakeTrigger.ANTI_LAZINESS_VERIFICATION and len(event.mission_ids) == 1
+    mid = event.mission_ids[0] if is_critic else ""
+    prompt = build_critic_prompt(mission, root, reason="verify_pending") if (is_critic and mission) else _build_wake_prompt(event, root)
+    return {
+        "account": acct_name, "auto": False, "model": eff_model, "fallback": False, "reuse": False,
+        "title": f"{CRITIC_TITLE}: {mid}" if is_critic else f"GTask Brain ({event.trigger.value})",
+        "role": CRITIC_ROLE if is_critic else f"brain:{event.trigger.value}",
+        "idle": "30m", "auto_release": True, "max_steers": 4 if is_critic else 8, "prompt": prompt,
+    }
+
+
+def _dispatch_single_wake(store: TaskStore, event: WakeEvent, choice: tuple, cfg: DispatcherConfig, extra: tuple) -> dict:
+    client_factory, mission = extra
     acct_name, eff_model, downshifted = choice
+    is_critic = event.trigger == WakeTrigger.ANTI_LAZINESS_VERIFICATION and len(event.mission_ids) == 1
     entry = {
-        "trigger": event.trigger.value,
-        "mission_ids": list(event.mission_ids),
-        "account": acct_name,
-        "model": eff_model,
-        "downshifted": downshifted,
-        "dry_run": cfg.dry_run,
+        "trigger": event.trigger.value, "mission_ids": list(event.mission_ids), "account": acct_name,
+        "model": eff_model, "downshifted": downshifted, "dry_run": cfg.dry_run,
+        "role": CRITIC_ROLE if is_critic else f"brain:{event.trigger.value}",
     }
     if not cfg.dry_run:
-        opts = {
-            "account": acct_name,
-            "auto": False,
-            "model": eff_model,
-            "fallback": False,
-            "reuse": False,
-            "title": f"GTask Brain ({event.trigger.value})",
-            "role": f"brain:{event.trigger.value}",
-            "idle": "1h",
-            "max_steers": 8,
-            "prompt": _build_wake_prompt(event, store.root),
-        }
-        entry["task_id"] = cmd_new(store, opts, client_factory=client_factory).get("task_id", "")
+        entry["task_id"] = cmd_new(store, _wake_task_opts(event, choice, store.root, mission), client_factory=client_factory).get("task_id", "")
     return entry
 
 
-def dispatch_wake_events(
-    store: TaskStore,
-    wake_events: Sequence[WakeEvent],
-    accounts: Sequence[AccountBudget],
-    cfg: DispatcherConfig,
-    client_factory: Callable = UnixLeaseClient,
-) -> list:
+def _load_mission_map(root: pathlib.Path) -> dict:
+    doc = _read_json_dict(root / DEFAULT_MISSIONS_FILE) or {}
+    return {str(m["id"]): m for m in (doc.get("missions") or []) if isinstance(m, dict) and m.get("id")}
+
+
+def _resolve_wake_target(event: WakeEvent, by_id: dict) -> tuple:
+    is_one_critic = event.trigger == WakeTrigger.ANTI_LAZINESS_VERIFICATION and len(event.mission_ids) == 1
+    mission = by_id.get(event.mission_ids[0]) if is_one_critic else None
+    return mission, (select_critic_model(mission) if mission else event.recommended_model)
+
+
+def _process_single_wake(store: TaskStore, event: WakeEvent, cfg: DispatcherConfig, ctx: dict) -> tuple:
+    btype = event.trigger.value
+    dedup_key = _wake_dedup_key(event) if (event.trigger == WakeTrigger.ANTI_LAZINESS_VERIFICATION and len(event.mission_ids) == 1) else btype
+    fp = event.state_fingerprint or compute_blocker_fingerprint(btype, {"mission_ids": sorted(event.mission_ids), "reason": event.reason})
+    fire, skip_reason, _ = evaluate_fingerprint_dedup(ctx["state"], dedup_key, fp, {"now_ts": ctx["now_ts"], "cooldown_sec": cfg.wake_cooldown_sec, "force": cfg.force, "cooldown_reason": "wake_cooldown"})
+    if not fire:
+        return {"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": skip_reason, "state_fingerprint": fp}, ctx["sim_accounts"]
+    mission, req_model = _resolve_wake_target(event, ctx["by_id"])
+    choice = select_account_and_model(MissionNode(id=f"wake:{btype}", model=req_model), ctx["sim_accounts"], ctx["policy"])
+    if choice is None:
+        return {"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": "quota_unavailable", "state_fingerprint": fp}, ctx["sim_accounts"]
+    entry = _dispatch_single_wake(store, event, choice, cfg, (ctx["client_factory"], mission))
+    entry["state_fingerprint"] = fp
+    if not cfg.dry_run:
+        ctx["last_wakes"][_wake_dedup_key(event)] = int(ctx["now_ts"])
+        record_blocker_fingerprint(ctx["state"], dedup_key, fp, {"last_wake_ts": int(ctx["now_ts"]), "last_wake_at": utc_now_iso(), "last_task_id": entry.get("task_id", ""), "mission_ids": list(event.mission_ids)})
+    return entry, _consume_account_slot(ctx["sim_accounts"], choice[0], choice[1])
+
+def dispatch_wake_events(store: TaskStore, wake_events: Sequence[WakeEvent], accounts: Sequence[AccountBudget], cfg: DispatcherConfig, client_factory: Callable = UnixLeaseClient) -> list:
     state_path = store.root / DISPATCHER_STATE_FILE
     state = _read_json_dict(state_path) or {}
     last_wakes = dict(state.get("last_wake_ts") or {}) if isinstance(state.get("last_wake_ts"), dict) else {}
     now_ts = time.time()
-    policy = build_budget_policy(store.root, target_concurrency=cfg.target_concurrency, max_concurrency=cfg.max_concurrency, now_ts=now_ts)
+    ctx = {"state": state, "last_wakes": last_wakes, "now_ts": now_ts, "policy": build_budget_policy(store.root, target_concurrency=cfg.target_concurrency, max_concurrency=cfg.max_concurrency, now_ts=now_ts), "by_id": _load_mission_map(store.root), "sim_accounts": list(accounts), "client_factory": client_factory}
     results = []
     for event in wake_events:
         if event.trigger not in _AUTHORIZED_WAKE_TRIGGERS:
             continue
-        btype = event.trigger.value
-        fp = event.state_fingerprint or compute_blocker_fingerprint(btype, {"mission_ids": sorted(event.mission_ids), "reason": event.reason})
-        fire, skip_reason, _ = evaluate_fingerprint_dedup(state, btype, fp, {"now_ts": now_ts, "cooldown_sec": cfg.wake_cooldown_sec, "force": cfg.force, "cooldown_reason": "wake_cooldown"})
-        if not fire:
-            results.append({"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": skip_reason, "state_fingerprint": fp})
-            continue
-        choice = select_account_and_model(MissionNode(id=f"wake:{btype}", model=event.recommended_model), accounts, policy)
-        if choice is None:
-            results.append({"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": "quota_unavailable", "state_fingerprint": fp})
-            continue
-        dispatched_entry = _dispatch_single_wake(store, event, choice, cfg, client_factory)
-        dispatched_entry["state_fingerprint"] = fp
-        results.append(dispatched_entry)
-        if not cfg.dry_run:
-            last_wakes[_wake_dedup_key(event)] = int(now_ts)
-            record_blocker_fingerprint(state, btype, fp, {"last_wake_ts": int(now_ts), "last_wake_at": utc_now_iso(), "last_task_id": dispatched_entry.get("task_id", ""), "mission_ids": list(event.mission_ids)})
+        entry, ctx["sim_accounts"] = _process_single_wake(store, event, cfg, ctx)
+        results.append(entry)
     if not cfg.dry_run:
         state["last_wake_ts"] = last_wakes
         write_json_atomic(state_path, state)
@@ -430,46 +446,36 @@ def _execute_worker_dispatch(
     repo_state = repo_ctx.get("repo_state")
     mem = build_prompt_memory_block(mission, root=store.root)
     opts = {
-        "account": decision.account,
-        "auto": False,
-        "model": decision.model,
-        "fallback": False,
-        "reuse": False,
+        "account": decision.account, "auto": False, "model": decision.model, "fallback": False, "reuse": False,
         "title": f"Mission {decision.mission_id}: {mission.get('title', '')}".strip(),
-        "role": "worker",
-        "idle": "10m",
-        "max_steers": 6,
+        "role": "worker", "idle": "10m", "auto_release": True, "max_steers": 6,
         "prompt": _build_worker_prompt(mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"]),
     }
     res = cmd_new(store, opts, client_factory=client_factory)
+    mission.pop("ephemeral_avoid_hint", None)
+    mission.pop("avoid_account", None)
+    new_tid = str(res.get("task_id") or "")
+    superseded_tid = record_mission_attempt(mission, new_tid)
+    if superseded_tid:
+        release_superseded_task_quietly(store, superseded_tid, client_factory)
     qstart = QuotaStore(root=store.root).record_mission_start(
         decision.mission_id, decision.account, decision.model, _account_usage(store.root, decision.account)
     )
     mission.update({
-        "status": "IN_PROGRESS",
-        "attempts": int(mission.get("attempts") or 0) + 1,
-        "last_task_id": str(res.get("task_id") or ""),
-        "last_account": decision.account,
-        "last_model": decision.model,
-        "last_run_at": utc_now_iso(),
-        "lock_key": decision.lock_key,
-        "quota_start": qstart,
-        "memory_playbook_ids": mem["playbook_ids"],
-        "memory_outcome_recorded": False,
+        "status": "IN_PROGRESS", "attempts": int(mission.get("attempts") or 0) + 1,
+        "last_task_id": new_tid, "last_account": decision.account,
+        "last_model": decision.model, "last_run_at": utc_now_iso(), "lock_key": decision.lock_key,
+        "quota_start": qstart, "memory_playbook_ids": mem["playbook_ids"], "memory_outcome_recorded": False,
     })
     out = {
-        "mission_id": decision.mission_id,
-        "account": decision.account,
-        "model": decision.model,
-        "downshifted": decision.downshifted,
-        "lock_key": decision.lock_key,
-        "task_id": mission["last_task_id"],
-        "reason": decision.reason,
-        "quota_start": qstart,
-        "memory_playbook_ids": mem["playbook_ids"],
+        "mission_id": decision.mission_id, "account": decision.account, "model": decision.model,
+        "downshifted": decision.downshifted, "lock_key": decision.lock_key, "task_id": mission["last_task_id"],
+        "reason": decision.reason, "quota_start": qstart, "memory_playbook_ids": mem["playbook_ids"],
     }
     if repo_state and repo_state.get("commit_deferred"):
         out["commit_deferred"] = True
+    if repo_state and repo_state.get("dirty") and (wt_info or mission.get("read_only")):
+        out["dirty_main_checkout"] = True
     if wt_info:
         mission["worktree_path"] = wt_info["worktree_path"]
         mission["worktree_branch"] = wt_info["branch"]
@@ -480,13 +486,10 @@ def _execute_worker_dispatch(
 
 def _serialize_pacing(plan: SchedulePlan, policy: BudgetPolicy) -> dict:
     p = plan.pacing
-    return {
-        "state": p.state if p else "normal",
-        "effective_concurrency": p.effective_concurrency if p else policy.target_concurrency,
-        "target_concurrency": p.target_concurrency if p else policy.target_concurrency,
-        "reason": p.reason if p else "healthy_headroom",
-        "model_5h_costs": dict(policy.model_5h_costs),
-    }
+    out = {"state": p.state if p else "normal", "effective_concurrency": p.effective_concurrency if p else policy.target_concurrency, "target_concurrency": p.target_concurrency if p else policy.target_concurrency, "reason": p.reason if p else "healthy_headroom", "weighted_remaining_units": p.weighted_remaining_units if p else 0.0, "model_5h_costs": dict(policy.model_5h_costs)}
+    if p and p.account_limits:
+        out["account_limits"] = dict(p.account_limits)
+    return out
 
 
 def _serialize_plan(plan: SchedulePlan, policy: Optional[BudgetPolicy] = None) -> dict:
@@ -499,13 +502,8 @@ def _serialize_plan(plan: SchedulePlan, policy: Optional[BudgetPolicy] = None) -
     return {
         "dispatches": [
             {
-                "mission_id": d.mission_id,
-                "account": d.account,
-                "model": d.model,
-                "downshifted": d.downshifted,
-                "lock_key": d.lock_key,
-                "reason": d.reason,
-                "projected_5h_pct": d.projected_5h_pct,
+                "mission_id": d.mission_id, "account": d.account, "model": d.model, "downshifted": d.downshifted,
+                "lock_key": d.lock_key, "reason": d.reason, "projected_5h_pct": d.projected_5h_pct,
                 "mins_to_5h_reset": d.mins_to_5h_reset,
             }
             for d in plan.dispatches
@@ -515,10 +513,8 @@ def _serialize_plan(plan: SchedulePlan, policy: Optional[BudgetPolicy] = None) -
             {"trigger": w.trigger.value, "mission_ids": list(w.mission_ids), "recommended_model": w.recommended_model, "reason": w.reason, "state_fingerprint": w.state_fingerprint}
             for w in plan.wake_events
         ],
-        "cycles": [list(c) for c in plan.cycles],
-        "missing_deps": {k: list(v) for k, v in plan.missing_deps.items()},
-        "active_locks": list(plan.active_locks),
-        "projected_concurrency": plan.projected_concurrency,
+        "cycles": [list(c) for c in plan.cycles], "missing_deps": {k: list(v) for k, v in plan.missing_deps.items()},
+        "active_locks": list(plan.active_locks), "projected_concurrency": plan.projected_concurrency,
         "pacing": _serialize_pacing(plan, policy or BudgetPolicy()),
     }
 
@@ -532,6 +528,7 @@ def _save_dispatcher_state(root: pathlib.Path, summary: dict) -> None:
         "updated_at": utc_now_iso(),
         "last_projected_concurrency": summary.get("projected_concurrency", 0),
         "last_dispatched_count": len(summary.get("dispatched") or []),
+        "last_critic_count": sum(1 for c in (summary.get("critics_dispatched") or []) if not c.get("skipped")),
         "last_wake_count": len(summary.get("wakes_dispatched") or []),
         "pacing": summary.get("pacing") or plan_doc.get("pacing") or {},
         "deferred_missions": deferred,
@@ -542,15 +539,27 @@ def _save_dispatcher_state(root: pathlib.Path, summary: dict) -> None:
     write_json_atomic(path, existing)
 
 
-def _apply_plan_dispatches(
-    store: TaskStore,
-    doc: dict,
-    plan: SchedulePlan,
-    cfg: DispatcherConfig,
-    client_factory: Callable,
-) -> tuple:
+def _compute_stagger_delay(account: str, seen_accounts: set, stagger_range: tuple) -> float:
+    lo = max(0.0, float(stagger_range[0])) if len(stagger_range) >= 1 else 0.0
+    hi = max(lo, float(stagger_range[1])) if len(stagger_range) >= 2 else lo
+    if hi <= 0.0:
+        return 0.0
+    bonus = SAME_ACCOUNT_STAGGER_BONUS_SEC if account in seen_accounts else 0.0
+    return round(random.uniform(lo + bonus, hi + bonus), 3)
+
+
+def _maybe_stagger_dispatch(has_prior: bool, account: str, seen_accounts: set, cfg: DispatcherConfig, sleep_fn: Callable) -> None:
+    if not has_prior:
+        return
+    delay = _compute_stagger_delay(account, seen_accounts, cfg.dispatch_stagger_sec)
+    if delay > 0.0:
+        sleep_fn(delay)
+
+
+def _apply_plan_dispatches(store: TaskStore, doc: dict, plan: SchedulePlan, cfg: DispatcherConfig, runtime: dict) -> tuple:
     by_id = {str(m["id"]): m for m in (doc.get("missions") or []) if isinstance(m, dict) and m.get("id")}
-    dispatched, repo_blocked = [], []
+    client_factory, sleep_fn = runtime["client_factory"], runtime.get("sleep_fn") or time.sleep
+    dispatched, repo_blocked, seen_accounts = [], [], set()
     for dec in plan.dispatches:
         mission = by_id.get(dec.mission_id)
         if mission is None:
@@ -562,25 +571,48 @@ def _apply_plan_dispatches(
         if skip_out is not None:
             repo_blocked.append(compact_skipped_entry(skip_out))
             continue
+        _maybe_stagger_dispatch(bool(dispatched), dec.account, seen_accounts, cfg, sleep_fn)
+        seen_accounts.add(dec.account)
         dispatched.append(_execute_worker_dispatch(store, mission, dec, {"worktree": wt_info, "repo_state": repo_state}, client_factory))
     return dispatched, repo_blocked
 
 
+def _shared_running_repos(missions: Sequence) -> set:
+    return {
+        normalize_repo_key(str(m.get("repo") or ""))
+        for m in missions
+        if isinstance(m, dict)
+        and str(m.get("status") or "").upper() == "IN_PROGRESS"
+        and not m.get("worktree") and not m.get("worktree_path") and not m.get("read_only")
+    }
+
+
+def _resolve_indexed_item(doc: dict, cfg: dict, item: dict, shared_repos: set) -> tuple:
+    if str(item.get("status") or "PENDING").upper() != "PENDING":
+        return item, None
+    skip_out, repo_state = check_worker_repo_readonly(doc, item)
+    if skip_out is not None:
+        return None, compact_skipped_entry(skip_out)
+    auto_wt = bool(cfg.get("use_worktrees")) or normalize_repo_key(str(item.get("repo") or "")) not in shared_repos
+    if auto_wt and repo_state.get("is_git") and should_use_worktree(repo_state, cfg, item) and not item.get("worktree"):
+        return dict(item, worktree=True), None
+    return item, None
+
+
 def _index_missions_with_repo_guard(doc: dict) -> tuple:
-    nodes, repo_blocked = [], []
-    for item in doc.get("missions") or []:
+    missions = doc.get("missions") or []
+    nodes, repo_blocked, cfg, shared = [], [], doc.get("config") or {}, _shared_running_repos(missions)
+    for item in missions:
         if not isinstance(item, dict):
             continue
-        if str(item.get("status") or "PENDING").upper() == "PENDING":
-            skip_out, _ = check_worker_repo_readonly(doc, item)
-            if skip_out is not None:
-                repo_blocked.append(compact_skipped_entry(skip_out))
-                if is_human_authority_blocker(skip_out.get("reason")):
-                    nodes.append(mission_from_dict({**item, "status": "BLOCKED", "last_halt_reason": skip_out["reason"]}))
-                continue
-        nodes.append(mission_from_dict(item))
-    for stub in build_done_id_stubs(doc):
-        nodes.append(mission_from_dict(stub))
+        eff_item, blocked = _resolve_indexed_item(doc, cfg, item, shared)
+        if blocked is not None:
+            repo_blocked.append(blocked)
+            if is_human_authority_blocker(blocked.get("reason")):
+                nodes.append(mission_from_dict({**item, "status": "BLOCKED", "last_halt_reason": blocked["reason"]}))
+        elif eff_item is not None:
+            nodes.append(mission_from_dict(eff_item))
+    nodes.extend(mission_from_dict(stub) for stub in build_done_id_stubs(doc))
     return nodes, repo_blocked
 
 def _collect_live_accounts(store: TaskStore, conf: DispatcherConfig, client_factory: Callable, now_ts: float) -> tuple:
@@ -592,8 +624,20 @@ def _collect_live_accounts(store: TaskStore, conf: DispatcherConfig, client_fact
     policy = build_budget_policy(store.root, target_concurrency=conf.target_concurrency, max_concurrency=conf.max_concurrency, now_ts=now_ts)
     return snaps, accounts, policy
 
-def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, client_factory: Callable, efficiency: Optional[dict]) -> Optional[tuple]:
-    mpath = store.root / DEFAULT_MISSIONS_FILE
+def _run_lease_gc(store: TaskStore, doc: dict, dry_run: bool, client_factory: Callable) -> dict:
+    if dry_run:
+        return {"reaped": [], "reaped_count": 0, "reaped_task_ids": [], "reaped_lease_ids": [], "grace_skipped": []}
+    return reconcile_live_leases(store, client_factory=client_factory, missions_doc=doc)
+
+def _consume_dispatched_slots(accounts: Sequence[AccountBudget], dispatched: Sequence[dict], dry_run: bool) -> list:
+    out = list(accounts)
+    if not dry_run:
+        for item in dispatched:
+            out = _consume_account_slot(out, str(item.get("account") or ""), str(item.get("model") or "neon"))
+    return out
+
+def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, runtime: dict, efficiency: Optional[dict]) -> Optional[tuple]:
+    mpath, client_factory = store.root / DEFAULT_MISSIONS_FILE, runtime["client_factory"]
     lock_ctx = nullcontext() if conf.dry_run else _FileLock(store.root / ".missions.lock")
     with lock_ctx:
         doc = _read_json_dict(mpath)
@@ -601,19 +645,19 @@ def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, client_facto
             return None
         transitions = reconcile_running_missions(store, doc, conf, client_factory=client_factory)
         mem_changed = _reconcile_terminal_memory_outcomes(doc, store.root, conf.dry_run)
-        empty_gc = {"reaped": [], "reaped_count": 0, "reaped_task_ids": [], "reaped_lease_ids": [], "grace_skipped": []}
-        lease_gc = empty_gc if conf.dry_run else reconcile_live_leases(store, client_factory=client_factory, missions_doc=doc)
+        lease_gc = _run_lease_gc(store, doc, conf.dry_run, client_factory)
         now_ts = time.time()
         nodes, repo_blocked = _index_missions_with_repo_guard(doc)
         snaps, accounts, policy = _collect_live_accounts(store, conf, client_factory, now_ts)
         eff = _load_efficiency(store.root) if efficiency is None else efficiency
         plan = plan_dispatch(nodes, accounts, policy=policy, efficiency=eff, now_ts=now_ts)
-        dispatched, post_blocked = _apply_plan_dispatches(store, doc, plan, conf, client_factory)
+        dispatched, post_blocked = _apply_plan_dispatches(store, doc, plan, conf, runtime)
         repo_blocked.extend(post_blocked)
         if not conf.dry_run and (transitions or dispatched or mem_changed):
             write_missions_compacted(mpath, doc)
         human_actions = collect_needs_human_action({"sandboxes": snaps, "repo_blocked": repo_blocked, "missions": doc.get("missions") or ()})
-    return transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc, human_actions), policy
+        raw_missions = [dict(m) for m in (doc.get("missions") or []) if isinstance(m, dict)]
+    return transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc, human_actions, raw_missions), policy
 
 class _NonBlockingFileLock:
     def __init__(self, lock_path: pathlib.Path):
@@ -641,11 +685,7 @@ class _NonBlockingFileLock:
                 os.close(self._fd)
                 self._fd = None
 
-def detect_dispatcher_stale_anomaly(
-    root: pathlib.Path,
-    now_ts: Optional[float] = None,
-    max_age_sec: int = DISPATCHER_STALE_SEC,
-) -> Optional[dict]:
+def detect_dispatcher_stale_anomaly(root: pathlib.Path, now_ts: Optional[float] = None, max_age_sec: int = DISPATCHER_STALE_SEC) -> Optional[dict]:
     doc = _read_json_dict(pathlib.Path(root) / DEFAULT_MISSIONS_FILE)
     raw = doc.get("missions") if doc else None
     if not isinstance(raw, list):
@@ -663,45 +703,38 @@ def detect_dispatcher_stale_anomaly(
     if updated_ts is not None and (ref_now - updated_ts) <= threshold:
         return None
     return {
-        "account": "host",
-        "kind": "dispatcher_stale",
-        "runnable_count": len(ready),
-        "runnable_mission_ids": [n.id for n in ready[:10]],
-        "updated_at": updated_raw,
+        "account": "host", "kind": "dispatcher_stale", "runnable_count": len(ready),
+        "runnable_mission_ids": [n.id for n in ready[:10]], "updated_at": updated_raw,
         "stale_sec": int(ref_now - updated_ts) if updated_ts is not None else -1,
-        "threshold_sec": threshold,
-        "count": len(ready),
-        "window_sec": threshold,
+        "threshold_sec": threshold, "count": len(ready), "window_sec": threshold,
     }
 
-def _dispatch_once_unlocked(
-    store: TaskStore,
-    conf: DispatcherConfig,
-    client_factory: Callable,
-    efficiency: Optional[dict],
-) -> dict:
-    locked = _plan_locked_missions(store, conf, client_factory, efficiency)
+def _dispatch_once_unlocked(store: TaskStore, conf: DispatcherConfig, runtime: dict, efficiency: Optional[dict]) -> dict:
+    locked = _plan_locked_missions(store, conf, runtime, efficiency)
     if locked is None:
         return {"ok": True, "configured": False, "dispatched": [], "wakes_dispatched": [], "scheduling_llm_turns": 0}
-    transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc, human_actions), policy = locked
-    wakes_out = dispatch_wake_events(store, plan.wake_events, accounts, conf, client_factory=client_factory)
+    transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc, human_actions, raw_missions), policy = locked
+    post_accounts = _consume_dispatched_slots(accounts, dispatched, conf.dry_run)
+    cf = runtime["client_factory"]
+    critics_out = dispatch_critic_fanout(store, raw_missions, post_accounts, conf, client_factory=cf)
+    filtered_wakes = filter_wakes_for_critics(plan.wake_events, critics_out, missions=raw_missions)
+    wakes_out = dispatch_wake_events(store, filtered_wakes, post_accounts, conf, client_factory=cf)
     plan_doc = _serialize_plan(plan, policy)
     summary = {
-        "ok": True,
-        "configured": True,
-        "dry_run": conf.dry_run,
-        "scheduling_llm_turns": 0,
-        "transitions": transitions,
-        "lease_gc": lease_gc,
-        "dispatched": dispatched,
-        "repo_blocked": repo_blocked,
-        "needs_human_action": human_actions,
-        "wakes_dispatched": wakes_out,
-        "projected_concurrency": plan.projected_concurrency,
+        "ok": True, "configured": True, "dry_run": conf.dry_run, "scheduling_llm_turns": 0,
+        "transitions": transitions, "lease_gc": lease_gc, "dispatched": dispatched,
+        "critics_dispatched": critics_out, "repo_blocked": repo_blocked, "needs_human_action": human_actions,
+        "wakes_dispatched": wakes_out, "projected_concurrency": plan.projected_concurrency,
         "pacing": plan_doc["pacing"],
         "accounts": enrich_dispatch_accounts([summarize_account_quota(a, policy) for a in accounts], snaps),
         "plan": plan_doc,
     }
+    if not dispatched and plan.projected_concurrency == 0:
+        harvester = maybe_wake_quota_harvester(
+            store, snaps, opts={"dry_run": conf.dry_run, "force": conf.force, "has_runnable": False}, client_factory=runtime["client_factory"]
+        )
+        if harvester is not None:
+            summary["quota_harvester"] = harvester
     if repo_blocked:
         summary["skipped_blocked"] = repo_blocked
         if not dispatched and not transitions:
@@ -711,30 +744,20 @@ def _dispatch_once_unlocked(
         _save_dispatcher_state(store.root, summary)
     return summary
 
-def dispatch_once(
-    store: TaskStore,
-    cfg: Optional[DispatcherConfig] = None,
-    client_factory: Callable = UnixLeaseClient,
-    efficiency: Optional[dict] = None,
-) -> dict:
+def dispatch_once(store: TaskStore, cfg: Optional[DispatcherConfig] = None, client_factory: Callable = UnixLeaseClient, efficiency: Optional[dict] = None, sleep_fn: Callable = time.sleep) -> dict:
     conf = cfg or DispatcherConfig()
+    runtime = {"client_factory": client_factory, "sleep_fn": sleep_fn}
     if conf.dry_run:
-        return _dispatch_once_unlocked(store, conf, client_factory, efficiency)
+        return _dispatch_once_unlocked(store, conf, runtime, efficiency)
     with _NonBlockingFileLock(store.root / DISPATCHER_LOCK_FILE) as guard:
         if not guard.acquired:
             return {"ok": True, "configured": True, "skipped": True, "reason": "dispatcher_busy", "dispatched": [], "wakes_dispatched": [], "scheduling_llm_turns": 0}
-        return _dispatch_once_unlocked(store, conf, client_factory, efficiency)
+        return _dispatch_once_unlocked(store, conf, runtime, efficiency)
 
 def build_default_watch_dirs(root: pathlib.Path) -> list:
     return [pathlib.Path(root), ensure_spool_dirs(root)["inbox"]] + [ctx.state_dir for ctx in list_accounts(root)]
 
-def run_event_loop(
-    store: TaskStore,
-    cfg: Optional[DispatcherConfig] = None,
-    watcher: Optional[LeaseEventWatcher] = None,
-    client_factory: Callable = UnixLeaseClient,
-    max_cycles: int = 0,
-) -> dict:
+def run_event_loop(store: TaskStore, cfg: Optional[DispatcherConfig] = None, watcher: Optional[LeaseEventWatcher] = None, client_factory: Callable = UnixLeaseClient, max_cycles: int = 0) -> dict:
     conf = cfg or DispatcherConfig()
     owns_watcher = watcher is None
     active_watcher = watcher or LeaseEventWatcher(build_default_watch_dirs(store.root))
@@ -758,38 +781,19 @@ def run_event_loop(
     return {"ok": True, "has_inotify": active_watcher.has_inotify, **stats, "last_cycle": last_result}
 
 def _build_dispatcher_config(act: str, opts: dict) -> DispatcherConfig:
-    target = max(1, int(opts.get("target_concurrency") or DEFAULT_TARGET_CONCURRENCY))
-    max_conc = max(1, int(opts.get("max_concurrency") or target))
+    target = max(0, int(opts["target_concurrency"])) if opts.get("target_concurrency") is not None else DEFAULT_TARGET_CONCURRENCY
+    max_conc = max(0, int(opts["max_concurrency"])) if opts.get("max_concurrency") is not None else target
     fallback = max(0.1, float(opts.get("fallback_timeout_sec") or DEFAULT_FALLBACK_TIMEOUT_SEC))
-    dry_run = True if act == "status" else bool(opts.get("dry_run") or False)
-    return DispatcherConfig(
-        target_concurrency=target,
-        max_concurrency=max_conc,
-        fallback_timeout_sec=fallback,
-        dry_run=dry_run,
-        force=bool(opts.get("force", False)),
-    )
+    return DispatcherConfig(target_concurrency=target, max_concurrency=max_conc, fallback_timeout_sec=fallback, dry_run=(act == "status" or bool(opts.get("dry_run"))), force=bool(opts.get("force", False)))
 
-def cmd_dispatch(
-    store: TaskStore,
-    action: str = "status",
-    opts: Optional[dict] = None,
-    client_factory: Callable = UnixLeaseClient,
-) -> dict:
-    o = opts or {}
-    act = str(action or "status").strip().lower()
+def cmd_dispatch(store: TaskStore, action: str = "status", opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
+    o, act = opts or {}, str(action or "status").strip().lower()
     cfg = _build_dispatcher_config(act, o)
-    if act == "status":
+    if act in ("status", "once"):
         res = dispatch_once(store, cfg=cfg, client_factory=client_factory)
-        res["state"] = _read_json_dict(store.root / DISPATCHER_STATE_FILE) or {}
-        res["action"] = "status"
-        return res
-    if act == "once":
-        res = dispatch_once(store, cfg=cfg, client_factory=client_factory)
-        res["action"] = "once"
-        return res
+        if act == "status":
+            res["state"] = _read_json_dict(store.root / DISPATCHER_STATE_FILE) or {}
+        return {**res, "action": act}
     if act == "run":
-        res = run_event_loop(store, cfg=cfg, client_factory=client_factory, max_cycles=max(0, int(o.get("max_cycles") or 0)))
-        res["action"] = "run"
-        return res
+        return {**run_event_loop(store, cfg=cfg, client_factory=client_factory, max_cycles=max(0, int(o.get("max_cycles") or 0))), "action": "run"}
     raise TaskError("ERR_INVALID_ARGS", f"Unknown dispatch action {act!r} (use status | once | run)", 2)

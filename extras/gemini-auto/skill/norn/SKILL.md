@@ -9,7 +9,7 @@ allowed-tools: execute_bash
 
 ## Core Workflow
 
-- **Fleet state (prefer static read first):** `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/patrol_status.json` (fallback: `gtask accounts --json`, `gtask ls --json`, `gtask capabilities --json`, or `gtask snapshot --json` via File-Spool if policy-denied).
+- **Fleet state (prefer static read first):** `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/snapshot.json` (fallback: `patrol_status.json`, `gtask snapshot --json`, `gtask accounts --json`, `gtask ls --json`, or File-Spool if policy-denied).
 - **Autonomous missions (preferred for end-to-end design -> build -> L2 Critic verify):**
   `gtask mission ls` | `mission add --id <ID> --priority <N> --repo <DIR> --model <helium|neon|carbon> --title "..." --objective "..." --done-criteria "..."` | `mission done <ID> --notes "..." [--verified]` | `mission compact`
 - **Ad-hoc sessions (`MAX_WORKER_LEASES = 5` per sandbox):**

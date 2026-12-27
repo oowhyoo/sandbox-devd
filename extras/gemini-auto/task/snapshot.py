@@ -12,9 +12,10 @@ from task.mission import DEFAULT_MISSIONS_FILE, read_done_ids, read_missions
 from task.schedule import is_time_deferred
 from task.router import inspect_account
 from task.service import cmd_ls
-from task.store import TaskStore, find_active_task_by_role, utc_now_iso
+from task.store import TaskStore, find_active_task_by_role, utc_now_iso, write_json_atomic
 from task.vnc_ux import describe_human_action, is_account_challenged, read_vnc_ux_state
 
+SNAPSHOT_FILE = "snapshot.json"
 _KNOWN_MISSION_STATUSES = ("DONE", "IN_PROGRESS", "PENDING", "VERIFY_PENDING", "NEEDS_MERGE", "PARKED_NEEDS_DECISION", "HALTED")
 _META_SENTINEL_TITLE = "Meta-System Observer"
 _META_SENTINEL_ROLE = "meta_audit"
@@ -410,6 +411,17 @@ def cmd_snapshot(
         "dispatcher": dispatcher,
         "meta_triage": meta_triage,
     }
+
+
+def write_snapshot_file(
+    store: TaskStore,
+    client_factory=UnixLeaseClient,
+    refresh_usage: bool = False,
+) -> dict:
+    """Compute compact fleet snapshot and atomically persist it to snapshot.json."""
+    snap = cmd_snapshot(store, account="", refresh_usage=refresh_usage, client_factory=client_factory)
+    write_json_atomic(resolve_root(store.root) / SNAPSHOT_FILE, snap)
+    return snap
 
 
 def _ws_label(ws_connected) -> str:

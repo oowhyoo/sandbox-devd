@@ -6,8 +6,13 @@ from typing import Callable, Optional
 from swarm.lease_client import UnixLeaseClient
 from task.blocker_routing import all_repo_blocks_human_authority, is_human_authority_blocker
 from task.memory import get_memory_summary, run_memory_maintenance
-from task.mission import _is_self_infra_card, read_missions_with_archive
+from task.mission import _is_self_infra_card, build_critic_prompt as _mission_build_critic_prompt, read_missions_with_archive
 from task.schedule import is_time_deferred
+from task.sentinel import (
+    MINI_OBSERVER_INTERVAL_SEC, MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, MINI_OBSERVER_VERDICTS,
+    build_mini_observer_prompt, count_all_done_missions, evaluate_l05_sentinel, parse_mini_observer_verdict,
+    poll_mini_observer_and_escalate, should_trigger_mini_observer, trigger_mini_observer,
+)
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.store import (
     TaskError,
@@ -35,6 +40,7 @@ DEFAULT_MAX_AGE_SEC = 10800
 EFFICIENCY_WINDOW_SEC = 7200
 MIN_HEALTHY_CONCURRENCY = 1.5
 MAX_HEALTHY_IDLE_RATIO = 0.25
+DEFAULT_L3_MODEL = "neon"
 L3_BATCH_USER_MISSIONS = 10
 L3_FIRST_PASS_RATE_THRESHOLD = 0.70
 L3_MIN_EVALUATED_MISSIONS = 2
@@ -61,6 +67,11 @@ def _default_state() -> dict:
         "last_run_ts": 0,
         "last_reactive_ts": 0,
         "last_l3_user_done_count": 0,
+        "last_mini_observer_ts": 0,
+        "last_mini_observer_done_count": 0,
+        "last_mini_observer_task_id": "",
+        "last_mini_observer_verdict": "",
+        "mini_observer_runs": 0,
         "critic_runs": 0,
         "critic_history": {},
     }
@@ -288,40 +299,34 @@ def should_trigger_critic(mission: dict) -> tuple:
     return False, "not_eligible"
 
 
+def select_critic_model(mission: dict) -> str:
+    if not isinstance(mission, dict):
+        return "neon"
+    if bool(mission.get("read_only")):
+        return "helium"
+    scope = str(mission.get("lock_scope") or "").strip().lower()
+    mid = str(mission.get("id") or "").strip().upper()
+    tags = {str(t).strip().lower() for t in (mission.get("tags") or []) if str(t).strip()}
+    if scope.startswith(("docs", "doc")) or scope.endswith(".md") or mid.startswith(("DOC-", "AUDIT-")) or bool(tags & {"doc", "docs", "artifact", "read_only", "readonly"}):
+        return "helium"
+    return "neon"
+
+
 def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
-    """Build fresh-context read-only helium L2 Critic prompt."""
-    _ = root
-    mid = str(mission.get("id") or "M?").strip()
-    repo = str(mission.get("repo") or "").strip() or "(target repo)"
-    task_id = str(mission.get("last_task_id") or "").strip()
-    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
-    criteria = str(mission.get("done_criteria") or "").strip()
-    read_cmd = f"`~/.local/bin/devctl -- gtask read {task_id}`" if task_id else "`~/.local/bin/devctl -- gtask ls`"
-    parts = [
-        f"[GTask L2 Critic] Fresh-context read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
-        f"STAGE 1 (Primary Evidence): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`), inspect `git status`/`git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}. If the mission worktree has 0 commits and no diff, REJECT immediately.",
-        "STAGE 2 (Two-Axis Check): Verify (a) Standards Axis (repo REVIEW.md/AGENTS.md invariants, test integrity, and writing-for-agents conciseness if SKILL.md/AGENTS.md changed) and (b) Spec Axis (full faithfulness to objective and Done Criteria).",
-    ]
-    if criteria:
-        parts.append(f"Done Criteria: {criteria}")
-    parts.extend([
-        f"STAGE 3 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
-        f"(a) PASS (both axes pass): run `~/.local/bin/devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
-        f"(b) REJECT: state failing axis + 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
-        f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION.",
-        "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
-    ])
-    return " ".join(parts)
+    """Delegate fresh-context read-only helium L2 Critic prompt to task.mission."""
+    return _mission_build_critic_prompt(mission, root, reason=reason)
 
 
-def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool) -> Optional[dict]:
+def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: Optional[float] = None, cooldown_sec: int = 0) -> Optional[dict]:
     if force:
         return None
-    state = _read_state(spath)
-    history = state.get("critic_history")
-    if isinstance(history, dict) and dedup_key in history:
-        return history[dedup_key]
-    return None
+    history = _read_state(spath).get("critic_history")
+    entry = history.get(dedup_key) if isinstance(history, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    if cooldown_sec > 0 and now_ts is not None and (now_ts - float(entry.get("ts") or 0)) >= cooldown_sec:
+        return None
+    return entry
 
 
 def _record_critic_dispatch(spath: pathlib.Path, dedup_key: str, entry: dict) -> None:
@@ -351,25 +356,23 @@ def trigger_critic(
         return {"ok": True, "triggered": False, "skipped": True, "reason": reason, "mission_id": mid}
     attempt = int(mission.get("attempts") or mission.get("attempt") or 1)
     dedup_key = f"{mid}:{attempt}:{reason}"
+    now_ts = int(time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"]))
     spath = store.root / META_STATE_FILE
-    prior = _critic_dedup_hit(spath, dedup_key, bool(cfg.get("force")))
+    prior = _critic_dedup_hit(spath, dedup_key, bool(cfg.get("force")), now_ts=now_ts, cooldown_sec=int(cfg.get("cooldown_sec") or 0))
     if prior is not None:
-        return {
-            "ok": True,
-            "triggered": False,
-            "skipped": True,
-            "reason": "critic_already_dispatched",
-            "mission_id": mid,
-            "task_id": prior.get("task_id", ""),
-        }
+        return {"ok": True, "triggered": False, "skipped": True, "reason": "critic_already_dispatched", "mission_id": mid, "task_id": prior.get("task_id", "")}
+    eff_model = str(cfg.get("model") or (select_critic_model(mission) if cfg.get("auto_model") else "helium")).strip().lower()
+    acct = str(cfg.get("account") or "").strip()
     task_opts = {
-        "auto": True,
-        "model": "helium",
+        "account": acct or None,
+        "auto": not bool(acct),
+        "model": eff_model,
         "fallback": False,
         "reuse": False,
         "title": f"{CRITIC_TITLE}: {mid}",
         "role": CRITIC_ROLE,
         "idle": "30m",
+        "auto_release": True,
         "max_steers": 4,
         "prompt": build_critic_prompt(mission, store.root, reason=reason),
     }
@@ -377,21 +380,8 @@ def trigger_critic(
         res = cmd_new(store, task_opts, client_factory=client_factory)
     except TaskError as exc:
         return {"ok": False, "triggered": False, "error": exc.code, "message": exc.message, "mission_id": mid}
-    now_ts = int(time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"]))
-    _record_critic_dispatch(spath, dedup_key, {"task_id": res.get("task_id", ""), "ts": now_ts, "reason": reason})
-    return {
-        "ok": True,
-        "triggered": True,
-        "skipped": False,
-        "reason": reason,
-        "mission_id": mid,
-        "attempt": attempt,
-        "task_id": res.get("task_id", ""),
-        "account": res.get("account", ""),
-        "model": "helium",
-        "role": CRITIC_ROLE,
-        "verdicts": list(CRITIC_VERDICTS),
-    }
+    _record_critic_dispatch(spath, dedup_key, {"task_id": res.get("task_id", ""), "ts": now_ts, "reason": reason, "model": eff_model})
+    return {"ok": True, "triggered": True, "skipped": False, "reason": reason, "mission_id": mid, "attempt": attempt, "task_id": res.get("task_id", ""), "account": res.get("account", acct), "model": eff_model, "role": CRITIC_ROLE, "verdicts": list(CRITIC_VERDICTS)}
 
 
 def _is_policy_deny_record(rec: dict) -> bool:
@@ -626,13 +616,26 @@ def _compute_reactive_cooldown(state: dict, trigger: str) -> int:
     return max(base, _REACTIVE_BACKOFF_SCHEDULE[idx])
 
 
+def _sentinel_reactive_trigger(supervised: Optional[dict], sentinel: Optional[dict]) -> str:
+    if not isinstance(sentinel, dict) or not sentinel.get("triggered"):
+        return ""
+    reasons = [str(r) for r in (sentinel.get("reasons") or []) if r]
+    human_blocked = isinstance(supervised, dict) and not supervised.get("dispatched") and (
+        is_human_authority_blocker(supervised.get("reason")) or all_repo_blocks_human_authority(supervised)
+    )
+    if human_blocked:
+        reasons = [r for r in reasons if r != "concurrency_starvation"]
+    return f"l05_sentinel:{reasons[0]}" if reasons else ("" if human_blocked else str(sentinel.get("trigger_reason") or "l05_sentinel"))
+
+
 def maybe_trigger_reactive_meta_audit(
     store: TaskStore,
     supervised: Optional[dict],
     health_anomalies: Optional[list],
     client_factory: Callable = UnixLeaseClient,
+    sentinel: Optional[dict] = None,
 ) -> Optional[dict]:
-    trigger = _detect_reactive_trigger(supervised, health_anomalies)
+    trigger = _detect_reactive_trigger(supervised, health_anomalies) or _sentinel_reactive_trigger(supervised, sentinel)
     if not trigger:
         return None
     spath = store.root / META_STATE_FILE
@@ -644,7 +647,7 @@ def maybe_trigger_reactive_meta_audit(
     last_ts = max(float(state.get("last_reactive_ts") or 0), float(state.get("last_run_ts") or 0))
     if (now_ts - last_ts) < cooldown:
         return {"skipped": True, "reason": "reactive_cooldown", "trigger": trigger, "cooldown_sec": cooldown}
-    out = cmd_meta_audit(store, force=True, model="helium", reason=trigger, client_factory=client_factory)
+    out = cmd_meta_audit(store, force=True, model=DEFAULT_L3_MODEL, reason=trigger, client_factory=client_factory)
     if out.get("ok") and not out.get("skipped"):
         def _mark_reactive(fresh: dict) -> None:
             same = str(fresh.get("last_reactive_trigger") or "") == trigger
@@ -691,6 +694,7 @@ def _record_l3_run(spath: pathlib.Path, now_ts: float, res: dict, meta: dict) ->
         fresh["last_task_id"] = res.get("task_id")
         fresh["last_reason"] = meta["reason"]
         fresh["last_l3_user_done_count"] = meta["l3_metrics"]["user_done_count"]
+        fresh["last_mini_observer_done_count"] = count_all_done_missions(spath.parent)
         fresh["last_first_pass_rate"] = meta["l3_metrics"]["first_pass_rate"]
         fresh["last_metrics"] = meta["metrics"]
         fresh["last_memory"] = meta["mem_summary"]
@@ -738,12 +742,13 @@ def run_trajectory_audit(
     devd_audit = summarize_devd_audit(audit_path)
     task_opts = {
         "auto": True,
-        "model": str(cfg.get("model") or "helium").strip().lower(),
+        "model": str(cfg.get("model") or DEFAULT_L3_MODEL).strip().lower(),
         "fallback": False,
         "reuse": not rotated,
         "title": META_TITLE,
         "role": "meta_audit",
         "idle": "45m",
+        "auto_release": True,
         "max_steers": 10,
         "prompt": _build_meta_prompt(
             store.root,
@@ -780,7 +785,7 @@ def run_trajectory_audit(
 def cmd_meta_audit(
     store: TaskStore,
     force: bool = False,
-    model: str = "helium",
+    model: str = DEFAULT_L3_MODEL,
     reason: str = "",
     client_factory: Callable = UnixLeaseClient,
 ) -> dict:

@@ -14,10 +14,12 @@ from task.dag_kernel import (
     BudgetPolicy,
     account_from_dict,
     account_rank_key,
+    compute_account_slot_limit,
     compute_control_in_flight_burn,
     compute_in_flight_burn,
     compute_next_refresh_at,
     compute_projected_5h_pct,
+    compute_remaining_pro_units,
     compute_worker_in_flight_burn,
     compute_worker_projected_5h_pct,
     has_projected_headroom,
@@ -30,6 +32,8 @@ from task.quota import (
     is_weekly_reset_imminent,
     minutes_until_5h_reset,
     next_5h_reset_ts,
+    resolve_account_tier_weight,
+    resolve_tier_weight,
 )
 from task.store import TaskError, TaskStore
 from task.vnc_ux import has_active_sorry_tab, is_account_challenged, is_account_live_healthy
@@ -147,6 +151,7 @@ def inspect_account(ctx: AccountContext, client_factory: Callable = _default_cli
     if is_account_live_healthy(snap):
         qstore.clear_captcha_cooldowns(ctx.name)
     snap["quota"] = qstore.summarize_account(ctx.name)
+    snap["tier_weight"] = resolve_account_tier_weight(ctx.root, ctx.name, snap=status)
     return snap
 
 
@@ -171,12 +176,12 @@ def is_usage_fresh(
     return (ref - float(fetched_at)) <= max_age_sec
 
 
-def collect_in_flight_leases(root=None) -> dict:
+def collect_in_flight_leases(root=None, live_statuses: Optional[dict] = None) -> dict:
     try:
         tasks = TaskStore(root=root).list_tasks()
     except Exception:
         return {}
-    return classify_account_leases(tasks)
+    return classify_account_leases(tasks, live_statuses=live_statuses)
 
 
 def collect_in_flight_models(root=None) -> dict:
@@ -185,8 +190,8 @@ def collect_in_flight_models(root=None) -> dict:
 
 def build_budget_policy(
     root=None,
-    target_concurrency: int = 3,
-    max_concurrency: int = 3,
+    target_concurrency: int = 0,
+    max_concurrency: int = 0,
     now_ts: Optional[float] = None,
 ) -> BudgetPolicy:
     costs = QuotaStore(root=root).estimate_model_5h_costs(now_ts=now_ts)
@@ -230,6 +235,28 @@ def _resolve_lease_breakdown(snap: dict, quota: dict, in_flight_models: tuple, i
     }
 
 
+def _is_recently_challenged(snap: dict, quota: dict) -> bool:
+    if bool(snap.get("recently_challenged")):
+        return True
+    halt = str(snap.get("recent_halt_reason") or "").strip().lower()
+    if "captcha" in halt or "challenge" in halt:
+        return True
+    for item in quota.get("cooldowns") or []:
+        if isinstance(item, dict):
+            reason = str(item.get("reason") or "").lower()
+            if "captcha" in reason or "challenge" in reason:
+                return True
+    return False
+
+
+def _resolve_auth_state(snap: dict) -> str:
+    challenged, chal_reason = is_account_challenged(snap)
+    if challenged:
+        return "CAPTCHA_HALT" if chal_reason == "captcha_challenge" else "AUTH_REQUIRED"
+    halt = str(snap.get("recent_halt_reason") or "").strip().upper()
+    return halt if halt in _HALT_STATES else str(snap.get("auth_state") or "UNKNOWN").strip().upper()
+
+
 def build_account_budget(
     snap: dict,
     in_flight_models: tuple = (),
@@ -243,15 +270,13 @@ def build_account_budget(
     usage = snap.get("usage") if isinstance(snap.get("usage"), dict) else {}
     leases = _resolve_lease_breakdown(snap, quota, in_flight_models, in_flight_meta)
     free = int(snap.get("free_slots") or 0)
-    challenged, chal_reason = is_account_challenged(snap)
-    if challenged:
-        auth = "CAPTCHA_HALT" if chal_reason == "captcha_challenge" else "AUTH_REQUIRED"
-    else:
-        halt = str(snap.get("recent_halt_reason") or "").strip().upper()
-        auth = halt if halt in _HALT_STATES else str(snap.get("auth_state") or "UNKNOWN").strip().upper()
+    auth = _resolve_auth_state(snap)
     ext_lag = 1 if (latest_ext and parse_ext_version(snap.get("ext_version")) < latest_ext) else 0
+    name = str(snap.get("name") or "")
+    tier_weight = resolve_tier_weight(name, configured=snap.get("tier_weight", quota.get("tier_weight")))
     return account_from_dict({
-        "name": snap.get("name", ""),
+        "name": name,
+        "tier_weight": tier_weight,
         "running": bool(snap.get("running", False)),
         "auth_state": auth,
         "max_leases": (leases["active_leases"] + free) or MAX_WORKER_LEASES,
@@ -265,6 +290,7 @@ def build_account_budget(
         "cooldown_models": cds,
         "cooldown_until": cd_until,
         "ext_lag": ext_lag,
+        "recently_challenged": _is_recently_challenged(snap, quota),
         **leases,
     })
 
@@ -278,6 +304,10 @@ def summarize_account_quota(acct: AccountBudget, policy: BudgetPolicy) -> dict:
         "active_worker_leases": acct.worker_leases,
         "active_control_leases": acct.active_control_leases,
         "free_slots": acct.free_slots,
+        "slot_limit": compute_account_slot_limit(acct, policy),
+        "recently_challenged": acct.recently_challenged,
+        "tier_weight": acct.tier_weight,
+        "remaining_pro_units": compute_remaining_pro_units(acct, policy),
         "current_pct": acct.current_pct,
         "projected_5h_pct": compute_projected_5h_pct(acct, policy),
         "worker_projected_5h_pct": compute_worker_projected_5h_pct(acct, policy),

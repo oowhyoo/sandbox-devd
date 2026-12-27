@@ -225,7 +225,7 @@ def _spawn_locked_exception_wake(store: TaskStore, spec: dict, client_factory: C
                 out["wait_sec"] = wait
             return out
         try:
-            spawned = cmd_new(store, {"auto": True, "model": spec["model"], "title": EXCEPTION_WAKE_TITLE, "role": EXCEPTION_WAKE_ROLE, "prompt": _build_prompt(spec["triggers"], spec["context"])}, client_factory=client_factory)
+            spawned = cmd_new(store, {"auto": True, "model": spec["model"], "title": EXCEPTION_WAKE_TITLE, "role": EXCEPTION_WAKE_ROLE, "idle": "30m", "auto_release": True, "prompt": _build_prompt(spec["triggers"], spec["context"])}, client_factory=client_factory)
         except TaskError as exc:
             return {"ok": False, "skipped": True, "reason": exc.code, "message": str(exc)}
         _record_wake_state(state_path, {"now_ts": spec["now_ts"], "triggers": spec["triggers"], "model": spec["model"], "task_id": str(spawned.get("task_id") or ""), "blocker_type": spec["blocker_type"], "fingerprint": spec["fingerprint"]})
