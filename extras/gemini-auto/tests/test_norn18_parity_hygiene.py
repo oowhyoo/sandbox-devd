@@ -15,7 +15,7 @@ class TestNorn18DiskManifestParity(unittest.TestCase):
         disk_ver = parse_ext_version(manifest.get("version"))
         self.assertGreaterEqual(disk_ver, (4, 0, 23))
 
-        # All running containers share older 4.0.22: disk manifest (4.0.23+) must still flag ext_lagging=True
+        # All running containers share older 4.0.22: disk manifest (4.0.25+) must still flag ext_lagging=True
         snaps = [
             {
                 "name": "pro",
@@ -168,7 +168,7 @@ class _DormantStubClient:
                         "ok": True,
                         "auth_state": "OK",
                         "active_leases": 1,
-                        "ext_version": "4.0.23",
+                        "ext_version": "4.0.25",
                         "warm_pool": {"ready": True, "hits": 1, "misses": 0},
                     }
                 return 503, {"ok": False, "error": {"code": "ERR_SUPERVISOR_OFFLINE"}}
@@ -223,7 +223,7 @@ class TestNorn18DormantSandboxHygiene(unittest.TestCase):
                     "mode": "guard",
                     "ws_connected": True,
                     "auth_state": "OK",
-                    "ext_version": "4.0.23",
+                    "ext_version": "4.0.25",
                     "active_leases": 1,
                     "warm_pool": {"ready": True, "hits": 1, "misses": 0},
                     "tabs": [{"role": "HUB", "title": "Live Hub", "url": "https://gemini.google.com/app"}],

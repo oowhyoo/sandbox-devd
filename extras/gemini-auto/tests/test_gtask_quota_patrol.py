@@ -1226,6 +1226,64 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
         self.assertEqual(collect_exception_triggers([by_lid["ls_critic"], by_lid["ls_epic_critic"]]), [])
         self.assertEqual(collect_exception_triggers([by_lid["ls_worker"]]), ["stuck_worker_dead_stream_stall"])
 
+    def test_dead_stream_stall_excludes_released_unleased_history_tabs(self):
+        from task.anomalies import _index_task_record, detect_dead_stream_stall_anomalies
+        from task.exception_wake import collect_exception_triggers
+
+        by_lease, by_url = {}, {}
+        _index_task_record(
+            {
+                "task_id": "t_rel_hist",
+                "account": "pro",
+                "lease_id": "ls_rel_hist",
+                "chat_url": "https://gemini.google.com/app/relhist",
+                "role": "worker",
+                "status": "RELEASED",
+            },
+            by_lease,
+            by_url,
+        )
+        _index_task_record(
+            {
+                "task_id": "t_rel_leased",
+                "account": "pro",
+                "lease_id": "ls_rel_leased",
+                "chat_url": "https://gemini.google.com/app/relleased",
+                "role": "worker",
+                "status": "RELEASED",
+            },
+            by_lease,
+            by_url,
+        )
+        _index_task_record(
+            {
+                "task_id": "t_active_nol",
+                "account": "pro",
+                "lease_id": "ls_active_nol",
+                "chat_url": "https://gemini.google.com/app/activenol",
+                "role": "worker",
+                "status": "ACTIVE",
+            },
+            by_lease,
+            by_url,
+        )
+        anoms = detect_dead_stream_stall_anomalies(
+            "pro",
+            {
+                "tabs": [
+                    {"role": "HISTORY", "lease_id": "", "url": "https://gemini.google.com/app/relhist", "state": "REMOTE_THINKING (idle 796s/120s)", "active_streams": 0},
+                    {"role": "LEASED", "lease_id": "ls_rel_leased", "url": "https://gemini.google.com/app/relleased", "state": "REMOTE_THINKING (idle 796s/120s)", "active_streams": 0},
+                    {"role": "HISTORY", "lease_id": "", "url": "https://gemini.google.com/app/activenol", "state": "REMOTE_THINKING (idle 796s/120s)", "active_streams": 0},
+                ]
+            },
+            task_index={"by_lease": by_lease, "by_url": by_url},
+        )
+        by_url_out = {a["url"]: a for a in anoms}
+        self.assertFalse(by_url_out["https://gemini.google.com/app/relhist"]["stuck_worker"])
+        self.assertEqual(collect_exception_triggers([by_url_out["https://gemini.google.com/app/relhist"]]), [])
+        self.assertTrue(by_url_out["https://gemini.google.com/app/relleased"]["stuck_worker"])
+        self.assertTrue(by_url_out["https://gemini.google.com/app/activenol"]["stuck_worker"])
+
     def test_patrol_reclaims_terminal_missions_stuck_in_dead_stream_stall(self):
         from task.patrol import _safe_reclaim_terminal_mission_task
 
@@ -1629,7 +1687,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
                 json.dumps({
                     "running": True,
                     "auth_state": "OK",
-                    "ext_version": "4.0.23",
+                    "ext_version": "4.0.25",
                     "active_leases": 0,
                     "warm_pool": {"ready": True, "hits": 2, "misses": 0},
                 }),
@@ -1672,7 +1730,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
 
             snaps_busy = [
                 {"name": "pro", "running": True, "auth_state": "OK", "ext_version": "", "active_leases": 2, "warm_pool": None},
-                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.23", "active_leases": 0, "warm_pool": {"ready": True}},
+                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.25", "active_leases": 0, "warm_pool": {"ready": True}},
             ]
             gate_busy = run_idle_parity_gate(
                 root, snaps_busy, opts={"auto_reload": True, "self_account": "pro01", "restart_fn": fake_restart, "now_ts": 1000}
@@ -1684,7 +1742,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             # 4. PB-04: self-container strictly blocks parity reload trigger even when active_leases == 0
             snaps_idle = [
                 {"name": "pro", "running": True, "auth_state": "OK", "ext_version": "", "active_leases": 0, "warm_pool": None},
-                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.23", "active_leases": 0, "warm_pool": {"ready": True}},
+                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.25", "active_leases": 0, "warm_pool": {"ready": True}},
             ]
             gate_self = run_idle_parity_gate(
                 root, snaps_idle, opts={"auto_reload": True, "self_account": "pro", "restart_fn": fake_restart, "now_ts": 1000}

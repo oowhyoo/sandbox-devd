@@ -307,18 +307,25 @@ def _match_tab_record(acct_name: str, tab: dict, task_index: Optional[dict]) -> 
     return None
 
 
+def _classify_stalled_record(rec: dict, has_lease: bool, fallback_role: str) -> tuple:
+    tid = str(rec.get("task_id") or "")
+    role = str(rec.get("role") or "").strip().lower()
+    status = str(rec.get("status") or "").strip().upper()
+    if role in _CONTROL_NON_WORKER_ROLES or role.startswith(("brain:", "epic:")):
+        return tid, role, False
+    if not has_lease and status and status != "ACTIVE":
+        return tid, (role or fallback_role), False
+    return tid, (role or "worker"), True
+
+
 def _classify_stalled_tab(acct_name: str, tab: dict, task_index: Optional[dict]) -> tuple:
+    tab_role = str(tab.get("role") or "").strip().upper()
+    has_lease = bool(str(tab.get("lease_id") or "").strip()) or tab_role in ("LEASE", "LEASED")
+    fallback = tab_role.lower() or "passive"
     rec = _match_tab_record(acct_name, tab, task_index)
     if rec is not None:
-        tid = str(rec.get("task_id") or "")
-        role = str(rec.get("role") or "").strip().lower()
-        if role in _CONTROL_NON_WORKER_ROLES or role.startswith(("brain:", "epic:")):
-            return tid, role, False
-        return tid, (role or "worker"), True
-    tab_role = str(tab.get("role") or "").strip().upper()
-    if str(tab.get("lease_id") or "").strip() or tab_role in ("LEASE", "LEASED"):
-        return "", "worker", True
-    return "", (tab_role.lower() or "passive"), False
+        return _classify_stalled_record(rec, has_lease, fallback)
+    return ("", "worker", True) if has_lease else ("", fallback, False)
 
 
 def extract_stuck_worker_tabs(anomalies: list) -> list:

@@ -106,8 +106,12 @@ function loadSwModule(filename, { clock, chrome }) {
     self: {}
   };
   sandbox.globalThis = sandbox;
-  const src = fs.readFileSync(path.join(EXT_DIR, filename), 'utf8');
-  vm.runInNewContext(src, sandbox, { filename });
+  const files = Array.isArray(filename) ? filename : [filename];
+  const vmCtx = vm.createContext(sandbox);
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(EXT_DIR, f), 'utf8');
+    vm.runInContext(src, vmCtx, { filename: f });
+  }
   return sandbox;
 }
 

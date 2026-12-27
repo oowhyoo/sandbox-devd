@@ -1,4 +1,4 @@
-importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history.js', 'bg_usage.js');
+importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history.js', 'bg_usage.js');
 
 (() => {
   'use strict';

@@ -25,7 +25,7 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
   let curStopReason = stopReason;
   let curPassiveGuard = Boolean(passiveGuard);
 
-  const sandbox = loadSwModule('bg_pool.js', { clock, chrome: { tabs: tabFake.api } });
+  const sandbox = loadSwModule(['bg_pool_challenge.js', 'bg_pool.js'], { clock, chrome: { tabs: tabFake.api } });
 
   const ctx = {
     getMode: () => curMode,
