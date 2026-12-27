@@ -32,6 +32,31 @@ _NEGATION_WINDOW_RE = re.compile(
     re.IGNORECASE,
 )
 _MEMORY_PREFIX_RE = re.compile(r"^\[Memory Top-\d+\]\s*")
+_DANGLING_TAIL_WORDS = frozenset({
+    "a", "an", "and", "as", "at", "by", "e.g", "for", "from",
+    "i.e", "in", "of", "on", "or", "over", "the", "to", "via", "with",
+})
+
+
+def _trim_dangling_tail(text: str) -> str:
+    out = str(text or "").rstrip(" ,;:-")
+    if out.count("(") > out.count(")"):
+        open_idx = out.rfind("(")
+        if open_idx >= 24:
+            out = out[:open_idx].rstrip(" ,;:-")
+    words = out.split()
+    while len(words) > 3 and words[-1].rstrip(".,;:").lower() in _DANGLING_TAIL_WORDS:
+        words.pop()
+    return " ".join(words).rstrip(" ,;:-")
+
+
+def _summary_needs_recompact(summary: str) -> bool:
+    if not summary or len(summary) > MAX_INJECTABLE_SUMMARY_CHARS:
+        return True
+    if summary.count("(") != summary.count(")"):
+        return True
+    words = summary.split()
+    return bool(words and words[-1].rstrip(".,;:").lower() in _DANGLING_TAIL_WORDS)
 
 
 def clean_compact_text(text: str, limit: int) -> str:
@@ -44,10 +69,10 @@ def clean_compact_text(text: str, limit: int) -> str:
     for sep in (". ", "; "):
         idx = window.rfind(sep)
         if idx >= max(36, limit // 3):
-            return window[: idx + 1].rstrip(" ,;:")
+            return _trim_dangling_tail(window[: idx + 1])
     cut = window.rfind(" ")
     base = window[:cut] if cut >= max(24, limit // 2) else window
-    return base.rstrip(" ,;:-")
+    return _trim_dangling_tail(base)
 
 
 def compact_playbook_summary(pb: dict, max_chars: int = MAX_INJECTABLE_SUMMARY_CHARS) -> str:
@@ -103,7 +128,7 @@ def compact_playbooks_doc(doc: dict) -> list:
             changed = True
         cur = str(pb.get("summary") or "").strip()
         target = compact_playbook_summary({"rule": pb.get("rule") or cur}, MAX_INJECTABLE_SUMMARY_CHARS)
-        if not cur or len(cur) > MAX_INJECTABLE_SUMMARY_CHARS or changed:
+        if _summary_needs_recompact(cur) or changed:
             pb["summary"] = target
             changed = True
         if changed:
@@ -362,5 +387,6 @@ def format_prompt_health_summary(report: dict) -> str:
         f"boilerplate_ratio={r.get('avg_boilerplate_ratio', 0.0)} "
         f"memory_truncated_count={r.get('memory_truncated_count', 0)} "
         f"instruction_conflict_hits={r.get('instruction_conflict_hits', 0)} "
+        f"playbook_conflicts={r.get('playbook_conflict_count', 0)} "
         f"alert={bool(r.get('prompt_health_alert'))} ({reasons})."
     )

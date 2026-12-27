@@ -231,13 +231,51 @@ class TestNorn23WorkerPromptAndL3Telemetry(unittest.TestCase):
         self.assertLess(idx_constraints, idx_playbooks)
         # No hardcoded sandbox-devd unittest example
         self.assertNotIn("python3 -m unittest", prompt)
-        # Deduplicated --no-verify (appears at most once)
-        self.assertLessEqual(prompt.count("--no-verify"), 1)
+        # Deduplicated --no-verify (appears once) and core workflow invariants preserved
+        self.assertEqual(prompt.count("--no-verify"), 1)
+        self.assertIn("batch cohesive multi-hunk edits", prompt)
+        self.assertIn("invoke_subagent", prompt)
+        self.assertIn("gtask mission done M-STRUCT", prompt)
         # commit_deferred playbook suppressed when commit_contract is active
         self.assertIn("commit_contract", prompt)
         self.assertNotIn("commit_deferred", prompt)
         self.assertNotIn("PB-03", prompt)
         self.assertIn("PB-02", prompt)
+
+    def test_compact_summary_avoids_unclosed_parens_and_dangling_prepositions(self):
+        from task.prompt_health import clean_compact_text, compact_playbooks_doc
+
+        # Long rule with parenthetical near the 180-char boundary (mirrors PB-11/PB-19)
+        paren_rule = (
+            "Match agent topology to task structure and keep worker prompts focused on primary verification "
+            "while avoiding centralized validation bottlenecks across independent modules (e.g. parallel read-only "
+            "subagents for multi-module audits and atomic commits)."
+        )
+        compact_paren = clean_compact_text(paren_rule, 180)
+        self.assertLessEqual(len(compact_paren), 180)
+        self.assertEqual(compact_paren.count("("), compact_paren.count(")"))
+        self.assertFalse(compact_paren.endswith("(e.g."))
+
+        # Long rule whose word-boundary cut would otherwise end on a dangling preposition (mirrors PB-10)
+        prep_rule = (
+            "Enforce non-starving priority queuing across isolated mission worktrees and treat the primary "
+            "atomic mission store combined with live supervisor status as state authority over stale cache snapshots."
+        )
+        compact_prep = clean_compact_text(prep_rule, 180)
+        self.assertLessEqual(len(compact_prep), 180)
+        self.assertNotIn(compact_prep.split()[-1].lower(), {"over", "and", "for", "with", "of", "to"})
+
+        # compact_playbooks_doc repairs existing broken summaries even when <= 180 chars
+        doc = {
+            "playbooks": [
+                {"id": "PB-11", "rule": paren_rule, "summary": "Broken existing summary ending mid-paren (e.g."},
+                {"id": "PB-10", "rule": prep_rule, "summary": "Existing summary ending on dangling over"},
+            ]
+        }
+        updated = compact_playbooks_doc(doc)
+        self.assertEqual(updated, ["PB-11", "PB-10"])
+        self.assertEqual(doc["playbooks"][0]["summary"].count("("), doc["playbooks"][0]["summary"].count(")"))
+        self.assertNotEqual(doc["playbooks"][1]["summary"].split()[-1].lower(), "over")
 
     def test_l3_meta_prompt_bundle_surfaces_prompt_health_metrics_and_alerts(self):
         from task.meta_audit import _build_meta_prompt_bundle
@@ -270,168 +308,19 @@ class TestNorn23WorkerPromptAndL3Telemetry(unittest.TestCase):
         summary = summarize_prompt_health(self.root)
         self.assertEqual(summary["samples"], 1)
         self.assertTrue(summary["prompt_health_alert"])
+        self.assertIn("prompt_bloat", summary["alert_reasons"])
+        self.assertIn("memory_truncation", summary["alert_reasons"])
+        self.assertIn("instruction_conflict", summary["alert_reasons"])
         line = format_prompt_health_summary(summary)
         self.assertIn("PROMPT_HEALTH:", line)
         self.assertIn("memory_truncated_count=1", line)
+        self.assertIn("playbook_conflicts=1", line)
 
         meta_prompt = _build_meta_prompt_bundle(self.root, run_no=1, reason="batch_l3", bundle={})
         self.assertIn("PROMPT_HEALTH:", meta_prompt)
         self.assertIn("memory_truncated_count=1", meta_prompt)
         self.assertIn("instruction_conflict_hits=", meta_prompt)
-        self.assertIn("alert=True", meta_prompt)
-
-
-class TestNorn23WorkerPromptAndMetaHealth(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = pathlib.Path(self._tmp.name)
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def test_worker_prompt_objective_first_multiline_and_deduplicated(self):
-        from task.mission import _build_worker_prompt
-
-        mission = {
-            "id": "NORN-23",
-            "title": "Refactor worker prompt",
-            "repo": "~/projects/other-go-repo",
-            "objective": "Put objective first and remove hardcoded unittest boilerplate.",
-            "done_criteria": "Go test suite passes cleanly.",
-        }
-        wt = {"target_path": "/tmp/wt/other-go-repo", "branch": "mission/norn-23"}
-        mem_block = (
-            "[Memory Top-2] PB-03 (Harness Guard): Under commit_deferred leave uncommitted. "
-            "| PB-01 (Atomic devctl): Use single atomic devctl calls without && chains."
-        )
-        prompt = _build_worker_prompt(
-            mission, self.root, worktree=wt, repo_state={"commit_deferred": False}, memory_block=mem_block
-        )
-        self.assertIn("\n\n", prompt)
-        self.assertLess(prompt.index("Objective:"), prompt.index("Done Criteria"))
-        self.assertLess(prompt.index("Done Criteria"), prompt.index("[commit_contract:"))
-        self.assertLess(prompt.index("Done Criteria"), prompt.index("PB-01"))
-        self.assertNotIn("python3 -m unittest", prompt)
-        self.assertNotIn("PB-03", prompt)
-        self.assertNotIn("commit_deferred", prompt)
-        self.assertIn("batch cohesive multi-hunk edits", prompt)
-        self.assertIn("invoke_subagent", prompt)
-        self.assertIn("gtask mission done NORN-23", prompt)
-
-    def test_prompt_health_dispatch_and_meta_prompt_bundle_surface(self):
-        from task.meta_audit import _build_meta_prompt_bundle
-        from task.silent_friction import record_prompt_health_dispatch, summarize_prompt_health
-
-        mission = {
-            "id": "NORN-23",
-            "repo": "~/projects/sandbox-devd/extras/gemini-auto",
-            "title": "Prompt health test",
-            "objective": "Verify prompt health telemetry.",
-            "done_criteria": "All tests pass.",
-        }
-        mem = {
-            "truncated_count": 1,
-            "conflicts": [{"signal": "playbook_conflict", "playbook_id": "PB-01", "target": "verify-harness.sh"}],
-        }
-        rec = record_prompt_health_dispatch(
-            self.root,
-            mission,
-            "Execute Mission NORN-23\n\n" + ("boiler " * 400) + "[Memory Top-1] PB-01 (Atomic): Cut...",
-            memory_meta=mem,
-            commit_contract_active=True,
-        )
-        self.assertGreater(rec["prompt_chars"], 2400)
-        self.assertGreaterEqual(rec["memory_truncated_count"], 1)
-        self.assertGreaterEqual(rec["instruction_conflict_hits"], 1)
-
-        summary = summarize_prompt_health(self.root)
-        self.assertEqual(summary["samples"], 1)
-        self.assertTrue(summary["prompt_health_alert"])
-
-        meta_prompt = _build_meta_prompt_bundle(self.root, 1, "batch_l3", {"prompt_health": summary})
-        self.assertIn("PROMPT_HEALTH:", meta_prompt)
-        self.assertIn("memory_truncated_count=1", meta_prompt)
-        self.assertIn("instruction_conflict_hits=", meta_prompt)
-        self.assertIn("alert=True", meta_prompt)
-
-
-    def test_worker_prompt_orders_objective_first_deduplicates_and_suppresses_commit_deferred(self):
-        from task.mission import _build_worker_prompt
-
-        mission = {
-            "id": "NORN-23",
-            "title": "Refactor worker prompt assembly",
-            "repo": "~/projects/other-go-repo",
-            "objective": "Put objective and done criteria first.",
-            "done_criteria": "All repository tests pass.",
-        }
-        wt = {"target_path": "/tmp/wt/other-go-repo", "branch": "mission/norn-23"}
-        mem_block = (
-            "[Memory Top-2] PB-03 (Harness Guard): Under commit_deferred leave changes uncommitted. "
-            "| PB-01 (Zero-Deny Atomic devctl Commands): Avoid &&-chained devctl calls."
-        )
-        prompt = _build_worker_prompt(
-            mission,
-            self.root,
-            worktree=wt,
-            repo_state={"commit_deferred": False},
-            memory_block=mem_block,
-        )
-        self.assertIn("\n\n", prompt)
-        idx_obj = prompt.index("Objective:")
-        idx_done = prompt.index("Done Criteria")
-        idx_cc = prompt.index("[commit_contract:")
-        idx_mem = prompt.index("PB-01")
-        self.assertLess(idx_obj, idx_done)
-        self.assertLess(idx_done, idx_cc)
-        self.assertLess(idx_done, idx_mem)
-        self.assertNotIn("python3 -m unittest", prompt)
-        self.assertNotIn("PB-03", prompt)
-        self.assertNotIn("commit_deferred", prompt)
-        self.assertEqual(prompt.count("--no-verify"), 1)
-
-    def test_prompt_health_dispatch_recorded_and_surfaced_in_l3_meta_prompt(self):
-        from task.meta_audit import _build_meta_prompt_bundle
-        from task.silent_friction import record_prompt_health_dispatch, summarize_prompt_health
-
-        mission = {
-            "id": "NORN-23",
-            "repo": "~/projects/sandbox-devd/extras/gemini-auto",
-            "title": "Prompt health check",
-            "objective": "Verify prompt health telemetry.",
-            "done_criteria": "Tests pass.",
-        }
-        mem_meta = {
-            "text": "[Memory Top-1] PB-01 (Atomic): Truncated...",
-            "playbook_ids": ["PB-01"],
-            "truncated_count": 1,
-            "conflicts": [{"signal": "playbook_conflict", "playbook_id": "PB-03", "target": "commit_deferred"}],
-        }
-        bloated_prompt = (
-            "Execute Mission NORN-23: Prompt health check.\n\n"
-            + ("boilerplate " * 250)
-            + "\n\n"
-            + mem_meta["text"]
-        )
-        rec = record_prompt_health_dispatch(
-            self.root, mission, bloated_prompt, memory_meta=mem_meta, commit_contract_active=True
-        )
-        self.assertGreater(rec["prompt_chars"], 2400)
-        self.assertGreater(rec["boilerplate_ratio"], 0.75)
-        self.assertGreaterEqual(rec["memory_truncated_count"], 1)
-        self.assertGreaterEqual(rec["instruction_conflict_hits"], 1)
-
-        summary = summarize_prompt_health(self.root)
-        self.assertEqual(summary["samples"], 1)
-        self.assertTrue(summary["prompt_health_alert"])
-        self.assertIn("prompt_bloat", summary["alert_reasons"])
-        self.assertIn("memory_truncation", summary["alert_reasons"])
-        self.assertIn("instruction_conflict", summary["alert_reasons"])
-
-        meta_prompt = _build_meta_prompt_bundle(self.root, 1, "batch_l3", {"prompt_health": summary})
-        self.assertIn("PROMPT_HEALTH:", meta_prompt)
-        self.assertIn("memory_truncated_count=1", meta_prompt)
-        self.assertIn("instruction_conflict_hits=1", meta_prompt)
+        self.assertIn("playbook_conflicts=1", meta_prompt)
         self.assertIn("alert=True", meta_prompt)
 
 
