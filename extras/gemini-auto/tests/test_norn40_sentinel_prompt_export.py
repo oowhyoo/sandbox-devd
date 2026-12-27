@@ -196,6 +196,60 @@ class TestNorn40SentinelPromptExport(unittest.TestCase):
             self.assertGreaterEqual(bad_health["instruction_conflict_hits"], 1)
             self.assertIn("instruction_conflict", bad_health["alerts"])
 
+    def test_prompt_health_prompt_text_only_extracts_first_playbook_id_on_memory_line(self):
+        mission = {
+            "id": "M-N40-PROMPT-ONLY",
+            "title": "Prompt-text-only playbook detection",
+            "objective": "Verify first playbook on [Memory Top-N] line is parsed even when memory_playbook_ids is absent.",
+            "done_criteria": "Regression tests pass.",
+        }
+        mem_meta = {
+            "truncated_count": 0,
+            "conflicts": [
+                {
+                    "signal": "playbook_conflict",
+                    "playbook_id": "PB-03",
+                    "reason": "commit_deferred_vs_commit_contract",
+                    "target": "commit_deferred",
+                }
+            ],
+        }
+        prompt_with_first_pb03 = (
+            "Execute Mission M-N40-PROMPT-ONLY\n\n"
+            "Contract:\n"
+            "- [commit_contract: commit verified changes on mission/norn-40].\n\n"
+            "Playbooks:\n"
+            "[Memory Top-2] PB-03 (Harness Guard): Leave edits uncommitted. | "
+            "PB-08 (Atomic JSONL): Use file lock."
+        )
+        health = analyze_prompt_health(
+            prompt_with_first_pb03,
+            mission,
+            memory_meta=mem_meta,
+            commit_contract_active=True,
+        )
+        self.assertEqual(health["playbook_conflict_ids"], ["PB-03"])
+        self.assertGreaterEqual(health["instruction_conflict_hits"], 1)
+        self.assertIn("instruction_conflict", health["alerts"])
+
+        prompt_without_pb03 = (
+            "Execute Mission M-N40-PROMPT-ONLY\n\n"
+            "Contract:\n"
+            "- [commit_contract: commit verified changes on mission/norn-40].\n\n"
+            "Playbooks:\n"
+            "[Memory Top-2] PB-08 (Atomic JSONL): Use file lock. | "
+            "PB-10 (Priority Queue): Avoid head-of-line blocking."
+        )
+        clean_health = analyze_prompt_health(
+            prompt_without_pb03,
+            mission,
+            memory_meta=mem_meta,
+            commit_contract_active=True,
+        )
+        self.assertEqual(clean_health["playbook_conflict_ids"], [])
+        self.assertEqual(clean_health["instruction_conflict_hits"], 0)
+        self.assertNotIn("instruction_conflict", clean_health["alerts"])
+
     def test_gtask_export_rejects_zero_turn_stub_instead_of_reporting_exported(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

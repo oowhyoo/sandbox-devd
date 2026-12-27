@@ -33,6 +33,7 @@ _NEGATION_WINDOW_RE = re.compile(
     re.IGNORECASE,
 )
 _MEMORY_PREFIX_RE = re.compile(r"^\[Memory Top-\d+\]\s*")
+_MEMORY_TAG_RE = re.compile(r"\[Memory Top-\d+\]\s*")
 _PLAYBOOKS_SECTION_RE = re.compile(r"(?:\n\n|\A)Playbooks:\n.*?(?=\n\n|\Z)", re.DOTALL)
 _MEMORY_LINE_RE = re.compile(r"(?:^|\n)[^\n]*\[Memory Top-\d+\][^\n]*")
 _DANGLING_TAIL_WORDS = frozenset({
@@ -254,11 +255,10 @@ def _count_prompt_memory_truncations(prompt: str) -> int:
 def _extract_prompt_playbook_ids(prompt: str) -> set:
     ids = set()
     for line in str(prompt or "").splitlines():
-        if "[Memory Top-" not in line:
+        m = _MEMORY_TAG_RE.search(line)
+        if not m:
             continue
-        body = _MEMORY_PREFIX_RE.sub("", line.split("[Memory Top-", 1)[-1])
-        if "]" in body and not line.strip().startswith("[Memory Top-"):
-            body = body.split("]", 1)[-1].strip()
+        body = line[m.end():].strip()
         for seg in body.split(" | "):
             pid = seg.strip().split(" ", 1)[0].rstrip(":") if seg.strip() else ""
             if pid:
