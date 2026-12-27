@@ -297,7 +297,7 @@
     function computeLeaseStatus(lease, tabAlive, rec, now) {
       if (!tabAlive) return 'TAB_CLOSED';
       if (lease.dispatching) return 'RUNNING';
-      if (ctx.isCaptchaHalt() || rec?.captchaChallenge) return 'CAPTCHA_HALT';
+      if (rec?.captchaChallenge) return 'CAPTCHA_HALT';
       if (ctx.getAuthState() === 'AUTH_REQUIRED' || rec?.authRequired) return 'AUTH_REQUIRED';
       if (rec && !rec.awaitingNewDocFrom && rec.turnSeq === lease.turnSeq) {
         const quiet = lease.sawTurnActivity && rec.activeStreams.size === 0 && !rec.isGenerating && !rec.anyPendingCard && (rec.lastClickTs === 0 || (now - rec.lastClickTs) >= 10000);

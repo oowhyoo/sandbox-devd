@@ -11,6 +11,7 @@ from task.mission import DEFAULT_MISSIONS_FILE, read_done_ids, read_missions
 from task.router import inspect_account
 from task.service import cmd_ls
 from task.store import TaskStore, find_active_task_by_role, utc_now_iso
+from task.vnc_ux import describe_human_action, is_account_challenged, read_vnc_ux_state
 
 _KNOWN_MISSION_STATUSES = ("DONE", "IN_PROGRESS", "PENDING", "VERIFY_PENDING", "PARKED_NEEDS_DECISION", "HALTED")
 _META_SENTINEL_TITLE = "Meta-System Observer"
@@ -103,7 +104,7 @@ def _compact_usage(raw) -> dict:
 
 def _maybe_refresh_usage(ctx: AccountContext, snap: dict, refresh_usage: bool, client_factory):
     usage = snap.get("usage")
-    if not (refresh_usage and snap.get("running") and snap.get("auth_state") == "OK"):
+    if not (refresh_usage and snap.get("running") and snap.get("auth_state") == "OK") or is_account_challenged(snap)[0]:
         return usage
     try:
         res = client_factory(ctx.sock_path).get_usage(force=False, max_age_sec=300)
@@ -128,14 +129,18 @@ def _compact_quota(raw) -> dict:
     return out
 
 
-def _inspect_snapshot_sandbox(ctx: AccountContext, refresh_usage: bool, client_factory=UnixLeaseClient) -> tuple:
+def _inspect_snapshot_sandbox(ctx: AccountContext, refresh_usage: bool, client_factory=UnixLeaseClient, vnc_state: dict = None) -> tuple:
     snap = inspect_account(ctx, client_factory=client_factory)
     st = read_account_status(ctx)
     usage = _maybe_refresh_usage(ctx, snap, refresh_usage, client_factory)
     tabs = _extract_normalized_tabs(st)
+    merged_doc = {**st, **snap, "stop_reason": st.get("stop_reason") or snap.get("recent_halt_reason")}
+    human = describe_human_action(ctx.name, ctx.vnc_port, merged_doc, vnc_state=vnc_state)
     row = {
         "name": ctx.name,
         "vnc_port": ctx.vnc_port,
+        "vnc_url": human["vnc_url"],
+        "needs_human_action": human["needs_human_action"],
         "running": bool(snap.get("running")),
         "mode": str(st.get("mode") or ("guard" if snap.get("running") else "stopped")),
         "ws_connected": st.get("ws_connected"),
@@ -332,8 +337,13 @@ def cmd_snapshot(
     """Return a single compact one-shot view of sandboxes, tabs, tasks, missions, patrol, dispatcher, and Meta-Triage."""
     root = resolve_root(store.root)
     accounts = _target_accounts(account=account, root=root)
-    inspected = [_inspect_snapshot_sandbox(ctx, refresh_usage, client_factory) for ctx in accounts]
+    vnc_state = read_vnc_ux_state(root)
+    inspected = [_inspect_snapshot_sandbox(ctx, refresh_usage, client_factory, vnc_state=vnc_state) for ctx in accounts]
     sandboxes = [row for row, _ in inspected]
+    human_actions = [
+        {"account": s["name"], "reason": s.get("stop_reason") or s.get("recent_halt_reason") or s["auth_state"].lower(), "vnc_port": s["vnc_port"], "vnc_url": s["vnc_url"]}
+        for s in sandboxes if s.get("needs_human_action")
+    ]
     flat_tabs = [_compact_snapshot_tab(row["name"], t) for row, tabs in inspected for t in tabs]
     ls_res = cmd_ls(store, account=account, show_all=False, client_factory=client_factory)
     active_tasks = [_compact_task_row(r) for r in (ls_res.get("tasks") or [])]
@@ -344,6 +354,7 @@ def cmd_snapshot(
     summary = {
         "sandboxes_total": len(sandboxes),
         "sandboxes_running": sum(1 for s in sandboxes if s["running"]),
+        "needs_human_action": len(human_actions),
         "tabs_total": len(flat_tabs),
         "leases_active": sum(s["active_leases"] for s in sandboxes),
         "free_slots_total": sum(s["free_slots"] for s in sandboxes),
@@ -357,6 +368,7 @@ def cmd_snapshot(
         "ok": True,
         "generated_at": utc_now_iso(),
         "summary": summary,
+        "needs_human_action": human_actions,
         "sandboxes": sandboxes,
         "tabs": flat_tabs,
         "tasks": active_tasks,
@@ -423,10 +435,11 @@ def _fmt_snapshot_sandboxes(sandboxes: list, tabs: list) -> list:
         ws = _ws_label(sb.get("ws_connected"))
         ext = sb.get("ext_version") or "?"
         state = "running" if sb["running"] else "stopped"
+        human_tag = f" | NEEDS_HUMAN_ACTION: {sb['vnc_url']}" if sb.get("needs_human_action") and sb.get("vnc_url") else ""
         lines.append(
             f"  - {sb['name']} | {state} ws={ws} auth={sb['auth_state']} "
             f"ext={ext} | {_fmt_usage_brief(sb.get('usage') or {})} | "
-            f"leases={sb['active_leases']} free={sb['free_slots']}"
+            f"leases={sb['active_leases']} free={sb['free_slots']}{human_tag}"
         )
         sb_tabs = sb.get("tabs") if isinstance(sb.get("tabs"), list) else by_acct.get(sb["name"], [])
         lines.extend(_fmt_tab_line(t) for t in sb_tabs)

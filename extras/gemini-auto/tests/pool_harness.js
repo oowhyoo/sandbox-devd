@@ -8,22 +8,32 @@ const {
   runHarnessTests
 } = require('./sw_vm_common');
 
-function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true } = {}) {
+function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true, mode = 'guard', stopReason = null } = {}) {
   const clock = createVirtualClock(1_000_000);
   const tabFake = createFakeChromeTabs({ initialTabs, startId: 100, clock });
   const { tabs, sentMessages, closedTabIds, reloadedTabIds } = tabFake;
   const events = [];
   const diags = [];
+  const autoResumes = [];
   const historyTabIds = new Set();
   const warmTabIds = new Set();
   const leaseByTabId = new Map();
   let warmPoolStatus = null;
   let wsUp = wsConnected;
+  let curMode = mode;
+  let curStopReason = stopReason;
 
   const sandbox = loadSwModule('bg_pool.js', { clock, chrome: { tabs: tabFake.api } });
 
   const ctx = {
-    getMode: () => 'guard',
+    getMode: () => curMode,
+    getStopReason: () => curStopReason,
+    requestAutoResume: async (prevReason) => {
+      autoResumes.push(prevReason);
+      curMode = 'guard';
+      curStopReason = null;
+      return true;
+    },
     getMaxTabs: () => maxTabs,
     getAppOrigin: () => 'https://gemini.google.com',
     getTabStaggerSec: () => tabStaggerSec,
@@ -58,6 +68,10 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
     historyTabIds,
     warmTabIds,
     leaseByTabId,
+    autoResumes,
+    getMode: () => curMode,
+    getStopReason: () => curStopReason,
+    setMode: (m, reason = null) => { curMode = m; curStopReason = reason; },
     setWarmPoolStatus: (v) => { warmPoolStatus = v; },
     setWsConnected: (v) => { wsUp = Boolean(v); },
     now: clock.now,
@@ -836,5 +850,67 @@ runHarnessTests([
     await h.pool.reconcile();
     assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 2).length, 1, 'Expected hard reload on second flag escalation for LEASED tab');
     assert.strictEqual(h.closedTabIds.includes(2), false, 'LEASED tab must never be closed during flag escalation');
+  }],
+  ['captcha_challenge_auto_focuses_sorry_tab', async function testCaptchaAutoFocusesSorryTab() {
+    const h = createPoolHarness({
+      mode: 'standby',
+      stopReason: 'captcha_challenge',
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true, active: true },
+        { id: 2, url: 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app', pinned: false, active: false }
+      ]
+    });
+    await h.pool.reconcile();
+    const sorryTab = h.tabs.find((t) => t.id === 2);
+    assert.strictEqual(sorryTab.active, true, 'Expected /sorry tab to be auto-activated');
+    assert(
+      h.events.some((e) => e.kind === 'challenge_tab_focused' && e.fields.tab_id === 2 && e.fields.reason === 'captcha_challenge'),
+      'Expected challenge_tab_focused event for /sorry tab'
+    );
+  }],
+  ['auth_required_auto_focuses_login_tab', async function testAuthRequiredAutoFocusesLoginTab() {
+    const h = createPoolHarness({
+      mode: 'standby',
+      stopReason: 'auth_required',
+      initialTabs: [
+        { id: 1, url: 'https://accounts.google.com/v3/signin/identifier', pinned: false, active: false }
+      ]
+    });
+    await h.pool.reconcile();
+    assert.strictEqual(h.pool.getAuthState(), 'AUTH_REQUIRED');
+    assert.strictEqual(h.tabs[0].active, true, 'Expected accounts.google.com login tab to be auto-activated');
+    assert(
+      h.events.some((e) => e.kind === 'challenge_tab_focused' && e.fields.tab_id === 1 && e.fields.reason === 'auth_required'),
+      'Expected challenge_tab_focused event for login tab'
+    );
+  }],
+  ['auto_resumes_guard_after_challenge_clears_but_not_ttl_expired', async function testAutoResumesGuardAfterChallengeClears() {
+    const h = createPoolHarness({
+      mode: 'standby',
+      stopReason: 'captcha_challenge',
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true, active: false },
+        { id: 2, url: 'https://www.google.com/sorry/index', pinned: false, active: false }
+      ]
+    });
+    h.reportHub([]);
+    await h.pool.reconcile();
+    assert.strictEqual(h.getMode(), 'standby', 'Must stay standby while /sorry tab is still open');
+    assert.strictEqual(h.autoResumes.length, 0);
+
+    // Human solves CAPTCHA -> tab leaves /sorry and lands on /app
+    h.tabs[1].url = 'https://gemini.google.com/app';
+    h.reportTab(2, { url: 'https://gemini.google.com/app', captchaChallenge: false, hasAppShell: true, authRequired: false });
+    await h.pool.reconcile();
+    assert.strictEqual(h.getMode(), 'guard', 'Expected auto-resume to guard once /sorry cleared and auth_state==OK');
+    assert.strictEqual(h.getStopReason(), null);
+    assert.deepStrictEqual(h.autoResumes, ['captcha_challenge']);
+    assert(h.events.some((e) => e.kind === 'challenge_auto_resumed' && e.fields.prev_reason === 'captcha_challenge'));
+
+    // Non-challenge standby (ttl_expired) must NOT auto-resume
+    h.setMode('standby', 'ttl_expired');
+    await h.pool.reconcile();
+    assert.strictEqual(h.getMode(), 'standby', 'Non-challenge standby must not auto-resume');
+    assert.strictEqual(h.autoResumes.length, 1);
   }]
 ]);

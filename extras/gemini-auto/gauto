@@ -301,17 +301,27 @@ def _render_status_overview(as_json: bool) -> None:
         print(gauto_ops.format_account_row(r))
 
 
+def _print_human_action_line(human: dict) -> None:
+    if human.get("needs_human_action") and human.get("vnc_url"):
+        print(f"Action    : NEEDS HUMAN ({human['reason']}) -> {human['vnc_url']}")
+
+
 def _render_single_status(ctx: account_ctx.AccountContext, as_json: bool) -> None:
+    from task.vnc_ux import describe_human_action, read_vnc_ux_state
+
     cinfo = gauto_ops.container_info(ctx.container_name, runner=run_cmd)
     running = bool(cinfo and cinfo["status"] == "running")
     st = account_ctx.read_account_status(ctx)
     health = read_image_health(ctx, cinfo)
     anomalies = recent_anomalies(ctx.state_dir, limit=3)
+    human = describe_human_action(ctx.name, ctx.vnc_port, st, vnc_state=read_vnc_ux_state(ctx.root))
     if as_json:
         print(json.dumps({
             "account": {"name": ctx.name, "container_name": ctx.container_name, "vnc_port": ctx.vnc_port},
             "container": cinfo,
             "image_health": health,
+            "needs_human_action": human["needs_human_action"],
+            "vnc_url": human["vnc_url"],
             "supervisor": st,
             "recent_anomalies": anomalies,
         }, ensure_ascii=False, indent=2))
@@ -319,6 +329,7 @@ def _render_single_status(ctx: account_ctx.AccountContext, as_json: bool) -> Non
     print(f"Account   : {ctx.name} | container={ctx.container_name} | port={ctx.vnc_port}")
     print(f"Container : {cinfo['status'].upper() if cinfo else 'STOPPED'}")
     print(gauto_ops.format_image_health_line(health, running))
+    _print_human_action_line(human)
     if st:
         signed = st.get("signed_in_account") or "-"
         ws_tag = " | WS: DISCONNECTED" if st.get("ws_connected") is False else ""

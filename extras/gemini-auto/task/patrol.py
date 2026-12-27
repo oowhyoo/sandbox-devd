@@ -41,6 +41,7 @@ from task.router import (
 from task.service import cmd_ls, cmd_prune, cmd_read, cmd_rm
 from task.spool import process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, task_title_match_rank, utc_now_iso, write_json_atomic, write_text_atomic
+from task.vnc_ux import clear_recovered_captcha_cooldowns, is_account_challenged, reconcile_challenge_vnc
 
 PATROL_LOG_MAX_LINES = 200
 STALE_TMP_AGE_SEC = 3600
@@ -64,7 +65,7 @@ def _account_quota_entry(acct, qstore: QuotaStore, refresh: bool, client_factory
     summary = qstore.summarize_account(acct.name)
     st_doc = read_account_status(acct)
     usage = st_doc.get("usage") if isinstance(st_doc.get("usage"), dict) else None
-    if refresh and st_doc.get("running") and st_doc.get("auth_state") == "OK":
+    if refresh and st_doc.get("running") and st_doc.get("auth_state") == "OK" and not is_account_challenged(st_doc)[0]:
         live = _refresh_account_usage(acct, client_factory, force=True, max_age_sec=0)
         if live is not None:
             usage = live
@@ -139,7 +140,8 @@ def _keepalive_guards(root, snaps: list, client_factory: Callable) -> list:
     woken = []
     by_name = {a.name: a for a in list_accounts(root=root)}
     for s in snaps:
-        acct = by_name.get(s["name"]) if (s.get("running") and s.get("auth_state") == "OK") else None
+        challenged = is_account_challenged(s)[0]
+        acct = by_name.get(s["name"]) if (s.get("running") and s.get("auth_state") == "OK" and not challenged) else None
         if acct is None:
             continue
         hit = _try_wake_sandbox(acct, client_factory)
@@ -321,15 +323,15 @@ def _cleanup_terminal_worktrees(root: pathlib.Path) -> list:
     return cleaned
 
 
-def _record_sandbox_halts(snaps: list, qstore: QuotaStore) -> list:
+def _record_sandbox_halts(snaps: list, qstore: QuotaStore, vnc_by_acct: Optional[dict] = None) -> list:
+    clear_recovered_captcha_cooldowns(qstore, snaps)
     alerts = []
     for s in snaps:
-        auth = str(s.get("auth_state") or "")
-        halt = str(s.get("recent_halt_reason") or "").lower()
-        if auth in ("CAPTCHA_HALT", "AUTH_REQUIRED") or "captcha" in halt or "auth" in halt:
-            reason = halt or auth.lower()
-            qstore.mark_cooldown(s["name"], "*", minutes=30, reason=reason)
-            alerts.append({"account": s["name"], "reason": reason, "vnc_port": s.get("vnc_port")})
+        challenged, fallback = is_account_challenged(s)
+        if challenged:
+            reason = str(s.get("recent_halt_reason") or "").lower() or fallback
+            vinfo = (vnc_by_acct or {}).get(s["name"]) or {}
+            alerts.append({"account": s["name"], "reason": reason, "vnc_port": s.get("vnc_port"), "vnc_url": vinfo.get("vnc_url")})
     return alerts
 
 
@@ -717,7 +719,11 @@ def cmd_patrol(
     cfg = opts if isinstance(opts, dict) else {}
     qstore = QuotaStore(root=store.root)
     snaps = list_account_snapshots(root=store.root, client_factory=client_factory)
-    sandbox_alerts = _record_sandbox_halts(snaps, qstore)
+    vnc_ux = reconcile_challenge_vnc(store.root, snaps, opts=cfg.get("vnc_opts"))
+    for s in snaps:
+        vinfo = vnc_ux["by_account"].get(s.get("name")) or {}
+        s["needs_human_action"], s["vnc_url"] = bool(vinfo.get("needs_human_action")), vinfo.get("vnc_url")
+    sandbox_alerts = _record_sandbox_halts(snaps, qstore, vnc_by_acct=vnc_ux["by_account"])
     health_anomalies = _check_sandbox_health(store.root, snaps, store=store)
     stuck_worker_tabs = extract_stuck_worker_tabs(health_anomalies)
     _reconcile_completed_mission_roi(store.root, snaps, qstore)
@@ -771,6 +777,8 @@ def cmd_patrol(
         "pacing": pacing_summary,
         "routing_deferrals": routing_deferrals,
         "sandbox_alerts": sandbox_alerts,
+        "needs_human_action": vnc_ux["needs_human_action"],
+        "vnc_actions": vnc_ux["actions"],
         "health_anomalies": health_anomalies,
         "stuck_worker_tabs": stuck_worker_tabs,
         "repo_health": repo_health,

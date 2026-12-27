@@ -246,6 +246,7 @@ class ExtensionBridge:
             "mode": self.mode, "started_at": self.mode_started_ts, "last_activity_ts": self.summary["last_activity_ts"],
             "ttl_sec": self.ttl_sec, "idle_limit_sec": self.idle_sec if self.idle_sec > 0 else None,
             "running": bool(running and not self.stopping), "stop_reason": self.standby_reason,
+            "needs_human_action": bool(self.summary["captcha_halt"] or self.summary["auth_state"] == "AUTH_REQUIRED" or self.standby_reason in ("captcha_challenge", "auth_required")),
             "ws_connected": bool(self.ws_ready.is_set()),
             "auth_state": self.summary["auth_state"], "signed_in_account": self.summary["signed_in_account"], "active_leases": int(self.summary["active_leases"]),
             "total_approved": int(self.summary["total_approved"]), "total_dead_stream_refreshes": int(self.summary["total_refreshes"]),
@@ -261,7 +262,7 @@ class ExtensionBridge:
             self.dirty = True
 
     def _mode_frame(self) -> dict:
-        return {"id": "mode", "type": "SET_MODE", "mode": self.mode, "max_tabs": self.max_tabs, "app_origin": self.cfg.app_origin, "tab_stagger_sec": self.cfg.tab_stagger_sec, "total_approved": self.summary["total_approved"], "total_refreshes": self.summary["total_refreshes"]}
+        return {"id": "mode", "type": "SET_MODE", "mode": self.mode, "stop_reason": self.standby_reason, "max_tabs": self.max_tabs, "app_origin": self.cfg.app_origin, "tab_stagger_sec": self.cfg.tab_stagger_sec, "total_approved": self.summary["total_approved"], "total_refreshes": self.summary["total_refreshes"]}
 
     async def _send_ws_json(self, doc: dict) -> bool:
         if not self.ws_writer or self.ws_writer.is_closing():
@@ -320,6 +321,27 @@ class ExtensionBridge:
         await self._send_ws_json(self._mode_frame())
         self.write_status(running=True)
 
+    def _can_auto_resume_guard(self) -> bool:
+        if self.mode != "standby" or self.standby_reason not in ("captcha_challenge", "auth_required"):
+            return False
+        if self.summary["captcha_halt"] or self.summary["auth_state"] != "OK":
+            return False
+        for t in self.summary.get("tabs") or []:
+            if not isinstance(t, dict):
+                continue
+            url = str(t.get("url") or "").lower()
+            if "/sorry" in url or "recaptcha" in url or str(t.get("state") or "") == "CAPTCHA_HALT":
+                return False
+        return True
+
+    async def _auto_resume_guard(self) -> None:
+        now, prev_reason = time.time(), self.standby_reason
+        self.mode, self.mode_started_ts, self.standby_reason, self.dirty = "guard", now, None, True
+        self.summary["last_activity_ts"] = max(float(self.summary["last_activity_ts"]), now)
+        self.log_event("challenge_auto_resumed", prev_reason=prev_reason)
+        await self._send_ws_json(self._mode_frame())
+        self.write_status(running=True)
+
     def _apply_status_push(self, snap: dict) -> None:
         now, prev_auth = time.time(), self.summary["auth_state"]
         new_auth = str(snap.get("auth_state") or prev_auth)
@@ -351,15 +373,23 @@ class ExtensionBridge:
         if fut and not fut.done():
             fut.set_result(msg)
 
+    async def _handle_status_push(self, summary: dict) -> None:
+        self._apply_status_push(summary)
+        if self._can_auto_resume_guard():
+            await self._auto_resume_guard()
+            return
+        reason = self._evaluate_breaker_reason(time.time())
+        await self._enter_standby(reason) if reason else self.write_status(running=True)
+
     async def _handle_ws_message(self, msg: dict, conn_gen: int) -> None:
         if "reply_to" in msg:
             self._resolve_ws_reply(msg, conn_gen)
             return
         mtype = msg.get("type")
         if mtype == "STATUS_PUSH" and isinstance(msg.get("summary"), dict):
-            self._apply_status_push(msg["summary"])
-            reason = self._evaluate_breaker_reason(time.time())
-            await self._enter_standby(reason) if reason else self.write_status(running=True)
+            await self._handle_status_push(msg["summary"])
+        elif mtype == "AUTO_RESUME_GUARD" and self._can_auto_resume_guard():
+            await self._auto_resume_guard()
         elif mtype == "EVENT" and msg.get("kind"):
             self.log_event(str(msg["kind"]), **(msg.get("fields") or {}))
         elif mtype == "DIAG" and msg.get("kind"):
@@ -409,13 +439,13 @@ class ExtensionBridge:
             if not self.stopping:
                 writer.close()
 
-    async def _require_ws_and_env(self, wake: bool, renew: bool = False) -> bool:
+    async def _require_ws_and_env(self, wake: bool, renew: bool = False, allow_captcha: bool = False) -> bool:
         if not self.ws_ready.is_set():
             try:
                 await asyncio.wait_for(self.ws_ready.wait(), timeout=self.cfg.ws_wait_sec)
             except asyncio.TimeoutError as exc:
                 raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "extension WebSocket not connected") from exc
-        if self.summary["captcha_halt"]:
+        if self.summary["captcha_halt"] and not allow_captcha:
             raise BridgeHTTPError(503, "ERR_CAPTCHA_HALT", "captcha challenge active")
         if self.summary["auth_state"] == "AUTH_REQUIRED":
             raise BridgeHTTPError(503, "ERR_AUTH_REQUIRED", "Google session signed out")
@@ -535,7 +565,7 @@ class ExtensionBridge:
                 self.write_status(running=True)
             return st, doc
         if (method, path) == ("GET", "/v1/leases"):
-            await self._require_ws_and_env(wake=False)
+            await self._require_ws_and_env(wake=False, allow_captcha=True)
             return await self._call_ext_rpc("list_leases", {})
         if (method, path) == ("POST", "/v1/leases"):
             return await self._dispatch_create_lease(body)
@@ -587,7 +617,7 @@ class ExtensionBridge:
         simple = {("GET", ()): "get_lease", ("DELETE", ()): "release_lease", ("POST", ("stop",)): "stop_turn"}
         action = simple.get((method, tuple(tail)))
         if action:
-            await self._require_ws_and_env(wake=False)
+            await self._require_ws_and_env(wake=False, allow_captcha=True)
             return await self._call_ext_rpc(action, {"lease_id": lid})
         if (method, tail) == ("POST", ["send"]):
             await self._require_ws_and_env(wake=True)

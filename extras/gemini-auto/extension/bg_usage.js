@@ -23,8 +23,12 @@
     async function waitTabComplete(tabId, timeoutMs = 15000) {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
+        ensureEnvReady();
         const t = await chrome.tabs.get(tabId).catch(() => null);
         if (!t) throw makeRpcError(502, 'ERR_USAGE_TAB_CLOSED', 'usage tab closed');
+        const u = String(t.url || '');
+        if (/\/sorry\b|recaptcha/i.test(u)) throw makeRpcError(429, 'ERR_CAPTCHA_CHALLENGE', 'usage probe hit captcha');
+        if (u.includes('accounts.google.com')) throw makeRpcError(401, 'ERR_AUTH_REQUIRED', 'usage probe redirected to login');
         if (t.status === 'complete') return t;
         await sleep(150);
       }
@@ -36,6 +40,7 @@
       let lastRes = null;
       let lastFailureReason = '';
       while (Date.now() < deadline) {
+        ensureEnvReady();
         try {
           const res = await chrome.tabs.sendMessage(tabId, { type: 'GAUTO_EXTRACT_USAGE' });
           if (res && res.ok) {

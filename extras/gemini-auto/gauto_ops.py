@@ -381,9 +381,12 @@ def format_image_health_line(health: dict, running: bool) -> str:
 
 
 def account_row(ctx: account_ctx.AccountContext, default_name, runner=run_cmd) -> dict:
+    from task.vnc_ux import describe_human_action, read_vnc_ux_state
+
     raw_st = inspect_container_status(ctx.container_name, runner=runner)
     st = account_ctx.read_account_status(ctx)
     signed = st.get("signed_in_account")
+    human = describe_human_action(ctx.name, ctx.vnc_port, st, vnc_state=read_vnc_ux_state(ctx.root))
     return {
         "name": ctx.name,
         "default": ctx.name == default_name,
@@ -393,6 +396,8 @@ def account_row(ctx: account_ctx.AccountContext, default_name, runner=run_cmd) -
         "auth_state": str(st.get("auth_state") or "-"),
         "active_leases": account_ctx.count_active_leases(st),
         "vnc_port": ctx.vnc_port,
+        "vnc_url": human["vnc_url"],
+        "needs_human_action": human["needs_human_action"],
         "signed_in_account": str(signed) if isinstance(signed, str) and signed.strip() else None,
         "note": ctx.note,
     }
@@ -401,9 +406,10 @@ def account_row(ctx: account_ctx.AccountContext, default_name, runner=run_cmd) -
 def format_account_row(row: dict) -> str:
     mark = "*" if row["default"] else " "
     signed = row["signed_in_account"] or "-"
+    vnc_suffix = f" | VNC: {row['vnc_url']}" if row.get("needs_human_action") and row.get("vnc_url") else ""
     return (
         f"{mark} {row['name']:<16s} | {row['container_state']:<7s} | mode={row['mode']:<7s} "
-        f"| auth={row['auth_state']:<13s} | leases={row['active_leases']} | port={row['vnc_port']} | {signed}"
+        f"| auth={row['auth_state']:<13s} | leases={row['active_leases']} | port={row['vnc_port']} | {signed}{vnc_suffix}"
     )
 
 

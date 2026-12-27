@@ -3,23 +3,30 @@
 const assert = require('assert');
 const { createVirtualClock, createFakeChromeTabs, loadSwModule, runHarnessTests } = require('./sw_vm_common');
 
-function setupUsage(onSendMessage) {
+function setupUsage(onSendMessage, { captchaHalt = false, authState = 'AUTHENTICATED' } = {}) {
   const clock = createVirtualClock(1_000_000);
   const tabs = createFakeChromeTabs({ clock, onSendMessage });
   let dirtyCount = 0;
+  let curCaptcha = captchaHalt;
+  let curAuth = authState;
   const sw = loadSwModule('bg_usage.js', {
     clock,
     chrome: { tabs: tabs.api }
   });
   const ctx = {
-    isCaptchaHalt: () => false,
-    getAuthState: () => 'AUTHENTICATED',
+    isCaptchaHalt: () => curCaptcha,
+    getAuthState: () => curAuth,
     getAppOrigin: () => 'https://gemini.google.com',
     ensureTabInjected: async () => {},
     markDirty: () => { dirtyCount += 1; }
   };
   const ctl = sw.self.GautoUsage.createUsageController(ctx);
-  return { clock, tabs, ctl, getDirtyCount: () => dirtyCount };
+  return {
+    clock, tabs, ctl,
+    getDirtyCount: () => dirtyCount,
+    setCaptchaHalt: (v) => { curCaptcha = Boolean(v); },
+    setAuthState: (v) => { curAuth = v; }
+  };
 }
 
 runHarnessTests([
@@ -109,5 +116,34 @@ runHarnessTests([
     );
     assert.strictEqual(env.ctl.getCachedUsage().current_pct, 25);
     assert.strictEqual(env.getDirtyCount(), 1);
+  }],
+
+  ['usage probe pauses immediately when captcha or auth_required active', async () => {
+    const env = setupUsage(() => ({ ok: true, ready: true, usage: { current_pct: 10 } }), { captchaHalt: true });
+    await assert.rejects(
+      () => env.ctl.handleRpc('get_usage', { force: true }),
+      (err) => err.httpStatus === 429 && err.code === 'ERR_CAPTCHA_CHALLENGE'
+    );
+    assert.strictEqual(env.tabs.tabs.length, 0, 'Must not open /usage tab while captcha active');
+
+    env.setCaptchaHalt(false);
+    env.setAuthState('AUTH_REQUIRED');
+    await assert.rejects(
+      () => env.ctl.handleRpc('get_usage', { force: true }),
+      (err) => err.httpStatus === 401 && err.code === 'ERR_AUTH_REQUIRED'
+    );
+    assert.strictEqual(env.tabs.tabs.length, 0, 'Must not open /usage tab while auth_required');
+  }],
+
+  ['usage probe aborts mid-poll if challenge activates', async () => {
+    const env = setupUsage(() => {
+      env.setCaptchaHalt(true);
+      return { ok: true, ready: false };
+    });
+    await assert.rejects(
+      () => env.ctl.handleRpc('get_usage', { force: true }),
+      (err) => err.httpStatus === 429 && err.code === 'ERR_CAPTCHA_CHALLENGE'
+    );
+    assert.strictEqual(env.tabs.closedTabIds.length, 1, 'Temporary /usage tab must be closed on abort');
   }]
 ]);

@@ -181,7 +181,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             self.assertTrue((root / "patrol_log.jsonl").is_file())
 
             qres = cmd_quota(store, action="status")
-            self.assertTrue(qres["accounts"]["pro"]["cooldowns"])
+            self.assertFalse(qres["accounts"]["pro"]["cooldowns"], "CAPTCHA_HALT must be live-gated, not placed in 30m cooldown")
             self.assertTrue(qres["accounts"]["pro01"]["cooldowns"])
 
     def test_patrol_proactive_ttl_renewal_and_quota_refresh(self):

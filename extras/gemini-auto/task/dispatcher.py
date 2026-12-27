@@ -57,6 +57,7 @@ from task.router import (
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.spool import ensure_spool_dirs, process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, parse_iso_ts, utc_now_iso, write_json_atomic
+from task.vnc_ux import clear_recovered_captcha_cooldowns
 
 DISPATCHER_STATE_FILE = "dispatcher_state.json"
 DISPATCHER_LOCK_FILE = ".dispatcher.lock"
@@ -589,6 +590,8 @@ def _plan_locked_missions(
         now_ts = time.time()
         nodes, repo_blocked = _index_missions_with_repo_guard(doc)
         snaps = list_account_snapshots(root=store.root, client_factory=client_factory)
+        if not conf.dry_run:
+            clear_recovered_captcha_cooldowns(QuotaStore(root=store.root), snaps)
         in_flight, latest_ext = collect_in_flight_leases(store.root), latest_ext_version(snaps)
         accounts = [build_account_budget(s, latest_ext=latest_ext, now_ts=now_ts, in_flight_meta=in_flight.get(s["name"])) for s in snaps]
         policy = build_budget_policy(store.root, target_concurrency=conf.target_concurrency, max_concurrency=conf.max_concurrency, now_ts=now_ts)

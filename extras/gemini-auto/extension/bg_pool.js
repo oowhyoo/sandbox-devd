@@ -65,6 +65,7 @@
     let hubNetErrorTs = 0;
     let reconciling = false;
     let signedInAccount = null;
+    let lastFocusedChallengeTabId = 0;
 
     function resolveTabRole(tabId, isPinned) {
       if (ctx.getLeaseIdForTab(tabId)) return 'LEASED';
@@ -74,13 +75,7 @@
     }
 
     function isStaleFlag(r) {
-      return (
-        r.sidebarPrio >= 2 &&
-        !r.anyPendingCard &&
-        !r.isGenerating &&
-        r.activeStreams.size === 0 &&
-        r.softSyncCount >= MAX_STALE_SOFT_SYNCS
-      );
+      return r.sidebarPrio >= 2 && !r.anyPendingCard && !r.isGenerating && r.activeStreams.size === 0 && r.softSyncCount >= MAX_STALE_SOFT_SYNCS;
     }
 
     function emitDiagThrottled(kind, severity, fields, key, cooldownMs) {
@@ -102,17 +97,10 @@
       const tabs = [];
       for (const r of byTabId.values()) {
         const role = resolveTabRole(r.tabId, r.tabId === lastHubTabId);
-        tabs.push({
-          chat_id: chatIdOf(r.url), role, state: r.stateLabel || 'INIT', dom_state: r.domState || 'IDLE',
-          is_generating: Boolean(r.isGenerating), any_pending_card: Boolean(r.anyPendingCard),
-          is_task_chat: Boolean(r.isTaskChat), active_streams: r.activeStreams.size
-        });
+        tabs.push({ chat_id: chatIdOf(r.url), role, state: r.stateLabel || 'INIT', dom_state: r.domState || 'IDLE', is_generating: Boolean(r.isGenerating), any_pending_card: Boolean(r.anyPendingCard), is_task_chat: Boolean(r.isTaskChat), active_streams: r.activeStreams.size });
         if (tabs.length >= 12) break;
       }
-      return {
-        hub_sample_age_s: hubRec?.sampleTs ? Math.round((now - hubRec.sampleTs) / 1000) : null,
-        sidebar_hot: hot, tabs
-      };
+      return { hub_sample_age_s: hubRec?.sampleTs ? Math.round((now - hubRec.sampleTs) / 1000) : null, sidebar_hot: hot, tabs };
     }
 
     function diffSidebarSignals(links) {
@@ -127,27 +115,16 @@
         for (const ic of icons) {
           if (!KNOWN_SIDEBAR_ICONS.has(ic) && !seenUnknownIcons.has(`${cid}:${ic}`)) {
             seenUnknownIcons.add(`${cid}:${ic}`);
-            ctx.emitDiag('sidebar_unknown_icon', 'warn', {
-              chat_id: cid, url: l.url, title: l.label || '', rank, icon: ic, icons
-            });
+            ctx.emitDiag('sidebar_unknown_icon', 'warn', { chat_id: cid, url: l.url, title: l.label || '', rank, icon: ic, icons });
           }
         }
-        const iconsKey = icons.slice().sort().join(',');
-        const prev = prevSidebarByChat.get(cid);
-        if (prev) {
-          if (prev.iconsKey !== iconsKey || prev.priority !== prio) {
-            if (prio > 0 || prev.priority > 0) lastSidebarChangeTs = Date.now();
-            ctx.emitDiag('sidebar_signal_changed', 'info', {
-              chat_id: cid, url: l.url, title: l.label || '', rank,
-              prev_icons: prev.icons, icons, prev_priority: prev.priority, priority: prio
-            });
-          }
-        } else if (prio > 0 || icons.length > 0) {
+        const iconsKey = icons.slice().sort().join(','), prev = prevSidebarByChat.get(cid);
+        if (prev && (prev.iconsKey !== iconsKey || prev.priority !== prio)) {
+          if (prio > 0 || prev.priority > 0) lastSidebarChangeTs = Date.now();
+          ctx.emitDiag('sidebar_signal_changed', 'info', { chat_id: cid, url: l.url, title: l.label || '', rank, prev_icons: prev.icons, icons, prev_priority: prev.priority, priority: prio });
+        } else if (!prev && (prio > 0 || icons.length > 0)) {
           if (prio > 0) lastSidebarChangeTs = Date.now();
-          ctx.emitDiag('sidebar_signal_changed', 'info', {
-            chat_id: cid, url: l.url, title: l.label || '', rank,
-            prev_icons: [], icons, prev_priority: 0, priority: prio
-          });
+          ctx.emitDiag('sidebar_signal_changed', 'info', { chat_id: cid, url: l.url, title: l.label || '', rank, prev_icons: [], icons, prev_priority: 0, priority: prio });
         }
         prevSidebarByChat.set(cid, { iconsKey, icons, priority: prio, rank, title: l.label || '', url: l.url });
       }
@@ -543,12 +520,9 @@
 
       for (const [bu, exp] of bouncedUrls.entries()) { if (exp <= now) bouncedUrls.delete(bu); }
       for (const l of links) {
-        const nu = normUrl(l.url);
-        if ((Number(l.priority) || 0) > 0 && bouncedUrls.has(nu)) {
+        if ((Number(l.priority) || 0) > 0 && bouncedUrls.has(normUrl(l.url))) {
           const cid = chatIdOf(l.url);
-          emitDiagThrottled('pool_open_blocked', 'warn', {
-            chat_id: cid, url: l.url, title: l.label || '', reason: 'bounce_cooled'
-          }, `block:${cid}:bounce_cooled`, 30000);
+          emitDiagThrottled('pool_open_blocked', 'warn', { chat_id: cid, url: l.url, title: l.label || '', reason: 'bounce_cooled' }, `block:${cid}:bounce_cooled`, 30000);
         }
       }
       const skip = new Set([hubNorm, ...ctx.getLeasedNormUrls(), ...bouncedUrls.keys()]);
@@ -578,9 +552,7 @@
         for (const item of desired) {
           if (!mounted.has(normUrl(item.url))) {
             const cid = chatIdOf(item.url);
-            emitDiagThrottled('pool_open_blocked', 'warn', {
-              chat_id: cid, url: item.url, title: item.label || '', reason: 'stagger_cooldown'
-            }, `block:${cid}:stagger_cooldown`, 30000);
+            emitDiagThrottled('pool_open_blocked', 'warn', { chat_id: cid, url: item.url, title: item.label || '', reason: 'stagger_cooldown' }, `block:${cid}:stagger_cooldown`, 30000);
           }
         }
       } else {
@@ -667,9 +639,7 @@
       const hubUrl = `${origin}/app`;
       let reopenedAny = false;
       for (const t of capTabs) {
-        const r = ensureRec(t.id, t.url, t.title);
-        const role = resolveTabRole(t.id, t.pinned);
-        const rawInt = r.intendedUrl || '';
+        const r = ensureRec(t.id, t.url, t.title), role = resolveTabRole(t.id, t.pinned), rawInt = r.intendedUrl || '';
         const reopenUrl = (role === 'PASSIVE' && rawInt.startsWith(origin) && !isCaptchaUrl(rawInt) && !isAuthUrl(rawInt)) ? rawInt : hubUrl;
         const created = await chrome.tabs.create({ url: reopenUrl, pinned: Boolean(t.pinned), active: false }).catch(() => null);
         if (!created?.id) continue;
@@ -678,15 +648,35 @@
         await chrome.tabs.remove(t.id).catch(() => {});
         byTabId.delete(t.id);
         reopenedAny = true;
-        ctx.emitEvent('captcha_tab_reopened', {
-          url: t.url || r.url, reopen_url: reopenUrl, role, attempt, max_attempts: CAPTCHA_RECOVER_MAX_ATTEMPTS
-        });
+        ctx.emitEvent('captcha_tab_reopened', { url: t.url || r.url, reopen_url: reopenUrl, role, attempt, max_attempts: CAPTCHA_RECOVER_MAX_ATTEMPTS });
       }
-      if (reopenedAny) {
-        lastTabOpenTs = now;
-        ctx.markDirty();
-      }
+      if (reopenedAny) { lastTabOpenTs = now; ctx.markDirty(); }
       return reopenedAny;
+    }
+
+    async function focusChallengeTab(managed) {
+      const target = captchaHalt
+        ? managed.find((t) => isCaptchaUrl(t.url || '') || ensureRec(t.id, t.url).captchaChallenge)
+        : (managed.find((t) => isAuthUrl(t.url || '')) || managed.find((t) => ensureRec(t.id, t.url).authRequired));
+      if (!target?.id) { lastFocusedChallengeTabId = 0; return; }
+      if (!target.active) {
+        await chrome.tabs.update(target.id, { active: true }).catch(() => {});
+        target.active = true;
+        if (lastFocusedChallengeTabId !== target.id) {
+          lastFocusedChallengeTabId = target.id;
+          ctx.emitEvent('challenge_tab_focused', { tab_id: target.id, url: target.url || '', reason: captchaHalt ? 'captcha_challenge' : 'auth_required' });
+        }
+      }
+    }
+
+    async function maybeAutoResumeGuard(managed) {
+      if (ctx.getMode() !== 'standby' || captchaHalt || authState !== 'OK') return;
+      const stopReason = ctx.getStopReason ? String(ctx.getStopReason() || '') : '';
+      if (stopReason !== 'captcha_challenge' && stopReason !== 'auth_required') return;
+      if (managed.some((t) => isCaptchaUrl(t.url || '') || ensureRec(t.id, t.url).captchaChallenge)) return;
+      if (ctx.requestAutoResume && await ctx.requestAutoResume(stopReason)) {
+        ctx.emitEvent('challenge_auto_resumed', { prev_reason: stopReason });
+      }
     }
 
     async function reconcile() {
@@ -706,6 +696,12 @@
         if (ctx.getMode() === 'guard' && captchaHalt && await tryRecoverCaptchaTabs(managed, origin, now)) {
           captchaHalt = false;
           return;
+        }
+        if (captchaHalt || authState === 'AUTH_REQUIRED') {
+          await focusChallengeTab(managed);
+        } else {
+          lastFocusedChallengeTabId = 0;
+          await maybeAutoResumeGuard(managed);
         }
         if (ctx.getMode() === 'guard' && !captchaHalt) {
           const nonLeased = managed.filter((t) => !ctx.isLeased(t.id) && !(ctx.isWarmTab && ctx.isWarmTab(t.id)));
