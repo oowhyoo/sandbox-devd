@@ -154,7 +154,7 @@ def detect_per_ticket_gate_commands(wt_path: pathlib.Path, mission: dict) -> lis
     cmds = []
     tests_dir = wt_path / "tests"
     if tests_dir.is_dir() and any(tests_dir.glob("test_*.py")):
-        cmds.append([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"])
+        cmds.append([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"])
     if (wt_path / "go.mod").is_file():
         cmds.append(["go", "test", "./..."])
     return cmds
@@ -195,7 +195,13 @@ def run_deterministic_ticket_gate(
         return _run_custom_gate(wt_path, mission, runner)
     cmds = detect_per_ticket_gate_commands(wt_path, mission)
     if not cmds:
-        return {"passed": True, "commands": [], "results": [], "summary": "no_deterministic_suite_detected"}
+        return {
+            "passed": False,
+            "fallback_verify_pending": True,
+            "commands": [],
+            "results": [],
+            "summary": "no_deterministic_suite_detected",
+        }
     cmd_strs = [" ".join(c) for c in cmds]
     results = []
     for cmd in cmds:

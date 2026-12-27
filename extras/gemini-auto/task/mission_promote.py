@@ -53,50 +53,6 @@ def _check_clarifications(target: dict, cfg: dict) -> list:
     return items
 
 
-def _park_mission_for_clarification(
-    store: TaskStore,
-    mpath: pathlib.Path,
-    mid: str,
-    park_ctx: dict,
-    client_factory: Callable,
-) -> dict:
-    from task.mission import read_missions, write_missions_compacted
-
-    clarifications = list(park_ctx.get("clarifications") or [])
-    notes = str(park_ctx.get("notes") or "").strip()
-    now = utc_now_iso()
-    with _FileLock(mpath.with_name(".missions.lock")):
-        fresh = read_missions(mpath)
-        if not fresh:
-            raise TaskError("ERR_MISSIONS_NOT_CONFIGURED", "No missions.json configured", 1)
-        target = _find_target_mission(fresh, mid)
-        cur_status = _s(target, "status").upper()
-        if cur_status in _NON_PROMOTABLE_STATES:
-            raise TaskError("ERR_INVALID_TRANSITION", f"Mission {mid!r} cannot be promoted from {cur_status}", 2)
-        last_task_id = str(target.get("last_task_id") or "").strip()
-        target.update({
-            "status": MISSION_STATUS_PARKED,
-            "park_reason": "needs_clarification",
-            "clarification_items": list(clarifications),
-            "parked_at": now,
-            "needs_verification": False,
-        })
-        detail = notes or f"Spec requires clarification ({len(clarifications)} item(s))"
-        target["notes"] = detail
-        write_missions_compacted(mpath, fresh)
-    if last_task_id:
-        release_task_lease_quietly(store, last_task_id, client_factory)
-    return {
-        "ok": True,
-        "action": "promote",
-        "id": mid,
-        "status": MISSION_STATUS_PARKED,
-        "parked": True,
-        "clarification_items": list(clarifications),
-        "notes": detail,
-    }
-
-
 def _s(mapping: dict, key: str, default: str = "") -> str:
     val = mapping.get(key)
     text = "" if val is None else str(val).strip()
@@ -128,6 +84,21 @@ def _build_epic_opts(target: dict, epic_id: str, cfg: dict, files: list) -> dict
     return epic_opts
 
 
+def _apply_promoted_fields(target: dict, promo_meta: dict) -> str:
+    last_task_id = _s(target, "last_task_id")
+    target.update({
+        "status": MISSION_STATUS_PROMOTED,
+        "promoted_epic_id": promo_meta["epic_id"],
+        "promoted_at": utc_now_iso(),
+        "escalated": promo_meta["escalate"],
+        "discovered_files": promo_meta["files"],
+        "needs_verification": False,
+    })
+    if promo_meta["notes"]:
+        target["notes"] = promo_meta["notes"]
+    return last_task_id
+
+
 def _persist_promoted_state(mpath: pathlib.Path, mid: str, promo_meta: dict, fallback_doc: dict) -> str:
     from task.mission import read_missions, write_missions_compacted
 
@@ -137,19 +108,56 @@ def _persist_promoted_state(mpath: pathlib.Path, mid: str, promo_meta: dict, fal
         cur_status = _s(target, "status").upper()
         if cur_status in _NON_PROMOTABLE_STATES:
             raise TaskError("ERR_INVALID_TRANSITION", f"Mission {mid!r} cannot be promoted from {cur_status}", 2)
-        last_task_id = _s(target, "last_task_id")
-        target.update({
-            "status": MISSION_STATUS_PROMOTED,
-            "promoted_epic_id": promo_meta["epic_id"],
-            "promoted_at": utc_now_iso(),
-            "escalated": promo_meta["escalate"],
-            "discovered_files": promo_meta["files"],
-            "needs_verification": False,
-        })
-        if promo_meta["notes"]:
-            target["notes"] = promo_meta["notes"]
+        last_task_id = _apply_promoted_fields(target, promo_meta)
         write_missions_compacted(mpath, fresh)
     return last_task_id
+
+
+def _reserve_promotion_under_lock(mpath: pathlib.Path, mid: str, cfg: dict, promo_meta: dict) -> dict:
+    from task.mission import read_missions, write_missions_compacted
+
+    with _FileLock(mpath.with_name(".missions.lock")):
+        fresh = read_missions(mpath)
+        if not fresh:
+            raise TaskError("ERR_MISSIONS_NOT_CONFIGURED", "No missions.json configured", 1)
+        target = _find_target_mission(fresh, mid)
+        cur_status = _s(target, "status").upper()
+        if cur_status in _NON_PROMOTABLE_STATES:
+            raise TaskError("ERR_INVALID_TRANSITION", f"Mission {mid!r} cannot be promoted from {cur_status}", 2)
+        clarifications = _check_clarifications(target, cfg)
+        if clarifications:
+            last_task_id = _s(target, "last_task_id")
+            detail = _s(cfg, "notes") or f"Spec requires clarification ({len(clarifications)} item(s))"
+            target.update({
+                "status": MISSION_STATUS_PARKED,
+                "park_reason": "needs_clarification",
+                "clarification_items": list(clarifications),
+                "parked_at": utc_now_iso(),
+                "needs_verification": False,
+                "notes": detail,
+            })
+            write_missions_compacted(mpath, fresh)
+            return {"parked": True, "clarifications": clarifications, "notes": detail, "last_task_id": last_task_id}
+        prev_snapshot = dict(target)
+        last_task_id = _apply_promoted_fields(target, promo_meta)
+        write_missions_compacted(mpath, fresh)
+    return {"parked": False, "snapshot": prev_snapshot, "last_task_id": last_task_id}
+
+
+def _rollback_promoted_reservation(mpath: pathlib.Path, mid: str, epic_id: str, prev_snapshot: dict) -> None:
+    from task.mission import read_missions, write_missions_compacted
+
+    with _FileLock(mpath.with_name(".missions.lock")):
+        fresh = read_missions(mpath)
+        if not fresh:
+            return
+        missions = fresh.get("missions") or []
+        for idx, item in enumerate(missions):
+            if isinstance(item, dict) and str(item.get("id") or "") == mid:
+                if item.get("promoted_epic_id") == epic_id:
+                    missions[idx] = dict(prev_snapshot)
+                    write_missions_compacted(mpath, fresh)
+                return
 
 
 def promote_mission(
@@ -160,32 +168,36 @@ def promote_mission(
 ) -> dict:
     """Promote a standalone mission into an Epic (or park in PARKED_NEEDS_DECISION)."""
     from task.epic import create_epic
-    from task.mission import read_missions
 
     cfg = opts if isinstance(opts, dict) else {}
     mid = _s(cfg, "id")
     if not mid:
         raise TaskError("ERR_INVALID_ARGS", "gtask mission promote requires <ID>", 2)
-    doc = read_missions(mpath)
-    if not doc:
-        raise TaskError("ERR_MISSIONS_NOT_CONFIGURED", "No missions.json configured", 1)
-    snapshot = dict(_find_target_mission(doc, mid))
-    cur_status = _s(snapshot, "status").upper()
-    if cur_status in _NON_PROMOTABLE_STATES:
-        raise TaskError("ERR_INVALID_TRANSITION", f"Mission {mid!r} cannot be promoted from {cur_status}", 2)
-    clarifications = _check_clarifications(snapshot, cfg)
-    if clarifications:
-        return _park_mission_for_clarification(
-            store, mpath, mid, {"clarifications": clarifications, "notes": _s(cfg, "notes")}, client_factory
-        )
-
     files = parse_discovered_files(cfg.get("files"))
     escalate = bool(cfg.get("escalate"))
     epic_id = _derive_epic_id(mid, _s(cfg, "epic_id"))
-    epic_res = create_epic(store, _build_epic_opts(snapshot, epic_id, cfg, files), client_factory=client_factory)
-    last_task_id = _persist_promoted_state(
-        mpath, mid, {"epic_id": epic_id, "escalate": escalate, "files": files, "notes": _s(cfg, "notes")}, doc
-    )
+    promo_meta = {"epic_id": epic_id, "escalate": escalate, "files": files, "notes": _s(cfg, "notes")}
+    reserved = _reserve_promotion_under_lock(mpath, mid, cfg, promo_meta)
+    last_task_id = str(reserved.get("last_task_id") or "")
+    if reserved.get("parked"):
+        if last_task_id:
+            release_task_lease_quietly(store, last_task_id, client_factory)
+        return {
+            "ok": True,
+            "action": "promote",
+            "id": mid,
+            "status": MISSION_STATUS_PARKED,
+            "parked": True,
+            "clarification_items": list(reserved["clarifications"]),
+            "notes": reserved["notes"],
+        }
+
+    prev_snapshot = reserved["snapshot"]
+    try:
+        epic_res = create_epic(store, _build_epic_opts(prev_snapshot, epic_id, cfg, files), client_factory=client_factory)
+    except Exception:
+        _rollback_promoted_reservation(mpath, mid, epic_id, prev_snapshot)
+        raise
     if escalate and last_task_id:
         release_task_lease_quietly(store, last_task_id, client_factory)
     return {

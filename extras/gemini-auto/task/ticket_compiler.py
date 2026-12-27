@@ -42,12 +42,15 @@ def resolve_spec_path(spec_file: str, repo_root: Optional[pathlib.Path] = None) 
 def find_spec_clarifications(spec_file: str, repo_root: Optional[pathlib.Path] = None) -> list:
     """Read a spec Markdown file if present and return any [NEEDS CLARIFICATION] items."""
     path = resolve_spec_path(spec_file, repo_root=repo_root)
-    if path is None or not path.is_file():
+    if path is None or not path.exists():
         return []
+    if not path.is_file():
+        raise TaskError("ERR_SPEC_UNREADABLE", f"Spec path is not a readable file: {path}", 2)
     try:
-        return extract_needs_clarification(path.read_text(encoding="utf-8"))
-    except OSError:
-        return []
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TaskError("ERR_SPEC_UNREADABLE", f"Failed to read spec file {path}: {exc}", 2) from exc
+    return extract_needs_clarification(text)
 
 
 def _extract_heading_and_num(lines: list, filename: str) -> tuple:

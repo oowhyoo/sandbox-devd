@@ -505,6 +505,11 @@ def _try_deterministic_ticket_gate(target: dict, notes: str, gate_runner: Option
 
     gate_res = run_deterministic_ticket_gate(target, runner=gate_runner)
     target["deterministic_gate"] = gate_res
+    if gate_res.get("fallback_verify_pending"):
+        target.update({"status": "VERIFY_PENDING", "completed_at": utc_now_iso(), "needs_verification": True, "critic_skip": False})
+        fb_note = "No deterministic test/harness suite detected; falling back to VERIFY_PENDING"
+        target["notes"] = f"{notes} | {fb_note}" if notes else fb_note
+        return False, gate_res
     if not gate_res.get("passed"):
         target.update({"status": "PENDING", "needs_verification": False})
         fail_note = f"Deterministic gate failed: {gate_res.get('summary', 'FAIL')}"

@@ -581,9 +581,13 @@ class TwoTierExecutionVerificationTest(unittest.TestCase):
         m1 = next(m for m in mdoc["missions"] if m["id"] == "EPIC-DET-01")
         _, wt, _ = guard_worker_repo(mdoc, m1, self.root)
         wt_path = pathlib.Path(wt["target_path"])
-        (wt_path / "det.txt").write_text("ok\n", encoding="utf-8")
-        _git(wt_path, "add", "det.txt")
-        _git(wt_path, "commit", "-m", "det slice")
+        (wt_path / "tests").mkdir(parents=True, exist_ok=True)
+        (wt_path / "tests" / "test_smoke.py").write_text(
+            "import unittest\nclass Smoke(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1 + 1, 2)\n",
+            encoding="utf-8",
+        )
+        _git(wt_path, "add", "tests/test_smoke.py")
+        _git(wt_path, "commit", "-m", "det slice with smoke test")
         m1["worktree_path"] = wt["target_path"]
         m1["worktree_branch"] = wt["branch"]
         m1["status"] = "IN_PROGRESS"
@@ -595,6 +599,92 @@ class TwoTierExecutionVerificationTest(unittest.TestCase):
         self.assertEqual(tr["to"], "DONE")
         self.assertEqual(m1["status"], "DONE")
         self.assertTrue(m1.get("deterministic_verified"))
+        self.assertTrue(m1["deterministic_gate"]["commands"])
+        self.assertEqual(m1["deterministic_gate"]["results"][0]["returncode"], 0)
+
+    def test_deterministic_gate_falls_back_to_verify_pending_when_no_suite_detected(self):
+        from task.dispatcher import DispatcherConfig, _transition_completed_mission
+        from task.store import write_json_atomic
+        from task.verify_policy import run_deterministic_ticket_gate
+
+        create_epic(self.store, {"id": "EPIC-NOSUITE", "title": "No suite", "repo": str(self.repo)})
+        plan = {
+            "missions": [
+                {"id": "EPIC-NOSUITE-01", "title": "N1", "objective": "N1", "depends_on": [], "done_criteria": "N1 ok"},
+                {"id": "EPIC-NOSUITE-02", "title": "N2", "objective": "N2", "depends_on": [], "done_criteria": "N2 ok"},
+            ],
+        }
+        materialize_epic_plan(self.store, "EPIC-NOSUITE", plan)
+        mdoc = read_missions(self.root / "missions.json")
+        m1 = next(m for m in mdoc["missions"] if m["id"] == "EPIC-NOSUITE-01")
+        _, wt, _ = guard_worker_repo(mdoc, m1, self.root)
+        wt_path = pathlib.Path(wt["target_path"])
+        (wt_path / "plain.txt").write_text("no tests here\n", encoding="utf-8")
+        _git(wt_path, "add", "plain.txt")
+        _git(wt_path, "commit", "-m", "plain slice")
+        m1["worktree_path"] = wt["target_path"]
+        m1["worktree_branch"] = wt["branch"]
+        m1["status"] = "IN_PROGRESS"
+        write_json_atomic(self.root / "missions.json", mdoc)
+
+        gate = run_deterministic_ticket_gate(m1)
+        self.assertFalse(gate["passed"])
+        self.assertTrue(gate.get("fallback_verify_pending"))
+
+        tr = _transition_completed_mission(
+            self.store, m1, "t_nosuite1", DispatcherConfig(auto_release_completed=False), client_factory=mock.Mock()
+        )
+        self.assertEqual(tr["to"], "VERIFY_PENDING")
+        self.assertEqual(m1["status"], "VERIFY_PENDING")
+        self.assertTrue(m1.get("needs_verification"))
+        self.assertFalse(m1.get("critic_skip"))
+        self.assertFalse(m1.get("deterministic_verified"))
+
+    def test_find_spec_clarifications_fails_closed_on_unreadable_spec(self):
+        from task.ticket_compiler import find_spec_clarifications
+
+        spec_path = self.repo / "docs" / "specs" / "unreadable.md"
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec_path.write_text("# Spec\n", encoding="utf-8")
+        with mock.patch.object(pathlib.Path, "read_text", side_effect=PermissionError("denied")):
+            with self.assertRaises(TaskError) as ctx:
+                find_spec_clarifications("docs/specs/unreadable.md", repo_root=self.repo)
+        self.assertEqual(ctx.exception.code, "ERR_SPEC_UNREADABLE")
+
+    def test_promote_reserves_under_lock_before_create_epic_and_rolls_back_on_failure(self):
+        from task.epic import read_epics
+        from task.mission_promote import promote_mission
+        from task.store import write_json_atomic
+
+        mpath = self.root / "missions.json"
+        write_json_atomic(
+            mpath,
+            {
+                "config": {},
+                "missions": [
+                    {"id": "M-LOCK", "status": "IN_PROGRESS", "repo": str(self.repo), "title": "Lock race", "objective": "Obj"},
+                ],
+                "done_ids": [],
+            },
+        )
+        observed_status_during_create = []
+
+        def _failing_create_epic(store, opts, client_factory=None):
+            cur_doc = read_missions(mpath)
+            observed_status_during_create.append(cur_doc["missions"][0]["status"])
+            raise TaskError("ERR_SPAWN_FAILED", "simulated spawn boom", 1)
+
+        with mock.patch("task.epic.create_epic", side_effect=_failing_create_epic):
+            with self.assertRaises(TaskError) as ctx:
+                promote_mission(self.store, mpath, {"id": "M-LOCK", "escalate": True})
+        self.assertEqual(ctx.exception.code, "ERR_SPAWN_FAILED")
+        # Mission was reserved as PROMOTED under .missions.lock before create_epic ran
+        self.assertEqual(observed_status_during_create, ["PROMOTED"])
+        # Failed create_epic rolled mission status back to IN_PROGRESS with no orphaned Epic
+        after = read_missions(mpath)["missions"][0]
+        self.assertEqual(after["status"], "IN_PROGRESS")
+        self.assertNotIn("promoted_epic_id", after)
+        self.assertEqual(read_epics(self.root / "epics.json")["epics"], [])
 
     def test_dag_kernel_skips_promoted_upstream_and_promote_rechecks_under_lock(self):
         from task.dag_kernel import mission_from_dict, resolve_ready_missions
