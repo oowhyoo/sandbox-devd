@@ -669,7 +669,6 @@ def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_fa
         exc_ctx = {"health_anomalies": wake_anoms[:5], "pacing": pacing_summary, "quota_alerts": quota_hits}
         exception_wake = wake_exception_handler(store, exc_triggers, opts={"context": exc_ctx}, client_factory=client_factory)
     from task.meta_efficacy import has_ready_p0_mission
-
     ladder_ctx = {"sentinel": sentinel_res, "supervised": supervised, "wake_anoms": wake_anoms, "reactive_fn": maybe_trigger_reactive_meta_audit}
     reactive_meta, mini_observer = run_escalation_ladder(store, ladder_ctx, client_factory=client_factory)
     if has_ready_p0_mission(store.root):
@@ -722,20 +721,13 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     woken = _refresh_guards_and_usage(store.root, snaps, client_factory)
     vnc_stopped = reap_idle_vnc(snaps, runner=cfg["vnc_runner"]) if cfg.get("vnc_runner") else (reap_idle_vnc(snaps) if client_factory is UnixLeaseClient else [])
     tasks, quota_hits = _inspect_active_tasks(store, qstore, client_factory)
-    control_reclaimed, halted_anomalies = _reclaim_control_and_audit_halted_leases(
-        store, tasks, set(), client_factory, cfg=cfg,
-    )
-    idle_spec = str(cfg.get("idle") or DEFAULT_PATROL_IDLE)
-    pruned = cmd_prune(store, idle_spec=idle_spec, client_factory=client_factory)
+    control_reclaimed, halted_anomalies = _reclaim_control_and_audit_halted_leases(store, tasks, set(), client_factory, cfg=cfg)
+    pruned = cmd_prune(store, idle_spec=str(cfg.get("idle") or DEFAULT_PATROL_IDLE), client_factory=client_factory)
     pruned_ids = list(pruned.get("reclaimed_ids") or [])
     stuck_worker_ids = {str(a.get("task_id") or "") for a in stuck_worker_tabs if a.get("task_id")}
-    mission_reclaimed = _reclaim_finished_mission_leases(
-        store, tasks, set(control_reclaimed) | set(pruned_ids), client_factory, stuck_worker_ids=stuck_worker_ids,
-    )
+    mission_reclaimed = _reclaim_finished_mission_leases(store, tasks, set(control_reclaimed) | set(pruned_ids), client_factory, stuck_worker_ids=stuck_worker_ids)
     _refresh_snap_quotas(snaps, qstore, quota_hits)
-    saturated_reclaimed = reclaim_saturated_sandbox_leases(
-        store, snaps, tasks, set(pruned_ids) | set(mission_reclaimed) | set(control_reclaimed), client_factory,
-    )
+    saturated_reclaimed = reclaim_saturated_sandbox_leases(store, snaps, tasks, set(pruned_ids) | set(mission_reclaimed) | set(control_reclaimed), client_factory)
     health_anomalies.extend(halted_anomalies)
     worktrees_cleaned = _cleanup_terminal_worktrees(store.root)
     mem_maint = run_memory_maintenance(root=store.root)

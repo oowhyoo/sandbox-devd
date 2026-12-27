@@ -498,20 +498,15 @@ def _apply_needs_merge_state(target: dict, int_res: dict, notes: str, now: str) 
     from task.blocker_routing import is_routine_auto_mission
     from task.integrator import apply_routine_auto_drop
     from task.meta_efficacy import apply_p0_failure_circuit_breaker
-
     reason = str(int_res.get("reason") or "needs_merge")
     if is_routine_auto_mission(target):
         apply_routine_auto_drop(target, reason=reason, now_iso=now)
-        if notes:
-            target["notes"] = notes
+    elif apply_p0_failure_circuit_breaker(target, reason=reason, now_iso=now) is not None:
+        pass
+    elif requeue_epic_conflict(target, int_res, notes, now) or requeue_integration_repair(target, int_res, notes, now):
         return int_res
-    if apply_p0_failure_circuit_breaker(target, reason=reason, now_iso=now) is not None:
-        if notes:
-            target["notes"] = notes
-        return int_res
-    if requeue_epic_conflict(target, int_res, notes, now) or requeue_integration_repair(target, int_res, notes, now):
-        return int_res
-    target.update({"status": "NEEDS_MERGE", "verified": True, "verified_at": now, "needs_verification": False})
+    else:
+        target.update({"status": "NEEDS_MERGE", "verified": True, "verified_at": now, "needs_verification": False})
     if notes:
         target["notes"] = notes
     return int_res
@@ -519,12 +514,10 @@ def _apply_needs_merge_state(target: dict, int_res: dict, notes: str, now: str) 
 
 def _try_deterministic_ticket_gate(target: dict, notes: str, gate_runner: Optional[Callable]) -> tuple:
     from task.verify_policy import run_deterministic_ticket_gate
-
     gate_res = run_deterministic_ticket_gate(target, runner=gate_runner)
     target["deterministic_gate"] = gate_res
     if gate_res.get("fallback_verify_pending"):
         from task.critic import clear_critic_exhausted_state
-
         target.update({"status": "VERIFY_PENDING", "completed_at": utc_now_iso(), "needs_verification": True, "critic_skip": False})
         clear_critic_exhausted_state(target)
         fb_note = "No deterministic test/harness suite detected; falling back to VERIFY_PENDING"
@@ -750,9 +743,7 @@ def _cmd_mission_add(mpath: pathlib.Path, cfg_opts: dict) -> dict:
         if fresh is None:
             fresh = {"config": {"enabled": False, "target_concurrency": 0}, "missions": [], "done_ids": []}
         missions = fresh.setdefault("missions", [])
-        existing_ids = {
-            str(m.get("id") or "").strip() for m in missions if isinstance(m, dict)
-        } | set(read_done_ids(fresh))
+        existing_ids = {str(m.get("id") or "").strip() for m in missions if isinstance(m, dict)} | set(read_done_ids(fresh))
         if mid in existing_ids:
             raise TaskError("ERR_DUPLICATE_MISSION", f"Mission {mid!r} already exists", 2)
         _check_anti_goodhart(fresh, mid, card["priority"], severity)
@@ -767,24 +758,11 @@ def _cmd_mission_compact(mpath: pathlib.Path) -> dict:
         if not fresh:
             return {"ok": True, "action": "compact", "configured": False, "archived_count": 0, "done_ids_count": 0}
         archived = write_missions_compacted(mpath, fresh)
-        done_count = len(read_done_ids(fresh))
-        active_count = len(fresh.get("missions") or [])
-    return {
-        "ok": True,
-        "action": "compact",
-        "configured": True,
-        "archived_count": archived,
-        "active_count": active_count,
-        "done_ids_count": done_count,
-    }
+        done_count, active_count = len(read_done_ids(fresh)), len(fresh.get("missions") or [])
+    return {"ok": True, "action": "compact", "configured": True, "archived_count": archived, "active_count": active_count, "done_ids_count": done_count}
 
 
-def cmd_mission(
-    store: TaskStore,
-    action: str = "status",
-    opts: Optional[dict] = None,
-    client_factory: Callable = UnixLeaseClient,
-) -> dict:
+def cmd_mission(store: TaskStore, action: str = "status", opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
     cfg_opts = opts if isinstance(opts, dict) else {}
     act = str(action or "status").strip().lower()
     mpath = store.root / DEFAULT_MISSIONS_FILE
@@ -796,7 +774,6 @@ def cmd_mission(
         return _cmd_mission_integrate(store, mpath, cfg_opts, client_factory=client_factory)
     if act == "promote":
         from task.mission_promote import promote_mission
-
         return promote_mission(store, mpath, cfg_opts, client_factory=client_factory)
     if act == "compact":
         return _cmd_mission_compact(mpath)
