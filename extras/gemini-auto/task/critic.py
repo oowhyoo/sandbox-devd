@@ -27,6 +27,13 @@ def is_critic_exhausted(spath: pathlib.Path, entry: Optional[Mapping]) -> bool:
         return True
     rec = TaskStore(spath.parent).get_task(tid) if (spath.parent / "tasks.json").exists() else None
     return rec is None or str(rec.get("status") or "").strip().upper() != "ACTIVE"
+
+
+def clear_critic_exhausted_state(mission: dict) -> None:
+    mission.pop("critic_exhausted", None)
+    for key in ("halt_reason", "last_halt_reason"):
+        if str(mission.get(key) or "").strip().lower() == "critic_exhausted":
+            mission.pop(key, None)
 SUBAGENT_FANOUT_INSTRUCTION = (
     "In-slot parallelism: whenever this task spans >=2 independent modules, file groups, or review axes, "
     "natively fan out parallel read-only exploration/analysis via `invoke_subagent` in the same turn before synthesizing."

@@ -230,7 +230,10 @@ def _transition_completed_mission(
     cfg: DispatcherConfig,
     client_factory: Callable,
 ) -> dict:
+    from task.critic import clear_critic_exhausted_state
+
     mission.update({"status": "VERIFY_PENDING", "needs_verification": True, "completed_at": utc_now_iso()})
+    clear_critic_exhausted_state(mission)
     if not cfg.dry_run and cfg.auto_release_completed:
         release_task_lease_quietly(store, task_id, client_factory)
         for prev_tid in mission.get("attempt_task_ids") or []:

@@ -32,6 +32,18 @@ def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Op
     return notes
 
 
+def _format_repair_note(mission: dict) -> str:
+    repair_ctx = mission.get("repair_context")
+    if not isinstance(repair_ctx, dict):
+        return ""
+    instr = str(repair_ctx.get("instructions") or "").strip()
+    if not instr:
+        return ""
+    rnd = int(repair_ctx.get("round") or 1)
+    mx = int(repair_ctx.get("max_rounds") or 2)
+    return f"[Integration Repair Round {rnd}/{mx}: {instr}]"
+
+
 def _build_worker_prompt(
     mission: dict,
     root: pathlib.Path,
@@ -54,11 +66,9 @@ def _build_worker_prompt(
     )
 
     advisory = _repo_advisory_notes(mission, worktree, repo_state) + build_epic_prompt_notes(mission, root)
-    repair_ctx = mission.get("repair_context")
-    if isinstance(repair_ctx, dict) and repair_ctx.get("instructions"):
-        rnd = int(repair_ctx.get("round") or 1)
-        mx = int(repair_ctx.get("max_rounds") or 2)
-        advisory.append(f"[Integration Repair Round {rnd}/{mx}: {str(repair_ctx['instructions']).strip()}]")
+    repair_note = _format_repair_note(mission)
+    if repair_note:
+        advisory.append(repair_note)
     if mission.get("ephemeral_avoid_hint"):
         advisory.append(str(mission["ephemeral_avoid_hint"]).strip())
     proto = build_worker_protocol_block(mission)

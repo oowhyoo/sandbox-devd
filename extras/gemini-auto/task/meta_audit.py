@@ -352,7 +352,8 @@ def trigger_critic(
     spath = store.root / META_STATE_FILE
     prior = _critic_dedup_hit(spath, dedup_key, bool(cfg.get("force")), now_ts=now_ts, cooldown_sec=int(cfg.get("cooldown_sec") or 0))
     if prior is not None:
-        return {"ok": True, "triggered": False, "skipped": True, "reason": "critic_already_dispatched", "mission_id": mid, "task_id": prior.get("task_id", "")}
+        skip_reason = "critic_exhausted" if prior.get("exhausted") else "critic_already_dispatched"
+        return {"ok": True, "triggered": False, "skipped": True, "reason": skip_reason, "exhausted": bool(prior.get("exhausted")), "mission_id": mid, "task_id": prior.get("task_id", "")}
     eff_model = str(cfg.get("model") or select_critic_model(mission)).strip().lower()
     acct = str(cfg.get("account") or "").strip()
     changed_files = cfg.get("changed_files")

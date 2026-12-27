@@ -125,6 +125,62 @@ class CriticDeadlockRecoveryTests(unittest.TestCase):
             self.assertFalse(is_mission_runnable_now(saved, set()))
             self.assertFalse(is_mission_runnable_now({**mission, "halt_reason": "critic_exhausted"}, set()))
 
+    def test_post_repair_clears_stale_last_halt_reason_and_restores_runnable_demand(self):
+        from task.critic_fanout import _critic_dedup_key, dispatch_critic_fanout
+        from task.dag_kernel import AccountBudget
+        from task.dispatcher import DispatcherConfig, _transition_completed_mission
+        from task.meta_audit import trigger_critic
+        from task.mission import _apply_integration_outcome, read_missions
+        from task.sentinel import is_mission_runnable_now
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store = TaskStore(root)
+            store.create_task({"task_id": "t_dead", "status": "RELEASED", "role": "critic", "account": "pro"})
+            mission = {
+                "id": "M-RECOVER",
+                "status": "VERIFY_PENDING",
+                "attempts": 1,
+                "worktree_path": "/tmp/wt/m-recover",
+                "worktree_branch": "mission/m-recover",
+                "completed_at": "2026-12-27T01:00:00Z",
+            }
+            (root / "missions.json").write_text(json.dumps({"missions": [mission]}), encoding="utf-8")
+            spath = root / META_STATE_FILE
+            key = _critic_dedup_key(mission)
+            for ts in (1000, 1200, 1400):
+                _record_critic_dispatch(spath, key, {"task_id": "t_dead", "ts": ts})
+
+            # trigger_critic aligns reason/exhausted with critic_fanout on exhausted prior
+            direct = trigger_critic(store, dict(mission), opts={"now_ts": 2000})
+            self.assertTrue(direct["skipped"])
+            self.assertEqual(direct["reason"], "critic_exhausted")
+            self.assertTrue(direct.get("exhausted"))
+
+            # Fanout halts the exhausted card with critic_exhausted + halt_reason + last_halt_reason
+            accounts = [AccountBudget(name="pro", active_leases=0, max_leases=5)]
+            dispatch_critic_fanout(store, [mission], accounts, DispatcherConfig(target_concurrency=2))
+            halted = read_missions(root / "missions.json")["missions"][0]
+            self.assertEqual(halted["status"], "HALTED")
+            self.assertEqual(halted["last_halt_reason"], "critic_exhausted")
+            self.assertFalse(is_mission_runnable_now(halted, set()))
+
+            # Post-repair _apply_integration_outcome clears stale critic_exhausted markers including last_halt_reason
+            repaired_done = dict(halted)
+            _apply_integration_outcome(repaired_done, "post-repair done", verified=False, now="2026-12-27T02:00:00Z", root=root)
+            self.assertEqual(repaired_done["status"], "VERIFY_PENDING")
+            self.assertNotIn("critic_exhausted", repaired_done)
+            self.assertNotIn("halt_reason", repaired_done)
+            self.assertNotIn("last_halt_reason", repaired_done)
+            self.assertTrue(is_mission_runnable_now(repaired_done, set()))
+
+            # Dispatcher TURN_COMPLETED transition also clears stale critic_exhausted markers
+            repaired_turn = dict(halted)
+            _transition_completed_mission(store, repaired_turn, "t_worker", DispatcherConfig(dry_run=True), lambda *a, **k: None)
+            self.assertEqual(repaired_turn["status"], "VERIFY_PENDING")
+            self.assertNotIn("last_halt_reason", repaired_turn)
+            self.assertTrue(is_mission_runnable_now(repaired_turn, set()))
+
 
 if __name__ == "__main__":
     unittest.main()
