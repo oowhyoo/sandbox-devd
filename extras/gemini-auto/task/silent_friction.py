@@ -75,7 +75,19 @@ _SCOPE_DROP_RULES = (
     ("missing_tool_zh", re.compile(r"(?:未安装|未能运行|无法运行)"), None),
     ("hook_blocked_zh", re.compile(r"(?:钩子拦截|hook\s*拦截|被\s*hook\s*拦截)", re.IGNORECASE), None),
     ("not_installed_en", re.compile(r"\bnot\s+installed\b", re.IGNORECASE), None),
-    ("skipped_en", re.compile(r"\bskipped\b", re.IGNORECASE), _EN_NEG_PREFIX_RE),
+    (
+        "skipped_en",
+        re.compile(
+            r"(?:\b(?:tests?|suites?|checks?|verification|verify|harness|lint(?:er|ing)?|e2e|integration|unit|"
+            r"build|gates?|steps?|cases?|specs?|benchmarks?|migrations?|audits?|coverage|"
+            r"playwright|cargo|pytest|unittest|[1-9]\d*)\s+(?:was\s+|were\s+|got\s+|been\s+)?skipped\b"
+            r"|\bskipped\s+(?:(?:the|some|all|remaining|additional|optional|extra|other|slow|flaky|live|full|local|remote)\s+){0,2}"
+            r"(?:tests?|suites?|checks?|verification|verify|harness|lint(?:er|ing)?|e2e|integration|"
+            r"unit|build|gates?|steps?|cases?|specs?|benchmarks?|migrations?|audits?|coverage|because|due\s+to|for\s+now|pending)\b)",
+            re.IGNORECASE,
+        ),
+        _EN_NEG_PREFIX_RE,
+    ),
     ("deferred_to_human_en", re.compile(r"\bdeferred\s+to\s+human\b", re.IGNORECASE), _EN_NEG_PREFIX_RE),
     ("manual_review_en", re.compile(r"\bmanual\s+review\b", re.IGNORECASE), _EN_NEG_PREFIX_RE),
 )
@@ -531,10 +543,25 @@ def _collect_recent_done_missions_for_notes(root: pathlib.Path, exclude_ids: set
     return _dedup_ordered_by_mid(ordered, limit)
 
 
+_CLEAN_SPEC_AXIS_PASS_RE = re.compile(r"\bSPEC_AXIS\s*:\s*PASS\b", re.IGNORECASE)
+_AXIS_FAIL_RE = re.compile(r"\b(?:SPEC_AXIS|STANDARDS_AXIS)\s*:\s*FAIL\b", re.IGNORECASE)
+
+
+def _is_clean_spec_axis_pass_note(text: str) -> bool:
+    return bool(text and _CLEAN_SPEC_AXIS_PASS_RE.search(text) and not _AXIS_FAIL_RE.search(text))
+
+
 def _build_scope_drop_sample(mission: dict) -> Optional[dict]:
-    parts = [str(mission.get(k) or "").strip() for k in ("notes", "verification_notes")]
-    note_text = "\n".join(p for p in parts if p)
-    matched = find_scope_drop_signals(note_text)
+    notes = str(mission.get("notes") or "").strip()
+    vnotes = str(mission.get("verification_notes") or "").strip()
+    note_text = "\n".join(p for p in (notes, vnotes) if p)
+    matched = list(find_scope_drop_signals(notes))
+    v_matched = find_scope_drop_signals(vnotes)
+    if _is_clean_spec_axis_pass_note(vnotes):
+        v_matched = [pat for pat in v_matched if pat != "skipped_en"]
+    for pat in v_matched:
+        if pat not in matched:
+            matched.append(pat)
     if not matched:
         return None
     return {

@@ -182,11 +182,11 @@ def detect_repeated_zero_commit_reopens(
     missions: list,
     threshold: int = SENTINEL_REPEAT_THRESHOLD,
 ) -> Optional[dict]:
-    """Detect repeated 0-commit mission reopens."""
+    """Detect repeated 0-commit mission reopens across non-DONE missions."""
     total = 0
     ids = []
     for m in missions or []:
-        if not isinstance(m, dict):
+        if not isinstance(m, dict) or str(m.get("status") or "").strip().upper() == "DONE":
             continue
         cnt = _mission_zero_commit_count(m)
         if cnt > 0:

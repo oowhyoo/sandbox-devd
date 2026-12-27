@@ -256,7 +256,11 @@ class Norn25WorkerReclaimGuardTests(unittest.TestCase):
             self.assertEqual(r3["transitions"], [])
             self.assertEqual(json.loads(mpath.read_text(encoding="utf-8"))["missions"][0]["status"], "IN_PROGRESS")
 
-            # Once idle past grace window without mission done -> cleanly transitions to VERIFY_PENDING
+            # Worker committed work in worktree; once idle past grace window without mission done -> VERIFY_PENDING
+            wt_dir = pathlib.Path(json.loads(mpath.read_text(encoding="utf-8"))["missions"][0]["worktree_path"])
+            (wt_dir / "work.txt").write_text("done\n", encoding="utf-8")
+            subprocess.run(["git", "add", "work.txt"], cwd=str(wt_dir), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: worker output"], cwd=str(wt_dir), check=True, capture_output=True)
             old_ts = _iso_ago(700)
             state["leases"]["pro01"][lid]["turn_completed_at"] = old_ts
             store.update_task(tid, lambda item: item.update({"turn_completed_at": old_ts, "last_activity_at": old_ts}))

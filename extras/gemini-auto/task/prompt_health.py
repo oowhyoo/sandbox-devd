@@ -275,10 +275,24 @@ def _resolve_injected_playbook_ids(prompt: str, mission: dict, meta: dict) -> se
     return injected
 
 
+def _strip_objective_text(prompt_low: str, objective_text: str) -> str:
+    cleaned = prompt_low
+    for raw_part in str(objective_text or "").splitlines():
+        part = raw_part.strip().lower()
+        if not part:
+            continue
+        cleaned = cleaned.replace(part, "")
+        compact = " ".join(part.split())
+        if compact and compact != part:
+            cleaned = cleaned.replace(compact, "")
+    return cleaned
+
+
 def _inspect_rendered_conflicts(prompt: str, objective_text: str) -> tuple:
     low = str(prompt or "").lower()
-    hits = 1 if ("[commit_contract:" in low and "[commit_deferred:" in low) else 0
-    contract_on = "[commit_contract:" in low
+    non_obj_low = _strip_objective_text(low, objective_text)
+    hits = 1 if ("[commit_contract:" in non_obj_low and "[commit_deferred:" in non_obj_low) else 0
+    contract_on = "[commit_contract:" in non_obj_low
     ids = set()
     for line in str(prompt or "").splitlines():
         if "[Memory Top-" not in line:
@@ -308,9 +322,17 @@ def _compute_playbooks_chars(prompt: str) -> int:
     return sum(m.end() - m.start() for m in _MEMORY_LINE_RE.finditer(text))
 
 
-def _compute_health_alerts(chars: int, fixed_overhead: int, trunc: int, conflicts: int) -> list:
+def _compute_health_alerts(
+    chars: int,
+    fixed_overhead: int,
+    trunc: int,
+    conflicts: int,
+    boilerplate_ratio: float = 0.0,
+) -> list:
     alerts = []
-    if chars > PROMPT_BLOAT_CHARS or fixed_overhead > MAX_FIXED_OVERHEAD_CHARS:
+    if fixed_overhead > MAX_FIXED_OVERHEAD_CHARS or (
+        chars > PROMPT_BLOAT_CHARS and boilerplate_ratio > MAX_BOILERPLATE_RATIO
+    ):
         alerts.append("prompt_bloat")
     if trunc > 0:
         alerts.append("memory_truncation")
@@ -337,7 +359,13 @@ def analyze_prompt_health(
     meta = memory_meta if isinstance(memory_meta, dict) else {}
     memory_truncated_count = max(int(meta.get("truncated_count") or 0), _count_prompt_memory_truncations(text))
     instruction_conflict_hits, conflict_ids = _collect_scoped_conflicts(text, f"{objective}\n{done_criteria}", mission, meta)
-    alerts = _compute_health_alerts(prompt_chars, fixed_overhead_chars, memory_truncated_count, instruction_conflict_hits)
+    alerts = _compute_health_alerts(
+        prompt_chars,
+        fixed_overhead_chars,
+        memory_truncated_count,
+        instruction_conflict_hits,
+        boilerplate_ratio=boilerplate_ratio,
+    )
     return {
         "mission_id": str(mission.get("id") or ""),
         "ts": utc_now_iso(),
@@ -415,7 +443,7 @@ def summarize_prompt_health(root: pathlib.Path, limit: int = 20) -> dict:
     avg_chars = round(sum(chars) / len(chars))
     avg_overhead = round(sum(overheads) / len(overheads))
     avg_ratio = round(sum(ratios) / len(ratios), 4)
-    reasons = _compute_health_alerts(avg_chars, avg_overhead, trunc, conflicts)
+    reasons = _compute_health_alerts(avg_chars, avg_overhead, trunc, conflicts, boilerplate_ratio=avg_ratio)
     return {
         "samples": len(records),
         "avg_prompt_chars": avg_chars,

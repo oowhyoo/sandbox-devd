@@ -225,10 +225,13 @@ def _read_lease_status(store: TaskStore, task_id: str, client_factory: Callable)
 
 def _transition_completed_mission(store: TaskStore, mission: dict, task_id: str, cfg: DispatcherConfig, client_factory: Callable) -> dict:
     from task.critic import clear_critic_exhausted_state
-    from task.verify_policy import _release_completed_leases, transition_deterministic_ticket_turn
+    from task.verify_policy import _release_completed_leases, gate_zero_commit_worktree_turn, transition_deterministic_ticket_turn
     det_res = transition_deterministic_ticket_turn(store, mission, task_id, cfg, client_factory)
     if det_res is not None:
         return det_res
+    gate_res = gate_zero_commit_worktree_turn(store, mission, task_id, cfg, client_factory)
+    if gate_res is not None:
+        return gate_res
     mission.update({"status": "VERIFY_PENDING", "needs_verification": True, "completed_at": utc_now_iso()})
     clear_critic_exhausted_state(mission)
     if not cfg.dry_run and cfg.auto_release_completed:
