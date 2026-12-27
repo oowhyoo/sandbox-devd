@@ -6,6 +6,7 @@ from typing import Callable, Optional
 from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
+from task.epic_progress import build_epic_progress_tail, record_epic_child_progress, requeue_epic_conflict
 from task.integrator import integrate_verified_mission, worktree_is_dirty
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
 from task.reports import append_mission_report, format_report_path_hint
@@ -342,6 +343,27 @@ def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Op
     return notes
 
 
+def _build_epic_prompt_notes(mission: dict, root: pathlib.Path) -> list:
+    notes = []
+    epic_bits = [
+        f"{label}={_norm_str(mission, key)}"
+        for label, key in (("epic", "epic_id"), ("branch", "integration_branch"), ("progress", "progress_file"))
+        if _norm_str(mission, key)
+    ]
+    if epic_bits:
+        notes.append(f"[Epic Context: {' | '.join(epic_bits)}; read progress ledger before editing and never mutate main/user branch]")
+    progress_tail = build_epic_progress_tail(mission, root)
+    if progress_tail:
+        notes.append(progress_tail)
+    conflict_ctx = mission.get("conflict_context")
+    if isinstance(conflict_ctx, dict) and conflict_ctx:
+        c_branch = _norm_str(conflict_ctx, "integration_branch") or _norm_str(mission, "integration_branch") or "epic"
+        c_files = ", ".join(str(f) for f in (conflict_ctx.get("conflicts") or [])[:6]) or "see git status"
+        c_retry = int(conflict_ctx.get("retry") or mission.get("merge_conflict_retries") or 1)
+        notes.append(f"[Merge Conflict Retry #{c_retry}: wave-merge into {c_branch} conflicted on {c_files}; rebase/reconcile onto {c_branch} and re-verify without touching main]")
+    return notes
+
+
 def _build_worker_prompt(
     mission: dict,
     root: pathlib.Path,
@@ -353,9 +375,7 @@ def _build_worker_prompt(
     target = worktree["target_path"] if worktree else mission.get("repo", "")
     wt_note = f" [isolated worktree branch: {worktree['branch']}; edit only inside this worktree]" if worktree else ""
     report_hint = format_report_path_hint(root)
-    obj = mission.get("objective", "")
-    criteria = mission.get("done_criteria", "")
-    notes = _repo_advisory_notes(mission, worktree, repo_state)
+    notes = _repo_advisory_notes(mission, worktree, repo_state) + _build_epic_prompt_notes(mission, root)
     if memory_block:
         notes.append(str(memory_block).strip())
     if mission.get("ephemeral_avoid_hint"):
@@ -363,8 +383,8 @@ def _build_worker_prompt(
     parts = [
         f"Execute Mission {mid}: {mission.get('title', '')} (target: {target}{wt_note}).",
         *notes,
-        f"Objective: {obj}",
-        f"Done Criteria (mandatory primary verification): {criteria}",
+        f"Objective: {mission.get('objective', '')}",
+        f"Done Criteria (mandatory primary verification): {mission.get('done_criteria', '')}",
         "Engineering bar: optimize the whole chain structurally—NO minimal band-aid patches; fix root causes and clean architectural seams within repo harness gates; read target functions once and batch cohesive multi-hunk edits per file before running one combined verification pass; if you uncover a deeper systemic issue outside this card, add a prioritized structural follow-up card via `devctl -- gtask mission add`.",
         f"Rules: {SUBAGENT_FANOUT_INSTRUCTION} Avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
         f"when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (which automatically appends to the out-of-tree runtime report ledger at {report_hint} without dirtying Git; do not append mission reports to Git-tracked docs).",
@@ -487,7 +507,8 @@ def guard_worker_repo(doc: dict, mission: dict, root: pathlib.Path) -> tuple:
     mid = str(mission.get("id") or "M00")
     if should_use_worktree(state, cfg, mission):
         try:
-            wt = prepare_mission_worktree(str(mission.get("repo") or ""), mid, root / "worktrees")
+            base_branch = str(mission.get("integration_branch") or "").strip()
+            wt = prepare_mission_worktree(str(mission.get("repo") or ""), mid, root / "worktrees", base_branch=base_branch)
             return None, wt, state
         except SwarmGitError as exc:
             return _skip_repo_outcome(mid, "repo_worktree_failed", state, {"error": exc.message}), None, state
@@ -574,10 +595,13 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     if int_res.get("status") != "SKIPPED":
         target["integration"] = int_res
     if int_res.get("status") == "NEEDS_MERGE":
+        if requeue_epic_conflict(target, int_res, notes, now):
+            return int_res
         target.update({"status": "NEEDS_MERGE", "verified": True, "verified_at": now, "needs_verification": False})
         if notes:
             target["notes"] = notes
         return int_res
+    target.pop("conflict_context", None)
     _apply_mission_done_fields(target, notes, verified, now)
     return int_res
 
@@ -588,6 +612,8 @@ def _finalize_done_side_effects(store: TaskStore, root: pathlib.Path, last_task_
     report_snapshot, notes, int_res = report_ctx
     lease_released = release_task_lease_quietly(store, last_task_id, client_factory) if last_task_id else False
     report_path = append_mission_report(root, report_snapshot, notes=notes, extra={"integration": int_res} if int_res else None)
+    if report_snapshot.get("epic_id") or report_snapshot.get("progress_file"):
+        record_epic_child_progress(root, report_snapshot, notes=notes, integration=int_res)
     return lease_released, report_path
 
 
@@ -679,6 +705,10 @@ def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
         card["run_at"] = run_at
     if recur:
         card["recur"] = recur
+    for epic_key in ("epic_id", "integration_branch", "progress_file"):
+        val = _norm_str(cfg_opts, epic_key)
+        if val:
+            card[epic_key] = val
 
 
 def _build_new_mission_card(cfg_opts: dict) -> tuple:

@@ -204,6 +204,8 @@ def should_use_worktree(
     m_wt = _parse_opt_bool(m.get("worktree"))
     if m_wt is not None:
         return m_wt
+    if str(m.get("integration_branch") or "").strip():
+        return True
     if m.get("worktree_path") or m.get("worktree_branch"):
         return True
     if m.get("read_only"):
@@ -216,10 +218,30 @@ def should_use_worktree(
     return not bool(state.get("commit_blocked"))
 
 
+def ensure_epic_branch(
+    repo_raw: str,
+    integration_branch: str,
+    base_ref: str = "HEAD",
+) -> dict:
+    """Create or reuse an isolated epic/<id> branch without checking it out in the primary tree."""
+    branch = str(integration_branch or "").strip()
+    if not branch:
+        raise SwarmGitError("ERR_INVALID_BRANCH", "integration_branch must be non-empty", exit_code=2)
+    git_root = ensure_git_repo(pathlib.Path(repo_raw))
+    ref = f"refs/heads/{branch}"
+    chk = run_git(git_root, ["rev-parse", "--verify", "--quiet", ref], check=False)
+    if chk.returncode == 0 and chk.stdout.strip():
+        return {"git_root": str(git_root), "branch": branch, "sha": chk.stdout.strip(), "created": False}
+    base_sha = run_git(git_root, ["rev-parse", base_ref]).stdout.strip()
+    run_git(git_root, ["branch", branch, base_sha])
+    return {"git_root": str(git_root), "branch": branch, "sha": base_sha, "created": True}
+
+
 def prepare_mission_worktree(
     repo_raw: str,
     mission_id: str,
     worktree_root: pathlib.Path,
+    base_branch: str = "",
 ) -> Optional[dict]:
     state = inspect_repo_state(repo_raw)
     if not state["is_git"]:
@@ -228,17 +250,25 @@ def prepare_mission_worktree(
     slug = _slugify(mission_id)
     wt_dir = (worktree_root / f"{git_root.name}-{slug}").resolve()
     branch = f"mission/{slug}"
+    base = str(base_branch or "").strip()
+    base_sha = ""
+    if base:
+        base_sha = ensure_epic_branch(repo_raw, base)["sha"]
     if not (wt_dir / ".git").exists():
-        head_full = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
-        create_task_worktree(git_root, wt_dir, branch, head_full)
+        start_sha = base_sha or run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
+        create_task_worktree(git_root, wt_dir, branch, start_sha)
     target_path = (wt_dir / state["rel_subdir"]).resolve() if state["rel_subdir"] else wt_dir
-    return {
+    out = {
         "git_root": str(git_root),
         "worktree_path": str(wt_dir),
         "target_path": str(target_path),
         "branch": branch,
         "dirty_main_checkout": bool(state.get("dirty")),
     }
+    if base:
+        out["base_branch"] = base
+        out["base_sha"] = base_sha[:7]
+    return out
 
 
 def cleanup_clean_worktree(repo_raw: str, worktree_path: str) -> bool:

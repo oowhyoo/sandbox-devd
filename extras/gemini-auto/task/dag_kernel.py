@@ -91,6 +91,9 @@ class MissionNode:
     halt_reason: str = ""
     avoid_account: str = ""
     merge_step: bool = False
+    epic_id: str = ""
+    integration_branch: str = ""
+    progress_file: str = ""
 
 
 @dataclass(frozen=True)
@@ -157,6 +160,8 @@ def mission_from_dict(raw: Mapping) -> MissionNode:
         run_at=_sf(raw, "run_at"), recur=_sf(raw, "recur"),
         halt_reason=_sf(raw, "last_halt_reason") or _sf(raw, "halt_reason"),
         avoid_account=_sf(raw, "avoid_account"), merge_step=merge_step,
+        epic_id=_sf(raw, "epic_id"), integration_branch=_sf(raw, "integration_branch"),
+        progress_file=_sf(raw, "progress_file"),
     )
 def _opt_num(val: object) -> Optional[float]:
     return None if (isinstance(val, bool) or not isinstance(val, (int, float))) else float(val)

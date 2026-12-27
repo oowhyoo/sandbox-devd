@@ -481,6 +481,8 @@ def _execute_worker_dispatch(
         mission["worktree_branch"] = wt_info["branch"]
         out["worktree_path"] = wt_info["worktree_path"]
         out["worktree_branch"] = wt_info["branch"]
+        if wt_info.get("base_branch"):
+            out["base_branch"] = wt_info["base_branch"]
     return out
 
 
