@@ -6,6 +6,7 @@ from typing import Callable, Optional
 from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
+from task.protocols import build_worker_protocol_block
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
 
@@ -263,6 +264,9 @@ def _build_worker_prompt(
         notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
     if memory_block:
         notes.append(str(memory_block).strip())
+    proto = build_worker_protocol_block(mission)
+    if proto["text"]:
+        notes.append(proto["text"])
     parts = [
         f"Execute Mission {mid}: {mission.get('title', '')} (target: {target}{wt_note}).",
         *notes,

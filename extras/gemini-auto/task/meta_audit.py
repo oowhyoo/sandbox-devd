@@ -6,6 +6,7 @@ from typing import Callable, Optional
 from swarm.lease_client import UnixLeaseClient
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.mission import _is_self_infra_card, read_missions_with_archive
+from task.protocols import CRITIC_AXES, build_critic_two_axis_rubric, evaluate_critic_verdict
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.store import (
     TaskError,
@@ -287,25 +288,27 @@ def should_trigger_critic(mission: dict) -> tuple:
 
 
 def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
-    """Build fresh-context read-only helium L2 Critic prompt."""
+    """Build fresh-context read-only helium two-axis L2 Critic prompt."""
     _ = root
     mid = str(mission.get("id") or "M?").strip()
-    repo = str(mission.get("repo") or "").strip() or "(target repo)"
+    target = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
+    branch = str(mission.get("worktree_branch") or "").strip()
+    branch_note = f", branch={branch}" if branch else ""
     task_id = str(mission.get("last_task_id") or "").strip()
     attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
+    objective = str(mission.get("objective") or "").strip()
     criteria = str(mission.get("done_criteria") or "").strip()
     read_cmd = f"`devctl -- gtask read {task_id}`" if task_id else "`devctl -- gtask ls`"
     parts = [
-        f"[GTask L2 Critic] Read-only verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
-        f"STAGE 1 (Primary Evidence): Run `devctl -- gtask snapshot --json`, inspect `git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}.",
+        f"[GTask L2 Critic] Read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={target}{branch_note}).",
+        f"STAGE 1 (Primary Evidence): Run `devctl -- gtask snapshot --json`, inspect `git diff` and test output in {target}, and check worker trajectory tail via {read_cmd}.",
     ]
+    if objective:
+        parts.append(f"Objective: {objective}")
     if criteria:
         parts.append(f"Done Criteria: {criteria}")
     parts.extend([
-        f"STAGE 2 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
-        f"(a) PASS: run `devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
-        f"(b) REJECT: record 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
-        f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION.",
+        build_critic_two_axis_rubric(mid),
         "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
     ])
     return " ".join(parts)
@@ -388,6 +391,7 @@ def trigger_critic(
         "model": "helium",
         "role": CRITIC_ROLE,
         "verdicts": list(CRITIC_VERDICTS),
+        "axes": list(CRITIC_AXES),
     }
 
 

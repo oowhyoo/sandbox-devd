@@ -2,6 +2,7 @@
 import json, pathlib, time
 from typing import Callable, Optional, Sequence
 from swarm.lease_client import UnixLeaseClient
+from task.protocols import build_exception_wake_protocol_block
 from task.service import cmd_new, cmd_rm
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
 
@@ -171,7 +172,9 @@ def _read_state(path: pathlib.Path) -> dict:
 def _build_prompt(triggers: Sequence[str], context: Optional[dict] = None) -> str:
     ctx_json = json.dumps(context or {}, ensure_ascii=False)[:1200]
     joined = ", ".join(str(t) for t in triggers)
-    return f"[GTask Exception Wake] Hard trigger(s): {joined}. First run `devctl -- gtask snapshot --json` to inspect sandboxes, missions, patrol anomalies, and dispatcher state. Payload: {ctx_json}. Triage/unblock or park via `devctl -- gtask mission`; never bypass login/CAPTCHA."
+    proto = build_exception_wake_protocol_block(triggers)
+    proto_part = f" {proto}" if proto else ""
+    return f"[GTask Exception Wake] Hard trigger(s): {joined}. First run `devctl -- gtask snapshot --json` to inspect sandboxes, missions, patrol anomalies, and dispatcher state.{proto_part} Payload: {ctx_json}. Triage/unblock or park via `devctl -- gtask mission`; never bypass login/CAPTCHA."
 
 
 def _cooldown_wait(state_path: pathlib.Path, now_ts: float, cooldown: int, force: bool) -> int:
