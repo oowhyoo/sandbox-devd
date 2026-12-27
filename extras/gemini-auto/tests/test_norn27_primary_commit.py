@@ -276,6 +276,66 @@ class TestNorn27PrimaryCommit(unittest.TestCase):
             self.assertEqual(doc["status"], "COMMITTED")
             self.assertIn("COMMITTED", summary)
 
+    def test_hook_failure_rolls_back_staging_split_suppresses_human_action_and_pytest_detect(self):
+        from task.patrol import _control_role_of_task, _is_superseded_control, _should_reclaim_completed_control
+        from task.primary_commit import _detect_verification_gates
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Pre-commit hook failure must restore prior unstaged state (PB-03)
+            repo_h = pathlib.Path(td) / "repo_hook"
+            _init_repo(repo_h)
+            hook = repo_h / ".git" / "hooks" / "pre-commit"
+            hook.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            hook.chmod(hook.stat().st_mode | stat.S_IXUSR)
+            (repo_h / "app.py").write_text("VALUE = 11\n", encoding="utf-8")
+            res_h = commit_primary_checkout(str(repo_h))
+            self.assertEqual(res_h["status"], "HALTED")
+            self.assertEqual(res_h["reason"], "git_commit_hook_failed")
+            st_after = inspect_repo_state(str(repo_h))
+            self.assertEqual(st_after["staged_files"], [])
+            self.assertIn("app.py", st_after["unstaged_files"])
+
+            # 2. DISPATCHED_SPLIT suppresses needs_human_action; HALTED surfaces exact reason
+            split_mission = {
+                "id": "M-SPLIT",
+                "status": "NEEDS_MERGE",
+                "repo": str(repo_h),
+                "integration": {
+                    "status": "NEEDS_MERGE",
+                    "reason": "primary_checkout_dirty",
+                    "primary_commit": {"status": "DISPATCHED_SPLIT", "reason": "diff_requires_split", "task_id": "t_split_9"},
+                },
+            }
+            self.assertEqual(collect_needs_human_action({"missions": [split_mission]}), [])
+            halted_mission = {
+                "id": "M-HALT",
+                "status": "NEEDS_MERGE",
+                "repo": str(repo_h),
+                "integration": {
+                    "status": "NEEDS_MERGE",
+                    "reason": "primary_checkout_dirty",
+                    "primary_commit": {"status": "HALTED", "reason": "test_suite_failed"},
+                    "primary_commit_halt_reason": "test_suite_failed",
+                },
+            }
+            nha = collect_needs_human_action({"missions": [halted_mission]})
+            self.assertEqual(len(nha), 1)
+            self.assertEqual(nha[0]["details"]["reason"], "test_suite_failed")
+
+            # 3. Pytest auto-detection when pyproject.toml configures [tool.pytest
+            repo_pt = pathlib.Path(td) / "repo_pytest"
+            _init_repo(repo_pt, with_harness=False)
+            (repo_pt / "pyproject.toml").write_text("[tool.pytest.ini_options]\naddopts = '-q'\n", encoding="utf-8")
+            gates = _detect_verification_gates(repo_pt, repo_pt, {})
+            self.assertTrue(any(kind == "test" and "pytest" in cmd for kind, _, cmd in gates))
+
+            # 4. commit_worker recognized as control role for lease reclamation
+            rec = {"task_id": "t_cw1", "role": "commit_worker", "auto_release": True}
+            role = _control_role_of_task(rec, {})
+            self.assertEqual(role, "commit_worker")
+            self.assertTrue(_is_superseded_control(role, "t_cw1", {}))
+            self.assertTrue(_should_reclaim_completed_control(role, rec, {}))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -263,6 +263,18 @@ def _detect_harness_gates(bases: list, target_dir: pathlib.Path, harness_overrid
     return gates, covered_unittest
 
 
+def _uses_pytest(base: pathlib.Path, tests_dir: pathlib.Path) -> bool:
+    if (base / "pytest.ini").is_file() or (base / "conftest.py").is_file() or (tests_dir / "conftest.py").is_file():
+        return True
+    pyproject = base / "pyproject.toml"
+    if not pyproject.is_file():
+        return False
+    try:
+        return "[tool.pytest" in pyproject.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
 def _detect_verification_gates(git_root: pathlib.Path, target_dir: pathlib.Path, cfg: dict) -> list:
     bases = list(dict.fromkeys([target_dir, git_root]))
     gates, covered = _detect_harness_gates(bases, target_dir, _parse_cmd_spec(cfg.get("harness_cmd")))
@@ -273,7 +285,8 @@ def _detect_verification_gates(git_root: pathlib.Path, target_dir: pathlib.Path,
     for base in bases:
         tdir = base / "tests"
         if base.resolve() not in covered and tdir.is_dir() and any(tdir.glob("test_*.py")):
-            gates.append(("test", base, [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]))
+            cmd = [sys.executable, "-m", "pytest"] if _uses_pytest(base, tdir) else [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
+            gates.append(("test", base, cmd))
     if (git_root / "go.mod").is_file():
         gates.append(("test", git_root, ["go", "test", "./..."]))
     return gates
@@ -410,6 +423,7 @@ def _preflight_primary_commit(
 
 
 def _stage_and_commit_primary(git_root: pathlib.Path, include_untracked: bool, message: str) -> tuple:
+    prev_staged = set(run_git(git_root, ["diff", "--cached", "--name-only"], check=False).stdout.splitlines())
     add_args = ["add", "-A"] if include_untracked else ["add", "-u"]
     add_proc = run_git(git_root, add_args, check=False)
     if add_proc.returncode != 0:
@@ -417,6 +431,10 @@ def _stage_and_commit_primary(git_root: pathlib.Path, include_untracked: bool, m
         return False, "git_stage_failed", {"error": err}
     commit_proc = run_git(git_root, ["commit", "-m", message], env=ensure_git_identity_env(), check=False)
     if commit_proc.returncode != 0:
+        cur_staged = set(run_git(git_root, ["diff", "--cached", "--name-only"], check=False).stdout.splitlines())
+        newly_staged = sorted(cur_staged - prev_staged)
+        if newly_staged:
+            run_git(git_root, ["reset", "HEAD", "--", *newly_staged], check=False)
         err = (commit_proc.stderr or commit_proc.stdout or "").strip()[-400:]
         return False, "git_commit_hook_failed", {"error": err}
     sha = run_git(git_root, ["rev-parse", "--short", "HEAD"], check=False).stdout.strip()
@@ -531,7 +549,8 @@ def _collect_blocked_needs_merge_by_repo(missions: list, filter_repo: Optional[p
 
 
 def _should_skip_halted_fingerprint(root: pathlib.Path, repo_key: str, fp: str, cooldown_sec: int) -> bool:
-    prev = _read_commit_state(root).get("repos", {}).get(repo_key)
+    with _FileLock(root / PRIMARY_COMMIT_LOCK_FILE):
+        prev = _read_commit_state(root).get("repos", {}).get(repo_key)
     if not isinstance(prev, dict):
         return False
     if prev.get("fingerprint") != fp or prev.get("status") not in ("HALTED", "DISPATCHED_SPLIT"):
@@ -548,7 +567,10 @@ def _apply_halt_to_missions_list(missions: list, id_set: set, commit_res: dict) 
             continue
         integ = dict(m.get("integration") or {})
         integ["primary_commit"] = commit_res
-        integ["primary_commit_halt_reason"] = str(commit_res.get("reason") or "")
+        if commit_res.get("status") == "HALTED":
+            integ["primary_commit_halt_reason"] = str(commit_res.get("reason") or "")
+        else:
+            integ.pop("primary_commit_halt_reason", None)
         m["integration"] = integ
         changed = True
     return changed
