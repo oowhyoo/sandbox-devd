@@ -11,5 +11,4 @@ Last verified: `2026-12-25` on Account Sandbox `pro` (Gemini Web Task mode).
 ## Maintenance Notes
 
 - Source of truth in runtime: `MODEL_MODE_IDS` in `extension/bg_lease.js`.
-- Previous `Neon` ID `797f3d0293f288ad` was replaced by `e6fa609c3fa255c0` on `pro`.
 - If a model selection fails with `ERR_MODE_SELECT_FAILED`, the error message reports the live `data-mode-id=label` list observed in the UI menu so this table and `extension/bg_lease.js` can be updated directly.

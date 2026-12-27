@@ -9,15 +9,15 @@ allowed-tools: execute_bash
 
 ## Core Workflow
 
-- **Fleet state (prefer static read first):** `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/snapshot.json` (fallback: `patrol_status.json`, `gtask snapshot --json`, `gtask accounts --json`, `gtask ls --json`, or File-Spool if policy-denied).
-- **Autonomous missions (preferred for end-to-end design -> build -> L2 Critic verify):**
-  `gtask mission ls` | `mission add --id <ID> --priority <N> --repo <DIR> --model <helium|neon|carbon> --title "..." --objective "..." --done-criteria "..."` | `mission done <ID> --notes "..." [--verified]` | `mission compact`
+- **Fleet state (prefer static read first):** `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/snapshot.json` (fallback: `patrol_status.json`, `gtask snapshot --json`, `gtask board`, `gtask digest`, `gtask accounts --json`, `gtask ls --json`, or File-Spool if policy-denied).
+- **Autonomous & scheduled missions (`NORN-01`, end-to-end design -> build -> L2 Critic verify):**
+  `gtask mission ls` | `mission add --id <ID> --priority <N> --repo <DIR> --model <helium|neon|carbon> [--run-at <ISO>] [--recur <daily@HH:MM|weekly@DAYS@HH:MM|every:Nh>] --title "..." --objective "..." --done-criteria "..."` | `mission pause|resume|tick` | `mission done <ID> --notes "..." [--verified]` | `mission compact`
 - **Long-horizon epics (multi-wave `epic/<id>` + Final E2E Gate):** `gtask epic {ls,status <ID>,add --id <ID> --title "..." --repo <DIR> --goal "..." [--spawn|--plan-file F],materialize <ID> --plan-file F,verify <ID>,verdict <ID> --verdict PASS|REJECT|PARK}`
 - **Ad-hoc sessions (`MAX_WORKER_LEASES = 5` per sandbox):**
   - Spawn / attach: `gtask new --auto -m <helium|neon|carbon> -t "<title>" [--reuse] [--prompt-file F | --stdin] [-f attach] "<prompt>"` or `gtask attach -a <acct> <canonical_url_or_id>`
   - Track / inspect: `gtask wait <ids...> --timeout 10m [--any|--partial]`, `gtask read <id> [--full]`, `gtask export <id>`
   - Steer / release: `gtask send <id> [-m model] [--interrupt] "<msg>"`, `gtask stop <id>`, `gtask rm <id>`, `gtask prune`
-- **Control plane & skill sync:** `gtask patrol --supervise`, `gtask quota --refresh`, `gtask meta-audit [--force] [--json]` (check status via `devctl read_file /home/ffmx_debian/.local/share/gemini-auto/meta_audit_state.json`), `gtask sync-skills status|pack|push`.
+- **Control plane & skill sync:** `gtask dispatch status|once`, `gtask patrol --supervise [--portfolio]`, `gtask quota --refresh`, `gtask meta-audit [--force] [--json]` (state: `devctl read_file /home/ffmx_debian/.local/share/gemini-auto/meta_audit_state.json`), `gtask sync-skills status|pack|push`.
 
 ## Guardrails
 

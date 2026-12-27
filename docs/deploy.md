@@ -36,7 +36,7 @@
   --bundle-out ~/devctl-bundle.tar.gz
 ```
 
-(Pass `--client-arch amd64` if the Linux host is `arm64` and the client container is `amd64`.)
+(Pass `--client-arch amd64` if the Linux host is `arm64` and the client container is `amd64`. For in-place local rebuilds that keep `~/.local/bin/{devd,devctl,devctl-linux-amd64}` and `$HOME/backups/devd/devctl-sandbox-bundle.tar.gz` in sync, run `./ops/deploy-local.sh`.)
 
 ### On a Windows 10/11 Host (PowerShell)
 
@@ -55,7 +55,7 @@ pwsh -ExecutionPolicy Bypass -File .\ops\setup-host.ps1 `
 
 ## 4. Token Lifecycle & Emergency Revocation
 
-- Export/refresh client bundle without rotating the host key (reuses existing static token by default): `devd bundle --base-url <url> --out <path.tar.gz>` (pass `--rotate` to explicitly mint and persist a new static key)
+- Export/refresh client bundle without rotating the host key (reuses existing static token by default): `devd bundle --base-url <url> --out <path.tar.gz>` (optional flags: `--rotate`, `--config`, `--fallback-urls`, `--client-os`, `--client-arch`, `--token`)
 - Mint or replace permanent static key: `devd token static`
 - Mint short-lived session token (1s–168h): `devd token issue --ttl 12h`
 - Revoke all active keys & tokens immediately (hot-reloaded without restarting `devd`): `devd token rotate`

@@ -1,36 +1,38 @@
-# gemini-auto (`./gauto`)
+# gemini-auto (`./gauto`) & Norn (`./gtask`)
 
-Optional Linux/Docker Chromium CDP companion for `sandbox-devd` that auto-confirms Gemini Web tool approval cards across multiple tabs, with foreground lifecycle virtualization, instant `/sorry` & reCAPTCHA circuit breaking, and an hourly reload budget.
+Multi-account Linux/Docker Chromium runtime (`gauto`) and **Norn** autonomous agent control plane (`gtask`, `gswarm`, `ghistory`) for Gemini Web, completely decoupled from the Go `devd`/`devctl` build and runtime.
 
-Runtime state and the Chromium login profile live outside the repository under `~/.local/share/gemini-auto/`.
+Runtime state, Chromium profiles, and Norn ledgers live outside the repository under `~/.local/share/gemini-auto/` (`accounts/<name>/` per **Account Sandbox**).
 
 ## Quick Start
 
 ```bash
 cd extras/gemini-auto
 
-# 1. Build the container image (first time only)
+# 1. Build the container image and register an Account Sandbox (first time)
 ./gauto build
+./gauto account add pro
 
-# 2. Sign in to Google via noVNC (open the printed URL, then run ./gauto start or ./gauto stop)
-./gauto login
+# 2. Sign in to Google via noVNC, then enable auto-approval
+./gauto login -a pro
+./gauto start -a pro
 
-# 3. Enable background auto-approval
-./gauto start
-./gauto start --ttl 4h --max-tabs 6
-
-# 4. Inspect status, live tabs, capabilities, or hot-reload bridge.py without dropping Chromium
+# 3. Inspect fleet status, live tabs, Norn board, or capabilities
 ./gauto status
 ./gauto tabs
+./gtask board
 ./gtask snapshot --json
-./gauto capabilities --json
 ./gtask capabilities --json
-./gauto logs
-./gauto reload
 
-# 5. Pause (standby) or stop the container
-./gauto stop
-./gauto stop --down
+# 4. Run autonomous missions (Norn), parallel Git swarms, or history exports
+./gtask mission ls
+./gswarm --help
+./ghistory --help
+
+# 5. Pause (standby), hot-reload, or stop a sandbox container
+./gauto reload -a pro
+./gauto stop -a pro
+./gauto stop -a pro --down
 ```
 
 ## Verify
@@ -39,3 +41,5 @@ cd extras/gemini-auto
 ./ops/verify-harness.sh
 python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
+
+See `AGENTS.md`, `ARCHITECTURE.md`, and `docs/references/` for invariants, module boundaries, model IDs, and Norn control-plane contracts.

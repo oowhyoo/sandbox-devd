@@ -1,6 +1,6 @@
-# Gemini Auto
+# Gemini Auto & Norn Glossary
 
-Automated browser runtime and host orchestration tools for managing Gemini Web sessions, parallel task workers, and account conversation history across isolated per-account Debian Chromium containers (**Account Sandbox** instances).
+Automated browser runtime and host orchestration tools for managing Gemini Web sessions, parallel task workers, autonomous missions (**Norn**), and account conversation history across isolated per-account Debian Chromium containers (**Account Sandbox** instances).
 
 ## Multi-Account Isolation
 
@@ -18,13 +18,25 @@ _Avoid_: main tab, home tab
 A monitored Gemini Web tab held in the browser's LRU pool to auto-approve confirmation cards and recover stalled streams without stealing desktop focus.
 _Avoid_: background tab, watcher tab
 
+**Warm Pool**:
+Pre-warmed idle Gemini Web tabs maintained by `extension/bg_warm.js` so new **Worker Lease** allocations attach immediately without cold-boot latency.
+_Avoid_: standby tabs, spare windows
+
 **Worker Lease**:
 A time-bounded, eviction-exempt Gemini Task-mode tab allocated to a host controller (`gtask` or `gswarm`) for isolated delegated work or attached conversation control.
 _Avoid_: worker tab, job slot
 
+**Norn**:
+The autonomous multi-account agent control plane operated via the `gtask` CLI (`task/*.py`, `skill/norn/SKILL.md`), encompassing the mission backlog, **DAG Kernel**, **Event-Driven Dispatcher**, **Patrol Loop**, **L2 Critic**, and **3-Tier Agent Memory**.
+_Avoid_: commander bot, gtask daemon
+
 **Task Session**:
 A host-tracked handle binding a short task ID to a target **Account Sandbox**, its active **Worker Lease**, and its cloud **Chat Record**, created either by spawning a fresh Gemini Task or attaching an existing **Chat Record**.
 _Avoid_: job, thread handle, proxy session
+
+**Scheduled Mission**:
+A mission entry in `missions.json` gated by `run_at` (ISO-8601 deferred execution) and/or `recur` (`daily@HH:MM`, `weekly@DAYS@HH:MM`, `every:Nh/Nd`) evaluated by `task/schedule.py` (`NORN-01`) and controllable via `gtask mission pause|resume|tick`.
+_Avoid_: cron mission, timer card
 
 **DAG Kernel**:
 The pure, deterministic scheduling engine (`task/dag_kernel.py`) that resolves mission dependency graphs, enforces per-repo/per-worktree/scoped mutex locks, budgets quota across **Account Sandbox** instances, and selects concurrent missions with zero LLM token overhead (`ADR-009`).
@@ -38,6 +50,10 @@ _Avoid_: commander loop, polling scheduler
 A one-shot LLM **Task Session** (`role: "brain:<trigger>"`) woken by the **Event-Driven Dispatcher** strictly on one of the 4 `ADR-009` triggers (`dag_decomposition`, `anti_laziness_verification`, `deadlock_exception`, `paradigm_rfc_reflection`), never for routine polling or prose state copying.
 _Avoid_: macro observer, polling commander, supervisor queue
 
+**L2 Critic**:
+A read-only cross-account `helium` verification session fanned out by `task/critic_fanout.py` to independently audit `VERIFY_PENDING` mission worktrees before integration.
+_Avoid_: verifier bot, PR reviewer
+
 **3-Tier Agent Memory**:
 The host-side memory store (`task/memory.py`, under `<GAUTO_ROOT>/memory/`) comprising Hot Injected Playbooks (`playbooks.json`, Top-3 `<= 900` chars injected on dispatch), Warm Distilled Rules (promoted from failure episodes and pruned on low help-rate/staleness), and Cold Episode Logs (`episodes.jsonl`).
 _Avoid_: chat cache, prompt dump
@@ -49,6 +65,14 @@ _Avoid_: rate-limit flag, ban timer, throttle cache
 **Patrol Loop**:
 A host-side watchdog check (`gtask patrol`) that reconciles live **Worker Lease** states, reclaims idle leases and completed `brain:*` sessions, records **Quota Cooldown** transitions, detects dead-stream stalls (`META-06`), runs **3-Tier Agent Memory** maintenance, and delegates mission dispatch to the **Event-Driven Dispatcher**.
 _Avoid_: cron poller, infinite watcher, patrol queue
+
+**Portfolio Patrol**:
+Cross-repository hygiene scanning (`gtask patrol --portfolio`, `task/portfolio_patrol.py`) that inspects active host projects for drift, dirty trees, and follow-up maintenance opportunities.
+_Avoid_: repo scanner, fleet linter
+
+**File-Spool**:
+The host-side inbox/outbox fallback queue (`<GAUTO_ROOT>/spool/`, `task/spool.py`, watched by `gtask-spool.path`) used when direct `devctl` CLI commands hit `POLICY_DECISION_DENY`.
+_Avoid_: file pipe, drop folder
 
 **History Worker Tab**:
 A dedicated, single-concurrency background Gemini Web tab managed by the extension to execute structural DOM sidebar pagination, conversation export, and cloud deletion without disrupting the **Pinned `/app` Hub**, **Passive Guard Tab** pool, or active **Worker Lease** slots.
