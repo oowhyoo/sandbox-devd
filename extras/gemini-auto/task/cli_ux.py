@@ -58,6 +58,12 @@ NESTED_CMD_ALIASES = {
         "ls": "Use `gtask quota status` (or `gtask quota --refresh`).",
         "list": "Use `gtask quota status` (or `gtask quota --refresh`).",
     },
+    ("gtask", "epic"): {
+        "list": "Use `gtask epic ls` to list all registered Epics.",
+        "new": "Use `gtask epic add --id <ID> --title \"...\" --repo <path> --goal \"...\"`.",
+        "create": "Use `gtask epic add --id <ID> --title \"...\" --repo <path> --goal \"...\"`.",
+        "show": "Use `gtask epic status <ID>` to inspect an Epic and its child DAG.",
+    },
 }
 
 COMMON_FLAG_ALIASES = {
