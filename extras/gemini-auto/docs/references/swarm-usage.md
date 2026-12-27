@@ -4,9 +4,10 @@
 
 ## 1. Models (Task Mode)
 
-- `helium` -> `Helium` (`56fdd199312815e2`): Mechanical renames, docs sync, boilerplate scaffolds.
-- `neon` -> `Neon` (`e6fa609c3fa255c0`): Standard feature slices, module refactors, unit/E2E tests (default).
-- `carbon` -> `Carbon` (`95a4c0abcba24364`): Complex state machines, subtle bug diagnosis, targeted repair escalation.
+See `docs/references/models.md` for canonical `data-mode-id` values (`extension/bg_lease.js` is runtime SSOT):
+- `helium`: Mechanical renames, docs sync, boilerplate scaffolds.
+- `neon`: Standard feature slices, module refactors, unit/E2E tests (default).
+- `carbon`: Complex state machines, subtle bug diagnosis, targeted repair escalation.
 
 ## 2. Standard Single-Step Hub Workflow (`gswarm launch --plan -`)
 
@@ -37,7 +38,7 @@ devctl -w -- gswarm launch --repo ~/projects/my-repo --run-id run_feat1 --parent
 }
 PLAN_EOF
 
-# 2. Steer mid-flight or escalate a failing task unit in-place to 4 Carbon
+# 2. Steer mid-flight or escalate a failing task unit in-place to Carbon
 devctl -w 'gswarm steer --run run_feat1 --task t1-store --model carbon --message "Fix race in Close() and re-run go test -race"'
 
 # 3. All-green integration into local target branch (never runs git push)

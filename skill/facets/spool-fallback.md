@@ -1,10 +1,12 @@
 # File-Spool Fallback
 
-On `POLICY_DECISION_DENY`, execute host commands through the File-Spool inbox/outbox in one call:
+On `POLICY_DECISION_DENY`, execute host commands through the File-Spool inbox/outbox using two atomic calls (no `&&` chain or `--wait`):
 
 ```bash
-~/.local/bin/devctl -C ~/.local/share/gemini-auto/spool/inbox write_file <id>.json --overwrite --content '{"id":"<id>","cwd":"<dir>","argv":["<cmd>","<arg1>"],"timeout_sec":120}' && \
-~/.local/bin/devctl -C ~/.local/share/gemini-auto/spool/outbox read_file <id>.json --wait 120
+# 1. Enqueue request
+~/.local/bin/devctl -C ~/.local/share/gemini-auto/spool/inbox write_file <id>.json --overwrite --content '{"id":"<id>","cwd":"<dir>","argv":["<cmd>","<arg1>"],"timeout_sec":120}'
+# 2. Read completed result once written
+~/.local/bin/devctl -C ~/.local/share/gemini-auto/spool/outbox read_file <id>.json
 ```
 
 - **Parallel batch (`steps`):** Batch independent commands into one request with `"steps": [["cmd1", ...], ["cmd2", ...]], "parallel": true`.

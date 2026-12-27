@@ -5,18 +5,18 @@ allowed-tools: execute_bash
 ---
 # Norn
 
-**Norn** is the user's autonomous multi-account agent control plane, operated via `~/.local/bin/devctl -- gtask` (CLI command names remain `gtask` / `devctl` / `gswarm`). All `gtask` subcommands support `--json` and `--help`.
+**Norn** is the user's autonomous multi-account agent control plane, operated via `~/.local/bin/devctl -- gtask` (CLI command names remain `gtask` / `devctl` / `gswarm`). All `gtask` subcommands support `--json` and `--help` (run `gtask capabilities --json` for the live manifest).
 
 ## Core Workflow
 
-- **Fleet state (prefer static read first):** `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/snapshot.json` (fallback: `patrol_status.json`, `gtask snapshot --json`, `gtask accounts --json`, `gtask ls --json`, or File-Spool if policy-denied).
-- **Autonomous missions (preferred for end-to-end design -> build -> L2 Critic verify):**
-  `gtask mission ls` | `mission add --id <ID> --priority <N> --repo <DIR> --model <helium|neon|carbon> --title "..." --objective "..." --done-criteria "..."` | `mission done <ID> --notes "..." [--verified]` | `mission compact`
+- **Fleet state (prefer static read first):** `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/snapshot.json` (fallback: `patrol_status.json`, `gtask snapshot --json`, `gtask board`, `gtask digest`, `gtask accounts --json`, `gtask ls --json`, or File-Spool if policy-denied).
+- **Autonomous missions (design -> build -> L2 Critic verify; NORN-01 scheduling):**
+  `gtask mission ls|status` | `mission add --id <ID> --priority <N> --repo <DIR> --model <helium|neon|carbon> --title "..." --objective "..." --done-criteria "..." [--run-at <ISO-8601>] [--recur <daily@HH:MM|weekly@DAYS@HH:MM|every:Nm|Nh|Nd>]` | `mission done <ID> --notes "..." [--verified]` | `mission pause|resume|tick|compact`
 - **Ad-hoc sessions (`MAX_WORKER_LEASES = 5` per sandbox):**
   - Spawn / attach: `gtask new --auto -m <helium|neon|carbon> -t "<title>" [--reuse] [--prompt-file F | --stdin] [-f attach] "<prompt>"` or `gtask attach -a <acct> <canonical_url_or_id>`
   - Track / inspect: `gtask wait <ids...> --timeout 10m [--any|--partial]`, `gtask read <id> [--full]`, `gtask export <id>`
   - Steer / release: `gtask send <id> [-m model] [--interrupt] "<msg>"`, `gtask stop <id>`, `gtask rm <id>`, `gtask prune`
-- **Control plane & skill sync:** `gtask patrol --supervise`, `gtask quota --refresh`, `gtask meta-audit [--force] [--json]` (check status via `devctl read_file /home/ffmx_debian/.local/share/gemini-auto/meta_audit_state.json`), `gtask sync-skills status|pack|push`.
+- **Control plane & skill sync:** `gtask dispatch status|once`, `gtask patrol --supervise`, `gtask quota --refresh`, `gtask meta-audit [--force] [--json]` (status: `devctl read_file /home/ffmx_debian/.local/share/gemini-auto/meta_audit_state.json`), `gtask sync-skills status|pack|push`.
 
 ## Guardrails
 
@@ -26,5 +26,5 @@ allowed-tools: execute_bash
 
 ## References (load via `get_skill_resources` only when needed)
 
-- `references/control-plane.md` — Host state file map (`patrol_status.json`, `missions.json`, `tasks.json`, `quota_state.json`, `playbooks.json`, `spool/`, `audits/`) and active systemd units.
+- `references/control-plane.md` — Host state file map (`snapshot.json`, `patrol_status.json`, `missions.json`, `tasks.json`, `quota_state.json`, `playbooks.json`, `reports/`, `spool/`, `audits/`), NORN-01 scheduling, and active systemd units.
 - `references/topology-and-safety.md` — Multi-agent topology rules, 3-tier memory discipline, and safe reload guardrails.

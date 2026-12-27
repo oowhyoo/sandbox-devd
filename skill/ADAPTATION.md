@@ -17,7 +17,7 @@ If you prefer self-contained cloud skills (no host-resident `docs/nodes.md`), bu
 Paste this prompt into an agent connected via `devctl` to generate your tailored `~/AGENTS.md` and `docs/nodes.md` automatically:
 
 ```text
-Run ONE read-only batched `devctl << 'EOF'` inspection on my host to detect:
+Run parallel read-only atomic `devctl -- <cmd>` inspections on my host to detect:
 1) OS/kernel, CPU/RAM, top-level `~` directories, and active systemd/Docker services;
 2) SSH config aliases (`~/.ssh/config` hostnames/aliases only, never private keys), attached ADB devices, and local helper wrappers in `~/.local/bin`.
 Do NOT read `.env`, private keys, or credentials.

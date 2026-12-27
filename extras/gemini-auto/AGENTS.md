@@ -1,15 +1,14 @@
-# AGENTS.md — `gemini-auto`
+# AGENTS.md — `gemini-auto` & Norn
 
 ## Fast Commands
 
 - Deterministic harness & unit check (<20s): `./ops/verify-harness.sh`
-- Unit & real-Git swarm tests: `python3 -m unittest discover -s tests -p "test_*.py" -v`
+- Unit & real-Git swarm tests: `python3 -m unittest discover -s tests -v`
 - Full containerized Chromium + unpacked extension E2E test: `python3 tests/selftest.py`
-- Account sandbox ops: `./gauto account {add,ls,use,rm}` (`-a/--account <name>` or `GAUTO_ACCOUNT`; `config.json` `default_account`)
-- Guard daemon ops: `./gauto {status,tabs} [-a <name>] [--json]` | `./gauto {start,stop,reload,restart} [-a <name> | --all]` | `./gauto {login,shot,stats,logs} [-a <name>]` | `./gauto capabilities [--json]` | `./gauto build`
-- Swarm orchestrator ops: `./gswarm [-a <name>] {init,run,steer,integrate,finalize,status,cancel}`
-- Task control-plane ops: `./gtask {snapshot,capabilities,accounts,new,attach,ls,read,wait,send,stop,rm,prune,quota,patrol,mission,dispatch,commander,meta-audit}` (one-shot observability + Git-agnostic **Task Session** & converged **DAG Kernel** CLI, `ADR-007`/`ADR-008`/`ADR-009`)
-- History manager ops: `./ghistory [-a <name>] {list,export,plan,delete}`
+- Account & guard daemon ops: `./gauto capabilities --json` (or `./gauto --help`; `-a/--account <name>` or `GAUTO_ACCOUNT`, `config.json` `default_account`)
+- Swarm orchestrator ops: `./gswarm --help` (single-step `gswarm launch --plan -` + worktree orchestration; see `docs/references/swarm-usage.md`)
+- Norn control-plane ops: `./gtask capabilities --json` (or `./gtask --help`; Git-agnostic **Task Session**, **DAG Kernel**, NORN-01 `run_at`/`recur` scheduling, `board`/`digest`/`snapshot`, `sync-skills`; `ADR-007`..`ADR-010`)
+- History manager ops: `./ghistory --help` (`list`, `export`, `plan`, `delete`)
 
 ## Core Invariants & Red Lines
 
@@ -20,9 +19,13 @@
 - **Shell policy hygiene:** Prefer `./gauto restart [-a <name>]` (for extension/container reloads) and `./gauto stop --down` over `--kill` flags to avoid agent command-policy blocks.
 - **Login safety:** Never inject into or interact with `accounts.google.com` forms or `/sorry` CAPTCHAs; enter `standby` (`auth_required` / `captcha_challenge`) when signed out or challenged.
 
-## Progressive Context Index
+## Progressive Context Index (Load On Demand)
 
-- Architecture & review judgement standards: `ARCHITECTURE.md`, `CODING_STANDARDS.md`
-- Hub Session swarm reference: `docs/swarm-usage.md`
-- Executable ADRs: `docs/adr/ADR-001-structural-dom-and-reactive-reflex.md`, `docs/adr/ADR-002-event-driven-state-and-zero-polling.md`, `docs/adr/ADR-003-container-worker-leases-and-host-worktrees.md`, `docs/adr/ADR-004-history-dom-worker-and-deletion-guardrails.md`, `docs/adr/ADR-005-change-driven-miss-diagnostics.md`, `docs/adr/ADR-006-multi-account-sandboxes.md`, `docs/adr/ADR-007-general-task-session-control-plane.md`, `docs/adr/ADR-008-quota-aware-routing-and-patrol-loop.md`, `docs/adr/ADR-009-event-driven-dag-kernel-and-semantic-brain.md`, `docs/adr/ADR-010-task-typed-models-and-quota-pacing.md`
-- Domain glossary & specs: `GLOSSARY.md`, `docs/specs/`
+- Architecture & subsystem layout -> read `ARCHITECTURE.md`
+- PR review judgement rules & invariants -> read `REVIEW.md`
+- Norn control plane, NORN-01 scheduling, runtime state & systemd -> read `docs/references/norn-control-plane.md`
+- Hub Session `gswarm` orchestration reference -> read `docs/references/swarm-usage.md`
+- Gemini Web Task-mode model IDs -> read `docs/references/models.md`
+- Agent skill entrypoints -> read `skill/norn/SKILL.md` (`norn`), `skill/SKILL.md` (`gswarm`)
+- Ubiquitous domain glossary -> read `GLOSSARY.md`
+- Executable ADRs & design specs -> read `docs/adr/` (`ADR-001`..`ADR-010`), `docs/specs/`

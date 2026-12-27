@@ -14,7 +14,7 @@
 
 ## Non-Obvious Host Truths & Boundaries
 
-- **Always:** Batch read-only checks into one `devctl << 'EOF'` call; use `devctl job wait <id> --timeout 60 --tail 50` for long tasks.
+- **Always:** Issue independent read-only checks as parallel atomic `devctl -C <dir> -- <cmd>` calls; use `devctl job wait <id> --timeout 60 --tail 50` for long tasks.
 - **Ask First:** Destructive deletes, host networking/firewall edits, or new always-on daemons.
 - **Never:** Read, print, or commit `.env*`, private keys, `~/.config/devd/config.json`, or raw auth tokens.
 
