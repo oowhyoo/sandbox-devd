@@ -253,6 +253,7 @@
       if (report.lastMutTs && report.lastMutTs > r.lastMutTs) {
         r.lastMutTs = report.lastMutTs;
         r.lastActiveTs = now;
+        r.reloadBudgetExhausted = false;
         if (r.isGenerating || r.anyPendingCard) r.lastHotTs = now;
         ctx.noteActivity();
       }
@@ -372,7 +373,14 @@
       return created;
     }
 
-    async function checkStallAndReload(tab, r, now) {
+    function resolveEffectiveUrl(t, r, hubNorm) {
+      if (r.intendedUrl && normUrl(r.intendedUrl) !== hubNorm) return r.intendedUrl;
+      const leaseUrl = ctx.getLeaseChatUrlForTab ? ctx.getLeaseChatUrlForTab(t.id) : '';
+      if (leaseUrl && normUrl(leaseUrl) !== hubNorm) return leaseUrl;
+      return r.url;
+    }
+
+    async function checkStallAndReload(tab, r, now, targetUrl = '') {
       if (r.captchaChallenge || isCaptchaUrl(tab.url || r.url)) return;
       r.reloadTimes = r.reloadTimes.filter((ts) => (now - ts) < 3600000);
       if (r.reloadTimes.length < MAX_RELOADS_PER_HOUR) r.reloadBudgetExhausted = false;
@@ -384,12 +392,14 @@
       const ceiling = r.domState === 'TOOL_RUNNING' ? 600000 : REMOTE_STALL_MS;
       const remoteStall = (now - r.lastMutTs) >= ceiling;
       if (!deadStream && !remoteStall) return;
+      const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
+      const navUrl = (targetUrl && normUrl(targetUrl) !== hubNorm) ? targetUrl : r.url;
       if (r.reloadTimes.length >= MAX_RELOADS_PER_HOUR) {
         if (!r.reloadBudgetExhausted) {
           r.reloadBudgetExhausted = true;
-          const cid = chatIdOf(r.url) || String(tab.id);
+          const cid = chatIdOf(navUrl) || String(tab.id);
           emitDiagThrottled('reload_budget_exhausted', 'warn', {
-            url: r.url, title: r.title, reason: 'max_reloads_per_hour', snapshot: buildIncidentSnapshot(now)
+            url: navUrl, title: r.title, reason: 'max_reloads_per_hour', snapshot: buildIncidentSnapshot(now)
           }, `reload_budget:${cid}`, 600000);
         }
         r.stateLabel = 'RELOAD_BUDGET_PAUSED';
@@ -398,9 +408,13 @@
       r.reloadTimes.push(now);
       r.lastMutTs = now;
       totalRefreshes += 1;
-      markNavigating(tab.id, r.url);
-      await chrome.tabs.reload(tab.id).catch(() => {});
-      ctx.emitEvent(deadStream ? 'dead_stream_refreshed' : 'remote_stall_refreshed', { url: r.url, title: r.title });
+      markNavigating(tab.id, navUrl);
+      if (normUrl(tab.url || r.url) !== normUrl(navUrl)) {
+        await chrome.tabs.update(tab.id, { url: navUrl }).catch(() => {});
+      } else {
+        await chrome.tabs.reload(tab.id).catch(() => {});
+      }
+      ctx.emitEvent(deadStream ? 'dead_stream_refreshed' : 'remote_stall_refreshed', { url: navUrl, title: r.title });
       ctx.markDirty();
     }
 
@@ -447,7 +461,7 @@
       for (const t of [...passive, ...leasedWorkers]) {
         const r = ensureRec(t.id, t.url);
         if (r.captchaChallenge || isCaptchaUrl(t.url || r.url)) continue;
-        const effUrl = (r.intendedUrl && normUrl(r.intendedUrl) !== hubNorm) ? r.intendedUrl : r.url;
+        const effUrl = resolveEffectiveUrl(t, r, hubNorm);
         if (sidebarReady) {
           const raw = prioByUrl.get(normUrl(effUrl)) || 0;
           r.sidebarPrio = raw;
@@ -497,7 +511,7 @@
             }
           }
         }
-        if (normUrl(effUrl) !== hubNorm || !ctx.getLeaseIdForTab(t.id)) await checkStallAndReload(t, r, now);
+        if (normUrl(effUrl) !== hubNorm || !ctx.getLeaseIdForTab(t.id)) await checkStallAndReload(t, r, now, effUrl);
       }
       if (!sidebarReady) return;
 
@@ -727,9 +741,11 @@
             if (passiveGuardEnabled()) {
               await syncPassiveWorkers(nonLeased, managed, passiveBudget, staggerMs, now, leasedWorkers);
             } else {
+              const hubNorm = normUrl(hubUrl);
               for (const t of leasedWorkers) {
                 const r = ensureRec(t.id, t.url);
-                if (!r.captchaChallenge) await checkStallAndReload(t, r, now);
+                const effUrl = resolveEffectiveUrl(t, r, hubNorm);
+                if (!r.captchaChallenge && normUrl(effUrl) !== hubNorm) await checkStallAndReload(t, r, now, effUrl);
               }
               for (const t of nonLeased) {
                 const r = ensureRec(t.id, t.url);
@@ -788,7 +804,14 @@
     return {
       normUrl, isCaptchaUrl, ensureRec, getRec: (id) => byTabId.get(id),
       markNavigating, onStreamStart, onStreamEnd, onNetworkError, onContentReport,
-      noteClick: (id) => { const r = byTabId.get(id); if (r) r.lastClickTs = r.lastActiveTs = r.lastHotTs = Date.now(); },
+      noteClick: (id) => {
+        const r = byTabId.get(id);
+        if (r) {
+          r.lastClickTs = r.lastActiveTs = r.lastHotTs = Date.now();
+          r.reloadBudgetExhausted = false;
+          r.reloadTimes = [];
+        }
+      },
       setSeedRefreshes: (n) => { if (n > totalRefreshes) totalRefreshes = n; },
       getAuthState: () => authState, isCaptchaHalt: () => captchaHalt, getHubTabId: () => 0,
       buildIncidentSnapshot, reconcile, buildSummary

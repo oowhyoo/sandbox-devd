@@ -79,6 +79,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
     isHistoryTab: (tabId) => Boolean((historyCtl && historyCtl.isHistoryTab(tabId)) || (usageCtl && usageCtl.isUsageTab(tabId))),
     getCachedUsage: () => (usageCtl ? usageCtl.getCachedUsage() : null),
     getLeaseIdForTab: (tabId) => (leaseCtl ? leaseCtl.getLeaseIdForTab(tabId) : ''),
+    getLeaseChatUrlForTab: (tabId) => (leaseCtl ? leaseCtl.getLeaseChatUrlForTab(tabId) : ''),
     getActiveLeaseCount: () => (leaseCtl ? leaseCtl.getActiveCount() : 0),
     getLeasedNormUrls: () => (leaseCtl ? leaseCtl.getLeasedNormUrls(self.GautoPool.normUrl) : []),
     getAuthState: () => (pool ? pool.getAuthState() : 'CHECKING'),

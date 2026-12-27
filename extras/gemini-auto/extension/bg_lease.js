@@ -648,6 +648,10 @@
       },
       isLeased: (tabId) => tabToLease.has(tabId),
       getLeaseIdForTab: (tabId) => tabToLease.get(tabId) || '',
+      getLeaseChatUrlForTab: (tabId) => {
+        const lid = tabToLease.get(tabId);
+        return (lid && leases.get(lid)?.chatUrl) || '';
+      },
       getActiveCount: () => leases.size + pendingCreates.size,
       getLeasedNormUrls: (normFn) => [...leases.values()].map((l) => normFn(l.chatUrl)).filter(Boolean)
     };

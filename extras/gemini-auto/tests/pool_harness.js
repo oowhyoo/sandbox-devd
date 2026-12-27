@@ -18,6 +18,7 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
   const historyTabIds = new Set();
   const warmTabIds = new Set();
   const leaseByTabId = new Map();
+  const leaseChatUrlByTabId = new Map();
   let warmPoolStatus = null;
   let wsUp = wsConnected;
   let curMode = mode;
@@ -51,6 +52,7 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
     getWarmPoolStatus: () => warmPoolStatus,
     isHistoryTab: (tabId) => historyTabIds.has(tabId),
     getLeaseIdForTab: (tabId) => leaseByTabId.get(tabId) || '',
+    getLeaseChatUrlForTab: (tabId) => leaseChatUrlByTabId.get(tabId) || '',
     getActiveLeaseCount: () => leaseByTabId.size,
     getLeasedNormUrls: () => [],
     onLeaseReport: () => {},
@@ -70,6 +72,7 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
     historyTabIds,
     warmTabIds,
     leaseByTabId,
+    leaseChatUrlByTabId,
     autoResumes,
     getMode: () => curMode,
     getStopReason: () => curStopReason,
@@ -1060,5 +1063,90 @@ runHarnessTests([
     assert.strictEqual(dto2.captcha_challenge, false);
     assert.strictEqual(dto3.state, 'CAPTCHA_HALT', 'Challenged /sorry tab must be isolated as CAPTCHA_HALT');
     assert.strictEqual(dto3.captcha_challenge, true);
+  }],
+  ['reload_budget_clears_on_card_approval_and_dom_progress', async function testReloadBudgetClearsOnCardApprovalAndDomProgress() {
+    const chatUrl = 'https://gemini.google.com/app/progress000001';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+        { id: 2, url: chatUrl, pinned: false }
+      ]
+    });
+    for (let i = 0; i < 6; i++) {
+      h.advance(5000);
+      h.reportHub([{ url: chatUrl, label: 'Long Chat', rank: 1, icons: ['progress_activity'], priority: 1 }]);
+      h.reportTab(2, { url: chatUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+      h.advance(125000);
+      await h.pool.reconcile();
+    }
+    h.advance(5000);
+    h.reportTab(2, { url: chatUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+    h.advance(125000);
+    await h.pool.reconcile();
+    let sum = await h.pool.buildSummary();
+    assert.strictEqual(sum.tabs.find((t) => t.url === chatUrl).state, 'RELOAD_BUDGET_PAUSED');
+
+    // Real DOM progress clears RELOAD_BUDGET_PAUSED immediately
+    h.advance(3000);
+    h.reportTab(2, { url: chatUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+    sum = await h.pool.buildSummary();
+    assert.notStrictEqual(
+      sum.tabs.find((t) => t.url === chatUrl).state,
+      'RELOAD_BUDGET_PAUSED',
+      'New DOM mutation must clear RELOAD_BUDGET_PAUSED'
+    );
+
+    // Trigger exhaustion again, then instant auto_approved card (noteClick without reconcile seeing anyPendingCard=true)
+    h.advance(125000);
+    await h.pool.reconcile();
+    sum = await h.pool.buildSummary();
+    assert.strictEqual(sum.tabs.find((t) => t.url === chatUrl).state, 'RELOAD_BUDGET_PAUSED');
+
+    h.advance(2000);
+    h.pool.noteClick(2);
+    h.reportTab(2, { url: chatUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+    sum = await h.pool.buildSummary();
+    assert.notStrictEqual(
+      sum.tabs.find((t) => t.url === chatUrl).state,
+      'RELOAD_BUDGET_PAUSED',
+      'Card approval (noteClick) must clear RELOAD_BUDGET_PAUSED'
+    );
+
+    // After card approval resets budget, a later stall must reload instead of immediately re-exhausting
+    const reloadsBefore = h.reloadedTabIds.filter((r) => r.tabId === 2).length;
+    h.advance(125000);
+    await h.pool.reconcile();
+    assert.strictEqual(
+      h.reloadedTabIds.filter((r) => r.tabId === 2).length,
+      reloadsBefore + 1,
+      'Card approval must replenish reload budget for subsequent tool turns'
+    );
+  }],
+  ['leased_tab_stranded_at_hub_recovers_via_lease_chat_url', async function testLeasedTabStrandedAtHubRecoversViaLeaseChatUrl() {
+    const hubUrl = 'https://gemini.google.com/app';
+    const chatUrl = 'https://gemini.google.com/app/strandedlease01';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      passiveGuard: true,
+      initialTabs: [
+        { id: 1, url: hubUrl, pinned: false },
+        { id: 2, url: hubUrl, pinned: false }
+      ]
+    });
+    h.leaseByTabId.set(2, 'ls_stranded_01');
+    h.leaseChatUrlByTabId.set(2, chatUrl);
+    h.reportHub([{ url: chatUrl, label: 'Stranded Leased Critic', rank: 1, icons: ['progress_activity'], priority: 1 }]);
+    h.reportTab(2, { url: hubUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+
+    // Stalled >120s at /app while lease already knows canonical /app/<id> -> must navigate tab to canonical chatUrl
+    h.advance(125000);
+    await h.pool.reconcile();
+    const t2 = h.tabs.find((t) => t.id === 2);
+    assert.strictEqual(t2.url, chatUrl, 'Stalled leased tab stranded at /app must navigate to canonical lease.chatUrl');
+    assert.ok(
+      h.events.some((e) => e.kind === 'remote_stall_refreshed' && e.fields.url === chatUrl),
+      'Must emit remote_stall_refreshed targeting canonical lease.chatUrl'
+    );
   }]
 ]);
