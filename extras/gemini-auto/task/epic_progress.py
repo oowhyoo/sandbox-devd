@@ -330,7 +330,13 @@ def build_epic_prompt_notes(mission: dict, root: pathlib.Path) -> list:
     notes = []
     epic_bits = [
         f"{label}={val}"
-        for label, key in (("epic", "epic_id"), ("branch", "integration_branch"), ("progress", "progress_file"))
+        for label, key in (
+            ("epic", "epic_id"),
+            ("branch", "integration_branch"),
+            ("spec", "spec_file"),
+            ("ticket", "ticket_file"),
+            ("progress", "progress_file"),
+        )
         if (val := str(mission.get(key) or "").strip())
     ]
     if epic_bits:

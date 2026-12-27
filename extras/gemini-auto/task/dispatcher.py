@@ -223,15 +223,13 @@ def _read_lease_status(store: TaskStore, task_id: str, client_factory: Callable)
         return "RELEASED", "task_missing", {}
 
 
-def _transition_completed_mission(
-    store: TaskStore,
-    mission: dict,
-    task_id: str,
-    cfg: DispatcherConfig,
-    client_factory: Callable,
-) -> dict:
+def _transition_completed_mission(store: TaskStore, mission: dict, task_id: str, cfg: DispatcherConfig, client_factory: Callable) -> dict:
     from task.critic import clear_critic_exhausted_state
+    from task.verify_policy import transition_deterministic_ticket_turn
 
+    det_res = transition_deterministic_ticket_turn(store, mission, task_id, cfg, client_factory)
+    if det_res is not None:
+        return det_res
     mission.update({"status": "VERIFY_PENDING", "needs_verification": True, "completed_at": utc_now_iso()})
     clear_critic_exhausted_state(mission)
     if not cfg.dry_run and cfg.auto_release_completed:
@@ -447,10 +445,12 @@ def _execute_worker_dispatch(store: TaskStore, mission: dict, decision: Dispatch
     mem = build_prompt_memory_block(prompt_mission, root=store.root)
     prompt = _build_worker_prompt(prompt_mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"])
     prompt_health = record_prompt_health_dispatch(store.root, prompt_mission, prompt, memory_meta=mem, commit_contract_active=commit_contract_active)
+    from task.verify_policy import single_session_dispatch_opts
+
+    reuse_session, title = single_session_dispatch_opts(mission, decision.mission_id)
     opts = {
-        "account": decision.account, "auto": False, "model": decision.model, "fallback": False, "reuse": False,
-        "title": f"Mission {decision.mission_id}: {mission.get('title', '')}".strip(),
-        "role": "worker", "idle": "10m", "auto_release": False, "max_steers": 6, "prompt": prompt,
+        "account": decision.account, "auto": False, "model": decision.model, "fallback": False, "reuse": reuse_session,
+        "title": title, "role": "worker", "idle": "10m", "auto_release": False, "max_steers": 6, "prompt": prompt,
     }
     if wt_info:
         stop_superseded_worktree_workers(store, mission, client_factory)
@@ -469,7 +469,7 @@ def _execute_worker_dispatch(store: TaskStore, mission: dict, decision: Dispatch
         "last_task_id": new_tid, "last_account": decision.account,
         "last_model": decision.model, "last_run_at": utc_now_iso(), "lock_key": decision.lock_key,
         "quota_start": qstart, "memory_playbook_ids": mem["playbook_ids"], "memory_outcome_recorded": False,
-        "prompt_health": prompt_health,
+        "prompt_health": prompt_health, "single_session_executed": reuse_session,
     })
     out = {
         "mission_id": decision.mission_id, "account": decision.account, "model": decision.model,

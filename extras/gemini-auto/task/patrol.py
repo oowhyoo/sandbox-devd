@@ -306,7 +306,7 @@ def _cleanup_terminal_worktrees(root: pathlib.Path) -> list:
         return []
     cleaned = []
     for item in missions:
-        if item.get("status") not in ("DONE", "PARKED_NEEDS_DECISION"):
+        if item.get("status") not in ("DONE", "PARKED_NEEDS_DECISION", "PROMOTED"):
             continue
         wt_path = str(item.get("worktree_path") or "").strip()
         repo_raw = str(item.get("repo") or "").strip()

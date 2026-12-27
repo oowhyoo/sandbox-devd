@@ -431,6 +431,10 @@ def _format_mission(res: dict) -> str:
         return f"[gtask] Mission tick: {res.get('outcome')}"
     if act in ('done', 'integrate'):
         return _format_mission_done(res)
+    if act == 'promote':
+        if res.get('parked'):
+            return f"[gtask] Mission {res.get('id')} parked in {res.get('status')} (clarifications={len(res.get('clarification_items') or [])})."
+        return f"[gtask] Mission {res.get('id')} promoted to Epic {res.get('epic_id')} (escalated={bool(res.get('escalated'))})."
     if act == 'add':
         m = res.get('mission') or {}
         return f"[gtask] Mission {res.get('id')} added (P{m.get('priority', 50)}, {m.get('model', 'helium')}, {m.get('repo', '')}{_fmt_mission_sched(m, ', ')})."
@@ -455,6 +459,7 @@ def _handle_mission(args) -> int:
         'worktree': args.worktree, 'read_only': args.read_only, 'allow_guarded': args.allow_guarded,
         'run_at': args.run_at, 'recur': args.recur, 'epic_id': args.epic_id,
         'integration_branch': args.integration_branch, 'progress_file': args.progress_file,
+        'escalate': bool(args.escalate), 'files': args.files, 'spec_file': args.spec_file,
     }
     res = cmd_mission(store, action=args.action, opts=opts)
     _emit(res, args.json, _format_mission(res))
@@ -613,8 +618,8 @@ def _add_control_parsers(sub) -> None:
     p_patrol.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     p_miss = sub.add_parser("mission", help="Inspect or mutate mission backlog atomically (ls | done | add | compact | tick)")
-    p_miss.add_argument("action", nargs="?", default="status", help="status | ls | list | done | add | compact | pause | resume | tick")
-    p_miss.add_argument("target_id", nargs="?", default="", help="Mission ID for done")
+    p_miss.add_argument("action", nargs="?", default="status", help="status | ls | list | done | add | promote | compact | pause | resume | tick")
+    p_miss.add_argument("target_id", nargs="?", default="", help="Mission ID for done or promote")
     p_miss.add_argument("--id", dest="mission_id", default="", help="Mission ID for add")
     p_miss.add_argument("--priority", type=int, default=50, help="Mission priority (lower runs first)")
     p_miss.add_argument("--repo", default="", help="Target repository path")
@@ -636,6 +641,9 @@ def _add_control_parsers(sub) -> None:
     p_miss.add_argument("--progress-file", default="", help="Optional Epic progress.md handoff ledger path")
     p_miss.add_argument("--notes", default="", help="Completion notes for done")
     p_miss.add_argument("--verified", action="store_true", help="Mark mission as Critic-verified for done")
+    p_miss.add_argument("--escalate", action="store_true", help="Escalate promote to a neon planning session")
+    p_miss.add_argument("--files", default="", help="Comma-separated discovered files for mission promote")
+    p_miss.add_argument("--spec-file", default="", help="Optional spec path to check for [NEEDS CLARIFICATION]")
     p_miss.add_argument("--all", dest="show_all", action="store_true", help="Include archived DONE missions in ls")
     p_miss.add_argument("--force", action="store_true", help="Force immediate dispatch tick ignoring enabled/cooldown gates")
     p_miss.add_argument("--json", action="store_true", help="Emit machine-readable JSON")

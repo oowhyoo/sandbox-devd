@@ -500,19 +500,27 @@ def _apply_needs_merge_state(target: dict, int_res: dict, notes: str, now: str) 
     return int_res
 
 
-def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str, root: Optional[pathlib.Path] = None) -> Optional[dict]:
-    has_worktree = bool(str(target.get("worktree_branch") or "").strip())
-    if not verified and not bool(target.get("read_only")):
-        from task.critic import clear_critic_exhausted_state
+def _try_deterministic_ticket_gate(target: dict, notes: str, gate_runner: Optional[Callable]) -> tuple:
+    from task.verify_policy import run_deterministic_ticket_gate
 
-        target.update({"status": "VERIFY_PENDING", "completed_at": now, "needs_verification": True})
-        clear_critic_exhausted_state(target)
-        if notes:
-            target["notes"] = notes
-        return None
-    if not verified or not has_worktree:
-        _apply_mission_done_fields(target, notes, verified, now)
-        return None
+    gate_res = run_deterministic_ticket_gate(target, runner=gate_runner)
+    target["deterministic_gate"] = gate_res
+    if not gate_res.get("passed"):
+        target.update({"status": "PENDING", "needs_verification": False})
+        fail_note = f"Deterministic gate failed: {gate_res.get('summary', 'FAIL')}"
+        target["notes"] = f"{notes} | {fail_note}" if notes else fail_note
+        return False, gate_res
+    target["deterministic_verified"] = True
+    return True, gate_res
+
+
+def _should_use_deterministic_gate(target: dict, verified: bool, has_worktree: bool) -> bool:
+    if verified or not has_worktree or bool(target.get("read_only")):
+        return False
+    return str(target.get("per_ticket_gate") or "") == "deterministic" and bool(target.get("critic_skip"))
+
+
+def _run_worktree_integration(target: dict, notes: str, verified: bool, now: str, root: Optional[pathlib.Path]) -> dict:
     from task.meta_efficacy import capture_friction_snapshot, is_self_infra_mission
 
     pre_merge = capture_friction_snapshot(root) if (root is not None and is_self_infra_mission(target)) else None
@@ -526,6 +534,28 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     target.pop("repair_context", None)
     _apply_mission_done_fields(target, notes, verified, now)
     return int_res
+
+
+def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str, ctx: Optional[dict] = None) -> Optional[dict]:
+    root = ctx.get("root") if isinstance(ctx, dict) else None
+    gate_runner = ctx.get("gate_runner") if isinstance(ctx, dict) else None
+    has_worktree = bool(str(target.get("worktree_branch") or "").strip())
+    use_det_gate = _should_use_deterministic_gate(target, verified, has_worktree)
+    if use_det_gate:
+        passed, _ = _try_deterministic_ticket_gate(target, notes, gate_runner)
+        return _run_worktree_integration(target, notes, verified, now, root) if passed else None
+    if not verified and not bool(target.get("read_only")):
+        from task.critic import clear_critic_exhausted_state
+
+        target.update({"status": "VERIFY_PENDING", "completed_at": now, "needs_verification": True})
+        clear_critic_exhausted_state(target)
+        if notes:
+            target["notes"] = notes
+        return None
+    if not verified or not has_worktree:
+        _apply_mission_done_fields(target, notes, verified, now)
+        return None
+    return _run_worktree_integration(target, notes, verified, now, root)
 
 
 def _finalize_done_side_effects(store: TaskStore, root: pathlib.Path, last_task_id: str, report_ctx: tuple, client_factory: Callable) -> tuple:
@@ -555,7 +585,9 @@ def _cmd_mission_done(store: TaskStore, mpath: pathlib.Path, cfg_opts: dict, cli
             raise TaskError("ERR_UNKNOWN_MISSION", f"Unknown mission {mid!r}", 2)
         _enforce_clean_worktree_for_worker_done(target, mid, verified)
         last_task_id = str(target.get("last_task_id") or "").strip()
-        int_res = _apply_integration_outcome(target, notes, verified, utc_now_iso(), root=mpath.parent)
+        int_res = _apply_integration_outcome(
+            target, notes, verified, utc_now_iso(), ctx={"root": mpath.parent, "gate_runner": cfg_opts.get("gate_runner")}
+        )
         _record_verified_done_memory(target, mpath.parent, verified)
         final_status = str(target.get("status") or "DONE")
         report_snapshot = dict(target)
@@ -569,6 +601,7 @@ def _cmd_mission_done(store: TaskStore, mpath: pathlib.Path, cfg_opts: dict, cli
         "archived_count": archived, "done_ids_count": done_count, "lease_released": lease_released,
         "report_path": str(report_path), "rearmed": rearmed, "last_task_id": last_task_id,
         "integration": int_res, "needs_verification": bool(report_snapshot.get("needs_verification")),
+        "deterministic_gate": report_snapshot.get("deterministic_gate"),
     })
 
 
@@ -587,6 +620,8 @@ def _build_mission_done_payload(mid: str, final_status: str, verified: bool, met
         out["released_task_id"] = meta["last_task_id"]
     if meta.get("integration") is not None:
         out["integration"] = meta["integration"]
+    if meta.get("deterministic_gate") is not None:
+        out["deterministic_gate"] = meta["deterministic_gate"]
     return out
 
 
@@ -709,6 +744,10 @@ def cmd_mission(
         return _cmd_mission_done(store, mpath, cfg_opts, client_factory=client_factory)
     if act == "integrate":
         return _cmd_mission_integrate(store, mpath, cfg_opts, client_factory=client_factory)
+    if act == "promote":
+        from task.mission_promote import promote_mission
+
+        return promote_mission(store, mpath, cfg_opts, client_factory=client_factory)
     if act == "compact":
         return _cmd_mission_compact(mpath)
     doc = read_missions(mpath)

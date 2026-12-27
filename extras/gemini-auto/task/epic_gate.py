@@ -89,6 +89,9 @@ def _detect_regression_commands(wt_path: pathlib.Path, epic: dict) -> list:
     explicit = _normalize_verify_commands(epic.get("verify_cmd"))
     if explicit:
         return explicit
+    harness_sh = wt_path / "ops" / "verify-harness.sh"
+    if harness_sh.is_file():
+        return [["bash", str(harness_sh)]]
     tests_dir = wt_path / "tests"
     if tests_dir.is_dir() and any(tests_dir.glob("test_*.py")):
         return [[sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]]
@@ -218,7 +221,7 @@ def build_epic_critic_prompt(epic: dict, root: pathlib.Path, regression: dict) -
         f"spec={epic.get('spec_file', '')}, progress={epic.get('progress_file', '')}.",
         f"Deterministic full-suite regression result on {branch}: {regression.get('summary', 'PASS')}.",
         f"STAGE 1 (Primary Evidence): Inspect `git log --oneline` and `git diff` on `{branch}`, read spec and progress ledger, and confirm all child missions landed cleanly.",
-        "STAGE 2 (Two-Axis E2E Check): Verify Standards Axis (AGENTS.md/REVIEW.md invariants, test integrity, zero hook bypass) and Spec Axis (full Epic goal & acceptance criteria).",
+        f"STAGE 2 (Two-Axis E2E Check): Verify Standards Axis (AGENTS.md/REVIEW.md invariants, test integrity, zero hook bypass) and Spec Axis (audit the full `{branch}` integration branch against every EARS acceptance criterion in `{epic.get('spec_file', '')}`).",
         f"STAGE 3 (3-Way Verdict — emit PASS | REJECT | PARK): "
         f"(a) PASS: `~/.local/bin/devctl -- gtask epic verdict {eid} --verdict PASS --notes \"...\"`; "
         f"(b) REJECT: `~/.local/bin/devctl -- gtask epic verdict {eid} --verdict REJECT --notes \"...\" --fix-title \"...\" --fix-objective \"...\" --fix-criteria \"...\"`; "
@@ -639,6 +642,52 @@ def _record_final_verify_run(epath: pathlib.Path, eid: str, regression: dict, cr
         write_json_atomic(epath, doc)
 
 
+def _is_single_session_verified_child(child: object, epic_single: bool) -> bool:
+    if not isinstance(child, dict):
+        return False
+    if str(child.get("status") or "").upper() != "DONE" or not child.get("verified"):
+        return False
+    return epic_single or bool(child.get("single_session_executed"))
+
+
+def _all_epic_children_l2_verified(root: pathlib.Path, epic: dict) -> bool:
+    child_ids = [str(cid).strip() for cid in (epic.get("child_mission_ids") or ()) if str(cid).strip()]
+    if not child_ids:
+        return False
+    by_id = {str(m["id"]).strip(): m for m in read_missions_with_archive(root) if isinstance(m, dict) and m.get("id")}
+    epic_single = bool(epic.get("single_session_executed"))
+    return all(_is_single_session_verified_child(by_id.get(cid), epic_single) for cid in child_ids)
+
+
+def _mark_single_session_l2_verified(epath: pathlib.Path, eid: str) -> None:
+    with _FileLock(epath.with_name(DEFAULT_EPICS_LOCK)):
+        doc = read_epics(epath)
+        target = find_epic(doc, eid)
+        if target is None or target.get("single_session_l2_verified"):
+            return
+        target["single_session_l2_verified"] = True
+        target["updated_at"] = utc_now_iso()
+        write_json_atomic(epath, doc)
+
+
+def _maybe_complete_single_session_epic(store: TaskStore, epic: dict, regression: dict, cfg: dict) -> Optional[dict]:
+    if str(epic.get("execution_tier") or "") != "single_session" or cfg.get("force"):
+        return None
+    verified = bool(
+        cfg.get("single_session_l2_verified")
+        or epic.get("single_session_l2_verified")
+        or _all_epic_children_l2_verified(store.root, epic)
+    )
+    if not verified:
+        return None
+    eid = str(epic.get("id") or "")
+    if not epic.get("single_session_l2_verified"):
+        _mark_single_session_l2_verified(store.root / DEFAULT_EPICS_FILE, eid)
+    summary = str(regression.get("summary") or "PASS")
+    verdict = apply_epic_verdict(store, eid, "PASS", notes=f"Single-session L2 Critic verified + deterministic regression PASS ({summary})")
+    return {"ok": True, "action": "verify", "id": eid, "outcome": "single_session_l2_verified", "regression": regression, "verdict": verdict}
+
+
 def run_epic_final_gate(
     store: TaskStore,
     epic_id: str,
@@ -677,6 +726,9 @@ def run_epic_final_gate(
             "regression": regression,
             "verdict": rej,
         }
+    fast_pass = _maybe_complete_single_session_epic(store, epic, regression, cfg)
+    if fast_pass is not None:
+        return fast_pass
     critic = trigger_epic_critic(store, epic, regression, opts=cfg, client_factory=client_factory)
     _record_final_verify_run(epath, eid, regression, critic)
     return {

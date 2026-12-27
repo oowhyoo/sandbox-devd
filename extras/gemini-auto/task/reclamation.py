@@ -12,7 +12,7 @@ from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_wit
 from task.service import cmd_read, cmd_rm, cmd_stop
 from task.store import TaskError, TaskStore, parse_iso_ts
 
-TERMINAL_MISSION_STATUSES = frozenset({"DONE", "HALTED", "PARKED_NEEDS_DECISION", "VERIFY_PENDING", "FAILED"})
+TERMINAL_MISSION_STATUSES = frozenset({"DONE", "HALTED", "PARKED_NEEDS_DECISION", "PROMOTED", "VERIFY_PENDING", "FAILED"})
 _RECLAIMABLE_SUPERSEDED_STATUSES = frozenset({"TURN_COMPLETED", "HALTED"})
 RECLAIMABLE_COMPLETED_STATUSES = frozenset({"TURN_COMPLETED", "POLICY_TAINTED"})
 CONTROL_RECLAIM_GRACE_SEC = 180

@@ -336,6 +336,9 @@ def _dependency_skip_reason(node: MissionNode, by_id: Mapping, cyclic_ids: set, 
     failed = [d for d in node.depends_on if by_id[d].status in _FAILED_UPSTREAM_STATES]
     if failed:
         return SkippedMission(node.id, "dependency_failed", ",".join(sorted(failed)))
+    promoted = [d for d in node.depends_on if by_id[d].status == "PROMOTED"]
+    if promoted:
+        return SkippedMission(node.id, "dependency_promoted", ",".join(sorted(promoted)))
     cyclic_up = [d for d in node.depends_on if d in cyclic_ids]
     if cyclic_up:
         return SkippedMission(node.id, "cycle_detected", ",".join(sorted(cyclic_up)))

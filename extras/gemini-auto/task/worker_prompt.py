@@ -5,7 +5,7 @@ from typing import Optional
 
 from task.epic_progress import build_epic_prompt_notes
 from task.prompt_health import strip_conflicting_memory_block
-from task.protocols import build_worker_protocol_block
+from task.protocols import build_explore_promote_block, build_worker_protocol_block
 from task.reports import format_report_path_hint
 
 
@@ -83,6 +83,9 @@ def _build_worker_prompt(
     proto = build_worker_protocol_block(mission)
     if proto["text"]:
         advisory.append(proto["text"])
+    promote_rule = build_explore_promote_block(mission)
+    if promote_rule:
+        advisory.append(promote_rule)
 
     contract_lines = [_build_contract_line(mid, report_hint, worktree, commit_contract_active)] + [
         f"- {item}" for item in advisory

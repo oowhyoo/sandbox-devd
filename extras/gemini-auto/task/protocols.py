@@ -283,6 +283,28 @@ def should_inject_diagnosis_for_wake(triggers: Sequence[str]) -> bool:
     return any(t not in _NON_INCIDENT_WAKE_TRIGGERS for t in cleaned)
 
 
+EXPLORE_PROMOTE_PROTOCOL_NAME = "explore-then-promote"
+
+
+def build_explore_promote_block(mission: dict) -> str:
+    """Build concise explore-then-promote escalation rule for standalone non-read-only missions."""
+    if not isinstance(mission, dict) or bool(mission.get("read_only")) or str(mission.get("epic_id") or "").strip():
+        return ""
+    mid = str(mission.get("id") or "M?").strip()
+    model = str(mission.get("model") or "helium").strip().lower()
+    if model == "helium":
+        action = f"run `devctl -- gtask mission promote {mid} --escalate --files <f1,f2,...>` to hand discovered files to a neon planner"
+    else:
+        action = (
+            f"run `devctl -- gtask mission promote {mid}`, then run to-spec + to-tickets on epic/<slug> "
+            "and materialize via `devctl -- gtask epic materialize <EPIC_ID> --tickets-dir <dir>`"
+        )
+    return (
+        "[Explore-then-Promote]: After read-only exploration, if scope spans >=3 independent modules/lock scopes, "
+        f">5 implementation files, or hits unresolved product ambiguity, stop before editing source code and {action}."
+    )
+
+
 def build_exception_wake_protocol_block(triggers: Sequence[str]) -> str:
     """Inject concise diagnosing-bugs loop strictly on P0/incident exception_wake dispatches."""
     return DIAGNOSING_BUGS_PROTOCOL_BLOCK if should_inject_diagnosis_for_wake(triggers) else ""

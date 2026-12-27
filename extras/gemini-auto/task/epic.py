@@ -90,6 +90,10 @@ def default_spec_path(epic_id: str) -> str:
     return f"docs/specs/epic-{epic_slug(epic_id)}.md"
 
 
+def default_tickets_dir(epic_id: str) -> str:
+    return f"docs/exec-plans/{epic_slug(epic_id)}/tickets"
+
+
 def default_progress_path(root: pathlib.Path, epic_id: str) -> pathlib.Path:
     return pathlib.Path(root) / DEFAULT_EPICS_DIR / epic_slug(epic_id) / "progress.md"
 
@@ -198,18 +202,21 @@ def build_initializer_prompt(epic: dict, root: pathlib.Path) -> str:
     repo = str(epic.get("repo") or "")
     branch = str(epic.get("integration_branch") or default_integration_branch(eid))
     spec_file = str(epic.get("spec_file") or default_spec_path(eid))
+    tickets_dir = str(epic.get("tickets_dir") or default_tickets_dir(eid))
     progress_file = str(epic.get("progress_file") or default_progress_path(root, eid))
     goal = str(epic.get("goal") or epic.get("title") or "").strip()
-    return " ".join([
+    files = [str(f).strip() for f in (epic.get("discovered_files") or []) if str(f).strip()]
+    files_note = f"Discovered file inventory: {', '.join(files)}." if files else ""
+    parts = [
         f"Execute Read-Only Initializer Planning Pass for Epic {eid}: {epic.get('title', '')} (repo: {repo}).",
         f"Goal: {goal}",
+        files_note,
         f"Integration Branch: {branch} (do NOT edit repo source files, do NOT commit to main/user branch during PLANNING).",
-        f"Outputs required: (1) concise design spec content for `{spec_file}`, (2) initial handoff notes for `{progress_file}`,",
-        "(3) a bounded JSON DAG plan `{\"spec_markdown\": \"...\", \"notes\": \"...\", \"missions\": [...]}` where every child mission has",
-        "`id`, `title`, `objective`, `depends_on` (list of IDs), `lock_scope`, `model` (helium|neon|carbon), `priority`, and machine-verifiable `done_criteria`.",
-        f"Materialize atomically via `devctl -- gtask epic materialize {eid} --plan-file <plan.json>` (never edit missions.json directly).",
-        "Rules: Inspect repo AGENTS.md/GLOSSARY.md/ADRs read-only; keep child missions small and independently testable; zero cycles or missing deps.",
-    ])
+        f"Skills & Outputs: Load `to-spec` and `to-tickets`; write EARS spec `{spec_file}` (mark unresolved product rules with `[NEEDS CLARIFICATION]`) and vertical tracer-bullet tickets `{tickets_dir}/01..NN.md` (each with `Blocked by` and `## Acceptance Criteria`) on `{branch}`; progress ledger: `{progress_file}`.",
+        f"Materialize atomically via `devctl -- gtask epic materialize {eid} --tickets-dir {tickets_dir}` (never edit missions.json directly) and end immediately without writing implementation code.",
+        "Rules: Inspect repo AGENTS.md/GLOSSARY.md/ADRs read-only; keep child tickets small, vertical, and independently testable; zero cycles or missing deps.",
+    ]
+    return " ".join(p for p in parts if p)
 
 
 def _s(mapping: dict, key: str, default: str = "") -> str:
@@ -256,6 +263,12 @@ def _build_child_card(epic: dict, raw: dict, now: str) -> dict:
     }
     if raw.get("read_only"):
         card["read_only"] = True
+    for opt_key in ("spec_file", "ticket_file", "execution_tier", "per_ticket_gate"):
+        if _s(raw, opt_key):
+            card[opt_key] = _s(raw, opt_key)
+    for bool_key in ("critic_skip", "single_session_allowed"):
+        if raw.get(bool_key):
+            card[bool_key] = True
     return card
 
 
@@ -398,7 +411,7 @@ def _build_new_epic_record(store: TaskStore, opts: dict) -> dict:
     if model not in VALID_MISSION_MODELS:
         raise TaskError("ERR_INVALID_ARGS", f"Invalid model {model!r} (expected {', '.join(VALID_MISSION_MODELS)})", 2)
     now = utc_now_iso()
-    return {
+    record = {
         "id": eid,
         "title": title,
         "goal": _s(opts, "goal", title),
@@ -408,6 +421,7 @@ def _build_new_epic_record(store: TaskStore, opts: dict) -> dict:
         "status": EPIC_STATE_PLANNING,
         "integration_branch": _s(opts, "integration_branch", default_integration_branch(eid)),
         "spec_file": _s(opts, "spec_file", default_spec_path(eid)),
+        "tickets_dir": _s(opts, "tickets_dir", default_tickets_dir(eid)),
         "progress_file": _s(opts, "progress_file", str(default_progress_path(store.root, eid))),
         "child_mission_ids": [],
         "initializer_task_id": "",
@@ -415,6 +429,13 @@ def _build_new_epic_record(store: TaskStore, opts: dict) -> dict:
         "updated_at": now,
         "notes": _s(opts, "notes"),
     }
+    if _s(opts, "source_mission_id"):
+        record["source_mission_id"] = _s(opts, "source_mission_id")
+    if opts.get("discovered_files"):
+        record["discovered_files"] = [str(f).strip() for f in opts["discovered_files"] if str(f).strip()]
+    if _s(opts, "escalated_from"):
+        record["escalated_from"] = _s(opts, "escalated_from")
+    return record
 
 
 def _load_plan_dict(plan_file: str, raw_plan: object) -> Optional[dict]:
@@ -469,7 +490,9 @@ def create_epic(
     return out
 
 
-def _insert_epic_children(mpath: pathlib.Path, epic: dict, plan: dict) -> list:
+def _insert_epic_children(mpath: pathlib.Path, epic: dict, plan: dict) -> tuple:
+    from task.verify_policy import apply_execution_tier_to_cards, classify_epic_execution_tier
+
     with _FileLock(mpath.with_name(".missions.lock")):
         fresh = read_missions(mpath)
         if fresh is None:
@@ -479,12 +502,14 @@ def _insert_epic_children(mpath: pathlib.Path, epic: dict, plan: dict) -> list:
             str(m.get("id") or "").strip() for m in missions if isinstance(m, dict) and m.get("id")
         } | set(read_done_ids(fresh))
         cards = validate_and_normalize_plan(epic, plan, existing_ids)
+        policy = classify_epic_execution_tier(cards)
+        apply_execution_tier_to_cards(cards, policy)
         missions.extend(cards)
         write_missions_compacted(mpath, fresh)
-    return cards
+    return cards, policy
 
 
-def _record_materialized_epic(epath: pathlib.Path, eid: str, new_ids: list, notes: str) -> dict:
+def _record_materialized_epic(epath: pathlib.Path, eid: str, new_ids: list, notes: str, policy: Optional[dict] = None) -> dict:
     with _FileLock(epath.with_name(DEFAULT_EPICS_LOCK)):
         fresh = read_epics(epath)
         target = find_epic(fresh, eid)
@@ -493,6 +518,9 @@ def _record_materialized_epic(epath: pathlib.Path, eid: str, new_ids: list, note
         children = list(target.get("child_mission_ids") or [])
         children.extend(cid for cid in new_ids if cid not in children)
         target["child_mission_ids"] = children
+        if isinstance(policy, dict) and policy.get("tier"):
+            target["execution_tier"] = str(policy["tier"])
+            target["verification_policy"] = dict(policy)
         if _s(target, "status").upper() == EPIC_STATE_PLANNING:
             target["status"] = EPIC_STATE_RUNNING
         if notes:
@@ -512,9 +540,9 @@ def materialize_epic_plan(store: TaskStore, epic_id: str, plan: dict) -> dict:
     epic_snap = find_epic(read_epics(epath), eid)
     if epic_snap is None:
         raise TaskError("ERR_UNKNOWN_EPIC", f"Unknown epic {eid!r}", 2)
-    cards = _insert_epic_children(mpath, epic_snap, plan)
+    cards, policy = _insert_epic_children(mpath, epic_snap, plan)
     new_ids = [c["id"] for c in cards]
-    updated_epic = _record_materialized_epic(epath, eid, new_ids, _s(plan, "notes"))
+    updated_epic = _record_materialized_epic(epath, eid, new_ids, _s(plan, "notes"), policy=policy)
     repo_raw = _s(updated_epic, "repo")
     int_branch = _s(updated_epic, "integration_branch")
     if repo_raw and int_branch:
@@ -531,6 +559,8 @@ def materialize_epic_plan(store: TaskStore, epic_id: str, plan: dict) -> dict:
         "action": "materialize",
         "id": eid,
         "epic": updated_epic,
+        "execution_tier": policy["tier"],
+        "verification_policy": policy,
         "created_mission_ids": new_ids,
         "created_count": len(new_ids),
         "progress_file": str(progress_path),
@@ -573,10 +603,30 @@ def get_epic_status(store: TaskStore, epic_id: str) -> dict:
     return {"ok": True, "action": "status", "id": eid, **st}
 
 
+def materialize_epic_from_tickets(store: TaskStore, epic_id: str, tickets_dir: str) -> dict:
+    from task.ticket_compiler import compile_tickets_dir, park_epic_for_clarification
+
+    eid = str(epic_id or "").strip()
+    if not eid:
+        raise TaskError("ERR_INVALID_ARGS", "gtask epic materialize requires <ID>", 2)
+    epic = find_epic(read_epics(store.root / DEFAULT_EPICS_FILE), eid)
+    if epic is None:
+        raise TaskError("ERR_UNKNOWN_EPIC", f"Unknown epic {eid!r}", 2)
+    compiled = compile_tickets_dir(epic, pathlib.Path(tickets_dir))
+    if compiled.get("needs_clarification"):
+        return park_epic_for_clarification(
+            store, eid, compiled["clarification_items"], spec_file=str(compiled.get("spec_file") or "")
+        )
+    return materialize_epic_plan(store, eid, compiled)
+
+
 def _cmd_epic_materialize(store: TaskStore, cfg: dict) -> dict:
+    tickets_dir = str(cfg.get("tickets_dir") or "").strip()
+    if tickets_dir:
+        return materialize_epic_from_tickets(store, str(cfg.get("id") or ""), tickets_dir)
     plan = _load_plan_dict(str(cfg.get("plan_file") or ""), cfg.get("plan"))
     if plan is None:
-        raise TaskError("ERR_INVALID_ARGS", "gtask epic materialize requires --plan-file", 2)
+        raise TaskError("ERR_INVALID_ARGS", "gtask epic materialize requires --tickets-dir or --plan-file", 2)
     return materialize_epic_plan(store, str(cfg.get("id") or ""), plan)
 
 
@@ -627,6 +677,7 @@ def add_epic_parser(sub) -> None:
     p.add_argument("--spec-file", default="", help="Override design spec path")
     p.add_argument("--progress-file", default="", help="Override progress.md handoff ledger path")
     p.add_argument("--plan-file", default="", help="JSON DAG plan file to materialize immediately")
+    p.add_argument("--tickets-dir", default="", help="Directory of to-tickets Markdown files (01..NN.md) to compile deterministically")
     p.add_argument("--spawn", action="store_true", help="Spawn read-only Initializer planning session on add")
     p.add_argument("--verdict", default="", help="Final E2E Critic verdict (PASS | REJECT | PARK)")
     p.add_argument("--fix-title", default="", help="Targeted fix child title on REJECT verdict")
@@ -655,6 +706,7 @@ def extract_epic_cli_opts(args) -> dict:
         "spec_file": args.spec_file,
         "progress_file": args.progress_file,
         "plan_file": args.plan_file,
+        "tickets_dir": getattr(args, "tickets_dir", ""),
         "spawn": bool(args.spawn),
         "verdict": getattr(args, "verdict", ""),
         "fix_title": getattr(args, "fix_title", ""),
