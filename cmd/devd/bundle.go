@@ -86,10 +86,13 @@ func tokenMatchesHash(tok, wantHash string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(wantHash)) == 1
 }
 
-func mintAndPersistStaticKey(cfgPath string) (string, error) {
-	cfg, err := config.Load(cfgPath, true)
-	if err != nil {
-		return "", err
+func mintAndPersistStaticKey(cfgPath string, cfg *config.Config) (string, error) {
+	if cfg == nil {
+		loaded, err := config.Load(cfgPath, true)
+		if err != nil {
+			return "", err
+		}
+		cfg = loaded
 	}
 	rawHex, err := config.GenerateSecretHex()
 	if err != nil {
@@ -117,7 +120,7 @@ func resolveBundleToken(cfgPath, outPath, explicitToken string, rotate bool) (st
 	}
 	wantHash := strings.TrimSpace(cfg.StaticTokenSHA256)
 	if rotate || wantHash == "" {
-		return mintAndPersistStaticKey(cfgPath)
+		return mintAndPersistStaticKey(cfgPath, cfg)
 	}
 	if reused, ok := findMatchingStaticToken(wantHash, outPath); ok {
 		return reused, nil
@@ -197,7 +200,7 @@ func readTokenFromBundleArchive(path string) string {
 		if err != nil {
 			return ""
 		}
-		if hdr.Name != "devctl-bundle/config.json" {
+		if strings.TrimPrefix(hdr.Name, "./") != "devctl-bundle/config.json" {
 			continue
 		}
 		raw, err := io.ReadAll(io.LimitReader(tr, 1<<20))

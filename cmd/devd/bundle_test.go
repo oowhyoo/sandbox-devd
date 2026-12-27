@@ -150,10 +150,28 @@ func TestBundleNonDestructiveTokenReuseAndRotate(t *testing.T) {
 		t.Fatalf("server config.json was mutated when reusing client config token")
 	}
 
-	// 4. Running bundle without --rotate when no matching plaintext token is recoverable fails non-destructively.
+	// 3b. Running bundle without --rotate to a NEW --out with DEVCTL_CONFIG absent reuses tok1 from DEVD_RECOVERY_BUNDLE.
 	if err := os.Remove(clientCfgPath); err != nil {
 		t.Fatalf("remove client config: %v", err)
 	}
+	t.Setenv("DEVD_RECOVERY_BUNDLE", bundle1)
+	bundle2b := filepath.Join(tmp, "bundle2b.tar.gz")
+	if err := runBundle([]string{"--config", cfgPath, "--base-url", "https://devd.example", "--out", bundle2b}); err != nil {
+		t.Fatalf("runBundle (new out with matching DEVD_RECOVERY_BUNDLE) failed: %v", err)
+	}
+	if tokFromRecovery := readTokenFromBundleArchive(bundle2b); tokFromRecovery != tok1 {
+		t.Fatalf("expected token %q from recovery bundle, got %q", tok1, tokFromRecovery)
+	}
+	rawCfgAfterRecoveryReuse, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read server config after recovery reuse: %v", err)
+	}
+	if string(rawCfgAfterRecoveryReuse) != string(rawCfgAfterFirst) {
+		t.Fatalf("server config.json was mutated when reusing recovery bundle token")
+	}
+
+	// 4. Running bundle without --rotate when no matching plaintext token is recoverable fails non-destructively.
+	t.Setenv("DEVD_RECOVERY_BUNDLE", recoveryPath)
 	bundle3 := filepath.Join(tmp, "bundle3.tar.gz")
 	if err := runBundle([]string{"--config", cfgPath, "--base-url", "https://devd.example", "--out", bundle3}); err == nil {
 		t.Fatalf("expected error when existing static token cannot be recovered without --rotate")

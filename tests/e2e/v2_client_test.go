@@ -130,6 +130,27 @@ func TestV2RecoveryBundleAndSelfUpdate(t *testing.T) {
 	if err != nil || bInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 bundle archive, got info=%v err=%v", bInfo, err)
 	}
+	srvCfgAfterFirstBundle, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read server config after first bundle: %v", err)
+	}
+
+	// Re-running devd bundle without --rotate must reuse the active static token and leave server config.json untouched.
+	bOut2, err := exec.Command(
+		bin, "bundle", "--config", cfgPath, "--base-url", baseURL,
+		"--fallback-urls", "https://fb1.example:2053/, https://fb2.example/devd/",
+		"--out", bundlePath,
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("second devd bundle (non-destructive reuse) failed: %v\n%s", err, string(bOut2))
+	}
+	srvCfgAfterSecondBundle, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read server config after second bundle: %v", err)
+	}
+	if string(srvCfgAfterSecondBundle) != string(srvCfgAfterFirstBundle) {
+		t.Fatalf("devd bundle without --rotate mutated server config.json")
+	}
 
 	unpackDir := filepath.Join(workDir, "unpacked")
 	extractTarGzForTest(t, bundlePath, unpackDir)
