@@ -688,7 +688,7 @@ class TwoTierExecutionVerificationTest(unittest.TestCase):
 
     def test_dag_kernel_skips_promoted_upstream_and_promote_rechecks_under_lock(self):
         from task.dag_kernel import mission_from_dict, resolve_ready_missions
-        from task.mission_promote import _persist_promoted_state
+        from task.mission_promote import _reserve_promotion_under_lock
         from task.store import write_json_atomic
 
         nodes = [
@@ -704,8 +704,38 @@ class TwoTierExecutionVerificationTest(unittest.TestCase):
         mpath = self.root / "missions.json"
         write_json_atomic(mpath, {"config": {}, "missions": [{"id": "M-RACE", "status": "DONE"}], "done_ids": []})
         with self.assertRaises(TaskError) as ctx:
-            _persist_promoted_state(mpath, "M-RACE", {"epic_id": "EPIC-RACE", "escalate": False, "files": [], "notes": ""}, {})
+            _reserve_promotion_under_lock(mpath, "M-RACE", {}, {"epic_id": "EPIC-RACE", "escalate": False, "files": [], "notes": ""})
         self.assertEqual(ctx.exception.code, "ERR_INVALID_TRANSITION")
+
+    def test_l2_critic_fixes_parse_blocked_by_relative_dir_and_gate_commands(self):
+        from task.epic import materialize_epic_from_tickets
+        from task.ticket_compiler import parse_blocked_by
+        from task.verify_policy import detect_per_ticket_gate_commands, transition_deterministic_ticket_turn
+
+        self.assertEqual(parse_blocked_by("01 and 02 & EPIC-03", "EPIC"), ["EPIC-01", "EPIC-02", "EPIC-03"])
+        tdir = self.repo / "docs" / "exec-plans" / "rel" / "tickets"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "01-a.md").write_text("# 01: A\nBlocked by: none\n## Acceptance Criteria\n- A passes\n", encoding="utf-8")
+        create_epic(self.store, {"id": "EPIC-REL", "title": "Rel", "repo": str(self.repo)})
+        res = materialize_epic_from_tickets(self.store, "EPIC-REL", "docs/exec-plans/rel/tickets")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["created_count"], 1)
+
+        (self.repo / "ops").mkdir(exist_ok=True)
+        (self.repo / "ops" / "verify-harness.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests" / "test_sample.py").write_text("import unittest\n", encoding="utf-8")
+        cmds = detect_per_ticket_gate_commands(self.repo, {})
+        self.assertEqual(len(cmds), 2)
+        self.assertIn("unittest", " ".join(cmds[0]))
+        self.assertIn("verify-harness.sh", " ".join(cmds[1]))
+
+        m = {"id": "E-01", "status": "IN_PROGRESS", "per_ticket_gate": "deterministic", "critic_skip": True, "worktree_branch": "mission/e-01", "worktree_path": str(self.repo), "critic_exhausted": True}
+        cfg = mock.MagicMock(dry_run=False, auto_release_completed=False)
+        with mock.patch("task.mission.worktree_is_dirty", return_value=True):
+            out = transition_deterministic_ticket_turn(self.store, m, "t_1", cfg, mock.MagicMock())
+        self.assertEqual(out["to"], "PENDING")
+        self.assertIn("Deterministic gate blocked", m["notes"])
 
     def test_single_session_dispatch_opts_enables_session_reuse_and_neon_model(self):
         from task.verify_policy import single_session_dispatch_opts

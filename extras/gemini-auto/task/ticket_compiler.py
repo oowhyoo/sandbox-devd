@@ -107,7 +107,7 @@ def parse_blocked_by(raw: str, epic_id: str) -> list:
     if not text or _NONE_BLOCKER_RE.match(text):
         return []
     deps, seen = [], set()
-    for part in re.split(r"[,;]+", text):
+    for part in re.split(r"(?:[,;&]+|\band\b)", text, flags=re.IGNORECASE):
         seg = part.strip()
         if not seg or _NONE_BLOCKER_RE.match(seg):
             continue

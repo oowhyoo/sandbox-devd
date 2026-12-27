@@ -612,7 +612,12 @@ def materialize_epic_from_tickets(store: TaskStore, epic_id: str, tickets_dir: s
     epic = find_epic(read_epics(store.root / DEFAULT_EPICS_FILE), eid)
     if epic is None:
         raise TaskError("ERR_UNKNOWN_EPIC", f"Unknown epic {eid!r}", 2)
-    compiled = compile_tickets_dir(epic, pathlib.Path(tickets_dir))
+    tdir = pathlib.Path(tickets_dir)
+    if not tdir.is_absolute():
+        repo_dir = str(epic.get("repo") or "").strip()
+        if repo_dir and (pathlib.Path(repo_dir) / tdir).exists():
+            tdir = pathlib.Path(repo_dir) / tdir
+    compiled = compile_tickets_dir(epic, tdir)
     if compiled.get("needs_clarification"):
         return park_epic_for_clarification(
             store, eid, compiled["clarification_items"], spec_file=str(compiled.get("spec_file") or "")

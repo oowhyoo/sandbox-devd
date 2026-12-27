@@ -108,8 +108,8 @@ def _release_completed_leases(store, mission: dict, task_id: str, client_factory
 def transition_deterministic_ticket_turn(store, mission: dict, task_id: str, cfg, client_factory: Callable) -> Optional[dict]:
     """Run deterministic gate + worktree merge when a critic_skip ticket turn completes in dispatcher."""
     from task.epic_progress import record_epic_child_progress
-    from task.mission import _run_worktree_integration, _should_use_deterministic_gate, _try_deterministic_ticket_gate
-    from task.store import utc_now_iso
+    from task.mission import _enforce_clean_worktree_for_worker_done, _run_worktree_integration, _should_use_deterministic_gate, _try_deterministic_ticket_gate
+    from task.store import TaskError, utc_now_iso
 
     has_worktree = bool(str(mission.get("worktree_branch") or "").strip())
     if not _should_use_deterministic_gate(mission, False, has_worktree):
@@ -118,8 +118,16 @@ def transition_deterministic_ticket_turn(store, mission: dict, task_id: str, cfg
     if cfg.dry_run:
         return {"mission_id": mid, "task_id": task_id, "from": "IN_PROGRESS", "to": "DETERMINISTIC_GATE", "lease_status": "TURN_COMPLETED"}
     notes = str(mission.get("notes") or "").strip()
-    passed, _ = _try_deterministic_ticket_gate(mission, notes, gate_runner=None)
-    int_res = _run_worktree_integration(mission, notes, False, utc_now_iso(), store.root) if passed else None
+    try:
+        _enforce_clean_worktree_for_worker_done(mission, mid, False)
+    except TaskError as exc:
+        mission.update({"status": "PENDING", "needs_verification": False})
+        dirty_note = f"Deterministic gate blocked: {exc.message}"
+        mission["notes"] = f"{notes} | {dirty_note}" if notes else dirty_note
+        passed, int_res = False, None
+    else:
+        passed, _ = _try_deterministic_ticket_gate(mission, notes, gate_runner=None)
+        int_res = _run_worktree_integration(mission, notes, False, utc_now_iso(), store.root) if passed else None
     if cfg.auto_release_completed:
         _release_completed_leases(store, mission, task_id, client_factory)
     if mission.get("epic_id") or mission.get("progress_file"):
@@ -148,15 +156,15 @@ def detect_per_ticket_gate_commands(wt_path: pathlib.Path, mission: dict) -> lis
     explicit = _normalize_cmds(mission.get("verify_cmd"))
     if explicit:
         return explicit
-    harness_sh = wt_path / "ops" / "verify-harness.sh"
-    if harness_sh.is_file():
-        return [["bash", str(harness_sh)]]
     cmds = []
     tests_dir = wt_path / "tests"
     if tests_dir.is_dir() and any(tests_dir.glob("test_*.py")):
         cmds.append([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"])
     if (wt_path / "go.mod").is_file():
         cmds.append(["go", "test", "./..."])
+    harness_sh = wt_path / "ops" / "verify-harness.sh"
+    if harness_sh.is_file():
+        cmds.append(["bash", str(harness_sh)])
     return cmds
 
 

@@ -99,20 +99,6 @@ def _apply_promoted_fields(target: dict, promo_meta: dict) -> str:
     return last_task_id
 
 
-def _persist_promoted_state(mpath: pathlib.Path, mid: str, promo_meta: dict, fallback_doc: dict) -> str:
-    from task.mission import read_missions, write_missions_compacted
-
-    with _FileLock(mpath.with_name(".missions.lock")):
-        fresh = read_missions(mpath) or fallback_doc
-        target = _find_target_mission(fresh, mid)
-        cur_status = _s(target, "status").upper()
-        if cur_status in _NON_PROMOTABLE_STATES:
-            raise TaskError("ERR_INVALID_TRANSITION", f"Mission {mid!r} cannot be promoted from {cur_status}", 2)
-        last_task_id = _apply_promoted_fields(target, promo_meta)
-        write_missions_compacted(mpath, fresh)
-    return last_task_id
-
-
 def _reserve_promotion_under_lock(mpath: pathlib.Path, mid: str, cfg: dict, promo_meta: dict) -> dict:
     from task.mission import read_missions, write_missions_compacted
 
