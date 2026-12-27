@@ -166,20 +166,41 @@ def inspect_repo_state(repo_raw: str) -> dict:
     }
 
 
+def _parse_opt_bool(raw: object) -> Optional[bool]:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if not val:
+            return None
+        if val in ("0", "false", "no", "off", "none", "direct", "shared"):
+            return False
+        return True
+    return bool(raw)
+
+
 def should_use_worktree(
     state: dict,
     cfg: Optional[dict] = None,
     mission: Optional[dict] = None,
 ) -> bool:
+    if not state.get("is_git"):
+        return False
     m = mission if isinstance(mission, dict) else {}
     c = cfg if isinstance(cfg, dict) else {}
-    if "worktree" in m and m.get("worktree") is not None:
-        return bool(m.get("worktree"))
-    if "use_worktrees" in c and c.get("use_worktrees") is not None:
-        return bool(c.get("use_worktrees"))
+    m_wt = _parse_opt_bool(m.get("worktree"))
+    if m_wt is not None:
+        return m_wt
+    if m.get("worktree_path") or m.get("worktree_branch"):
+        return True
+    c_wt = _parse_opt_bool(c.get("use_worktrees"))
+    if c_wt is not None:
+        return c_wt
     if m.get("expected_branch") or c.get("expected_branch"):
         return False
-    return bool(state.get("is_git") and not state.get("dirty") and not state.get("commit_blocked"))
+    return not bool(state.get("commit_blocked"))
 
 
 def prepare_mission_worktree(

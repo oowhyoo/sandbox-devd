@@ -14,7 +14,7 @@ from task.service import cmd_ls
 from task.store import TaskStore, find_active_task_by_role, utc_now_iso
 from task.vnc_ux import describe_human_action, is_account_challenged, read_vnc_ux_state
 
-_KNOWN_MISSION_STATUSES = ("DONE", "IN_PROGRESS", "PENDING", "VERIFY_PENDING", "PARKED_NEEDS_DECISION", "HALTED")
+_KNOWN_MISSION_STATUSES = ("DONE", "IN_PROGRESS", "PENDING", "VERIFY_PENDING", "NEEDS_MERGE", "PARKED_NEEDS_DECISION", "HALTED")
 _META_SENTINEL_TITLE = "Meta-System Observer"
 _META_SENTINEL_ROLE = "meta_audit"
 _PATROL_STATUS_FILE = "patrol_status.json"

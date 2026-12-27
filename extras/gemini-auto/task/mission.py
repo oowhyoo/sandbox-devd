@@ -6,7 +6,9 @@ from typing import Callable, Optional
 from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
+from task.integrator import integrate_verified_mission
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
+from task.reports import append_mission_report, format_report_path_hint
 from task.schedule import compute_next_run_at, normalize_recur, normalize_run_at, parse_run_at
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
 
@@ -330,10 +332,10 @@ def _build_worker_prompt(
     repo_state: Optional[dict] = None,
     memory_block: str = "",
 ) -> str:
-    _ = root
     mid = mission.get("id", "M?")
     target = worktree["target_path"] if worktree else mission.get("repo", "")
     wt_note = f" [isolated worktree branch: {worktree['branch']}; edit only inside this worktree]" if worktree else ""
+    report_hint = format_report_path_hint(root)
     obj = mission.get("objective", "")
     criteria = mission.get("done_criteria", "")
     notes = []
@@ -355,7 +357,7 @@ def _build_worker_prompt(
         f"Done Criteria (mandatory primary verification): {criteria}",
         "Engineering bar: optimize the whole chain structurally—NO minimal band-aid patches; fix root causes and clean architectural seams within repo harness gates; read target functions once and batch cohesive multi-hunk edits per file before running one combined verification pass; if you uncover a deeper systemic issue outside this card, add a prioritized structural follow-up card via `devctl -- gtask mission add`.",
         "Rules: Use in-session subagents for parallel exploration to avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
-        f"when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (or update status/notes atomically via `gtask mission`) and append a verified entry to ~/projects/sandbox-devd/extras/gemini-auto/docs/gtask-bootstrap-report.md.",
+        f"when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (which automatically appends to the out-of-tree runtime report ledger at {report_hint} without dirtying Git; do not append mission reports to Git-tracked docs).",
         "Guardrails: never touch live devd, never restart your own container, never delete user data/backups, never bypass CAPTCHA/login.",
     ]
     return " ".join(parts)
@@ -486,11 +488,31 @@ def _find_mission_by_id(missions: list, mid: str) -> Optional[dict]:
 def _apply_mission_done_fields(target: dict, notes: str, verified: bool, now: str) -> None:
     target["status"] = "DONE"
     target["completed_at"] = now
+    target["needs_verification"] = False
     if notes:
         target["notes"] = notes
     if verified:
         target["verified"] = True
         target["verified_at"] = now
+
+
+def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str) -> Optional[dict]:
+    if not verified or not str(target.get("worktree_branch") or "").strip():
+        _apply_mission_done_fields(target, notes, verified, now)
+        return None
+    int_res = integrate_verified_mission(target)
+    if int_res.get("status") != "SKIPPED":
+        target["integration"] = int_res
+    if int_res.get("status") == "NEEDS_MERGE":
+        target["status"] = "NEEDS_MERGE"
+        target["verified"] = True
+        target["verified_at"] = now
+        target["needs_verification"] = False
+        if notes:
+            target["notes"] = notes
+        return int_res
+    _apply_mission_done_fields(target, notes, verified, now)
+    return int_res
 
 
 def _cmd_mission_done(
@@ -514,29 +536,53 @@ def _cmd_mission_done(
                 return {"ok": True, "action": "done", "id": mid, "status": "DONE", "already_done": True}
             raise TaskError("ERR_UNKNOWN_MISSION", f"Unknown mission {mid!r}", 2)
         last_task_id = str(target.get("last_task_id") or "").strip()
-        _apply_mission_done_fields(target, notes, verified, utc_now_iso())
+        int_res = _apply_integration_outcome(target, notes, verified, utc_now_iso())
+        final_status = str(target.get("status") or "DONE")
+        report_snapshot = dict(target)
         archived = write_missions_compacted(mpath, fresh)
         done_count = len(read_done_ids(fresh))
         rearmed = _find_mission_by_id(fresh.get("missions") or [], mid)
     from task.lease_gc import release_task_lease_quietly
 
     lease_released = release_task_lease_quietly(store, last_task_id, client_factory) if last_task_id else False
+    report_path = append_mission_report(
+        mpath.parent,
+        report_snapshot,
+        notes=notes,
+        extra={"integration": int_res} if int_res else None,
+    )
     out = {
         "ok": True,
         "action": "done",
         "id": mid,
-        "status": "DONE",
+        "status": final_status,
         "verified": verified,
         "archived_count": archived,
         "done_ids_count": done_count,
         "lease_released": lease_released,
+        "report_path": str(report_path),
     }
     if rearmed is not None:
         out["rearmed"] = True
         out["next_run_at"] = str(rearmed.get("run_at") or "")
     if lease_released:
         out["released_task_id"] = last_task_id
+    if int_res is not None:
+        out["integration"] = int_res
     return out
+
+
+def _cmd_mission_integrate(
+    store: TaskStore,
+    mpath: pathlib.Path,
+    cfg_opts: dict,
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
+    opts = dict(cfg_opts)
+    opts["verified"] = True
+    res = _cmd_mission_done(store, mpath, opts, client_factory=client_factory)
+    res["action"] = "integrate"
+    return res
 
 
 def _parse_depends_on(raw: object) -> list:
@@ -648,6 +694,8 @@ def cmd_mission(
         return _cmd_mission_add(mpath, cfg_opts)
     if act == "done":
         return _cmd_mission_done(store, mpath, cfg_opts, client_factory=client_factory)
+    if act == "integrate":
+        return _cmd_mission_integrate(store, mpath, cfg_opts, client_factory=client_factory)
     if act == "compact":
         return _cmd_mission_compact(mpath)
     doc = read_missions(mpath)

@@ -407,6 +407,16 @@ def _format_mission_ls(res: dict) -> str:
     return '\n'.join(lines)
 
 
+def _format_mission_done(res: dict) -> str:
+    st = res.get('status') or 'DONE'
+    if st == 'NEEDS_MERGE':
+        integ = res.get('integration') or {}
+        return f"[gtask] Mission {res.get('id')} marked NEEDS_MERGE (branch={integ.get('branch', '')}, reason={integ.get('reason', '')})."
+    suffix = ' (already archived)' if res.get('already_done') else f" (archived={res.get('archived_count', 0)}, done_ids={res.get('done_ids_count', 0)})"
+    rearm = f" -> re-armed run_at={res['next_run_at']}" if res.get('rearmed') else ""
+    return f"[gtask] Mission {res.get('id')} marked {st}{suffix}{rearm}."
+
+
 def _format_mission(res: dict) -> str:
     if not res.get('configured', True):
         return '[gtask] No missions.json configured.'
@@ -415,10 +425,8 @@ def _format_mission(res: dict) -> str:
         return f"[gtask] Mission loop {act}d (enabled={res.get('enabled')})."
     if act == 'tick':
         return f"[gtask] Mission tick: {res.get('outcome')}"
-    if act == 'done':
-        suffix = ' (already archived)' if res.get('already_done') else f" (archived={res.get('archived_count', 0)}, done_ids={res.get('done_ids_count', 0)})"
-        rearm = f" -> re-armed run_at={res['next_run_at']}" if res.get('rearmed') else ""
-        return f"[gtask] Mission {res.get('id')} marked DONE{suffix}{rearm}."
+    if act in ('done', 'integrate'):
+        return _format_mission_done(res)
     if act == 'add':
         m = res.get('mission') or {}
         return f"[gtask] Mission {res.get('id')} added (P{m.get('priority', 50)}, {m.get('model', 'helium')}, {m.get('repo', '')}{_fmt_mission_sched(m, ', ')})."

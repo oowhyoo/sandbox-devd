@@ -367,7 +367,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
 
             mpath = root / "missions.json"
             mpath.write_text(json.dumps({
-                "config": {"enabled": True, "observer_every_n_ticks": 9, "ticks_completed": 1, "last_tick_ts": 0},
+                "config": {"enabled": True, "use_worktrees": False, "observer_every_n_ticks": 9, "ticks_completed": 1, "last_tick_ts": 0},
                 "missions": [{"id": "M10", "priority": 10, "status": "PENDING", "repo": str(repo), "model": "neon", "title": "Guard test"}],
             }), encoding="utf-8")
 
@@ -544,7 +544,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             cf = _FakeClient({"pro": _AcctStub("pro"), "pro01": _AcctStub("pro01")})
             mpath = root / "missions.json"
             mpath.write_text(json.dumps({
-                "config": {"enabled": True, "observer_every_n_ticks": 9, "ticks_completed": 1, "last_tick_ts": 0},
+                "config": {"enabled": True, "use_worktrees": False, "observer_every_n_ticks": 9, "ticks_completed": 1, "last_tick_ts": 0},
                 "missions": [
                     {"id": "M01e", "priority": 14, "status": "PENDING", "repo": str(blocked_repo), "model": "neon", "title": "Drift blocked"},
                     {"id": "M03", "priority": 30, "status": "PENDING", "repo": str(dirty_repo), "model": "neon", "title": "Dirty blocked"},
@@ -585,7 +585,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             cf = _FakeClient({"pro": _AcctStub("pro"), "pro01": _AcctStub("pro01")})
             mpath = root / "missions.json"
             mpath.write_text(json.dumps({
-                "config": {"enabled": True, "observer_every_n_ticks": 9, "ticks_completed": 1, "last_tick_ts": 0},
+                "config": {"enabled": True, "use_worktrees": False, "observer_every_n_ticks": 9, "ticks_completed": 1, "last_tick_ts": 0},
                 "missions": [
                     {"id": "M03", "priority": 30, "status": "PENDING", "repo": str(repo_a), "model": "neon", "title": "Dirty A"},
                     {"id": "M04", "priority": 40, "status": "PENDING", "repo": str(repo_b), "model": "helium", "title": "Dirty B"},

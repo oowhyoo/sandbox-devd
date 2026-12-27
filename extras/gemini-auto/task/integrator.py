@@ -1,0 +1,187 @@
+"""Safe post-verification Integrator for isolated worktree missions."""
+
+import pathlib
+from typing import Optional
+
+from swarm.git_ops import SwarmGitError, ensure_git_identity_env, ensure_git_repo, run_git
+from task.repo_guard import GUARDRAIL_CONFIGS, cleanup_clean_worktree, inspect_repo_state
+from task.store import utc_now_iso
+
+_MAX_REPORTED_FILES = 50
+
+
+def touches_guarded_harness_files(changed_files: list) -> list:
+    hits = []
+    for raw in changed_files or []:
+        rel = str(raw or "").strip().lstrip("./")
+        if not rel:
+            continue
+        for guard in GUARDRAIL_CONFIGS:
+            prefix = guard.rstrip("/")
+            if rel == prefix or rel.startswith(prefix + "/"):
+                hits.append(rel)
+                break
+    return sorted(set(hits))
+
+
+def _diff_summary_and_files(git_root: pathlib.Path, base_sha: str, branch_head: str) -> tuple:
+    names_proc = run_git(git_root, ["diff", "--name-only", base_sha, branch_head], check=False)
+    changed = [line.strip() for line in names_proc.stdout.splitlines() if line.strip()]
+    stat_proc = run_git(git_root, ["diff", "--stat", base_sha, branch_head], check=False)
+    summary = stat_proc.stdout.strip()
+    return summary, changed
+
+
+def _worktree_is_dirty(wt_path: str) -> bool:
+    wt = pathlib.Path(str(wt_path or "")).expanduser()
+    if not wt_path or not wt.exists():
+        return False
+    proc = run_git(wt, ["status", "--porcelain"], check=False)
+    return proc.returncode != 0 or bool(proc.stdout.strip())
+
+
+def _needs_merge_result(
+    mission: dict,
+    primary_branch: str,
+    reason: str,
+    details: Optional[dict] = None,
+) -> dict:
+    out = {
+        "status": "NEEDS_MERGE",
+        "reason": reason,
+        "branch": str(mission.get("worktree_branch") or "").strip(),
+        "worktree_path": str(mission.get("worktree_path") or "").strip(),
+        "primary_branch": primary_branch,
+        "checked_at": utc_now_iso(),
+    }
+    if details:
+        out.update(details)
+    return out
+
+
+def _abort_cherry_pick(git_root: pathlib.Path, primary_head: str) -> list:
+    conf_proc = run_git(git_root, ["diff", "--name-only", "--diff-filter=U"], check=False)
+    conflicts = [line.strip() for line in conf_proc.stdout.splitlines() if line.strip()]
+    run_git(git_root, ["cherry-pick", "--abort"], check=False)
+    cur = run_git(git_root, ["rev-parse", "HEAD"], check=False).stdout.strip()
+    if primary_head and cur and cur != primary_head:
+        run_git(git_root, ["reset", "--hard", primary_head], check=False)
+    return conflicts
+
+
+def _try_integrate_commits(
+    git_root: pathlib.Path,
+    primary_head: str,
+    branch: str,
+    merge_base: str,
+) -> tuple:
+    anc = run_git(git_root, ["merge-base", "--is-ancestor", primary_head, branch], check=False)
+    if anc.returncode == 0:
+        ff = run_git(git_root, ["merge", "--ff-only", branch], check=False)
+        if ff.returncode == 0:
+            sha = run_git(git_root, ["rev-parse", "--short", "HEAD"], check=False).stdout.strip()
+            return True, "fast_forward", {"integrated_sha": sha}
+        return False, "fast_forward_failed", {"error": (ff.stderr or ff.stdout or "").strip()[-400:]}
+    rev = run_git(git_root, ["rev-list", "--reverse", f"{merge_base}..{branch}"], check=False)
+    commits = [c.strip() for c in rev.stdout.splitlines() if c.strip()]
+    if not commits:
+        return True, "no_changes", {"integrated_sha": primary_head[:7]}
+    cp = run_git(git_root, ["cherry-pick", *commits], env=ensure_git_identity_env(), check=False)
+    if cp.returncode == 0:
+        sha = run_git(git_root, ["rev-parse", "--short", "HEAD"], check=False).stdout.strip()
+        return True, "cherry_pick", {"integrated_sha": sha}
+    conflicts = _abort_cherry_pick(git_root, primary_head)
+    err = (cp.stderr or cp.stdout or "").strip()[-400:]
+    return False, "cherry_pick_conflict", {"conflicts": conflicts, "error": err}
+
+
+def _check_primary_safety(primary_state: dict, changed_files: list) -> tuple:
+    branch = str(primary_state.get("branch") or "")
+    if not branch or branch == "DETACHED":
+        return "primary_detached_head", {}
+    if primary_state.get("harness_working_tree_modified"):
+        return "primary_harness_tampered", {"harness_files": list(primary_state.get("harness_working_tree_files") or [])}
+    if primary_state.get("dirty"):
+        dirty = sorted(set((primary_state.get("staged_files") or []) + (primary_state.get("unstaged_files") or [])))
+        return "primary_checkout_dirty", {"dirty_files": dirty[:_MAX_REPORTED_FILES]}
+    untracked = set(primary_state.get("untracked_files") or [])
+    collisions = sorted(untracked & set(changed_files))
+    if collisions:
+        return "primary_untracked_collision", {"collisions": collisions[:_MAX_REPORTED_FILES]}
+    return "", {}
+
+
+def _resolve_branch_diff(git_root: pathlib.Path, branch: str) -> tuple:
+    br_proc = run_git(git_root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], check=False)
+    if br_proc.returncode != 0 or not br_proc.stdout.strip():
+        return None, "", "", "", []
+    branch_head = br_proc.stdout.strip()
+    primary_head = run_git(git_root, ["rev-parse", "HEAD"], check=False).stdout.strip()
+    mb_proc = run_git(git_root, ["merge-base", primary_head, branch_head], check=False)
+    merge_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 else primary_head
+    summary, changed = _diff_summary_and_files(git_root, merge_base, branch_head)
+    return primary_head, branch_head, merge_base, summary, changed
+
+
+def _preflight_integration(
+    mission: dict,
+    primary_state: dict,
+    base_meta: dict,
+    changed: list,
+) -> Optional[dict]:
+    primary_branch = str(primary_state.get("branch") or "")
+    if _worktree_is_dirty(str(mission.get("worktree_path") or "")):
+        return _needs_merge_result(mission, primary_branch, "worktree_uncommitted_changes", base_meta)
+    guarded = touches_guarded_harness_files(changed)
+    if guarded:
+        return _needs_merge_result(mission, primary_branch, "guarded_harness_files_touched", {**base_meta, "guarded_files": guarded})
+    unsafe_reason, unsafe_extra = _check_primary_safety(primary_state, changed)
+    if unsafe_reason:
+        return _needs_merge_result(mission, primary_branch, unsafe_reason, {**base_meta, **unsafe_extra})
+    return None
+
+
+def _count_ahead(git_root: pathlib.Path, merge_base: str, branch_head: str) -> int:
+    ahead_raw = run_git(git_root, ["rev-list", "--count", f"{merge_base}..{branch_head}"], check=False).stdout.strip()
+    return int(ahead_raw) if ahead_raw.isdigit() else 0
+
+
+def _finalize_integrated(repo_raw: str, mission: dict, primary_branch: str, payload: dict) -> dict:
+    wt_path = str(mission.get("worktree_path", "")).strip()
+    cleaned = cleanup_clean_worktree(repo_raw, wt_path) if wt_path else False
+    return {
+        "status": "INTEGRATED",
+        "branch": str(mission.get("worktree_branch", "")).strip(),
+        "primary_branch": primary_branch,
+        "worktree_cleaned": cleaned,
+        "integrated_at": utc_now_iso(),
+        **payload,
+    }
+
+
+def integrate_verified_mission(mission: dict) -> dict:
+    """Safely integrate a verified worktree mission into the primary branch or mark NEEDS_MERGE."""
+    branch = str(mission.get("worktree_branch", "")).strip()
+    repo_raw = str(mission.get("repo", "")).strip()
+    if not branch or not repo_raw:
+        return {"status": "SKIPPED", "reason": "no_worktree_branch"}
+    try:
+        git_root = ensure_git_repo(pathlib.Path(repo_raw))
+    except SwarmGitError:
+        return {"status": "SKIPPED", "reason": "not_git_repo"}
+    primary_state = inspect_repo_state(repo_raw)
+    primary_branch = str(primary_state.get("branch", ""))
+    primary_head, branch_head, merge_base, summary, changed = _resolve_branch_diff(git_root, branch)
+    if primary_head is None:
+        return _needs_merge_result(mission, primary_branch, "branch_not_found")
+    commit_count = _count_ahead(git_root, merge_base, branch_head)
+    base_meta = {"commit_count": commit_count, "diff_summary": summary, "changed_files": changed[:_MAX_REPORTED_FILES]}
+    if commit_count == 0 and not _worktree_is_dirty(str(mission.get("worktree_path", ""))):
+        return {"status": "NO_CHANGES", "branch": branch, "primary_branch": primary_branch, "integrated_sha": primary_head[:7], **base_meta}
+    blocked = _preflight_integration(mission, primary_state, base_meta, changed)
+    if blocked is not None:
+        return blocked
+    ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base)
+    if not ok:
+        return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
+    return _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
