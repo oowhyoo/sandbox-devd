@@ -8,6 +8,11 @@ from task.blocker_routing import all_repo_blocks_human_authority, is_human_autho
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.mission import _is_self_infra_card, build_critic_prompt as _mission_build_critic_prompt, read_missions_with_archive
 from task.schedule import is_time_deferred
+from task.sentinel import (
+    MINI_OBSERVER_INTERVAL_SEC, MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, MINI_OBSERVER_VERDICTS,
+    build_mini_observer_prompt, count_all_done_missions, evaluate_l05_sentinel, parse_mini_observer_verdict,
+    poll_mini_observer_and_escalate, should_trigger_mini_observer, trigger_mini_observer,
+)
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.store import (
     TaskError,
@@ -35,6 +40,7 @@ DEFAULT_MAX_AGE_SEC = 10800
 EFFICIENCY_WINDOW_SEC = 7200
 MIN_HEALTHY_CONCURRENCY = 1.5
 MAX_HEALTHY_IDLE_RATIO = 0.25
+DEFAULT_L3_MODEL = "neon"
 L3_BATCH_USER_MISSIONS = 10
 L3_FIRST_PASS_RATE_THRESHOLD = 0.70
 L3_MIN_EVALUATED_MISSIONS = 2
@@ -61,6 +67,11 @@ def _default_state() -> dict:
         "last_run_ts": 0,
         "last_reactive_ts": 0,
         "last_l3_user_done_count": 0,
+        "last_mini_observer_ts": 0,
+        "last_mini_observer_done_count": 0,
+        "last_mini_observer_task_id": "",
+        "last_mini_observer_verdict": "",
+        "mini_observer_runs": 0,
         "critic_runs": 0,
         "critic_history": {},
     }
@@ -609,8 +620,11 @@ def maybe_trigger_reactive_meta_audit(
     supervised: Optional[dict],
     health_anomalies: Optional[list],
     client_factory: Callable = UnixLeaseClient,
+    sentinel: Optional[dict] = None,
 ) -> Optional[dict]:
     trigger = _detect_reactive_trigger(supervised, health_anomalies)
+    if not trigger and isinstance(sentinel, dict) and sentinel.get("triggered"):
+        trigger = str(sentinel.get("trigger_reason") or "l05_sentinel")
     if not trigger:
         return None
     spath = store.root / META_STATE_FILE
@@ -622,7 +636,7 @@ def maybe_trigger_reactive_meta_audit(
     last_ts = max(float(state.get("last_reactive_ts") or 0), float(state.get("last_run_ts") or 0))
     if (now_ts - last_ts) < cooldown:
         return {"skipped": True, "reason": "reactive_cooldown", "trigger": trigger, "cooldown_sec": cooldown}
-    out = cmd_meta_audit(store, force=True, model="helium", reason=trigger, client_factory=client_factory)
+    out = cmd_meta_audit(store, force=True, model=DEFAULT_L3_MODEL, reason=trigger, client_factory=client_factory)
     if out.get("ok") and not out.get("skipped"):
         def _mark_reactive(fresh: dict) -> None:
             same = str(fresh.get("last_reactive_trigger") or "") == trigger
@@ -669,6 +683,7 @@ def _record_l3_run(spath: pathlib.Path, now_ts: float, res: dict, meta: dict) ->
         fresh["last_task_id"] = res.get("task_id")
         fresh["last_reason"] = meta["reason"]
         fresh["last_l3_user_done_count"] = meta["l3_metrics"]["user_done_count"]
+        fresh["last_mini_observer_done_count"] = count_all_done_missions(spath.parent)
         fresh["last_first_pass_rate"] = meta["l3_metrics"]["first_pass_rate"]
         fresh["last_metrics"] = meta["metrics"]
         fresh["last_memory"] = meta["mem_summary"]
@@ -716,7 +731,7 @@ def run_trajectory_audit(
     devd_audit = summarize_devd_audit(audit_path)
     task_opts = {
         "auto": True,
-        "model": str(cfg.get("model") or "helium").strip().lower(),
+        "model": str(cfg.get("model") or DEFAULT_L3_MODEL).strip().lower(),
         "fallback": False,
         "reuse": not rotated,
         "title": META_TITLE,
@@ -758,7 +773,7 @@ def run_trajectory_audit(
 def cmd_meta_audit(
     store: TaskStore,
     force: bool = False,
-    model: str = "helium",
+    model: str = DEFAULT_L3_MODEL,
     reason: str = "",
     client_factory: Callable = UnixLeaseClient,
 ) -> dict:

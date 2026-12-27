@@ -26,6 +26,7 @@ from task.dispatcher import DISPATCHER_STATE_FILE, detect_dispatcher_stale_anoma
 from task.lease_gc import TERMINAL_MISSION_STATES, reclaim_halted_terminal_tasks, reconcile_live_leases, release_task_lease_quietly
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_audit import META_STATE_FILE, META_TITLE, _count_mission_demand, maybe_trigger_reactive_meta_audit
+from task.sentinel import MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, evaluate_l05_sentinel, run_escalation_ladder
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_with_archive, run_mission_tick
 from task.parity import build_parity_readiness_map, format_patrol_account_row, run_idle_parity_gate
 from task.policy_recovery import handle_patrol_policy_taint
@@ -389,6 +390,7 @@ def _safe_reclaim_terminal_mission_task(store: TaskStore, tid: str, client_facto
 
 _CONTROL_ROLE_TITLES = (
     ("meta_audit", META_TITLE),
+    (MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE),
     (EXCEPTION_WAKE_ROLE, EXCEPTION_WAKE_TITLE),
 )
 
@@ -424,7 +426,7 @@ def _control_role_of_task(rec: dict, tracked_ids: dict) -> str:
     role = str(rec.get("role") or "").strip().lower()
     if role in ("oneshot", "sync_skills"):
         return "oneshot"
-    if role in ("meta_audit", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE) or role.startswith("brain:"): 
+    if role in ("meta_audit", MINI_OBSERVER_ROLE, "critic", "quota_harvester", EXCEPTION_WAKE_ROLE) or role.startswith("brain:"): 
         return "brain" if role.startswith("brain:") else role
     title_lc = str(rec.get("title") or rec.get("requested_title") or "").strip().lower()
     if title_lc.startswith(("sync-skills", "skill sync", "skill archive synchronization")):
@@ -463,27 +465,18 @@ def _release_halted_task(store: TaskStore, tid: str, client_factory: Callable) -
         return False
     return True
 
-
 def _halted_lease_anomaly(rec: dict) -> dict:
-    return {
-        "account": str(rec.get("account") or ""),
-        "kind": "orphaned_halted_lease",
-        "task_id": str(rec.get("task_id") or ""),
-        "lease_id": str(rec.get("lease_id") or ""),
-        "halt_reason": str(rec.get("halt_reason") or ""),
-        "count": 1,
-        "window_sec": 0,
-    }
+    return {"account": str(rec.get("account") or ""), "kind": "orphaned_halted_lease", "task_id": str(rec.get("task_id") or ""), "lease_id": str(rec.get("lease_id") or ""), "halt_reason": str(rec.get("halt_reason") or ""), "count": 1, "window_sec": 0}
 
 
 def _is_superseded_control(role: str, tid: str, current_ids: dict) -> bool:
-    if role in ("brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE):
+    if role in ("brain", MINI_OBSERVER_ROLE, "critic", "quota_harvester", EXCEPTION_WAKE_ROLE):
         return True
     return role == "meta_audit" and bool(current_ids.get(role)) and tid != current_ids.get(role)
 
 
 def _should_reclaim_completed_control(role: str, rec: dict, ctx: dict) -> bool:
-    return role in ("meta_audit", "brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE, "oneshot")
+    return role in ("meta_audit", MINI_OBSERVER_ROLE, "brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE, "oneshot")
 
 
 def _reclaim_completed_control_leases(store: TaskStore, all_tasks: list, ctx: dict, client_factory: Callable) -> list:
@@ -681,6 +674,7 @@ def _build_patrol_quota_view(root: pathlib.Path, snaps: list, active_tasks: Opti
         "effective_concurrency": p.effective_concurrency,
         "target_concurrency": p.target_concurrency,
         "reason": p.reason,
+        "weighted_remaining_units": p.weighted_remaining_units,
         "model_5h_costs": dict(policy.model_5h_costs),
     }
     deferrals = []
@@ -697,8 +691,8 @@ def _build_patrol_quota_view(root: pathlib.Path, snaps: list, active_tasks: Opti
 
 def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_factory: Callable) -> tuple:
     if not cfg.get("supervise"):
-        return None, None, None
-    health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed = state
+        return None, None, None, None
+    health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res = state
     rot_stalls, wake_anoms = prepare_supervision_anomalies(store, health_anomalies, stuck_worker_tabs, acct_quota, client_factory)
     all_reclaimed.extend(rot_stalls)
     supervised = run_mission_tick(store, client_factory=client_factory)
@@ -707,8 +701,9 @@ def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_fa
     if exc_triggers:
         exc_ctx = {"health_anomalies": wake_anoms[:5], "pacing": pacing_summary, "quota_alerts": quota_hits}
         exception_wake = wake_exception_handler(store, exc_triggers, opts={"context": exc_ctx}, client_factory=client_factory)
-    reactive_meta = maybe_trigger_reactive_meta_audit(store, supervised, wake_anoms, client_factory=client_factory)
-    return supervised, exception_wake, reactive_meta
+    ladder_ctx = {"sentinel": sentinel_res, "supervised": supervised, "wake_anoms": wake_anoms, "reactive_fn": maybe_trigger_reactive_meta_audit}
+    reactive_meta, mini_observer = run_escalation_ladder(store, ladder_ctx, client_factory=client_factory)
+    return supervised, exception_wake, reactive_meta, mini_observer
 
 def cmd_patrol(
     store: TaskStore,
@@ -752,8 +747,11 @@ def cmd_patrol(
     parity = run_idle_parity_gate(store.root, snaps, opts=cfg.get("parity_opts"))
     acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps, active_tasks=tasks)
     portfolio_patrol = _maybe_run_portfolio(store, snaps, cfg)
-    supervised, exception_wake, reactive_meta = _run_patrol_supervision(
-        store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed), client_factory,
+    runnable_demand = _count_mission_demand(store.root)[2]
+    sentinel_ctx = {"snaps": snaps, "acct_quota": acct_quota, "health_anomalies": health_anomalies, "tasks": tasks, "runnable_demand": runnable_demand}
+    sentinel_res = evaluate_l05_sentinel(store.root, sentinel_ctx)
+    supervised, exception_wake, reactive_meta, mini_observer = _run_patrol_supervision(
+        store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res), client_factory,
     )
     needs_human = _collect_patrol_human_actions(store.root, snaps, sandbox_alerts, health_anomalies, supervised)
     entry = {
@@ -773,7 +771,8 @@ def cmd_patrol(
         "vnc_stopped": vnc_stopped,
         "active_tasks": tasks,
         "quota_alerts": quota_hits,
-        "runnable_demand": _count_mission_demand(store.root)[2],
+        "runnable_demand": runnable_demand,
+        "sentinel": sentinel_res,
         "mission_roi": qstore.summarize_mission_roi(),
         "memory": {**mem_summary, "pruned_ids": mem_maint["prune"]["pruned_ids"], "rehabilitated_ids": mem_maint["prune"].get("rehabilitated_ids", [])},
         "reclaimed_count": len(all_reclaimed),
@@ -786,6 +785,7 @@ def cmd_patrol(
         "supervised": supervised,
         "exception_wake": exception_wake,
         "reactive_meta": reactive_meta,
+        "mini_observer": mini_observer,
         "spool": spool_summary,
     }
     _append_patrol_log(store.root, entry)

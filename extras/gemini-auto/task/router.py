@@ -19,6 +19,7 @@ from task.dag_kernel import (
     compute_in_flight_burn,
     compute_next_refresh_at,
     compute_projected_5h_pct,
+    compute_remaining_pro_units,
     compute_worker_in_flight_burn,
     compute_worker_projected_5h_pct,
     has_projected_headroom,
@@ -31,6 +32,8 @@ from task.quota import (
     is_weekly_reset_imminent,
     minutes_until_5h_reset,
     next_5h_reset_ts,
+    resolve_account_tier_weight,
+    resolve_tier_weight,
 )
 from task.store import TaskError, TaskStore
 from task.vnc_ux import has_active_sorry_tab, is_account_challenged, is_account_live_healthy
@@ -148,6 +151,7 @@ def inspect_account(ctx: AccountContext, client_factory: Callable = _default_cli
     if is_account_live_healthy(snap):
         qstore.clear_captcha_cooldowns(ctx.name)
     snap["quota"] = qstore.summarize_account(ctx.name)
+    snap["tier_weight"] = resolve_account_tier_weight(ctx.root, ctx.name, snap=status)
     return snap
 
 
@@ -245,6 +249,14 @@ def _is_recently_challenged(snap: dict, quota: dict) -> bool:
     return False
 
 
+def _resolve_auth_state(snap: dict) -> str:
+    challenged, chal_reason = is_account_challenged(snap)
+    if challenged:
+        return "CAPTCHA_HALT" if chal_reason == "captcha_challenge" else "AUTH_REQUIRED"
+    halt = str(snap.get("recent_halt_reason") or "").strip().upper()
+    return halt if halt in _HALT_STATES else str(snap.get("auth_state") or "UNKNOWN").strip().upper()
+
+
 def build_account_budget(
     snap: dict,
     in_flight_models: tuple = (),
@@ -258,15 +270,13 @@ def build_account_budget(
     usage = snap.get("usage") if isinstance(snap.get("usage"), dict) else {}
     leases = _resolve_lease_breakdown(snap, quota, in_flight_models, in_flight_meta)
     free = int(snap.get("free_slots") or 0)
-    challenged, chal_reason = is_account_challenged(snap)
-    if challenged:
-        auth = "CAPTCHA_HALT" if chal_reason == "captcha_challenge" else "AUTH_REQUIRED"
-    else:
-        halt = str(snap.get("recent_halt_reason") or "").strip().upper()
-        auth = halt if halt in _HALT_STATES else str(snap.get("auth_state") or "UNKNOWN").strip().upper()
+    auth = _resolve_auth_state(snap)
     ext_lag = 1 if (latest_ext and parse_ext_version(snap.get("ext_version")) < latest_ext) else 0
+    name = str(snap.get("name") or "")
+    tier_weight = resolve_tier_weight(name, configured=snap.get("tier_weight", quota.get("tier_weight")))
     return account_from_dict({
-        "name": snap.get("name", ""),
+        "name": name,
+        "tier_weight": tier_weight,
         "running": bool(snap.get("running", False)),
         "auth_state": auth,
         "max_leases": (leases["active_leases"] + free) or MAX_WORKER_LEASES,
@@ -296,6 +306,8 @@ def summarize_account_quota(acct: AccountBudget, policy: BudgetPolicy) -> dict:
         "free_slots": acct.free_slots,
         "slot_limit": compute_account_slot_limit(acct, policy),
         "recently_challenged": acct.recently_challenged,
+        "tier_weight": acct.tier_weight,
+        "remaining_pro_units": compute_remaining_pro_units(acct, policy),
         "current_pct": acct.current_pct,
         "projected_5h_pct": compute_projected_5h_pct(acct, policy),
         "worker_projected_5h_pct": compute_worker_projected_5h_pct(acct, policy),

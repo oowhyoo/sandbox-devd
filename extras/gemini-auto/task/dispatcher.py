@@ -478,7 +478,7 @@ def _execute_worker_dispatch(
 
 def _serialize_pacing(plan: SchedulePlan, policy: BudgetPolicy) -> dict:
     p = plan.pacing
-    out = {"state": p.state if p else "normal", "effective_concurrency": p.effective_concurrency if p else policy.target_concurrency, "target_concurrency": p.target_concurrency if p else policy.target_concurrency, "reason": p.reason if p else "healthy_headroom", "model_5h_costs": dict(policy.model_5h_costs)}
+    out = {"state": p.state if p else "normal", "effective_concurrency": p.effective_concurrency if p else policy.target_concurrency, "target_concurrency": p.target_concurrency if p else policy.target_concurrency, "reason": p.reason if p else "healthy_headroom", "weighted_remaining_units": p.weighted_remaining_units if p else 0.0, "model_5h_costs": dict(policy.model_5h_costs)}
     if p and p.account_limits:
         out["account_limits"] = dict(p.account_limits)
     return out

@@ -32,9 +32,19 @@ Decouple model selection from quota pressure and replace silent downshifting wit
    - Compute `projected_5h_pct = min(100.0, current_pct + sum(est_cost[m] for m in in_flight_models))` across active tasks and newly admitted batch slots so concurrent dispatch never overshoots the 5h window.
 
 4. **Quota Pacing & `DEFERRED_QUOTA_WAIT`**:
-   - Dynamically pace concurrency based on fleet projected headroom: `normal` (full `target_concurrency`), `paced` (`max(1, cap - 1)` when best non-expiring account `projected_5h_pct >= 65%`), `tight` (`1` single-flight when `>= 85%`), and `deferred` (`0` when no account has headroom `< 95%` / weekly `< 98%`).
-   - When no account has sufficient projected headroom (`projected_5h_pct < 95%` and `projected_5h_pct + est_cost[model] <= 100%`) for a mission's fixed model, emit `DEFERRED_QUOTA_WAIT` with `next_refresh_at` (earliest of 5h reset, cooldown expiry, or in-flight recheck) instead of downshifting, and suppress spurious `DEADLOCK_EXCEPTION` brain wakes during clean quota waits.
-   - Surface `projected_5h_pct`, `mins_to_5h_reset`, `pacing`, and routing/deferral reasons in `gtask dispatch status --json` and `patrol_status.json`.
+   - Dynamically pace concurrency based on fleet projected headroom: `normal` (scaling cleanly with weighted remaining pro-equivalent units up to `DEFAULT_WEIGHTED_MAX_CONCURRENCY` when `ultra` accounts are online), `paced` (`max(1, cap - 1)` when best non-expiring account `projected_5h_pct >= 65%`), `tight` (`1` single-flight when `>= 85%`), and `deferred` (`0` when no account has headroom `< 95%` / weekly `< 98%`).
+   - When no account has sufficient projected headroom (`projected_5h_pct < 95%` and `projected_5h_pct + est_cost[model] / tier_weight <= 100%`) for a mission's fixed model, emit `DEFERRED_QUOTA_WAIT` with `next_refresh_at` (earliest of 5h reset, cooldown expiry, or in-flight recheck) instead of downshifting, and suppress spurious `DEADLOCK_EXCEPTION` brain wakes during clean quota waits.
+   - Surface `tier_weight`, `remaining_pro_units`, `projected_5h_pct`, `mins_to_5h_reset`, `pacing`, and routing/deferral reasons in `gtask dispatch status --json` and `patrol_status.json`.
+
+5. **Subscription Tier-Weighted Quota Model & Routing (`VNEXT-14`)**:
+   - Support configurable per-account `tier_weight` via `config.json` (`tier_weights`) and `accounts/<name>/account.json` (`tier_weight` / `tier`), defaulting to `ultra=5.0` and `pro`/`pro01=1.0` (`task/tier_quota.py`, `task/quota.py`, `task/router.py`).
+   - Normalize `estimate_model_5h_costs` ROI samples into pro-equivalent 5h % units (`attributed_delta_5h_pct * tier_weight`) and scale per-account `in_flight_burn_pct` and admission checks by `1 / tier_weight` so `ultra` accounts do not over-reserve 5x.
+   - Rank eligible accounts by absolute pro-equivalent remaining headroom `(100 - projected_5h_pct) * tier_weight` with model-tier affinity (preferring `ultra` for heavy `neon`/`carbon` missions and `pro`/`pro01` for lightweight `helium` tasks such as Critics, docs, and mini-observer).
+
+6. **Three-Tier Sentinel-to-Observer Escalation Ladder (`task/sentinel.py`, `task/patrol.py`, `task/meta_audit.py`)**:
+   - **L0.5 (0-token deterministic efficiency sentinel in patrol)**: Detects idle expiring quota (`mins_to_5h_reset <= 120`, `current_pct < 30`, `active_leases == 0`), sustained concurrency starvation (`runnable_demand >= 2` and `running <= 1` for `>= 3` consecutive ticks), repeated `POLICY_TAINTED`, or repeated 0-commit reopens; wakes L3 `neon` immediately on trigger.
+   - **L2.5 (ultra-lightweight `helium` mini-observer)**: Budgeted to 1–3 RPCs reading `snapshot.json` (`<= 2%` 5h cost), gated to at most once per 4h only when L3 has not run in 4h and `>= 1` mission completed (counting both user and self-infra missions), outputting strictly `ALL_CLEAR` or `ESCALATE`.
+   - **L3 (`neon` deep trajectory auditor)**: Stays dormant until woken by L0.5 sentinel, L2.5 `ESCALATE`, reactive anomalies, or batch (`>= 10` user missions) / first-pass-rate (`< 70%`) thresholds.
 
 ## Rules
 

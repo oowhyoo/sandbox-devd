@@ -130,6 +130,8 @@ def format_patrol_account_row(snap: dict, acct_quota: dict, readiness_map: Optio
         "control_in_flight_burn_pct": q.get("control_in_flight_burn_pct", 0.0),
         "mins_to_5h_reset": q.get("mins_to_5h_reset"),
         "weekly_pct": q.get("weekly_pct"),
+        "tier_weight": q.get("tier_weight", 1.0),
+        "remaining_pro_units": q.get("remaining_pro_units"),
     }
 
 
