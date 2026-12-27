@@ -7,16 +7,20 @@ from typing import Callable, Optional
 
 from task.anomalies import detect_task_dead_stream_stall
 from task.lease_gc import reclaim_halted_terminal_tasks
-from task.lifecycle import is_lease_protected, is_lease_safe_to_reclaim, saturated_account_reason
+from task.lifecycle import (
+    CONTROL_RECLAIM_GRACE_SEC,
+    RECLAIMABLE_COMPLETED_STATUSES,
+    is_control_reclaim_in_grace,
+    is_lease_protected,
+    is_lease_safe_to_reclaim,
+    saturated_account_reason,
+)
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_with_archive
 from task.service import cmd_read, cmd_rm, cmd_stop
 from task.store import TaskError, TaskStore, parse_iso_ts
 
 TERMINAL_MISSION_STATUSES = frozenset({"DONE", "HALTED", "PARKED_NEEDS_DECISION", "PROMOTED", "VERIFY_PENDING", "FAILED"})
 _RECLAIMABLE_SUPERSEDED_STATUSES = frozenset({"TURN_COMPLETED", "HALTED"})
-RECLAIMABLE_COMPLETED_STATUSES = frozenset({"TURN_COMPLETED", "POLICY_TAINTED"})
-CONTROL_RECLAIM_GRACE_SEC = 180
-_GRACE_PROTECTED_CONTROL_ROLES = frozenset({"critic", "meta_audit", "brain"})
 WORKER_SUBAGENT_PARK_GRACE_SEC = 480
 WORKER_ACTIVE_WORKTREE_GRACE_SEC = 300
 _SUBAGENT_PARK_RE = re.compile(
@@ -229,33 +233,6 @@ def reclaim_completed_mission_leases(store: TaskStore, doc: dict, client_factory
         if isinstance(item, dict):
             candidates.extend(_mission_reclaim_targets(item))
     return [tid for tid in _dedup_task_ids(candidates) if release_superseded_task_quietly(store, tid, client_factory)]
-
-
-def is_control_reclaim_in_grace(
-    role: str,
-    snap: dict,
-    rec: Optional[dict] = None,
-    now_ts: Optional[float] = None,
-    grace_sec: int = CONTROL_RECLAIM_GRACE_SEC,
-) -> bool:
-    """Return True when a TURN_COMPLETED critic/meta_audit/brain lease is inside its inter-tool grace window."""
-    norm_role = str(role or "").strip().lower()
-    base_role = "brain" if norm_role.startswith("brain:") else norm_role
-    if base_role not in _GRACE_PROTECTED_CONTROL_ROLES:
-        return False
-    if str(snap.get("status") or "").strip().upper() == "POLICY_TAINTED":
-        return False
-    task_rec = rec if isinstance(rec, dict) else {}
-    anchor_ts = (
-        parse_iso_ts(snap.get("turn_completed_at"))
-        or parse_iso_ts(task_rec.get("turn_completed_at"))
-        or parse_iso_ts(snap.get("last_activity_at"))
-        or parse_iso_ts(task_rec.get("last_activity_at"))
-    )
-    if not anchor_ts:
-        return False
-    ref_now = time.time() if now_ts is None else float(now_ts)
-    return (ref_now - anchor_ts) < grace_sec
 
 
 def safe_reclaim_completed_task(

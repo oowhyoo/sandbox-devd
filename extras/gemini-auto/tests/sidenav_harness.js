@@ -271,10 +271,59 @@ async function testContentMainCaptchaStandbyKeepsHealthyTabGuardEnabled() {
   );
 }
 
+async function testSidenavExpandDiagSuppressesTransientFirstNoMenuButton() {
+  const clock = createVirtualClock(6_000_000);
+  const session = createMemorySessionStorage();
+  const sb = loadSwModule('bg_ui.js', { clock, chrome: { storage: { session: session.api } } });
+  const { createSidenavBackoff, shouldEmitSidenavExpandDiag } = sb.self.GautoUI;
+  assert.strictEqual(typeof shouldEmitSidenavExpandDiag, 'function', 'Expected GautoUI.shouldEmitSidenavExpandDiag');
+
+  const backoff = createSidenavBackoff();
+  await backoff.rehydrate();
+  const key = 'https://gemini.google.com/app';
+
+  // Fail #1 with no_menu_button -> transient hydration false positive, MUST be suppressed
+  const r1 = backoff.recordResult(key, { ok: false, reason: 'no_menu_button' }, clock.now());
+  assert.strictEqual(r1.failCount, 1);
+  assert.strictEqual(
+    shouldEmitSidenavExpandDiag({ ok: false, reason: 'no_menu_button' }, r1),
+    false,
+    'fail_count=1 no_menu_button must suppress sidenav_expand_failed warn'
+  );
+
+  // Fail #2 with no_menu_button -> persistent failure, MUST emit warn
+  clock.advance(31000);
+  const r2 = backoff.recordResult(key, { ok: false, reason: 'no_menu_button' }, clock.now());
+  assert.strictEqual(r2.failCount, 2);
+  assert.strictEqual(
+    shouldEmitSidenavExpandDiag({ ok: false, reason: 'no_menu_button' }, r2),
+    true,
+    'fail_count>=2 no_menu_button must emit sidenav_expand_failed warn'
+  );
+
+  // Other failure reasons emit immediately on fail_count=1
+  const rOther = backoff.recordResult(key + '/other', { ok: false, reason: 'expand_unverified' }, clock.now());
+  assert.strictEqual(rOther.failCount, 1);
+  assert.strictEqual(
+    shouldEmitSidenavExpandDiag({ ok: false, reason: 'expand_unverified' }, rOther),
+    true,
+    'non-no_menu_button failures must emit immediately on fail_count=1'
+  );
+
+  // not_hub_or_history_tab and ok=true never emit
+  assert.strictEqual(shouldEmitSidenavExpandDiag({ ok: false, reason: 'not_hub_or_history_tab' }, { failCount: 5 }), false);
+  assert.strictEqual(shouldEmitSidenavExpandDiag({ ok: true }, { failCount: 0 }), false);
+
+  // Verify background.js wires the predicate into GAUTO_TRUSTED_EXPAND_SIDENAV
+  const bgSrc = fs.readFileSync(path.join(__dirname, '..', 'extension', 'background.js'), 'utf8');
+  assert(bgSrc.includes('shouldEmitSidenavExpandDiag(res, nextBackoff)'), 'background.js must gate sidenav_expand_failed via shouldEmitSidenavExpandDiag');
+}
+
 runHarnessTests([
   ['sidenav_backoff_persists_across_sw_restart_and_resets_on_success', testSidenavBackoffPersistsAcrossSwRestartAndResetsOnSuccess],
   ['content_main_post_reload_grace_window_suppresses_early_no_menu_button', testContentMainPostReloadGraceWindowSuppressesEarlyNoMenuButton],
   ['content_main_respects_persisted_backoff_synced_from_sw_after_reload', testContentMainRespectsPersistedBackoffSyncedFromSwAfterReload],
   ['content_main_worker_only_suppresses_sidenav_expand', testContentMainWorkerOnlySuppressesSidenavExpand],
-  ['content_main_captcha_standby_keeps_healthy_tab_guard_enabled', testContentMainCaptchaStandbyKeepsHealthyTabGuardEnabled]
+  ['content_main_captcha_standby_keeps_healthy_tab_guard_enabled', testContentMainCaptchaStandbyKeepsHealthyTabGuardEnabled],
+  ['sidenav_expand_diag_suppresses_transient_first_no_menu_button', testSidenavExpandDiagSuppressesTransientFirstNoMenuButton]
 ]);

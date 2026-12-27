@@ -13,6 +13,8 @@
   const PASSIVE_IDLE_CLOSE_MS = 180000;
   const REMOTE_STALL_MS = 120000;
   const DEAD_STREAM_MS = 15000;
+  const SIDEBAR_CARRIER_STALE_MS = 15000;
+  const SIDEBAR_SIGNAL_COOLDOWN_MS = 3000;
   const MAX_RELOADS_PER_HOUR = 6;
   const KNOWN_SIDEBAR_ICONS = new Set([
     'flag', 'progress_activity', 'keep', 'keep_off', 'push_pin', 'push_pin_off',
@@ -63,8 +65,17 @@
       ctx.emitDiag(kind, severity, fields);
     }
 
+    function isHealthySidebarCarrier(rec, now = Date.now()) {
+      return Boolean(
+        rec && rec.hasAppShell && !rec.authRequired && !rec.captchaChallenge && !rec.awaitingNewDocFrom
+        && Array.isArray(rec.sidebarLinks) && rec.sidebarLinks.length > 0
+        && (!rec.sampleTs || (now - rec.sampleTs) < SIDEBAR_CARRIER_STALE_MS)
+      );
+    }
+
     function pickSidebarCarrierRec(managed = null) {
       if (!passiveGuardEnabled()) return null;
+      const now = Date.now();
       const poolRecs = managed
         ? managed.map((t) => byTabId.get(t.id)).filter(Boolean)
         : Array.from(byTabId.values());
@@ -72,6 +83,8 @@
       if (healthy.length === 0) return null;
       const withLinks = healthy.filter((r) => Array.isArray(r.sidebarLinks) && r.sidebarLinks.length > 0);
       const list = withLinks.length > 0 ? withLinks : healthy;
+      const sticky = sidebarCarrierTabId ? list.find((r) => r.tabId === sidebarCarrierTabId && isHealthySidebarCarrier(r, now)) : null;
+      if (sticky) return sticky;
       list.sort((a, b) => (b.sampleTs - a.sampleTs));
       const chosen = list[0];
       sidebarCarrierTabId = chosen.tabId;
@@ -96,7 +109,8 @@
     function diffSidebarSignals(links) {
       const seenNow = new Set();
       for (const l of links) {
-        const cid = chatIdOf(l.url);
+        const cleanUrl = normUrl(l.url);
+        const cid = chatIdOf(cleanUrl);
         if (!cid) continue;
         seenNow.add(cid);
         const icons = Array.isArray(l.icons) ? l.icons.filter(Boolean) : [];
@@ -105,20 +119,20 @@
         for (const ic of icons) {
           if (!KNOWN_SIDEBAR_ICONS.has(ic) && !seenUnknownIcons.has(`${cid}:${ic}`)) {
             seenUnknownIcons.add(`${cid}:${ic}`);
-            ctx.emitDiag('sidebar_unknown_icon', 'warn', { chat_id: cid, url: l.url, title: l.label || '', rank, icon: ic, icons });
+            ctx.emitDiag('sidebar_unknown_icon', 'warn', { chat_id: cid, url: cleanUrl, title: l.label || '', rank, icon: ic, icons });
           }
         }
         const iconsKey = icons.slice().sort().join(','), prev = prevSidebarByChat.get(cid);
         if (prio > 0) unindexedNewChats.delete(cid);
         if (prev && (prev.iconsKey !== iconsKey || prev.priority !== prio)) {
           if (prio > 0 || prev.priority > 0) lastSidebarChangeTs = Date.now();
-          ctx.emitDiag('sidebar_signal_changed', 'info', { chat_id: cid, url: l.url, title: l.label || '', rank, prev_icons: prev.icons, icons, prev_priority: prev.priority, priority: prio });
+          emitDiagThrottled('sidebar_signal_changed', 'info', { chat_id: cid, url: cleanUrl, title: l.label || '', rank, prev_icons: prev.icons, icons, prev_priority: prev.priority, priority: prio }, `sig:${cid}`, SIDEBAR_SIGNAL_COOLDOWN_MS);
         } else if (!prev && (prio > 0 || icons.length > 0)) {
           if (prio > 0) lastSidebarChangeTs = Date.now();
           else if (sidebarBaselineReady && rank > 0 && rank <= 3) unindexedNewChats.set(cid, Date.now() + NEW_CHAT_PROBE_MS);
-          ctx.emitDiag('sidebar_signal_changed', 'info', { chat_id: cid, url: l.url, title: l.label || '', rank, prev_icons: [], icons, prev_priority: 0, priority: prio });
+          emitDiagThrottled('sidebar_signal_changed', 'info', { chat_id: cid, url: cleanUrl, title: l.label || '', rank, prev_icons: [], icons, prev_priority: 0, priority: prio }, `sig:${cid}`, SIDEBAR_SIGNAL_COOLDOWN_MS);
         }
-        prevSidebarByChat.set(cid, { iconsKey, icons, priority: prio, rank, title: l.label || '', url: l.url });
+        prevSidebarByChat.set(cid, { iconsKey, icons, priority: prio, rank, title: l.label || '', url: cleanUrl });
       }
       if (links.length > 0) sidebarBaselineReady = true;
       for (const cid of [...prevSidebarByChat.keys()]) {
@@ -235,8 +249,11 @@
       if (passiveGuardEnabled() && !r.captchaChallenge && Array.isArray(report.sidebarLinks) && (r.hasAppShell || report.sidebarLinks.length === 0)) {
         r.sidebarLinks = report.sidebarLinks;
         if (r.hasAppShell && !r.authRequired && report.sidebarLinks.length > 0) {
-          sidebarCarrierTabId = tab.id;
-          diffSidebarSignals(report.sidebarLinks);
+          const curCarrier = sidebarCarrierTabId ? byTabId.get(sidebarCarrierTabId) : null;
+          if (!curCarrier || curCarrier.tabId === tab.id || !isHealthySidebarCarrier(curCarrier, now)) {
+            sidebarCarrierTabId = tab.id;
+            diffSidebarSignals(report.sidebarLinks);
+          }
         }
       } else if (!passiveGuardEnabled() || r.authRequired || r.captchaChallenge) {
         r.sidebarLinks = [];

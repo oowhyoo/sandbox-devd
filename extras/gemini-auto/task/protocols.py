@@ -290,9 +290,13 @@ def build_explore_promote_block(mission: dict) -> str:
     """Build concise explore-then-promote escalation rule for standalone non-read-only missions."""
     if not isinstance(mission, dict) or bool(mission.get("read_only")) or str(mission.get("epic_id") or "").strip():
         return ""
+    if bool(mission.get("repair_context")):
+        return ""
     if str(mission.get("task_type") or "").strip().lower() in _NON_CODE_TASK_TYPES:
         return ""
     mid = str(mission.get("id") or "M?").strip()
+    if mid.upper().startswith("CI-FIX"):
+        return ""
     model = str(mission.get("model") or "helium").strip().lower()
     if model == "helium":
         action = f"run `devctl -- gtask mission promote {mid} --escalate --files <f1,f2,...>` to hand discovered files to a neon planner"

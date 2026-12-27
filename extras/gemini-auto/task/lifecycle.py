@@ -11,6 +11,9 @@ from task.tier_quota import BudgetPolicy, DEFAULT_HARD_5H_PCT
 DEFAULT_IDLE_SPEC = "10m"
 SATURATED_5H_PCT = DEFAULT_HARD_5H_PCT
 _TERMINAL_WAIT_STATUSES = {"TURN_COMPLETED", "HALTED"}
+RECLAIMABLE_COMPLETED_STATUSES = frozenset({"TURN_COMPLETED", "POLICY_TAINTED"})
+CONTROL_RECLAIM_GRACE_SEC = 180
+_GRACE_PROTECTED_CONTROL_ROLES = frozenset({"critic", "meta_audit", "brain"})
 DEFAULT_WAIT_TIMEOUT = "10m"
 DEFAULT_WAIT_POLL_SEC = 0.25
 
@@ -187,13 +190,41 @@ def saturated_account_reason(snap: dict, task_model: str = "", policy: Optional[
     return _usage_saturation_reason(snap.get("usage"), hard_pct) or _cooldown_saturation_reason(snap.get("quota"), task_model)
 
 
+def is_control_reclaim_in_grace(
+    role: str,
+    snap: dict,
+    rec: Optional[dict] = None,
+    now_ts: Optional[float] = None,
+    grace_sec: int = CONTROL_RECLAIM_GRACE_SEC,
+) -> bool:
+    """Return True when a TURN_COMPLETED critic/meta_audit/brain lease is inside its inter-tool grace window."""
+    norm_role = str(role or "").strip().lower()
+    base_role = "brain" if norm_role.startswith("brain:") else norm_role
+    if base_role not in _GRACE_PROTECTED_CONTROL_ROLES:
+        return False
+    if str(snap.get("status") or "").strip().upper() == "POLICY_TAINTED":
+        return False
+    task_rec = rec if isinstance(rec, dict) else {}
+    anchor_ts = (
+        parse_iso_ts(snap.get("turn_completed_at"))
+        or parse_iso_ts(task_rec.get("turn_completed_at"))
+        or parse_iso_ts(snap.get("last_activity_at"))
+        or parse_iso_ts(task_rec.get("last_activity_at"))
+    )
+    if not anchor_ts:
+        return False
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    return (ref_now - anchor_ts) < grace_sec
+
+
 def _is_idle_completed(lease: dict, task: dict, override_sec: int, now_ts: float) -> bool:
-    if str(lease.get("status") or "") != "TURN_COMPLETED":
+    if str(lease.get("status") or "").strip().upper() not in RECLAIMABLE_COMPLETED_STATUSES:
         return False
     if not is_lease_safe_to_reclaim(lease, task):
         return False
-    if task.get("auto_release") and str(task.get("role") or "").strip().lower() != "worker":
-        return True
+    role = str(task.get("role") or "").strip().lower()
+    if task.get("auto_release") and role != "worker":
+        return not is_control_reclaim_in_grace(role, lease, task, now_ts=now_ts)
     threshold = override_sec or int(
         task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or parse_duration(DEFAULT_IDLE_SPEC)
     )

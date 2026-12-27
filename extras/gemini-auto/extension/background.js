@@ -710,7 +710,7 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
           ? await ui.performTrustedSidenavExpand(tid, () => serverRole && (serverMode === 'guard' || (serverMode === 'standby' && serverStopReason === 'captcha_challenge')))
           : { ok: false, reason: 'not_hub_or_history_tab' };
         const nextBackoff = sidenavBackoff.recordResult(sKey, res);
-        if (!res?.ok && res?.reason !== 'not_hub_or_history_tab') {
+        if (self.GautoUI.shouldEmitSidenavExpandDiag(res, nextBackoff)) {
           ctx.emitDiag('sidenav_expand_failed', 'warn', { url: tab?.url || '', reason: res?.reason || 'unknown', fail_count: nextBackoff.failCount });
         }
         sendResponse({ ...res, ...nextBackoff });

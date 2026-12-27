@@ -1262,5 +1262,47 @@ runHarnessTests([
     hZero.reportTab(2, { url: sorryUrl, captchaChallenge: true, hasAppShell: false });
     await hZero.pool.reconcile();
     assert.strictEqual(hZero.pool.isCaptchaHalt(), true, 'captchaGraceMs=0 must escalate immediately');
+  }],
+  ['cross_tab_sidebar_signal_diff_restricted_to_active_carrier_no_flapping', async function testCrossTabSidebarNoFlapping() {
+    const cleanUrl = 'https://gemini.google.com/app/chatflap0001';
+    const abuseUrl = cleanUrl + '?google_abuse=GOOGLE_ABUSE_EXEMPTION%3Dabc123';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      mode: 'guard',
+      passiveGuard: true,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true, title: 'Google Gemini' },
+        { id: 2, url: cleanUrl, pinned: false, title: 'Duplicate Tab' }
+      ]
+    });
+    const linksA = [{ url: abuseUrl, label: 'Flap Chat', rank: 1, icons: ['flag'], priority: 2 }];
+    const linksB = [{ url: cleanUrl, label: 'Flap Chat', rank: 1, icons: [], priority: 0 }];
+
+    // Tab 1 establishes initial baseline as active sidebar carrier
+    h.reportTab(1, { url: 'https://gemini.google.com/app', sidebarLinks: linksA });
+    let sigs = h.diags.filter((d) => d.kind === 'sidebar_signal_changed');
+    assert.strictEqual(sigs.length, 1, 'Initial carrier report must emit 1 sidebar_signal_changed');
+    assert.strictEqual(sigs[0].fields.chat_id, 'chatflap0001');
+    assert.strictEqual(sigs[0].fields.url, cleanUrl, 'Emitted URL must strip ?google_abuse= query string');
+
+    // Rapid alternating reports from Tab 2 (conflicting sidebar) and Tab 1 must NOT flap
+    for (let i = 0; i < 10; i++) {
+      h.advance(100);
+      h.reportTab(2, { url: cleanUrl, sidebarLinks: linksB });
+      h.advance(100);
+      h.reportTab(1, { url: 'https://gemini.google.com/app', sidebarLinks: linksA });
+    }
+    sigs = h.diags.filter((d) => d.kind === 'sidebar_signal_changed');
+    assert.strictEqual(sigs.length, 1, `Duplicate tab must not flap sidebar_signal_changed; got ${sigs.length}`);
+
+    // When active carrier Tab 1 navigates away, Tab 2 takes over and emits a genuine transition
+    h.advance(6000);
+    h.pool.markNavigating(1, 'https://gemini.google.com/app/otherchat01');
+    h.reportTab(2, {
+      url: cleanUrl,
+      sidebarLinks: [{ url: cleanUrl, label: 'Flap Chat', rank: 1, icons: ['progress_activity'], priority: 1 }]
+    });
+    sigs = h.diags.filter((d) => d.kind === 'sidebar_signal_changed');
+    assert.strictEqual(sigs.length, 2, 'Carrier failover must allow genuine sidebar_signal_changed transition');
   }]
 ]);

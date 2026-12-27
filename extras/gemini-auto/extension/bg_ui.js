@@ -201,5 +201,10 @@
     return { rehydrate, getState, reset, recordResult };
   }
 
-  self.GautoUI = { createForegroundUI, createSidenavBackoff };
+  function shouldEmitSidenavExpandDiag(res, nextBackoff) {
+    if (res?.ok || res?.reason === 'not_hub_or_history_tab') return false;
+    return res?.reason !== 'no_menu_button' || Number(nextBackoff?.failCount || 0) >= 2;
+  }
+
+  self.GautoUI = { createForegroundUI, createSidenavBackoff, shouldEmitSidenavExpandDiag };
 })();
