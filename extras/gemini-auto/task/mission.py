@@ -350,6 +350,8 @@ def _build_worker_prompt(
         notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
     if memory_block:
         notes.append(str(memory_block).strip())
+    if mission.get("ephemeral_avoid_hint"):
+        notes.append(str(mission["ephemeral_avoid_hint"]).strip())
     parts = [
         f"Execute Mission {mid}: {mission.get('title', '')} (target: {target}{wt_note}).",
         *notes,

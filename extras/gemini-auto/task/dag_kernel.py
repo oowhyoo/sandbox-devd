@@ -61,6 +61,7 @@ class MissionNode:
     run_at: str = ""
     recur: str = ""
     halt_reason: str = ""
+    avoid_account: str = ""
 
 @dataclass(frozen=True)
 class AccountBudget:
@@ -192,6 +193,7 @@ def mission_from_dict(raw: Mapping) -> MissionNode:
         needs_decomposition=bool(raw.get("needs_decomposition", False)),
         run_at=str(raw.get("run_at") or "").strip(), recur=str(raw.get("recur") or "").strip(),
         halt_reason=str(raw.get("last_halt_reason") or raw.get("halt_reason") or "").strip(),
+        avoid_account=str(raw.get("avoid_account") or "").strip(),
     )
 
 
@@ -606,11 +608,12 @@ def compute_next_refresh_at(accounts: Sequence[AccountBudget], model: str, polic
 def select_account_and_model(node: MissionNode, accounts: Sequence[AccountBudget], policy: Optional[BudgetPolicy] = None) -> Optional[tuple]:
     pol = policy or BudgetPolicy()
     req = str(node.model or "neon").strip().lower()
+    avoid = str(node.avoid_account or "").strip()
     candidates = []
     for acct in accounts:
         if not has_projected_headroom(acct, req, pol):
             continue
-        rank = account_rank_key(acct, req, pol)
+        rank = (1 if (avoid and acct.name == avoid) else 0,) + account_rank_key(acct, req, pol)
         candidates.append((rank, acct.name, req, False))
     if not candidates:
         return None

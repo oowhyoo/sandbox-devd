@@ -28,8 +28,10 @@ from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_audit import META_STATE_FILE, META_TITLE, _count_mission_demand, maybe_trigger_reactive_meta_audit
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_with_archive, run_mission_tick
 from task.parity import build_parity_readiness_map, format_patrol_account_row, run_idle_parity_gate
+from task.policy_recovery import handle_patrol_policy_taint
 from task.portfolio_patrol import run_portfolio_patrol
 from task.quota import QuotaStore, detect_quota_signal
+from task.snapshot import write_snapshot_file
 from task.repo_guard import cleanup_clean_worktree, inspect_repo_state
 from task.router import (
     build_account_budget,
@@ -335,13 +337,14 @@ def _inspect_active_tasks(store: TaskStore, qstore: QuotaStore, client_factory: 
             model = str(snap.get("model") or "neon")
             qstore.mark_cooldown(snap["account"], model, minutes=60, reason=f"quota_5h:{sig}")
             quota_hits.append({"task_id": tid, "account": snap["account"], "model": model, "signal": sig})
+        taint = handle_patrol_policy_taint(store.root, snap)
         summaries.append({
             "task_id": tid,
             "account": snap.get("account"),
             "model": snap.get("model"),
-            "status": snap.get("status"),
+            "status": "POLICY_TAINTED" if taint else snap.get("status"),
             "turn_seq": snap.get("turn_seq"),
-            "halt_reason": snap.get("halt_reason") or "",
+            "halt_reason": (taint.get("reason") or "policy_tainted") if taint else (snap.get("halt_reason") or ""),
         })
     return summaries, quota_hits
 
@@ -785,4 +788,5 @@ def cmd_patrol(
         "spool": spool_summary,
     }
     _append_patrol_log(store.root, entry)
+    write_snapshot_file(store, client_factory=client_factory)
     return entry
