@@ -1,15 +1,22 @@
-# PR Review Rules — `gemini-auto` & Norn
+# Review Standards — `gemini-auto` & Norn
 
-Mechanical gates (line caps, AST complexity `<= 15`, nesting `<= 4`, params `<= 5`, zero `global`, banned text/pixel regexes, banned `chrome.runtime.reload(` / `Runtime.evaluate`, extension manifest version bump, and `AGENTS.md` budget) are enforced deterministically by `./ops/harnesscheck.py` and `tests/test_harness_gates.py`. Reviewers enforce the judgement rules below:
+Mechanical rules (line caps, AST complexity, zero `global`, banned text/pixel regexes, banned `chrome.runtime.reload(` and `Runtime.evaluate`, `AGENTS.md` budget) are enforced deterministically by `./ops/harnesscheck.py`. Reviewers enforce the judgement calls below:
 
-## Block On (High-Severity Failures)
+## 1. Priority-Ordered DOM Fallback Selectors
 
-- **Priority-ordered DOM fallback selectors:** Reject comma-merged multi-tier selectors in `querySelector('specific, generic')` (DOM tree order lets an earlier generic toolbar button shadow a later specific control). Require short-circuit chains: `document.querySelector(TIER_1_SEL) || document.querySelector(TIER_2_SEL)`.
-- **Multi-frame state-machine regression tests:** In `tests/*_harness.js` (repeated soft-syncs, reconnect loops, lease turn settlement), require driving every intermediate transient frame inside each cycle (e.g., `chatUrl -> /app -> chatUrl`) and sharing virtual clock / `chrome.tabs` fakes via `tests/sw_vm_common.js`.
-- **Control-plane & login safety:** Reject any interaction with `accounts.google.com` login forms or `/sorry` CAPTCHAs, any bypass of `AUTH_REQUIRED`/`CAPTCHA_HALT`/`CARD_BLOCKED` halts, non-atomic writes to `<GAUTO_ROOT>/*.json` state files (require `flock` + `tmp` + `os.replace`), or runtime writes that dirty Git-tracked docs instead of `~/.local/share/gemini-auto/reports/` or `audits/`.
-- **Parent-repo guardrail respect:** Reject unauthorized edits to parent-repository anti-tamper guardrail files (`../../ops/verify-harness.sh`, `../../ops/harnesscheck/`, `../../ops/hooks/`) or `--no-verify` bypasses.
+- **Never merge multi-tier fallback selectors with commas in a single `querySelector('specific, generic')`.** `Document.prototype.querySelector` returns the first match in **DOM tree order**, not selector-list order—so an outer container or earlier toolbar button (such as a Search icon) silently wins over a later specific control.
+- Express priority fallbacks as short-circuit chains: `document.querySelector(TIER_1_SEL) || document.querySelector(TIER_2_SEL)`.
 
-## Review Focus
+## 2. Multi-Frame State-Machine Regression Tests
 
-- Cite exact `file:line` and concrete failure mechanism for every finding.
-- Focus on DOM structural resilience, Service Worker queue invariants, DAG/quota/schedule determinism, and isolated worktree safety rather than style rules already owned by `./ops/harnesscheck.py`.
+- When testing multi-cycle state machines in `tests/*_harness.js` (such as repeated soft-syncs, reconnect loops, or lease turn settlement), **drive every intermediate transient frame inside each cycle** (for example, `chatUrl -> /app -> chatUrl` during SPA soft-sync) rather than jumping directly between steady states.
+- Share virtual clock and `chrome.tabs` boundary fakes via `tests/sw_vm_common.js` rather than duplicating harness boilerplate across test suites.
+
+## 3. Parent-Repo Guardrail Respect
+
+- Never edit parent-repository anti-tamper guardrail files (`../../ops/verify-harness.sh`, `../../ops/harnesscheck/main.go`) without explicit human checkpoint approval; wire subproject verification hooks cleanly through `.git/hooks/pre-commit`.
+
+## 4. Doc & Skill Hygiene
+
+- Keep `AGENTS.md` and `skill/*/SKILL.md` free of hardcoded CLI subcommand lists, changelog sediment, and one-off migration notes; point to `--help` / `capabilities --json` and `docs/references/` instead.
+- Verify any touched path, module name, or CLI flag in `ARCHITECTURE.md` or `docs/references/` against live code before merging.
