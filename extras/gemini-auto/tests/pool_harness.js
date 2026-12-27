@@ -912,5 +912,27 @@ runHarnessTests([
     await h.pool.reconcile();
     assert.strictEqual(h.getMode(), 'standby', 'Non-challenge standby must not auto-resume');
     assert.strictEqual(h.autoResumes.length, 1);
+  }],
+  ['probes_newly_appeared_rank1_chat_without_icons_after_baseline', async function testProbesNewRank1Chat() {
+    const h = createPoolHarness({
+      maxTabs: 3,
+      initialTabs: [{ id: 1, url: 'https://gemini.google.com/app', pinned: true, active: false }]
+    });
+    h.reportHub([
+      { url: 'https://gemini.google.com/app/existing1', label: 'Existing 1', rank: 1, icons: ['more_vert'], priority: 0 },
+      { url: 'https://gemini.google.com/app/existing2', label: 'Existing 2', rank: 2, icons: ['more_vert'], priority: 0 }
+    ]);
+    await h.pool.reconcile();
+    assert.strictEqual(h.tabs.filter((t) => !t.pinned).length, 0, 'Baseline priority-0 chats must not be opened');
+
+    h.reportHub([
+      { url: 'https://gemini.google.com/app/newchat99', label: 'New Manual Chat', rank: 1, icons: ['more_vert'], priority: 0 },
+      { url: 'https://gemini.google.com/app/existing1', label: 'Existing 1', rank: 2, icons: ['more_vert'], priority: 0 },
+      { url: 'https://gemini.google.com/app/existing2', label: 'Existing 2', rank: 3, icons: ['more_vert'], priority: 0 }
+    ]);
+    await h.pool.reconcile();
+    const opened = h.tabs.filter((t) => !t.pinned);
+    assert.strictEqual(opened.length, 1, 'Expected new rank-1 priority-0 chat to be probed into PASSIVE pool');
+    assert.strictEqual(opened[0].url, 'https://gemini.google.com/app/newchat99');
   }]
 ]);

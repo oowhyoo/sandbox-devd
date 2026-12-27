@@ -12,6 +12,7 @@
   const HUB_IDLE_RELOAD_MS = 180000;
   const HUB_HEALTHY_IDLE_RELOAD_MS = 1800000;
   const HUB_SAMPLE_STALE_MS = 60000;
+  const NEW_CHAT_PROBE_MS = 180000;
   const HOT_PIN_MS = 600000;
   const REMOTE_STALL_MS = 120000;
   const DEAD_STREAM_MS = 15000;
@@ -49,8 +50,9 @@
   function createPoolController(ctx) {
     const byTabId = new Map();
     const bouncedUrls = new Map();
-    const prevSidebarByChat = new Map();
+    const prevSidebarByChat = new Map(), unindexedNewChats = new Map();
     const seenUnknownIcons = new Set();
+    let sidebarBaselineReady = false;
     const diagCooldowns = new Map();
     let authState = 'CHECKING';
     let authOkSince = 0;
@@ -119,15 +121,18 @@
           }
         }
         const iconsKey = icons.slice().sort().join(','), prev = prevSidebarByChat.get(cid);
+        if (prio > 0) unindexedNewChats.delete(cid);
         if (prev && (prev.iconsKey !== iconsKey || prev.priority !== prio)) {
           if (prio > 0 || prev.priority > 0) lastSidebarChangeTs = Date.now();
           ctx.emitDiag('sidebar_signal_changed', 'info', { chat_id: cid, url: l.url, title: l.label || '', rank, prev_icons: prev.icons, icons, prev_priority: prev.priority, priority: prio });
         } else if (!prev && (prio > 0 || icons.length > 0)) {
           if (prio > 0) lastSidebarChangeTs = Date.now();
+          else if (sidebarBaselineReady && rank > 0 && rank <= 3) unindexedNewChats.set(cid, Date.now() + NEW_CHAT_PROBE_MS);
           ctx.emitDiag('sidebar_signal_changed', 'info', { chat_id: cid, url: l.url, title: l.label || '', rank, prev_icons: [], icons, prev_priority: 0, priority: prio });
         }
         prevSidebarByChat.set(cid, { iconsKey, icons, priority: prio, rank, title: l.label || '', url: l.url });
       }
+      if (links.length > 0) sidebarBaselineReady = true;
       for (const cid of [...prevSidebarByChat.keys()]) {
         if (!seenNow.has(cid)) prevSidebarByChat.delete(cid);
       }
@@ -519,6 +524,7 @@
       if (!hubReady) return;
 
       for (const [bu, exp] of bouncedUrls.entries()) { if (exp <= now) bouncedUrls.delete(bu); }
+      for (const [uc, exp] of unindexedNewChats.entries()) { if (exp <= now) unindexedNewChats.delete(uc); }
       for (const l of links) {
         if ((Number(l.priority) || 0) > 0 && bouncedUrls.has(normUrl(l.url))) {
           const cid = chatIdOf(l.url);
@@ -533,8 +539,8 @@
         if (isStaleFlag(r)) staleFlagUrls.add(normUrl(eff));
       }
       const desired = links
-        .filter((l) => (Number(l.priority) || 0) > 0 && normUrl(l.url) && !skip.has(normUrl(l.url)))
-        .sort((a, b) => (staleFlagUrls.has(normUrl(a.url)) ? 1 : 0) - (staleFlagUrls.has(normUrl(b.url)) ? 1 : 0))
+        .filter((l) => ((Number(l.priority) || 0) > 0 || unindexedNewChats.has(chatIdOf(l.url))) && normUrl(l.url) && !skip.has(normUrl(l.url)))
+        .sort((a, b) => (staleFlagUrls.has(normUrl(a.url)) ? 1 : 0) - (staleFlagUrls.has(normUrl(b.url)) ? 1 : 0) || ((Number(b.priority) || 0) > 0 ? 1 : 0) - ((Number(a.priority) || 0) > 0 ? 1 : 0))
         .slice(0, Math.max(1, passiveBudget - 1));
       const desiredSet = new Set(desired.map((l) => normUrl(l.url)));
       const mounted = new Set();
