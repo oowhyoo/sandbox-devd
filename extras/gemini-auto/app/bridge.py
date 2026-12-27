@@ -439,13 +439,13 @@ class ExtensionBridge:
             if not self.stopping:
                 writer.close()
 
-    async def _require_ws_and_env(self, wake: bool, renew: bool = False) -> bool:
+    async def _require_ws_and_env(self, wake: bool, renew: bool = False, allow_captcha: bool = False) -> bool:
         if not self.ws_ready.is_set():
             try:
                 await asyncio.wait_for(self.ws_ready.wait(), timeout=self.cfg.ws_wait_sec)
             except asyncio.TimeoutError as exc:
                 raise BridgeHTTPError(503, "ERR_EXTENSION_DISCONNECTED", "extension WebSocket not connected") from exc
-        if self.summary["captcha_halt"]:
+        if self.summary["captcha_halt"] and not allow_captcha:
             raise BridgeHTTPError(503, "ERR_CAPTCHA_HALT", "captcha challenge active")
         if self.summary["auth_state"] == "AUTH_REQUIRED":
             raise BridgeHTTPError(503, "ERR_AUTH_REQUIRED", "Google session signed out")
@@ -565,7 +565,7 @@ class ExtensionBridge:
                 self.write_status(running=True)
             return st, doc
         if (method, path) == ("GET", "/v1/leases"):
-            await self._require_ws_and_env(wake=False)
+            await self._require_ws_and_env(wake=False, allow_captcha=True)
             return await self._call_ext_rpc("list_leases", {})
         if (method, path) == ("POST", "/v1/leases"):
             return await self._dispatch_create_lease(body)
@@ -617,7 +617,7 @@ class ExtensionBridge:
         simple = {("GET", ()): "get_lease", ("DELETE", ()): "release_lease", ("POST", ("stop",)): "stop_turn"}
         action = simple.get((method, tuple(tail)))
         if action:
-            await self._require_ws_and_env(wake=False)
+            await self._require_ws_and_env(wake=False, allow_captcha=True)
             return await self._call_ext_rpc(action, {"lease_id": lid})
         if (method, tail) == ("POST", ["send"]):
             await self._require_ws_and_env(wake=True)

@@ -12,6 +12,10 @@ QUOTA_VERSION = 1
 CONTROL_PLANE_ROLES = frozenset({"meta_audit", "critic", "exception_wake", "commander"})
 
 
+def is_captcha_cooldown_reason(reason: object) -> bool:
+    return "captcha" in str(reason or "").strip().lower()
+
+
 def is_control_plane_role(role: object) -> bool:
     norm = str(role or "").strip().lower()
     return norm in CONTROL_PLANE_ROLES or norm.startswith("brain:")
@@ -613,15 +617,24 @@ class QuotaStore:
         }
 
     def mark_cooldown(self, account: str, model: str, minutes: int = DEFAULT_COOLDOWN_MINUTES, reason: str = "quota_5h") -> dict:
+        eff_model = str(model or "*")
+        eff_reason = str(reason or "quota_5h")
+        if is_captcha_cooldown_reason(eff_reason):
+            return {
+                "account": str(account),
+                "model": eff_model,
+                "reason": eff_reason,
+                "skipped": True,
+                "live_gated": True,
+            }
         ts = time.time()
         mins = max(1, int(minutes))
         until_ts = ts + mins * 60
-        eff_model = str(model or "*")
         key = f"{account}:{eff_model}"
         entry = {
             "account": str(account),
             "model": eff_model,
-            "reason": str(reason or "quota_5h"),
+            "reason": eff_reason,
             "until_ts": int(until_ts),
             "until_iso": _iso_from_ts(until_ts),
         }
@@ -631,6 +644,23 @@ class QuotaStore:
             doc["cooldowns"][key] = entry
             write_json_atomic(self.path, doc)
         return dict(entry, key=key)
+
+    def clear_captcha_cooldowns(self, account: str = "") -> list:
+        ts = time.time()
+        removed = []
+        prefix = f"{account}:" if account else ""
+        with _FileLock(self.lock_path):
+            doc = _read_quota_doc(self.path)
+            _prune_doc(doc, ts)
+            for key, entry in list(doc["cooldowns"].items()):
+                if prefix and not key.startswith(prefix):
+                    continue
+                if isinstance(entry, dict) and is_captcha_cooldown_reason(entry.get("reason")):
+                    doc["cooldowns"].pop(key, None)
+                    removed.append(key)
+            if removed:
+                write_json_atomic(self.path, doc)
+        return removed
 
     def clear_cooldown(self, account: str, model: str = "") -> list:
         ts = time.time()

@@ -26,11 +26,13 @@ from task.quota import (
     QuotaStore,
     classify_account_leases,
     hours_until_weekly_reset,
+    is_captcha_cooldown_reason,
     is_weekly_reset_imminent,
     minutes_until_5h_reset,
     next_5h_reset_ts,
 )
 from task.store import TaskError, TaskStore
+from task.vnc_ux import has_active_sorry_tab, is_account_challenged, is_account_live_healthy
 
 MAX_WORKER_LEASES = 5
 DEFAULT_USAGE_STALE_SEC = 1800
@@ -90,6 +92,11 @@ def _apply_ok_health(snap: dict, doc: dict) -> None:
     snap["running"] = True
     if doc.get("auth_state"):
         snap["auth_state"] = str(doc["auth_state"])
+    if snap.get("auth_state") == "OK" and not snap.get("has_sorry_tab") and not bool(doc.get("captcha_halt")):
+        snap["captcha_halt"] = False
+        halt_low = str(snap.get("recent_halt_reason") or "").strip().lower()
+        if "captcha" in halt_low or "auth" in halt_low:
+            snap["recent_halt_reason"] = ""
     raw_leases = doc.get("active_leases")
     if isinstance(raw_leases, int) and not isinstance(raw_leases, bool):
         snap["active_leases"] = max(0, raw_leases)
@@ -116,6 +123,7 @@ def _merge_health(snap: dict, status_code: int, doc: dict) -> None:
 def inspect_account(ctx: AccountContext, client_factory: Callable = _default_client) -> dict:
     status = read_account_status(ctx)
     active_leases = count_active_leases(status)
+    has_sorry = has_active_sorry_tab(status)
     snap = {
         "name": ctx.name,
         "vnc_port": ctx.vnc_port,
@@ -126,6 +134,8 @@ def inspect_account(ctx: AccountContext, client_factory: Callable = _default_cli
         "active_leases": active_leases,
         "free_slots": max(0, MAX_WORKER_LEASES - active_leases),
         "recent_halt_reason": str(status.get("stop_reason") or ""),
+        "has_sorry_tab": has_sorry,
+        "captcha_halt": bool(status.get("captcha_halt")) or has_sorry,
         "usage": status.get("usage") if isinstance(status.get("usage"), dict) else None,
         "warm_pool": status.get("warm_pool") if isinstance(status.get("warm_pool"), dict) else None,
     }
@@ -134,6 +144,8 @@ def inspect_account(ctx: AccountContext, client_factory: Callable = _default_cli
     _merge_health(snap, st_code, doc)
     snap["free_slots"] = max(0, MAX_WORKER_LEASES - snap["active_leases"])
     qstore = QuotaStore(root=ctx.root)
+    if is_account_live_healthy(snap):
+        qstore.clear_captcha_cooldowns(ctx.name)
     snap["quota"] = qstore.summarize_account(ctx.name)
     return snap
 
@@ -189,7 +201,7 @@ def _extract_cooldowns(quota: dict) -> tuple:
     cds: list = []
     cd_until: list = []
     for item in quota.get("cooldowns") or []:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or is_captcha_cooldown_reason(item.get("reason")):
             continue
         model = str(item.get("model") or "").strip().lower()
         if not model:
@@ -231,8 +243,12 @@ def build_account_budget(
     usage = snap.get("usage") if isinstance(snap.get("usage"), dict) else {}
     leases = _resolve_lease_breakdown(snap, quota, in_flight_models, in_flight_meta)
     free = int(snap.get("free_slots") or 0)
-    halt = str(snap.get("recent_halt_reason") or "").strip().upper()
-    auth = halt if halt in _HALT_STATES else str(snap.get("auth_state") or "UNKNOWN").strip().upper()
+    challenged, chal_reason = is_account_challenged(snap)
+    if challenged:
+        auth = "CAPTCHA_HALT" if chal_reason == "captcha_challenge" else "AUTH_REQUIRED"
+    else:
+        halt = str(snap.get("recent_halt_reason") or "").strip().upper()
+        auth = halt if halt in _HALT_STATES else str(snap.get("auth_state") or "UNKNOWN").strip().upper()
     ext_lag = 1 if (latest_ext and parse_ext_version(snap.get("ext_version")) < latest_ext) else 0
     return account_from_dict({
         "name": snap.get("name", ""),

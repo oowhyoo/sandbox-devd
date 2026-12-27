@@ -596,5 +596,29 @@ runHarnessTests([
     assert.strictEqual(res.data.warm_hit, false, 'Fallback to cold tab must report warm_hit=false');
     assert.strictEqual(h.tabs.some((t) => t.id === 88), false, 'Broken warm tab must be closed');
     assert.strictEqual(h.getWarmReplenishCalls(), 1);
+  }],
+  ['other_tab_captcha_halt_does_not_interrupt_healthy_leased_tab', async function testOtherTabCaptchaDoesNotInterruptHealthyLease() {
+    const h = createLeaseHarness();
+    const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Healthy worker', model: 'neon' });
+    const lid = created.data.lease_id;
+    const tid = Number(created.data.target_id);
+    h.poolRecs.set(tid, { turnSeq: 1, phase: 'THINKING', isGenerating: true, anyPendingCard: false, activeStreams: new Set(['s1']), lastClickTs: 0, awaitingNewDocFrom: '' });
+    // Simulate another tab hitting /sorry -> global captchaHalt=true, but this leased tab is still healthy
+    h.setCaptchaHalt(true);
+    const healthyView = await h.leaseCtl.handleRpc('get_lease', { lease_id: lid });
+    assert.strictEqual(healthyView.data.lease.status, 'RUNNING', 'Healthy leased tab must remain RUNNING when another tab hits /sorry');
+    // New dispatch must still be paused with 503 ERR_CAPTCHA_HALT
+    let createErr = null;
+    try {
+      await h.leaseCtl.handleRpc('create_lease', { prompt: 'Paused dispatch', model: 'neon' });
+    } catch (e) {
+      createErr = e;
+    }
+    assert(createErr && createErr.httpStatus === 503 && createErr.code === 'ERR_CAPTCHA_HALT', `Expected 503 ERR_CAPTCHA_HALT, got ${createErr}`);
+    // If THIS leased tab itself hits /sorry, it reports CAPTCHA_HALT
+    const rec = h.poolRecs.get(tid);
+    rec.captchaChallenge = true;
+    const chalView = await h.leaseCtl.handleRpc('get_lease', { lease_id: lid });
+    assert.strictEqual(chalView.data.lease.status, 'CAPTCHA_HALT', 'Challenged leased tab itself must report CAPTCHA_HALT');
   }]
 ]);

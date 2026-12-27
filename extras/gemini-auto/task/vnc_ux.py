@@ -13,17 +13,69 @@ VNC_AUTO_STOP_GRACE_SEC = 30.0
 _CHALLENGE_REASONS = ("captcha_challenge", "auth_required", "captcha_halt")
 
 
+def has_active_sorry_tab(doc: Optional[dict]) -> bool:
+    """Return True if any tab in status/snapshot is currently on /sorry, recaptcha, or CAPTCHA_HALT."""
+    if not isinstance(doc, dict):
+        return False
+    for tab in doc.get("tabs") or []:
+        if not isinstance(tab, dict):
+            continue
+        url = str(tab.get("url") or "").lower()
+        if "/sorry" in url or "recaptcha" in url or str(tab.get("state") or "").upper() == "CAPTCHA_HALT":
+            return True
+    return False
+
+
 def is_account_challenged(doc: Optional[dict]) -> tuple:
     """Return (True, reason) if an account status/snapshot requires CAPTCHA or login action."""
     if not isinstance(doc, dict):
         return False, ""
     auth = str(doc.get("auth_state") or "").strip().upper()
     halt = str(doc.get("stop_reason") or doc.get("recent_halt_reason") or "").strip().lower()
-    if auth == "CAPTCHA_HALT" or doc.get("captcha_halt") is True or "captcha" in halt:
+    if (
+        auth == "CAPTCHA_HALT"
+        or doc.get("captcha_halt") is True
+        or doc.get("has_sorry_tab") is True
+        or has_active_sorry_tab(doc)
+        or "captcha" in halt
+    ):
         return True, "captcha_challenge"
     if auth == "AUTH_REQUIRED" or "auth" in halt:
         return True, "auth_required"
     return False, ""
+
+
+def is_account_live_healthy(snap: Optional[dict]) -> bool:
+    """Return True when live polling confirms running, auth_state==OK, and zero /sorry tabs."""
+    if not isinstance(snap, dict) or not snap.get("running"):
+        return False
+    if str(snap.get("auth_state") or "").strip().upper() != "OK":
+        return False
+    return not is_account_challenged(snap)[0]
+
+
+def _strip_snapshot_captcha_cooldowns(snap: dict) -> None:
+    quota = snap.get("quota")
+    if not isinstance(quota, dict) or not isinstance(quota.get("cooldowns"), list):
+        return
+    quota["cooldowns"] = [
+        c for c in quota["cooldowns"]
+        if not (isinstance(c, dict) and "captcha" in str(c.get("reason") or "").lower())
+    ]
+
+
+def clear_recovered_captcha_cooldowns(qstore, snaps: list) -> list:
+    """Auto-clear any persisted captcha_challenge cooldowns for accounts confirmed healthy."""
+    cleared = []
+    for snap in snaps or []:
+        if not is_account_live_healthy(snap):
+            continue
+        name = str(snap.get("name") or "").strip()
+        if not name:
+            continue
+        cleared.extend(qstore.clear_captcha_cooldowns(name))
+        _strip_snapshot_captcha_cooldowns(snap)
+    return cleared
 
 
 def resolve_lan_ip(lan_ip_fn: Optional[Callable] = None) -> str:

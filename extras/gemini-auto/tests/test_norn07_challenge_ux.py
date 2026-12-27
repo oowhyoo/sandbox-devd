@@ -12,13 +12,16 @@ if str(_ROOT / "app") not in sys.path:
 import account_ctx
 import gauto_ops
 from bridge import BridgeConfig, ExtensionBridge
+from task.dispatcher import DispatcherConfig, dispatch_once
 from task.patrol import cmd_patrol
+from task.quota import QuotaStore, is_captcha_cooldown_reason
 from task.snapshot import cmd_snapshot, format_snapshot_text
 from task.store import TaskStore
 from task.vnc_ux import (
     VNC_AUTO_STOP_GRACE_SEC,
     build_vnc_url,
     describe_human_action,
+    has_active_sorry_tab,
     is_account_challenged,
     read_vnc_ux_state,
     reconcile_challenge_vnc,
@@ -259,6 +262,150 @@ class Norn07ChallengeUxTest(unittest.TestCase):
             self.assertIn(f"VNC: {expected_url}", gauto_ops.format_account_row(row))
             self.assertTrue(is_account_challenged({"stop_reason": "auth_required"})[0])
             self.assertEqual(describe_human_action("alpha", 6081, {"auth_state": "OK"})["needs_human_action"], False)
+
+    def test_quota_store_skips_captcha_cooldown_and_clears_legacy_while_keeping_quota(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            qstore = QuotaStore(root=root)
+            self.assertTrue(is_captcha_cooldown_reason("captcha_challenge"))
+            self.assertTrue(is_captcha_cooldown_reason("CAPTCHA_HALT"))
+            self.assertFalse(is_captcha_cooldown_reason("quota_5h"))
+
+            # mark_cooldown must NOT persist long captcha_challenge cooldowns
+            skipped = qstore.mark_cooldown("alpha", "*", minutes=30, reason="captcha_challenge")
+            self.assertTrue(skipped.get("skipped"))
+            self.assertTrue(skipped.get("live_gated"))
+            self.assertIsNone(qstore.is_cooled_down("alpha", "neon"))
+
+            # Genuine quota_5h cooldown still persists normally
+            qstore.mark_cooldown("alpha", "neon", minutes=60, reason="quota_5h")
+            self.assertIsNotNone(qstore.is_cooled_down("alpha", "neon"))
+
+            # Inject a legacy 30m captcha_challenge cooldown directly into quota_state.json
+            doc = json.loads(qstore.path.read_text(encoding="utf-8"))
+            doc["cooldowns"]["alpha:*"] = {
+                "account": "alpha",
+                "model": "*",
+                "reason": "captcha_challenge",
+                "until_ts": 9999999999,
+                "until_iso": "2286-11-20T17:46:39Z",
+            }
+            qstore.path.write_text(json.dumps(doc), encoding="utf-8")
+
+            removed = qstore.clear_captcha_cooldowns("alpha")
+            self.assertEqual(removed, ["alpha:*"])
+            self.assertIsNone(qstore.is_cooled_down("alpha", "helium"))
+            self.assertIsNotNone(qstore.is_cooled_down("alpha", "neon"), "quota_5h cooldown must be preserved")
+
+    def test_live_state_gating_pauses_only_while_sorry_exists_and_resumes_zero_wait(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            acct_dir = root / "accounts" / "alpha"
+            (acct_dir / "state").mkdir(parents=True, exist_ok=True)
+            (acct_dir / "account.json").write_text(json.dumps({"name": "alpha", "vnc_port": 6081}), encoding="utf-8")
+            (root / "config.json").write_text(json.dumps({"default_account": "alpha", "accounts": {"alpha": {"vnc_port": 6081}}}), encoding="utf-8")
+            (root / "missions.json").write_text(json.dumps({
+                "config": {"enabled": True, "target_concurrency": 1},
+                "missions": [{"id": "M-CAP", "priority": 10, "status": "PENDING", "model": "helium", "title": "Resume on solve"}],
+            }), encoding="utf-8")
+
+            # Seed a legacy 30m captcha_challenge cooldown on disk
+            (root / "quota_state.json").write_text(json.dumps({
+                "version": 1,
+                "dispatches": [],
+                "cooldowns": {
+                    "alpha:*": {
+                        "account": "alpha",
+                        "model": "*",
+                        "reason": "captcha_challenge",
+                        "until_ts": 9999999999,
+                        "until_iso": "2286-11-20T17:46:39Z",
+                    }
+                },
+                "mission_starts": {},
+                "mission_roi": [],
+            }), encoding="utf-8")
+
+            # Phase 1: Active /sorry tab exists -> new dispatches paused (zero 30m cooldown added)
+            (acct_dir / "state" / "status.json").write_text(json.dumps({
+                "running": True,
+                "mode": "standby",
+                "stop_reason": "captcha_challenge",
+                "auth_state": "OK",
+                "captcha_halt": True,
+                "active_leases": 0,
+                "tabs": [{"role": "HUB", "url": "https://www.google.com/sorry/index", "state": "CAPTCHA_HALT"}],
+            }), encoding="utf-8")
+            self.assertTrue(has_active_sorry_tab(json.loads((acct_dir / "state" / "status.json").read_text(encoding="utf-8"))))
+
+            live_state = {"healthy": False, "created": []}
+
+            class _LiveClient:
+                def health(self):
+                    if live_state["healthy"]:
+                        return 200, {"ok": True, "auth_state": "OK", "active_leases": 0}
+                    return 503, {"ok": False, "error": {"code": "ERR_CAPTCHA_HALT"}}
+
+                def list_leases(self):
+                    return 200, {"ok": True, "leases": []}
+
+                def create_lease(self, prompt, model="helium", idle_timeout_sec=7200, title="", request_id="", files=None):
+                    live_state["created"].append({"model": model, "title": title})
+                    return 201, {"ok": True, "lease_id": "l_cap_1", "chat_url": "https://gemini.google.com/app/cap1", "status": "RUNNING"}
+
+                def wake_supervisor(self):
+                    return 200, {"ok": True}
+
+            store = TaskStore(root=root)
+            r_paused = dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1, max_concurrency=1), client_factory=lambda _s: _LiveClient())
+            self.assertEqual(r_paused["dispatched"], [], "Active /sorry tab must pause new dispatches")
+
+            # Phase 2: All tabs leave /sorry and auth_state==OK -> auto-clears legacy cooldown and dispatches immediately with zero wait
+            live_state["healthy"] = True
+            (acct_dir / "state" / "status.json").write_text(json.dumps({
+                "running": True,
+                "mode": "guard",
+                "stop_reason": None,
+                "auth_state": "OK",
+                "captcha_halt": False,
+                "active_leases": 0,
+                "tabs": [{"role": "HUB", "url": "https://gemini.google.com/app", "state": "WATCHING"}],
+            }), encoding="utf-8")
+            r_resumed = dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1, max_concurrency=1), client_factory=lambda _s: _LiveClient())
+            self.assertEqual(len(r_resumed["dispatched"]), 1, "Zero-wait dispatch must resume immediately once /sorry clears")
+            self.assertEqual(r_resumed["dispatched"][0]["account"], "alpha")
+            self.assertEqual(QuotaStore(root=root).summarize_account("alpha")["cooldowns"], [])
+
+    def test_bridge_allows_healthy_lease_reads_during_captcha_halt_while_blocking_new_dispatches(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td) / "state"
+            cfg = BridgeConfig(state_dir=state_dir, sock_path=state_dir / "sup.sock")
+            bridge = ExtensionBridge(cfg=cfg)
+            bridge.ws_ready.set()
+            bridge.summary["captcha_halt"] = True
+            bridge.summary["auth_state"] = "OK"
+            rpc_calls = []
+
+            async def fake_rpc(action, payload, timeout=45.0):
+                rpc_calls.append((action, payload))
+                return 200, {"ok": True, "lease_id": payload.get("lease_id", ""), "status": "RUNNING"}
+
+            bridge._call_ext_rpc = fake_rpc
+
+            async def run_checks():
+                # Reading/listing existing healthy leases works during captcha_halt
+                st_get, doc_get = await bridge._dispatch_http("GET", "/v1/leases/l_healthy", {})
+                self.assertEqual((st_get, doc_get["status"]), (200, "RUNNING"))
+                st_ls, _ = await bridge._dispatch_http("GET", "/v1/leases", {})
+                self.assertEqual(st_ls, 200)
+                # New dispatches and wake remain paused with 503 ERR_CAPTCHA_HALT
+                for method, path in (("POST", "/v1/leases"), ("POST", "/v1/wake")):
+                    with self.assertRaises(Exception) as ctx:
+                        await bridge._dispatch_http(method, path, {"prompt": "hi"})
+                    self.assertEqual(getattr(ctx.exception, "code", ""), "ERR_CAPTCHA_HALT")
+
+            asyncio.run(run_checks())
+            self.assertEqual([c[0] for c in rpc_calls], ["get_lease", "list_leases"])
 
 
 if __name__ == "__main__":

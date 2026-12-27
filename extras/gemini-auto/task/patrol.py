@@ -40,7 +40,7 @@ from task.router import (
 from task.service import cmd_ls, cmd_prune, cmd_read, cmd_rm
 from task.spool import process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, task_title_match_rank, utc_now_iso, write_json_atomic, write_text_atomic
-from task.vnc_ux import is_account_challenged, reconcile_challenge_vnc
+from task.vnc_ux import clear_recovered_captcha_cooldowns, is_account_challenged, reconcile_challenge_vnc
 
 PATROL_LOG_MAX_LINES = 200
 STALE_TMP_AGE_SEC = 3600
@@ -323,12 +323,12 @@ def _cleanup_terminal_worktrees(root: pathlib.Path) -> list:
 
 
 def _record_sandbox_halts(snaps: list, qstore: QuotaStore, vnc_by_acct: Optional[dict] = None) -> list:
+    clear_recovered_captcha_cooldowns(qstore, snaps)
     alerts = []
     for s in snaps:
         challenged, fallback = is_account_challenged(s)
         if challenged:
             reason = str(s.get("recent_halt_reason") or "").lower() or fallback
-            qstore.mark_cooldown(s["name"], "*", minutes=30, reason=reason)
             vinfo = (vnc_by_acct or {}).get(s["name"]) or {}
             alerts.append({"account": s["name"], "reason": reason, "vnc_port": s.get("vnc_port"), "vnc_url": vinfo.get("vnc_url")})
     return alerts
