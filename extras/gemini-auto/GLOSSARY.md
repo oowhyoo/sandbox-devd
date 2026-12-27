@@ -59,7 +59,7 @@ The host-side memory store (`task/memory.py`, under `<GAUTO_ROOT>/memory/`) comp
 _Avoid_: chat cache, prompt dump
 
 **Quota Cooldown**:
-A per-(**Account Sandbox**, model) temporary backoff window recorded on the host when a model hits its 5-hour rolling quota or a sandbox halts on CAPTCHA/auth, steering `--auto` dispatch to fail over to another healthy **Account Sandbox** or downgrade from `neon` to `helium`.
+A per-(**Account Sandbox**, model) temporary backoff window recorded on the host when a model hits its 5-hour rolling quota or a sandbox halts on CAPTCHA/auth, steering `--auto` dispatch to fail over to another healthy **Account Sandbox** or emit `DEFERRED_QUOTA_WAIT`. Quota-driven silent `neon -> helium` downshifting is disabled (`ADR-010`); model fallback to `helium` occurs only with explicit `--fallback`.
 _Avoid_: rate-limit flag, ban timer, throttle cache
 
 **Patrol Loop**:

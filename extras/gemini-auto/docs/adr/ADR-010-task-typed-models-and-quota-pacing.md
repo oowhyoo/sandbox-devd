@@ -8,7 +8,7 @@ status: accepted
 
 ## Context
 
-Under `ADR-008` and `ADR-009`, `task/quota.py`, `task/dag_kernel.py`, `task/router.py`, and `task/commander.py` silently downshifted `neon -> helium` whenever a sandbox reached `current_pct >= 60%` or non-imminent `weekly_pct >= 75%`. In production operation across multi-account sandboxes (`pro`, `pro01`), this created three structural defects:
+Under `ADR-008` and `ADR-009`, `task/quota.py`, `task/dag_kernel.py`, `task/router.py`, and the since-retired `task/commander.py` silently downshifted `neon -> helium` whenever a sandbox reached `current_pct >= 60%` or non-imminent `weekly_pct >= 75%`. In production operation across multi-account sandboxes (`pro`, `pro01`), this created three structural defects:
 
 1. **Task-type quality drift**: Complex architectural, debugging, or verification missions explicitly configured for `neon` were silently downgraded to `helium` based on transient 5h utilization rather than task requirements.
 2. **Split scoring & blind 5h reset windows**: `task/router.py` and `task/dag_kernel.py` maintained separate ranking functions, and neither parsed `current_reset` (the 5h rolling reset countdown), missing opportunities to burn expiring 5h quota windows before rollover.
@@ -19,7 +19,7 @@ Under `ADR-008` and `ADR-009`, `task/quota.py`, `task/dag_kernel.py`, `task/rout
 Decouple model selection from quota pressure and replace silent downshifting with unified 5h-reset-aware routing, model-weighted in-flight burn reservation, and concurrency pacing:
 
 1. **Task-Typed Fixed Models (Zero Silent Downshift)**:
-   - Remove quota-driven silent `neon -> helium` downshifting across `task/quota.py` (`should_downshift_model` disabled), `task/dag_kernel.py` (`select_account_and_model`), `task/router.py` (`_select_auto_sandbox`), `task/commander.py` (`_send_or_spawn_commander`), and `task/meta_audit.py`.
+   - Remove quota-driven silent `neon -> helium` downshifting across `task/quota.py` (`should_downshift_model` disabled), `task/dag_kernel.py` (`select_account_and_model`), `task/router.py` (`_select_auto_sandbox`), the since-retired `task/commander.py` (`_send_or_spawn_commander`, replaced by stateless `task/exception_wake.py`), and `task/meta_audit.py`.
    - Model selection is governed strictly by task type / mission config (`model`). Explicit CLI `-a/--account <name>` override continues to bypass `--auto` routing and honor the requested account and model verbatim.
 
 2. **Unified Reset-Window-Aware Account Scoring (`task/dag_kernel.py` -> `task/router.py`, `task/dispatcher.py`, `task/patrol.py`)**:

@@ -6,6 +6,8 @@ status: accepted
 
 # Event-Driven DAG Kernel and Semantic Brain Separation
 
+> **Partially superseded by [ADR-010](ADR-010-task-typed-models-and-quota-pacing.md):** Quota-driven silent `neon -> helium` downshifting (at `60%`/`75%`), fixed `target_concurrency=2..3`, and the legacy `commander_state.md` / `sync_commander_state` sync path are retired. Current runtime uses task-typed fixed models (explicit `--fallback` only), dynamic tier-weighted per-account pacing, and `missions.json` as the single source of truth.
+
 ## Context & Commander-Mode Baseline Metrics
 
 Operating an LLM (`neon`) as the polling Field Commander and state-keeper (`commander_state.md` + 2-minute `gtask-patrol.timer`) exposed two structural limits: low fleet utilization and lossy prose state sync (e.g., `commander_state.md` silently dropping 5 `ARCH-*` cards and leaving live `RUNNING` mission `META-03` as `PENDING` in `missions.json`).
@@ -29,7 +31,7 @@ At baseline, both online sandboxes (`pro` and `pro01`) had `4/5` free worker lea
 Separate **deterministic scheduling** from **semantic reasoning**:
 
 1. **Pure Deterministic DAG Kernel (`task/dag_kernel.py`)**: Owns DAG dependency resolution, cycle/missing-dependency validation, per-repo/per-worktree/scoped mutex locking, quota-aware account and model-tier budgeting, and 2–3x concurrent dispatch selection. It performs zero I/O, zero network calls, and burns zero LLM tokens.
-2. **Event-Driven Dispatcher (`task/dispatcher.py`, converged with `task/mission.py` & `task/patrol.py`)**: Reacts to lease state transitions immediately (<5s) via `inotify` using `task/dag_kernel.py` over `missions.json` as the single source of truth, enforces `task/repo_guard.py` preflight checks, injects and records **3-Tier Agent Memory** (`task/memory.py`), and deterministically syncs `commander_state.md` (`sync_commander_state`) when present. Legacy `patrol_queue.json` and Macro Observer scheduling paths are retired; `gtask patrol` serves as a watchdog/keepalive (preserving `META-06` dead-stream stall recovery and running memory maintenance).
+2. **Event-Driven Dispatcher (`task/dispatcher.py`, converged with `task/mission.py` & `task/patrol.py`)**: Reacts to lease state transitions immediately (<5s) via `inotify` using `task/dag_kernel.py` over `missions.json` as the single source of truth, enforces `task/repo_guard.py` preflight checks, and injects and records **3-Tier Agent Memory** (`task/memory.py`). Legacy `commander_state.md` / `sync_commander_state`, `patrol_queue.json`, and Macro Observer scheduling paths are retired; `gtask patrol` serves as a watchdog/keepalive (preserving `META-06` dead-stream stall recovery and running memory maintenance).
 3. **Semantic LLM Brains (`neon` / `helium`, `role: "brain:<trigger>"`)**: Never run as polling schedulers or Markdown state copiers. They wake strictly on the **4 exact triggers** below and are reclaimed automatically on completion/halt.
 4. **3-Tier Agent Memory (`task/memory.py`)**: Injects Top-3 relevant playbooks (`<= 900` chars) on worker dispatch (`build_prompt_memory_block`), records idempotent completion/failure outcomes and distills avoidance rules (`record_mission_outcome`), and prunes stale or low-help-rate playbooks during `gtask patrol` and `gtask meta-audit` (`run_memory_maintenance` + `get_memory_summary`).
 
@@ -51,9 +53,9 @@ Separate **deterministic scheduling** from **semantic reasoning**:
 
 ### 3. Quota Budgeter (Reset-Window Aware)
 - Hard exclusions: offline sandbox (`running=False`), halted sandbox (`AUTH_REQUIRED` / `CAPTCHA_HALT`), zero free lease slots (`active_leases >= max_leases`), `weekly_pct >= 98%`, or `turns_5h >= max_turns_5h_per_account`.
-- Automatic model tier downshift (`neon -> helium`): triggered when `current_pct >= 60%`, when `weekly_pct >= 75%` and weekly reset is **not** imminent, or when `neon` is in cooldown—unless the mission sets `pin_model=True`.
+- Automatic model tier downshift (`neon -> helium`): *(superseded by `ADR-010`)* quota-driven silent downshifting at `60%`/`75%` is disabled (`task/quota.py:should_downshift_model` is a no-op returning the requested model unchanged); fallback to `helium` occurs only with explicit `--fallback`.
 - Account ranking favors: (1) below soft thresholds (`current_pct < 85%`, `weekly_pct < 90%` or `weekly_reset_imminent`), (2) no downshift needed, (3) expiring weekly headroom (`weekly_reset_imminent=True` with remaining headroom), (4) lowest `current_pct`, lowest `active_leases`, lowest `turns_5h`, and account name tie-break.
-- Multi-worker selection (`target_concurrency=2..3`) simulates each granted lease against a local budget copy so concurrent dispatches balance cleanly across `pro` and `pro01`.
+- Multi-worker selection *(superseded by `ADR-010` dynamic tier-weighted per-account pacing; explicit `target_concurrency`/`max_concurrency` still honored when configured)* simulates each granted lease against a local budget copy so concurrent dispatches balance cleanly across active sandboxes.
 
 ### 4. Exact 4 Semantic-Brain Wake Triggers
 LLM brains (`WakeTrigger`) wake **only** on these four conditions:
