@@ -185,3 +185,5 @@ def integrate_verified_mission(mission: dict) -> dict:
     if not ok:
         return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
     return _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
+
+worktree_is_dirty = _worktree_is_dirty

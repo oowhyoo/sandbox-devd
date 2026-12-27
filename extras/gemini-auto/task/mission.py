@@ -6,7 +6,7 @@ from typing import Callable, Optional
 from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
-from task.integrator import integrate_verified_mission
+from task.integrator import integrate_verified_mission, worktree_is_dirty
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
 from task.reports import append_mission_report, format_report_path_hint
 from task.schedule import compute_next_run_at, normalize_recur, normalize_run_at, parse_run_at
@@ -346,6 +346,11 @@ def _build_worker_prompt(
             "do NOT bypass hooks or edit guarded harness files—implement, verify full tests/harness gates, "
             "and leave verified changes ready for human commit]"
         )
+    elif worktree:
+        notes.append(
+            f"[commit_contract: before running `devctl -- gtask mission done {mid}`, stage and git commit "
+            f"all verified changes on branch {worktree['branch']} so the worktree is clean (never use --no-verify)]"
+        )
     if repo_state and repo_state.get("dirty") and not worktree:
         notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
     if memory_block:
@@ -496,6 +501,20 @@ def _apply_mission_done_fields(target: dict, notes: str, verified: bool, now: st
         target["verified_at"] = now
 
 
+def _enforce_clean_worktree_for_worker_done(target: dict, mid: str, verified: bool) -> None:
+    if verified or bool(target.get("commit_deferred")):
+        return
+    wt_path = str(target.get("worktree_path") or "").strip()
+    if not wt_path or not pathlib.Path(wt_path).exists():
+        return
+    if worktree_is_dirty(wt_path):
+        branch = str(target.get("worktree_branch") or "mission branch").strip()
+        raise TaskError(
+            "ERR_WORKTREE_DIRTY",
+            f"Mission {mid} worktree has uncommitted changes at {wt_path}; stage and git commit verified changes on {branch} before running `gtask mission done` (never use --no-verify).",
+            2,
+        )
+
 def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str) -> Optional[dict]:
     if not verified or not str(target.get("worktree_branch") or "").strip():
         _apply_mission_done_fields(target, notes, verified, now)
@@ -549,6 +568,7 @@ def _cmd_mission_done(
             if mid in set(read_done_ids(fresh)):
                 return {"ok": True, "action": "done", "id": mid, "status": "DONE", "already_done": True}
             raise TaskError("ERR_UNKNOWN_MISSION", f"Unknown mission {mid!r}", 2)
+        _enforce_clean_worktree_for_worker_done(target, mid, verified)
         last_task_id = str(target.get("last_task_id") or "").strip()
         int_res = _apply_integration_outcome(target, notes, verified, utc_now_iso())
         final_status = str(target.get("status") or "DONE")

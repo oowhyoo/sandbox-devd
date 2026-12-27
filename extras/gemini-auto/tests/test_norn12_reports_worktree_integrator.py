@@ -254,5 +254,46 @@ class TestNorn12ReportsWorktreeIntegrator(unittest.TestCase):
             self.assertIn("line1 = 200", (repo / "app.py").read_text(encoding="utf-8"))
 
 
+
+    def test_worker_prompt_commit_contract_and_dirty_worktree_done_gate(self):
+        from task.mission import _build_worker_prompt
+        from task.store import TaskError, write_json_atomic
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            repo = pathlib.Path(td) / "repo"
+            _init_git_repo(repo)
+            wt = prepare_mission_worktree(str(repo), "N12-GATE", root / "worktrees")
+
+            prompt_wt = _build_worker_prompt({"id": "N12-GATE", "title": "T", "repo": str(repo)}, root, worktree=wt, repo_state={"commit_deferred": False})
+            self.assertIn("commit_contract", prompt_wt)
+            self.assertIn(wt["branch"], prompt_wt)
+
+            prompt_def = _build_worker_prompt({"id": "N12-GATE", "title": "T", "repo": str(repo)}, root, worktree=wt, repo_state={"commit_deferred": True})
+            self.assertNotIn("commit_contract", prompt_def)
+            self.assertIn("commit_deferred", prompt_def)
+
+            # Dirty worktree blocks worker (unverified) mission done
+            (pathlib.Path(wt["target_path"]) / "uncommitted.txt").write_text("wip\n", encoding="utf-8")
+            store = TaskStore(root=root)
+            write_json_atomic(root / "missions.json", {
+                "config": {"enabled": True},
+                "missions": [{
+                    "id": "N12-GATE", "priority": 10, "repo": str(repo), "status": "IN_PROGRESS",
+                    "worktree_path": wt["target_path"], "worktree_branch": wt["branch"],
+                }],
+            })
+            with self.assertRaises(TaskError) as ctx:
+                cmd_mission(store, action="done", opts={"id": "N12-GATE", "notes": "forgot to commit"})
+            self.assertEqual(ctx.exception.code, "ERR_WORKTREE_DIRTY")
+
+            # After committing inside worktree, worker mission done succeeds cleanly
+            subprocess.run(["git", "add", "uncommitted.txt"], cwd=wt["target_path"], check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: commit before done"], cwd=wt["target_path"], check=True, capture_output=True)
+            res = cmd_mission(store, action="done", opts={"id": "N12-GATE", "notes": "committed cleanly"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "DONE")
+
+
 if __name__ == "__main__":
     unittest.main()
