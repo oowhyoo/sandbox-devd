@@ -9,7 +9,7 @@ from account_ctx import resolve_root
 from task.store import TaskStore, _FileLock, write_json_atomic
 
 QUOTA_VERSION = 1
-CONTROL_PLANE_ROLES = frozenset({"meta_audit", "critic", "exception_wake", "commander"})
+CONTROL_PLANE_ROLES = frozenset({"meta_audit", "critic", "exception_wake", "commander", "quota_harvester"})
 
 
 def is_captcha_cooldown_reason(reason: object) -> bool:

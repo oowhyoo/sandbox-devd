@@ -22,6 +22,7 @@ DEFAULT_HARD_WEEKLY_PCT = 98.0
 DEFAULT_DOWNSHIFT_5H_PCT = 60.0
 DEFAULT_DOWNSHIFT_WEEKLY_PCT = 75.0
 DEFAULT_5H_IMMINENT_MINS = 90.0
+DEFAULT_ELASTIC_5H_MAX_PCT = 50.0
 DEFAULT_MODEL_5H_COSTS = (("neon", 12.0), ("helium", 6.0), ("carbon", 18.0))
 DEFAULT_DEFER_REFRESH_SEC = 900
 IN_FLIGHT_REFRESH_SEC = 300
@@ -209,15 +210,7 @@ def _norm_str_tuple(items: object, dedup_sort: bool = False) -> tuple:
 
 
 def _norm_cd_until(items: object) -> tuple:
-    out = []
-    for k, v in items or ():
-        key = str(k).strip().lower()
-        num = _opt_num(v)
-        if key and num is not None:
-            out.append((key, num))
-    return tuple(out)
-
-
+    return tuple((str(k).strip().lower(), num) for k, v in (items or ()) if str(k).strip() and (num := _opt_num(v)) is not None)
 def account_from_dict(raw: Mapping) -> AccountBudget:
     usage = raw.get("usage") if isinstance(raw.get("usage"), Mapping) else {}
     cur_pct = _opt_float(raw.get("current_pct", usage.get("current_pct")))
@@ -249,13 +242,9 @@ def account_from_dict(raw: Mapping) -> AccountBudget:
 
 def normalize_repo_key(raw: str) -> str:
     cleaned = str(raw or "").strip().replace("\\", "/")
-    if not cleaned:
-        return ""
-    if cleaned == "~":
-        return "~"
-    norm = posixpath.normpath(cleaned)
-    return norm.rstrip("/") or "/"
-
+    if not cleaned or cleaned == "~":
+        return cleaned
+    return posixpath.normpath(cleaned).rstrip("/") or "/"
 
 def derive_lock_key(node: MissionNode) -> str:
     scope = normalize_lock_scope(node.lock_scope)
@@ -267,25 +256,16 @@ def derive_lock_key(node: MissionNode) -> str:
     repo_key = normalize_repo_key(node.repo)
     if not repo_key:
         return f"mission:{node.id}"
-    if scope:
-        return f"repo:{repo_key}#scope:{scope}"
-    return f"repo:{repo_key}"
-
+    return f"repo:{repo_key}#scope:{scope}" if scope else f"repo:{repo_key}"
 
 def _split_repo_scope(lock_key: str) -> tuple:
     if not lock_key.startswith("repo:"):
         return "", ""
     body = lock_key[len("repo:"):]
-    if "#scope:" not in body:
-        return body, ""
-    repo_part, scope_part = body.split("#scope:", 1)
-    return repo_part, scope_part
-
+    return tuple(body.split("#scope:", 1)) if "#scope:" in body else (body, "")
 
 def _scopes_overlap(scope_a: str, scope_b: str) -> bool:
-    if not scope_a or not scope_b:
-        return True
-    if scope_a == scope_b:
+    if not scope_a or not scope_b or scope_a == scope_b:
         return True
     return scope_a.startswith(f"{scope_b}/") or scope_b.startswith(f"{scope_a}/")
 
@@ -472,6 +452,16 @@ def is_5h_imminent(acct: AccountBudget, policy: Optional[BudgetPolicy] = None) -
     return acct.mins_to_5h_reset is not None and -5.0 <= acct.mins_to_5h_reset <= pol.imminent_5h_mins
 
 
+def is_expiring_5h_elastic(acct: AccountBudget, policy: Optional[BudgetPolicy] = None) -> bool:
+    pol = policy or BudgetPolicy()
+    if not _acct_online_and_weekly_ok(acct, pol) or not is_5h_imminent(acct, pol):
+        return False
+    if acct.current_pct is None or acct.current_pct >= DEFAULT_ELASTIC_5H_MAX_PCT:
+        return False
+    proj = compute_projected_5h_pct(acct, pol)
+    return proj is None or proj < pol.soft_5h_pct
+
+
 def _acct_online_and_weekly_ok(acct: AccountBudget, policy: BudgetPolicy) -> bool:
     if not acct.running or acct.auth_state in _HALT_STATES or acct.free_slots <= 0:
         return False
@@ -541,6 +531,11 @@ def _acct_is_admittable(acct: AccountBudget, policy: BudgetPolicy) -> bool:
     return proj is None or proj < policy.hard_5h_pct
 
 
+def _elastic_boosted_cap(admittable: Sequence[AccountBudget], base_cap: int, pol: BudgetPolicy) -> int:
+    bonus = sum(1 for a in admittable if is_expiring_5h_elastic(a, pol))
+    return min(base_cap + bonus, sum(a.max_leases for a in admittable)) if bonus > 0 else 0
+
+
 def compute_pacing_state(accounts: Sequence[AccountBudget], policy: Optional[BudgetPolicy] = None) -> PacingSummary:
     pol = policy or BudgetPolicy()
     base_cap = max(1, min(pol.target_concurrency, pol.max_concurrency))
@@ -550,6 +545,9 @@ def compute_pacing_state(accounts: Sequence[AccountBudget], policy: Optional[Bud
     admittable = [a for a in online if _acct_is_admittable(a, pol)]
     if not admittable:
         return PacingSummary("deferred", 0, base_cap, "projected_headroom_exhausted")
+    boosted = _elastic_boosted_cap(admittable, base_cap, pol)
+    if boosted > 0:
+        return PacingSummary("elastic_burn", boosted, base_cap, "expiring_5h_elastic_boost")
     if any(_acct_is_cool(a, pol) for a in admittable):
         return PacingSummary("normal", base_cap, base_cap, "healthy_headroom")
     if any(_acct_is_moderate(a, pol) for a in admittable):
@@ -669,9 +667,14 @@ def _deadlock_mission_ids(nodes: Sequence[MissionNode], cycles: Sequence[tuple],
     return tuple(sorted(ids))
 
 
-def _verify_ids(nodes: Sequence[MissionNode]) -> tuple:
-    return tuple(sorted(n.id for n in nodes if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)))
+def _critic_model_for_node(node: MissionNode) -> str:
+    scope = node.lock_scope
+    is_doc = node.read_only or scope.startswith(("docs", "doc")) or scope.endswith(".md") or node.id.upper().startswith(("DOC-", "AUDIT-"))
+    return "helium" if is_doc else "neon"
 
+def _critic_wake_events(nodes: Sequence[MissionNode]) -> list:
+    pending = sorted((n for n in nodes if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)), key=lambda n: (n.priority, n.id))
+    return [WakeEvent(WakeTrigger.ANTI_LAZINESS_VERIFICATION, (n.id,), _critic_model_for_node(n), f"completed work {n.id} requires 1:1 verification", compute_blocker_fingerprint("anti_laziness_verification", {"mission_ids": [n.id]})) for n in pending]
 
 def _evaluate_wake_triggers(nodes: Sequence[MissionNode], dag_issues: tuple, efficiency: Optional[Mapping], stalled_queue: bool, now_ts: Optional[float]) -> list:
     cycles, missing_deps = dag_issues
@@ -679,9 +682,7 @@ def _evaluate_wake_triggers(nodes: Sequence[MissionNode], dag_issues: tuple, eff
     decomp = tuple(sorted(n.id for n in nodes if n.status == "PENDING" and n.needs_decomposition))
     if decomp:
         events.append(WakeEvent(WakeTrigger.DAG_DECOMPOSITION, decomp, "neon", "missions require DAG decomposition", compute_blocker_fingerprint("dag_decomposition", {"mission_ids": list(decomp)})))
-    verify = _verify_ids(nodes)
-    if verify:
-        events.append(WakeEvent(WakeTrigger.ANTI_LAZINESS_VERIFICATION, verify, "neon", "completed work requires structural verification", compute_blocker_fingerprint("anti_laziness_verification", {"mission_ids": list(verify)})))
+    events.extend(_critic_wake_events(nodes))
     deadlocked = _deadlock_mission_ids(nodes, cycles, missing_deps, stalled_queue, now_ts=now_ts)
     if deadlocked:
         fp = compute_deadlock_fingerprint(deadlocked, {n.id: n for n in nodes if n.id}, cycles, missing_deps)

@@ -24,8 +24,15 @@ from task.mission import (
     cmd_mission,
     read_missions,
 )
-from task.quota import is_5h_reset_imminent, is_weekly_reset_imminent
+from swarm.lease_client import UnixLeaseClient
+from task.quota import is_5h_reset_imminent, is_weekly_reset_imminent, minutes_until_5h_reset
+from task.service import cmd_new
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
+
+HARVESTER_ROLE = "quota_harvester"
+HARVESTER_TITLE = "Norn Quota Harvester"
+HARVESTER_COOLDOWN_SEC = 1800
+EXPIRING_IDLE_5H_MAX_PCT = 50.0
 
 PORTFOLIO_STATE_FILE = "portfolio_patrol_state.json"
 PORTFOLIO_LOCK_FILE = ".portfolio_patrol.lock"
@@ -477,4 +484,120 @@ def run_portfolio_patrol(
         "suppressed": suppressed,
         "enqueued": enqueued,
         "enqueue_error": enqueue_error,
+    }
+
+
+def _classify_expiring_idle_account(snap: object, ts: float) -> Optional[dict]:
+    if not isinstance(snap, dict):
+        return None
+    healthy = bool(snap.get("running")) and str(snap.get("auth_state") or "").upper() == "OK"
+    if not healthy or int(snap.get("free_slots") or 0) < 1:
+        return None
+    usage = snap.get("usage") if isinstance(snap.get("usage"), dict) else {}
+    p5 = _extract_pct(usage, "current_pct")
+    if p5 is None or p5 >= EXPIRING_IDLE_5H_MAX_PCT or not is_5h_reset_imminent(usage, now_ts=ts):
+        return None
+    mins = minutes_until_5h_reset(usage, now_ts=ts)
+    return {
+        "name": str(snap.get("name") or ""),
+        "current_pct": p5,
+        "mins_to_5h_reset": round(float(mins), 1) if mins is not None else 0.0,
+        "free_slots": int(snap.get("free_slots") or 0),
+    }
+
+
+def find_expiring_idle_accounts(snaps: list, now_ts: Optional[float] = None) -> list:
+    """Return online accounts with mins_to_5h_reset <= 90, current_pct < 50, and free slots."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    hits = [entry for snap in (snaps or []) if (entry := _classify_expiring_idle_account(snap, ts)) is not None]
+    hits.sort(key=lambda a: (a["mins_to_5h_reset"], a["current_pct"], a["name"]))
+    return hits
+
+
+def build_quota_harvester_prompt(accounts: list, signals: list, root: pathlib.Path) -> str:
+    """Build a strictly read-only Quota Harvester prompt to mint 2-3 zero-conflict micro-missions."""
+    acct_desc = ", ".join(
+        f"{a['name']} (5h={a['current_pct']:.0f}%, resets_in={a['mins_to_5h_reset']:.0f}m)"
+        for a in accounts[:4]
+    )
+    seed_desc = "; ".join(
+        f"{s['repo_name']}:{s['kind']} ({s['summary'][:60]})"
+        for s in (signals or [])[:4]
+    ) or "scan active repos under ~/projects"
+    protected = ", ".join(FORBIDDEN_CORE_PATHS)
+    return " ".join([
+        f"[Norn Quota Harvester] Expiring 5h quota is sitting idle with zero runnable missions ({acct_desc}).",
+        f"Seed signals: {seed_desc}.",
+        f"Mission: Perform a strictly READ-ONLY inspection (never edit source files directly) and mint 2-3 zero-conflict, high-ROI micro-missions (tests, docs, or code hygiene) via `~/.local/bin/devctl -- gtask mission add` into {root / DEFAULT_MISSIONS_FILE}.",
+        "Rules: Every minted mission MUST use either `--read-only` or `--worktree true` with disjoint `--lock-scope` so all 2-3 can execute concurrently without conflicts; respect the <=20% self-infra queue cap (priority >= 20); NEVER touch protected harness files (" + protected + ").",
+        "Finish cleanly in one turn after enqueuing the 2-3 micro-missions.",
+    ])
+
+
+def _record_harvester_wake(root: pathlib.Path, task_id: str, account: str, now_ts: float) -> int:
+    with _FileLock(pathlib.Path(root) / PORTFOLIO_LOCK_FILE):
+        fresh = read_portfolio_state(root)
+        fresh["epoch"] += 1
+        fresh["updated_at"] = utc_now_iso()
+        fresh["last_harvester_ts"] = int(now_ts)
+        fresh["last_harvester_task_id"] = str(task_id or "")
+        fresh["last_harvester_account"] = str(account or "")
+        write_json_atomic(pathlib.Path(root) / PORTFOLIO_STATE_FILE, fresh)
+        return fresh["epoch"]
+
+
+def maybe_wake_quota_harvester(
+    store: TaskStore,
+    snaps: list,
+    opts: Optional[dict] = None,
+    client_factory: Callable = UnixLeaseClient,
+) -> Optional[dict]:
+    """Wake a read-only Quota Harvester subagent when no runnable missions exist and expiring 5h quota sits idle."""
+    cfg = opts if isinstance(opts, dict) else {}
+    if cfg.get("has_runnable"):
+        return None
+    now_ts = time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"])
+    expiring = find_expiring_idle_accounts(snaps, now_ts=now_ts)
+    if not expiring:
+        return None
+    state = read_portfolio_state(store.root)
+    guards = evaluate_stagnation_guards(state)
+    if guards["stagnated"]:
+        return {"ok": True, "triggered": False, "skipped": True, "reason": "stagnation_paused", "expiring_accounts": expiring}
+    cooldown = max(0, int(cfg.get("cooldown_sec") if cfg.get("cooldown_sec") is not None else HARVESTER_COOLDOWN_SEC))
+    last_ts = float(state.get("last_harvester_ts") or 0.0)
+    if not cfg.get("force") and (now_ts - last_ts) < cooldown:
+        return {"ok": True, "triggered": False, "skipped": True, "reason": "harvester_cooldown", "expiring_accounts": expiring}
+    target = expiring[0]
+    signals = scan_portfolio_repos(projects_root=cfg.get("projects_root"), now_ts=now_ts) if cfg.get("projects_root") else []
+    if cfg.get("dry_run"):
+        return {"ok": True, "triggered": True, "dry_run": True, "account": target["name"], "model": "helium", "role": HARVESTER_ROLE, "expiring_accounts": expiring}
+    task_opts = {
+        "account": target["name"],
+        "auto": False,
+        "model": "helium",
+        "fallback": False,
+        "reuse": False,
+        "title": HARVESTER_TITLE,
+        "role": HARVESTER_ROLE,
+        "idle": "30m",
+        "max_steers": 4,
+        "prompt": build_quota_harvester_prompt(expiring, signals, store.root),
+    }
+    try:
+        res = cmd_new(store, task_opts, client_factory=client_factory)
+    except TaskError as exc:
+        return {"ok": False, "triggered": False, "error": exc.code, "message": exc.message, "expiring_accounts": expiring}
+    tid = str(res.get("task_id") or "")
+    epoch = _record_harvester_wake(store.root, tid, target["name"], now_ts)
+    return {
+        "ok": True,
+        "triggered": True,
+        "skipped": False,
+        "account": target["name"],
+        "model": "helium",
+        "role": HARVESTER_ROLE,
+        "task_id": tid,
+        "epoch": epoch,
+        "expiring_accounts": expiring,
     }

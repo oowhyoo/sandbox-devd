@@ -195,6 +195,8 @@ def should_use_worktree(
         return m_wt
     if m.get("worktree_path") or m.get("worktree_branch"):
         return True
+    if m.get("read_only"):
+        return False
     c_wt = _parse_opt_bool(c.get("use_worktrees"))
     if c_wt is not None:
         return c_wt
@@ -224,6 +226,7 @@ def prepare_mission_worktree(
         "worktree_path": str(wt_dir),
         "target_path": str(target_path),
         "branch": branch,
+        "dirty_main_checkout": bool(state.get("dirty")),
     }
 
 

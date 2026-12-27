@@ -35,6 +35,7 @@ from task.dag_kernel import (
     SchedulePlan,
     WakeEvent,
     WakeTrigger,
+    _consume_account_slot,
     account_from_dict,
     mission_from_dict,
     plan_dispatch,
@@ -43,6 +44,7 @@ from task.dag_kernel import (
 )
 from task.anomalies import detect_policy_tainted
 from task.memory import build_prompt_memory_block, record_mission_outcome
+from task.meta_audit import CRITIC_ROLE, CRITIC_TITLE, build_critic_prompt, select_critic_model
 from task.policy_recovery import recover_policy_tainted_mission
 from task.mission import (
     DEFAULT_MISSIONS_FILE,
@@ -54,6 +56,7 @@ from task.mission import (
     write_missions_compacted,
 )
 from task.parity import enrich_dispatch_accounts
+from task.portfolio_patrol import maybe_wake_quota_harvester
 from task.quota import QuotaStore
 from task.router import (
     build_account_budget,
@@ -337,71 +340,74 @@ def _wake_dedup_key(event: WakeEvent) -> str:
     return f"{event.trigger.value}:{','.join(event.mission_ids)}"
 
 
-def _dispatch_single_wake(
-    store: TaskStore,
-    event: WakeEvent,
-    choice: tuple,
-    cfg: DispatcherConfig,
-    client_factory: Callable,
-) -> dict:
+def _wake_task_opts(event: WakeEvent, choice: tuple, root: pathlib.Path, mission: Optional[dict]) -> dict:
+    acct_name, eff_model, _ = choice
+    is_critic = event.trigger == WakeTrigger.ANTI_LAZINESS_VERIFICATION and len(event.mission_ids) == 1
+    mid = event.mission_ids[0] if is_critic else ""
+    prompt = build_critic_prompt(mission, root, reason="verify_pending") if (is_critic and mission) else _build_wake_prompt(event, root)
+    return {
+        "account": acct_name, "auto": False, "model": eff_model, "fallback": False, "reuse": False,
+        "title": f"{CRITIC_TITLE}: {mid}" if is_critic else f"GTask Brain ({event.trigger.value})",
+        "role": CRITIC_ROLE if is_critic else f"brain:{event.trigger.value}",
+        "idle": "30m" if is_critic else "1h", "max_steers": 4 if is_critic else 8, "prompt": prompt,
+    }
+
+
+def _dispatch_single_wake(store: TaskStore, event: WakeEvent, choice: tuple, cfg: DispatcherConfig, extra: tuple) -> dict:
+    client_factory, mission = extra
     acct_name, eff_model, downshifted = choice
+    is_critic = event.trigger == WakeTrigger.ANTI_LAZINESS_VERIFICATION and len(event.mission_ids) == 1
     entry = {
-        "trigger": event.trigger.value,
-        "mission_ids": list(event.mission_ids),
-        "account": acct_name,
-        "model": eff_model,
-        "downshifted": downshifted,
-        "dry_run": cfg.dry_run,
+        "trigger": event.trigger.value, "mission_ids": list(event.mission_ids), "account": acct_name,
+        "model": eff_model, "downshifted": downshifted, "dry_run": cfg.dry_run,
+        "role": CRITIC_ROLE if is_critic else f"brain:{event.trigger.value}",
     }
     if not cfg.dry_run:
-        opts = {
-            "account": acct_name,
-            "auto": False,
-            "model": eff_model,
-            "fallback": False,
-            "reuse": False,
-            "title": f"GTask Brain ({event.trigger.value})",
-            "role": f"brain:{event.trigger.value}",
-            "idle": "1h",
-            "max_steers": 8,
-            "prompt": _build_wake_prompt(event, store.root),
-        }
-        entry["task_id"] = cmd_new(store, opts, client_factory=client_factory).get("task_id", "")
+        entry["task_id"] = cmd_new(store, _wake_task_opts(event, choice, store.root, mission), client_factory=client_factory).get("task_id", "")
     return entry
 
 
-def dispatch_wake_events(
-    store: TaskStore,
-    wake_events: Sequence[WakeEvent],
-    accounts: Sequence[AccountBudget],
-    cfg: DispatcherConfig,
-    client_factory: Callable = UnixLeaseClient,
-) -> list:
+def _load_mission_map(root: pathlib.Path) -> dict:
+    doc = _read_json_dict(root / DEFAULT_MISSIONS_FILE) or {}
+    return {str(m["id"]): m for m in (doc.get("missions") or []) if isinstance(m, dict) and m.get("id")}
+
+
+def _resolve_wake_target(event: WakeEvent, by_id: dict) -> tuple:
+    is_one_critic = event.trigger == WakeTrigger.ANTI_LAZINESS_VERIFICATION and len(event.mission_ids) == 1
+    mission = by_id.get(event.mission_ids[0]) if is_one_critic else None
+    return mission, (select_critic_model(mission) if mission else event.recommended_model)
+
+
+def _process_single_wake(store: TaskStore, event: WakeEvent, cfg: DispatcherConfig, ctx: dict) -> tuple:
+    btype = event.trigger.value
+    dedup_key = _wake_dedup_key(event) if (event.trigger == WakeTrigger.ANTI_LAZINESS_VERIFICATION and len(event.mission_ids) == 1) else btype
+    fp = event.state_fingerprint or compute_blocker_fingerprint(btype, {"mission_ids": sorted(event.mission_ids), "reason": event.reason})
+    fire, skip_reason, _ = evaluate_fingerprint_dedup(ctx["state"], dedup_key, fp, {"now_ts": ctx["now_ts"], "cooldown_sec": cfg.wake_cooldown_sec, "force": cfg.force, "cooldown_reason": "wake_cooldown"})
+    if not fire:
+        return {"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": skip_reason, "state_fingerprint": fp}, ctx["sim_accounts"]
+    mission, req_model = _resolve_wake_target(event, ctx["by_id"])
+    choice = select_account_and_model(MissionNode(id=f"wake:{btype}", model=req_model), ctx["sim_accounts"], ctx["policy"])
+    if choice is None:
+        return {"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": "quota_unavailable", "state_fingerprint": fp}, ctx["sim_accounts"]
+    entry = _dispatch_single_wake(store, event, choice, cfg, (ctx["client_factory"], mission))
+    entry["state_fingerprint"] = fp
+    if not cfg.dry_run:
+        ctx["last_wakes"][_wake_dedup_key(event)] = int(ctx["now_ts"])
+        record_blocker_fingerprint(ctx["state"], dedup_key, fp, {"last_wake_ts": int(ctx["now_ts"]), "last_wake_at": utc_now_iso(), "last_task_id": entry.get("task_id", ""), "mission_ids": list(event.mission_ids)})
+    return entry, _consume_account_slot(ctx["sim_accounts"], choice[0], choice[1])
+
+def dispatch_wake_events(store: TaskStore, wake_events: Sequence[WakeEvent], accounts: Sequence[AccountBudget], cfg: DispatcherConfig, client_factory: Callable = UnixLeaseClient) -> list:
     state_path = store.root / DISPATCHER_STATE_FILE
     state = _read_json_dict(state_path) or {}
     last_wakes = dict(state.get("last_wake_ts") or {}) if isinstance(state.get("last_wake_ts"), dict) else {}
     now_ts = time.time()
-    policy = build_budget_policy(store.root, target_concurrency=cfg.target_concurrency, max_concurrency=cfg.max_concurrency, now_ts=now_ts)
+    ctx = {"state": state, "last_wakes": last_wakes, "now_ts": now_ts, "policy": build_budget_policy(store.root, target_concurrency=cfg.target_concurrency, max_concurrency=cfg.max_concurrency, now_ts=now_ts), "by_id": _load_mission_map(store.root), "sim_accounts": list(accounts), "client_factory": client_factory}
     results = []
     for event in wake_events:
         if event.trigger not in _AUTHORIZED_WAKE_TRIGGERS:
             continue
-        btype = event.trigger.value
-        fp = event.state_fingerprint or compute_blocker_fingerprint(btype, {"mission_ids": sorted(event.mission_ids), "reason": event.reason})
-        fire, skip_reason, _ = evaluate_fingerprint_dedup(state, btype, fp, {"now_ts": now_ts, "cooldown_sec": cfg.wake_cooldown_sec, "force": cfg.force, "cooldown_reason": "wake_cooldown"})
-        if not fire:
-            results.append({"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": skip_reason, "state_fingerprint": fp})
-            continue
-        choice = select_account_and_model(MissionNode(id=f"wake:{btype}", model=event.recommended_model), accounts, policy)
-        if choice is None:
-            results.append({"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": "quota_unavailable", "state_fingerprint": fp})
-            continue
-        dispatched_entry = _dispatch_single_wake(store, event, choice, cfg, client_factory)
-        dispatched_entry["state_fingerprint"] = fp
-        results.append(dispatched_entry)
-        if not cfg.dry_run:
-            last_wakes[_wake_dedup_key(event)] = int(now_ts)
-            record_blocker_fingerprint(state, btype, fp, {"last_wake_ts": int(now_ts), "last_wake_at": utc_now_iso(), "last_task_id": dispatched_entry.get("task_id", ""), "mission_ids": list(event.mission_ids)})
+        entry, ctx["sim_accounts"] = _process_single_wake(store, event, cfg, ctx)
+        results.append(entry)
     if not cfg.dry_run:
         state["last_wake_ts"] = last_wakes
         write_json_atomic(state_path, state)
@@ -471,6 +477,8 @@ def _execute_worker_dispatch(
     }
     if repo_state and repo_state.get("commit_deferred"):
         out["commit_deferred"] = True
+    if repo_state and repo_state.get("dirty") and (wt_info or mission.get("read_only")):
+        out["dirty_main_checkout"] = True
     if wt_info:
         mission["worktree_path"] = wt_info["worktree_path"]
         mission["worktree_branch"] = wt_info["branch"]
@@ -481,13 +489,7 @@ def _execute_worker_dispatch(
 
 def _serialize_pacing(plan: SchedulePlan, policy: BudgetPolicy) -> dict:
     p = plan.pacing
-    return {
-        "state": p.state if p else "normal",
-        "effective_concurrency": p.effective_concurrency if p else policy.target_concurrency,
-        "target_concurrency": p.target_concurrency if p else policy.target_concurrency,
-        "reason": p.reason if p else "healthy_headroom",
-        "model_5h_costs": dict(policy.model_5h_costs),
-    }
+    return {"state": p.state if p else "normal", "effective_concurrency": p.effective_concurrency if p else policy.target_concurrency, "target_concurrency": p.target_concurrency if p else policy.target_concurrency, "reason": p.reason if p else "healthy_headroom", "model_5h_costs": dict(policy.model_5h_costs)}
 
 
 def _serialize_plan(plan: SchedulePlan, policy: Optional[BudgetPolicy] = None) -> dict:
@@ -703,6 +705,12 @@ def _dispatch_once_unlocked(
         "accounts": enrich_dispatch_accounts([summarize_account_quota(a, policy) for a in accounts], snaps),
         "plan": plan_doc,
     }
+    if not dispatched and plan.projected_concurrency == 0:
+        harvester = maybe_wake_quota_harvester(
+            store, snaps, opts={"dry_run": conf.dry_run, "force": conf.force, "has_runnable": False}, client_factory=client_factory
+        )
+        if harvester is not None:
+            summary["quota_harvester"] = harvester
     if repo_blocked:
         summary["skipped_blocked"] = repo_blocked
         if not dispatched and not transitions:
@@ -763,13 +771,7 @@ def _build_dispatcher_config(act: str, opts: dict) -> DispatcherConfig:
     max_conc = max(1, int(opts.get("max_concurrency") or target))
     fallback = max(0.1, float(opts.get("fallback_timeout_sec") or DEFAULT_FALLBACK_TIMEOUT_SEC))
     dry_run = True if act == "status" else bool(opts.get("dry_run") or False)
-    return DispatcherConfig(
-        target_concurrency=target,
-        max_concurrency=max_conc,
-        fallback_timeout_sec=fallback,
-        dry_run=dry_run,
-        force=bool(opts.get("force", False)),
-    )
+    return DispatcherConfig(target, max_conc, fallback, dry_run=dry_run, force=bool(opts.get("force", False)))
 
 def cmd_dispatch(
     store: TaskStore,
