@@ -1,0 +1,279 @@
+"""Authority-boundary blocker classification and deterministic state-fingerprint dedup (NORN-13).
+
+Pure module: zero I/O, zero network, zero subprocesses, and zero global mutable state.
+"""
+
+import hashlib
+import json
+from typing import Mapping, Optional, Sequence
+
+HUMAN_AUTHORITY_BLOCKERS = frozenset({
+    "repo_dirty",
+    "AUTH_REQUIRED",
+    "CAPTCHA_HALT",
+    "NEEDS_MERGE",
+})
+
+_ACTION_HINTS = {
+    "repo_dirty": "Commit, stash, or clean primary-checkout changes in target repo.",
+    "AUTH_REQUIRED": "Sign in to the sandbox via VNC; never automate login.",
+    "CAPTCHA_HALT": "Solve CAPTCHA challenge via VNC; never bypass CAPTCHA.",
+    "NEEDS_MERGE": "Review and merge the mission branch into the primary checkout.",
+}
+
+_VOLATILE_FP_KEYS = frozenset({
+    "ts",
+    "updated_at",
+    "idle_sec",
+    "stale_sec",
+    "window_sec",
+    "now_ts",
+    "last_wake_ts",
+    "last_wake_at",
+    "fetched_at",
+    "sample_age_s",
+    "quiet_sec",
+})
+
+MAX_TRACKED_FINGERPRINTS = 64
+
+
+def classify_human_authority_blocker(reason_or_kind: object, status: object = "") -> str:
+    """Return canonical human-authority blocker type, or '' if agent-actionable."""
+    st = str(status or "").strip().upper()
+    raw = str(reason_or_kind or "").strip().lower()
+    if st == "NEEDS_MERGE" or "needs_merge" in raw:
+        return "NEEDS_MERGE"
+    if st == "AUTH_REQUIRED" or "auth_required" in raw or raw == "stale_auth_tab_closed":
+        return "AUTH_REQUIRED"
+    if st == "CAPTCHA_HALT" or "captcha" in raw:
+        return "CAPTCHA_HALT"
+    if raw in ("repo_dirty", "repo_dirty_working_tree"):
+        return "repo_dirty"
+    return ""
+
+
+def is_human_authority_blocker(reason_or_kind: object, status: object = "") -> bool:
+    """True when the blocker is outside agent authority and requires human action."""
+    return bool(classify_human_authority_blocker(reason_or_kind, status=status))
+
+
+def all_repo_blocks_human_authority(supervised: Optional[Mapping]) -> bool:
+    """True when supervised repo_blocked entries are non-empty and all human-authority."""
+    if not isinstance(supervised, Mapping):
+        return False
+    items = supervised.get("repo_blocked") or supervised.get("skipped_blocked") or ()
+    dicts = [item for item in items if isinstance(item, Mapping)]
+    if not dicts:
+        return False
+    return all(is_human_authority_blocker(item.get("reason")) for item in dicts)
+
+
+def _canonicalize_value(val: object) -> object:
+    if isinstance(val, Mapping):
+        return {
+            str(k): _canonicalize_value(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+            if str(k) not in _VOLATILE_FP_KEYS and v not in (None, "", [], {})
+        }
+    if isinstance(val, (set, frozenset)):
+        return sorted(_canonicalize_value(x) for x in val)
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_value(x) for x in val]
+    return val
+
+
+def compute_blocker_fingerprint(blocker_type: str, payload: object) -> str:
+    """Deterministic 16-hex SHA-256 fingerprint for a (blocker_type, state) pair."""
+    btype = str(blocker_type or "").strip().lower()
+    canonical = json.dumps(_canonicalize_value(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(f"{btype}|{canonical}".encode("utf-8")).hexdigest()[:16]
+
+
+def compute_deadlock_fingerprint(deadlocked: Sequence[str], by_id: Mapping, cycles: Sequence[tuple], missing_deps: Mapping) -> str:
+    """Deterministic fingerprint for a DEADLOCK_EXCEPTION wake from DAG node state."""
+    nodes = [
+        {"id": mid, "status": by_id[mid].status, "attempts": by_id[mid].attempts, "halt_reason": by_id[mid].halt_reason}
+        for mid in deadlocked if mid in by_id
+    ]
+    payload = {
+        "nodes": nodes,
+        "cycles": [list(c) for c in cycles],
+        "missing_deps": {k: list(v) for k, v in missing_deps.items()},
+    }
+    return compute_blocker_fingerprint("deadlock_exception", payload)
+
+
+def compute_exception_fingerprint(triggers: Sequence[str], context: Optional[Mapping] = None) -> tuple:
+    """Return (blocker_type, state_fingerprint) for exception wake deduplication."""
+    norm_trigs = sorted({str(t).strip().lower() for t in (triggers or ()) if str(t).strip()})
+    blocker_type = ",".join(norm_trigs)
+    payload = {"triggers": norm_trigs}
+    if isinstance(context, Mapping) and context:
+        payload["context"] = _canonicalize_value(context)
+    return blocker_type, compute_blocker_fingerprint(blocker_type, payload)
+
+
+def evaluate_fingerprint_dedup(
+    state: Mapping,
+    blocker_type: str,
+    fingerprint: str,
+    opts: Optional[Mapping] = None,
+) -> tuple:
+    """Decide whether an exception wake should fire based on persisted state fingerprint.
+
+    Returns (should_fire, skip_reason, wait_sec).
+    """
+    cfg = opts if isinstance(opts, Mapping) else {}
+    if bool(cfg.get("force")):
+        return True, "", 0
+    fp_map = state.get("blocker_fingerprints") if isinstance(state, Mapping) else None
+    prev = fp_map.get(blocker_type) if isinstance(fp_map, Mapping) else None
+    if not isinstance(prev, Mapping):
+        return True, "", 0
+    if str(prev.get("fingerprint") or "") != str(fingerprint or ""):
+        return True, "", 0
+    cooldown_sec = max(0, int(cfg.get("cooldown_sec") or 0))
+    now_ts = float(cfg.get("now_ts") or 0.0)
+    last_ts = float(prev.get("last_wake_ts") or 0.0)
+    wait = max(0, int(cooldown_sec - (now_ts - last_ts))) if cooldown_sec > 0 else 0
+    if wait > 0:
+        return False, str(cfg.get("cooldown_reason") or "cooldown_active"), wait
+    return False, "state_fingerprint_unchanged", 0
+
+
+def record_blocker_fingerprint(
+    state: dict,
+    blocker_type: str,
+    fingerprint: str,
+    meta: Optional[Mapping] = None,
+) -> dict:
+    """Persist (blocker_type -> fingerprint) record inside dispatcher_state dict."""
+    fp_map = state.get("blocker_fingerprints")
+    if not isinstance(fp_map, dict):
+        fp_map = {}
+    info = dict(meta) if isinstance(meta, Mapping) else {}
+    fp_map[str(blocker_type)] = {
+        "fingerprint": str(fingerprint),
+        "last_wake_ts": int(info.get("last_wake_ts") or 0),
+        "last_wake_at": str(info.get("last_wake_at") or ""),
+        "last_task_id": str(info.get("last_task_id") or ""),
+        "mission_ids": list(info.get("mission_ids") or []),
+    }
+    if len(fp_map) > MAX_TRACKED_FINGERPRINTS:
+        ordered = sorted(fp_map.items(), key=lambda kv: int((kv[1] or {}).get("last_wake_ts") or 0))
+        fp_map = dict(ordered[-MAX_TRACKED_FINGERPRINTS:])
+    state["blocker_fingerprints"] = fp_map
+    return fp_map
+
+
+def _merge_human_action(bucket: dict, blocker_type: str, target: str, detail: Mapping) -> None:
+    tgt = str(target or "").strip() or "host"
+    key = (blocker_type, tgt)
+    rec = bucket.setdefault(key, {"mission_ids": set(), "details": {}})
+    for mid in detail.get("mission_ids") or ():
+        s_mid = str(mid or "").strip()
+        if s_mid:
+            rec["mission_ids"].add(s_mid)
+    single_mid = str(detail.get("mission_id") or "").strip()
+    if single_mid:
+        rec["mission_ids"].add(single_mid)
+    for field in ("account", "vnc_port", "repo", "branch", "staged_count", "unstaged_count", "reason", "status"):
+        val = detail.get(field)
+        if val not in (None, "", 0):
+            rec["details"][field] = val
+
+
+def _collect_from_sandboxes(bucket: dict, items: Sequence) -> None:
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        btype = classify_human_authority_blocker(item.get("recent_halt_reason") or item.get("reason"), item.get("auth_state"))
+        if not btype:
+            continue
+        acct = str(item.get("name") or item.get("account") or "").strip()
+        _merge_human_action(bucket, btype, acct, {"account": acct, "vnc_port": item.get("vnc_port"), "reason": item.get("reason") or item.get("recent_halt_reason") or btype})
+
+
+def _collect_from_anomalies(bucket: dict, items: Sequence) -> None:
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        btype = classify_human_authority_blocker(item.get("kind") or item.get("reason") or item.get("halt_reason"))
+        if not btype:
+            continue
+        target = str(item.get("repo") or item.get("account") or item.get("mission_id") or "host")
+        _merge_human_action(bucket, btype, target, item)
+
+
+def _collect_from_repo_blocked(bucket: dict, items: Sequence) -> None:
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        btype = classify_human_authority_blocker(item.get("reason"))
+        if not btype:
+            continue
+        target = str(item.get("repo") or item.get("mission_id") or "host")
+        _merge_human_action(bucket, btype, target, item)
+
+
+def _mission_human_action(item: Mapping) -> Optional[tuple]:
+    status = str(item.get("status") or "").strip().upper()
+    reason = str(item.get("last_halt_reason") or item.get("halt_reason") or "").strip()
+    btype = classify_human_authority_blocker(reason, status=status)
+    if not btype:
+        return None
+    mid = str(item.get("id") or "").strip()
+    repo = str(item.get("repo") or "").strip()
+    target = (repo or mid) if btype == "repo_dirty" else (mid or repo or "host")
+    detail = {"mission_id": mid, "repo": repo, "branch": item.get("worktree_branch") or item.get("branch"), "status": status, "reason": reason or status}
+    return btype, target, detail
+
+
+def _collect_from_missions(bucket: dict, items: Sequence) -> None:
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        hit = _mission_human_action(item)
+        if hit is not None:
+            _merge_human_action(bucket, hit[0], hit[1], hit[2])
+
+
+def _collect_from_existing(bucket: dict, items: Sequence) -> None:
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        btype = classify_human_authority_blocker(item.get("blocker_type"))
+        if not btype:
+            continue
+        details = dict(item.get("details") or {}) if isinstance(item.get("details"), Mapping) else {}
+        if isinstance(item.get("mission_ids"), list):
+            details["mission_ids"] = item["mission_ids"]
+        _merge_human_action(bucket, btype, str(item.get("target") or ""), details)
+
+
+def collect_needs_human_action(sources: Mapping) -> list:
+    """Build a deduplicated, deterministically sorted needs_human_action list."""
+    bucket: dict = {}
+    if isinstance(sources, Mapping):
+        _collect_from_existing(bucket, sources.get("existing") or ())
+        _collect_from_sandboxes(bucket, sources.get("sandboxes") or ())
+        _collect_from_sandboxes(bucket, sources.get("sandbox_alerts") or ())
+        _collect_from_anomalies(bucket, sources.get("health_anomalies") or ())
+        _collect_from_repo_blocked(bucket, sources.get("repo_blocked") or ())
+        _collect_from_missions(bucket, sources.get("missions") or ())
+    out = []
+    for (btype, target), rec in sorted(bucket.items()):
+        mids = sorted(rec["mission_ids"])
+        details = dict(rec["details"])
+        if mids:
+            details["mission_ids"] = mids
+        fp = compute_blocker_fingerprint(btype, {"target": target, "details": details})
+        out.append({
+            "blocker_type": btype,
+            "target": target,
+            "fingerprint": fp,
+            "action_hint": _ACTION_HINTS.get(btype, "Human intervention required."),
+            "details": details,
+        })
+    return out

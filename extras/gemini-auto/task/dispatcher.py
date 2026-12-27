@@ -20,6 +20,13 @@ from typing import Callable, Optional, Sequence
 
 from account_ctx import list_accounts, read_account_status, resolve_account
 from swarm.lease_client import UnixLeaseClient
+from task.blocker_routing import (
+    collect_needs_human_action,
+    compute_blocker_fingerprint,
+    evaluate_fingerprint_dedup,
+    is_human_authority_blocker,
+    record_blocker_fingerprint,
+)
 from task.dag_kernel import (
     AccountBudget,
     BudgetPolicy,
@@ -328,15 +335,6 @@ def _wake_dedup_key(event: WakeEvent) -> str:
     return f"{event.trigger.value}:{','.join(event.mission_ids)}"
 
 
-def _should_fire_wake(event: WakeEvent, state: dict, cfg: DispatcherConfig, now_ts: float) -> bool:
-    if event.trigger not in _AUTHORIZED_WAKE_TRIGGERS:
-        return False
-    if cfg.force:
-        return True
-    last_wakes = state.get("last_wake_ts") if isinstance(state.get("last_wake_ts"), dict) else {}
-    return (now_ts - float(last_wakes.get(_wake_dedup_key(event)) or 0.0)) >= max(0, int(cfg.wake_cooldown_sec))
-
-
 def _dispatch_single_wake(
     store: TaskStore,
     event: WakeEvent,
@@ -384,16 +382,24 @@ def dispatch_wake_events(
     policy = build_budget_policy(store.root, target_concurrency=cfg.target_concurrency, max_concurrency=cfg.max_concurrency, now_ts=now_ts)
     results = []
     for event in wake_events:
-        if not _should_fire_wake(event, state, cfg, now_ts):
-            results.append({"trigger": event.trigger.value, "mission_ids": list(event.mission_ids), "skipped": True, "reason": "wake_cooldown"})
+        if event.trigger not in _AUTHORIZED_WAKE_TRIGGERS:
             continue
-        choice = select_account_and_model(MissionNode(id=f"wake:{event.trigger.value}", model=event.recommended_model), accounts, policy)
+        btype = event.trigger.value
+        fp = event.state_fingerprint or compute_blocker_fingerprint(btype, {"mission_ids": sorted(event.mission_ids), "reason": event.reason})
+        fire, skip_reason, _ = evaluate_fingerprint_dedup(state, btype, fp, {"now_ts": now_ts, "cooldown_sec": cfg.wake_cooldown_sec, "force": cfg.force, "cooldown_reason": "wake_cooldown"})
+        if not fire:
+            results.append({"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": skip_reason, "state_fingerprint": fp})
+            continue
+        choice = select_account_and_model(MissionNode(id=f"wake:{btype}", model=event.recommended_model), accounts, policy)
         if choice is None:
-            results.append({"trigger": event.trigger.value, "mission_ids": list(event.mission_ids), "skipped": True, "reason": "quota_unavailable"})
+            results.append({"trigger": btype, "mission_ids": list(event.mission_ids), "skipped": True, "reason": "quota_unavailable", "state_fingerprint": fp})
             continue
-        results.append(_dispatch_single_wake(store, event, choice, cfg, client_factory))
+        dispatched_entry = _dispatch_single_wake(store, event, choice, cfg, client_factory)
+        dispatched_entry["state_fingerprint"] = fp
+        results.append(dispatched_entry)
         if not cfg.dry_run:
             last_wakes[_wake_dedup_key(event)] = int(now_ts)
+            record_blocker_fingerprint(state, btype, fp, {"last_wake_ts": int(now_ts), "last_wake_at": utc_now_iso(), "last_task_id": dispatched_entry.get("task_id", ""), "mission_ids": list(event.mission_ids)})
     if not cfg.dry_run:
         state["last_wake_ts"] = last_wakes
         write_json_atomic(state_path, state)
@@ -503,7 +509,7 @@ def _serialize_plan(plan: SchedulePlan, policy: Optional[BudgetPolicy] = None) -
         ],
         "skipped": skipped_out,
         "wake_events": [
-            {"trigger": w.trigger.value, "mission_ids": list(w.mission_ids), "recommended_model": w.recommended_model, "reason": w.reason}
+            {"trigger": w.trigger.value, "mission_ids": list(w.mission_ids), "recommended_model": w.recommended_model, "reason": w.reason, "state_fingerprint": w.state_fingerprint}
             for w in plan.wake_events
         ],
         "cycles": [list(c) for c in plan.cycles],
@@ -526,6 +532,7 @@ def _save_dispatcher_state(root: pathlib.Path, summary: dict) -> None:
         "last_wake_count": len(summary.get("wakes_dispatched") or []),
         "pacing": summary.get("pacing") or plan_doc.get("pacing") or {},
         "deferred_missions": deferred,
+        "needs_human_action": list(summary.get("needs_human_action") or []),
         "scheduling_llm_tokens": 0,
         "total_cycles": int(existing.get("total_cycles") or 0) + 1,
     })
@@ -565,6 +572,8 @@ def _index_missions_with_repo_guard(doc: dict) -> tuple:
             skip_out, _ = check_worker_repo_readonly(doc, item)
             if skip_out is not None:
                 repo_blocked.append(compact_skipped_entry(skip_out))
+                if is_human_authority_blocker(skip_out.get("reason")):
+                    nodes.append(mission_from_dict({**item, "status": "BLOCKED", "last_halt_reason": skip_out["reason"]}))
                 continue
         nodes.append(mission_from_dict(item))
     for stub in build_done_id_stubs(doc):
@@ -598,7 +607,8 @@ def _plan_locked_missions(
         repo_blocked.extend(post_blocked)
         if not conf.dry_run and (transitions or dispatched or mem_changed):
             write_missions_compacted(mpath, doc)
-    return transitions, dispatched, repo_blocked, plan, (accounts, snaps), policy
+        human_actions = collect_needs_human_action({"sandboxes": snaps, "repo_blocked": repo_blocked, "missions": doc.get("missions") or ()})
+    return transitions, dispatched, repo_blocked, plan, (accounts, snaps, human_actions), policy
 
 
 class _NonBlockingFileLock:
@@ -671,7 +681,7 @@ def _dispatch_once_unlocked(
     locked = _plan_locked_missions(store, conf, client_factory, efficiency)
     if locked is None:
         return {"ok": True, "configured": False, "dispatched": [], "wakes_dispatched": [], "scheduling_llm_turns": 0}
-    transitions, dispatched, repo_blocked, plan, (accounts, snaps), policy = locked
+    transitions, dispatched, repo_blocked, plan, (accounts, snaps, human_actions), policy = locked
     wakes_out = dispatch_wake_events(store, plan.wake_events, accounts, conf, client_factory=client_factory)
     plan_doc = _serialize_plan(plan, policy)
     summary = {
@@ -682,6 +692,7 @@ def _dispatch_once_unlocked(
         "transitions": transitions,
         "dispatched": dispatched,
         "repo_blocked": repo_blocked,
+        "needs_human_action": human_actions,
         "wakes_dispatched": wakes_out,
         "projected_concurrency": plan.projected_concurrency,
         "pacing": plan_doc["pacing"],

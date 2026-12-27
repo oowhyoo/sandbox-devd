@@ -2,6 +2,12 @@
 import json, pathlib, time
 from typing import Callable, Optional, Sequence
 from swarm.lease_client import UnixLeaseClient
+from task.blocker_routing import (
+    compute_exception_fingerprint,
+    evaluate_fingerprint_dedup,
+    is_human_authority_blocker,
+    record_blocker_fingerprint,
+)
 from task.service import cmd_new, cmd_rm
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
 
@@ -14,7 +20,6 @@ STUCK_WORKER_WAKE_IDLE_SEC = 600
 QUOTA_HOT_STALL_IDLE_SEC = 300
 MAX_STALL_ROTATIONS = 2
 HARD_ANOMALY_KINDS = frozenset({
-    "auth_required_detected",
     "bridge_ws_disconnected",
     "repo_harness_tampered",
     "reload_budget_exhausted",
@@ -142,7 +147,10 @@ def prepare_supervision_anomalies(
 def _collect_anomaly_trigger(found: list, item: object) -> None:
     if not isinstance(item, dict):
         return
-    _add_unique(found, str(item.get("kind") or "").strip(), HARD_ANOMALY_KINDS)
+    kind = str(item.get("kind") or "").strip()
+    if is_human_authority_blocker(kind) or is_human_authority_blocker(item.get("reason")):
+        return
+    _add_unique(found, kind, HARD_ANOMALY_KINDS)
     if _is_severe_stuck_worker(item) and "stuck_worker_dead_stream_stall" not in found:
         found.append("stuck_worker_dead_stream_stall")
 
@@ -153,9 +161,11 @@ def collect_exception_triggers(health_anomalies: Sequence[dict], supervised: Opt
     for item in health_anomalies or ():
         _collect_anomaly_trigger(found, item)
     if isinstance(supervised, dict):
-        _add_unique(found, str(supervised.get("reason") or "").strip(), HARD_ANOMALY_KINDS)
+        sup_reason = str(supervised.get("reason") or "").strip()
+        if not is_human_authority_blocker(sup_reason):
+            _add_unique(found, sup_reason, HARD_ANOMALY_KINDS)
         for w in supervised.get("wakes_dispatched") or ():
-            if isinstance(w, dict):
+            if isinstance(w, dict) and not w.get("skipped"):
                 _add_unique(found, str(w.get("trigger") or "").strip(), NEON_TRIGGERS)
     return found
 
@@ -174,39 +184,70 @@ def _build_prompt(triggers: Sequence[str], context: Optional[dict] = None) -> st
     return f"[GTask Exception Wake] Hard trigger(s): {joined}. First run `devctl -- gtask snapshot --json` to inspect sandboxes, missions, patrol anomalies, and dispatcher state. Payload: {ctx_json}. Triage/unblock or park via `devctl -- gtask mission`; never bypass login/CAPTCHA."
 
 
-def _cooldown_wait(state_path: pathlib.Path, now_ts: float, cooldown: int, force: bool) -> int:
-    if force or cooldown <= 0:
-        return 0
-    prev = _read_state(state_path).get("exception_wake")
-    last_ts = float(prev.get("last_wake_ts") or 0.0) if isinstance(prev, dict) else 0.0
-    return max(0, int(cooldown - (now_ts - last_ts)))
-
-
-def _record_wake_state(state_path: pathlib.Path, now_ts: float, trig_list: list, model: str, task_id: str) -> None:
+def _record_wake_state(state_path: pathlib.Path, wake_info: dict) -> None:
     state = _read_state(state_path)
     prev = state.get("exception_wake")
     total = int(prev.get("total_wakes") or 0) if isinstance(prev, dict) else 0
-    state["exception_wake"] = {"last_wake_ts": int(now_ts), "last_wake_at": utc_now_iso(), "last_triggers": trig_list, "last_model": model, "last_task_id": task_id, "total_wakes": total + 1}
+    now_iso = utc_now_iso()
+    state["exception_wake"] = {
+        "last_wake_ts": int(wake_info["now_ts"]),
+        "last_wake_at": now_iso,
+        "last_triggers": wake_info["triggers"],
+        "last_model": wake_info["model"],
+        "last_task_id": wake_info["task_id"],
+        "last_blocker_type": wake_info["blocker_type"],
+        "last_fingerprint": wake_info["fingerprint"],
+        "total_wakes": total + 1,
+    }
+    record_blocker_fingerprint(state, wake_info["blocker_type"], wake_info["fingerprint"], {
+        "last_wake_ts": int(wake_info["now_ts"]),
+        "last_wake_at": now_iso,
+        "last_task_id": wake_info["task_id"],
+    })
     write_json_atomic(state_path, state)
 
 
+def _filter_agent_triggers(triggers: Sequence[str]) -> tuple:
+    raw = [str(t).strip() for t in (triggers or ()) if str(t).strip()]
+    if not raw:
+        return [], "no_triggers"
+    agent = [t for t in raw if not is_human_authority_blocker(t)]
+    return (agent, "") if agent else ([], "human_authority_only")
+
+
+def _spawn_locked_exception_wake(store: TaskStore, spec: dict, client_factory: Callable) -> dict:
+    state_path = store.root / DISPATCHER_STATE_FILE
+    with _FileLock(store.root / DISPATCHER_LOCK_FILE):
+        fire, skip_reason, wait = evaluate_fingerprint_dedup(_read_state(state_path), spec["blocker_type"], spec["fingerprint"], spec["dedup_opts"])
+        if not fire:
+            out = {"ok": True, "skipped": True, "reason": skip_reason, "blocker_type": spec["blocker_type"], "state_fingerprint": spec["fingerprint"]}
+            if wait > 0:
+                out["wait_sec"] = wait
+            return out
+        try:
+            spawned = cmd_new(store, {"auto": True, "model": spec["model"], "title": EXCEPTION_WAKE_TITLE, "role": EXCEPTION_WAKE_ROLE, "prompt": _build_prompt(spec["triggers"], spec["context"])}, client_factory=client_factory)
+        except TaskError as exc:
+            return {"ok": False, "skipped": True, "reason": exc.code, "message": str(exc)}
+        _record_wake_state(state_path, {"now_ts": spec["now_ts"], "triggers": spec["triggers"], "model": spec["model"], "task_id": str(spawned.get("task_id") or ""), "blocker_type": spec["blocker_type"], "fingerprint": spec["fingerprint"]})
+    return {"ok": True, "action": "spawned", "task_id": spawned.get("task_id", ""), "account": spawned.get("account", ""), "model": spec["model"], "triggers": spec["triggers"], "blocker_type": spec["blocker_type"], "state_fingerprint": spec["fingerprint"]}
+
+
 def wake_exception_handler(store: TaskStore, triggers: Sequence[str], opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
-    """Spawn a single-shot stateless exception handler with cooldown in dispatcher_state.json."""
-    trig_list = [str(t).strip() for t in (triggers or ()) if str(t).strip()]
-    if not trig_list:
-        return {"ok": True, "skipped": True, "reason": "no_triggers"}
+    """Spawn a single-shot stateless exception handler with state-fingerprint dedup in dispatcher_state.json."""
+    trig_list, skip_reason = _filter_agent_triggers(triggers)
+    if skip_reason:
+        return {"ok": True, "skipped": True, "reason": skip_reason, "triggers": []}
     cfg = opts if isinstance(opts, dict) else {}
     now_ts = time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"])
     cooldown = max(0, int(cfg.get("cooldown_sec", DEFAULT_EXCEPTION_COOLDOWN_SEC)))
-    model = str(cfg.get("model") or select_wake_model(trig_list)).strip().lower()
-    state_path = store.root / DISPATCHER_STATE_FILE
-    with _FileLock(store.root / DISPATCHER_LOCK_FILE):
-        wait = _cooldown_wait(state_path, now_ts, cooldown, bool(cfg.get("force")))
-        if wait > 0:
-            return {"ok": True, "skipped": True, "reason": "cooldown_active", "wait_sec": wait}
-        try:
-            spawned = cmd_new(store, {"auto": True, "model": model, "title": EXCEPTION_WAKE_TITLE, "role": EXCEPTION_WAKE_ROLE, "prompt": _build_prompt(trig_list, cfg.get("context"))}, client_factory=client_factory)
-        except TaskError as exc:
-            return {"ok": False, "skipped": True, "reason": exc.code, "message": str(exc)}
-        _record_wake_state(state_path, now_ts, trig_list, model, str(spawned.get("task_id") or ""))
-    return {"ok": True, "action": "spawned", "task_id": spawned.get("task_id", ""), "account": spawned.get("account", ""), "model": model, "triggers": trig_list}
+    blocker_type, fp = compute_exception_fingerprint(trig_list, cfg.get("context"))
+    spec = {
+        "triggers": trig_list,
+        "model": str(cfg.get("model") or select_wake_model(trig_list)).strip().lower(),
+        "context": cfg.get("context"),
+        "now_ts": now_ts,
+        "blocker_type": blocker_type,
+        "fingerprint": fp,
+        "dedup_opts": {"now_ts": now_ts, "cooldown_sec": cooldown, "force": bool(cfg.get("force")), "cooldown_reason": "cooldown_active"},
+    }
+    return _spawn_locked_exception_wake(store, spec, client_factory)

@@ -5,6 +5,7 @@ import pathlib
 
 from account_ctx import AccountContext, list_accounts, load_account, read_account_status, resolve_root
 from swarm.lease_client import UnixLeaseClient
+from task.blocker_routing import collect_needs_human_action
 from task.dispatcher import DISPATCHER_STATE_FILE
 from task.meta_audit import META_STATE_FILE, compute_system_efficiency_metrics
 from task.mission import DEFAULT_MISSIONS_FILE, read_done_ids, read_missions
@@ -12,7 +13,7 @@ from task.router import inspect_account
 from task.service import cmd_ls
 from task.store import TaskStore, find_active_task_by_role, utc_now_iso
 
-_KNOWN_MISSION_STATUSES = ("DONE", "IN_PROGRESS", "PENDING", "VERIFY_PENDING", "PARKED_NEEDS_DECISION", "HALTED")
+_KNOWN_MISSION_STATUSES = ("DONE", "IN_PROGRESS", "PENDING", "VERIFY_PENDING", "PARKED_NEEDS_DECISION", "HALTED", "NEEDS_MERGE")
 _META_SENTINEL_TITLE = "Meta-System Observer"
 _META_SENTINEL_ROLE = "meta_audit"
 _PATROL_STATUS_FILE = "patrol_status.json"
@@ -238,13 +239,15 @@ def _snapshot_patrol(root: pathlib.Path) -> dict:
         if k in eff
     }
     if not doc:
-        return {"configured": False, "ts": "", "health_anomalies": [], "efficiency": compact_eff, "quota_alerts": []}
+        return {"configured": False, "ts": "", "health_anomalies": [], "needs_human_action": [], "efficiency": compact_eff, "quota_alerts": []}
     raw_anoms = doc.get("health_anomalies") if isinstance(doc.get("health_anomalies"), list) else []
     raw_qalerts = doc.get("quota_alerts") if isinstance(doc.get("quota_alerts"), list) else []
+    raw_human = doc.get("needs_human_action") if isinstance(doc.get("needs_human_action"), list) else []
     return {
         "configured": True,
         "ts": str(doc.get("ts") or ""),
         "health_anomalies": [_compact_anomaly_row(a) for a in raw_anoms[:10] if isinstance(a, dict)],
+        "needs_human_action": raw_human[:10],
         "efficiency": compact_eff,
         "quota_alerts": raw_qalerts[:5],
     }
@@ -268,6 +271,8 @@ def _snapshot_dispatcher(root: pathlib.Path) -> dict:
     }
     if isinstance(state.get("exception_wake"), dict):
         out["exception_wake"] = state["exception_wake"]
+    if isinstance(state.get("blocker_fingerprints"), dict):
+        out["blocker_fingerprints"] = state["blocker_fingerprints"]
     return out
 
 
@@ -341,6 +346,13 @@ def cmd_snapshot(
     patrol = _snapshot_patrol(root)
     dispatcher = _snapshot_dispatcher(root)
     meta_triage = _snapshot_meta_triage(root, store)
+    mdoc = read_missions(root / DEFAULT_MISSIONS_FILE) or {}
+    needs_human = collect_needs_human_action({
+        "existing": patrol.get("needs_human_action") or [],
+        "sandboxes": sandboxes,
+        "health_anomalies": patrol.get("health_anomalies") or [],
+        "missions": mdoc.get("missions") or [],
+    })
     summary = {
         "sandboxes_total": len(sandboxes),
         "sandboxes_running": sum(1 for s in sandboxes if s["running"]),
@@ -352,6 +364,7 @@ def cmd_snapshot(
         "missions_done": missions["counts"]["DONE"],
         "missions_in_progress": missions["counts"]["IN_PROGRESS"],
         "missions_pending": missions["counts"]["PENDING"],
+        "needs_human_action_count": len(needs_human),
     }
     return {
         "ok": True,
@@ -361,6 +374,7 @@ def cmd_snapshot(
         "tabs": flat_tabs,
         "tasks": active_tasks,
         "missions": missions,
+        "needs_human_action": needs_human,
         "patrol": patrol,
         "dispatcher": dispatcher,
         "meta_triage": meta_triage,
@@ -471,6 +485,10 @@ def _fmt_snapshot_control_plane(doc: dict) -> list:
     lines = _fmt_snapshot_tasks(doc.get("tasks") or [])
     lines.append(_fmt_snapshot_missions(doc.get("missions") or {}))
     lines.append(_fmt_snapshot_plane(doc.get("dispatcher") or {}, doc.get("patrol") or {}, doc.get("meta_triage") or {}))
+    human = doc.get("needs_human_action") or []
+    if human:
+        items = ", ".join(f"{h.get('blocker_type')}:{h.get('target')}" for h in human[:5] if isinstance(h, dict))
+        lines.append(f"Needs Human Action ({len(human)}): {items}")
     return lines
 
 

@@ -8,6 +8,7 @@ import datetime
 from enum import Enum
 import posixpath
 from typing import Mapping, Optional, Sequence
+from task.blocker_routing import compute_blocker_fingerprint, compute_deadlock_fingerprint, is_human_authority_blocker
 
 MAX_WORKER_LEASES = 5
 DEFAULT_TARGET_CONCURRENCY = 3
@@ -28,7 +29,7 @@ MIN_HEALTHY_CONCURRENCY = 1.5
 MAX_HEALTHY_IDLE_RATIO = 0.25
 
 _HALT_STATES = frozenset({"AUTH_REQUIRED", "CAPTCHA_HALT"})
-_FAILED_UPSTREAM_STATES = frozenset({"FAILED", "BLOCKED", "HALTED", "DEADLOCKED", "PARKED_NEEDS_DECISION"})
+_FAILED_UPSTREAM_STATES = frozenset({"FAILED", "BLOCKED", "HALTED", "DEADLOCKED", "PARKED_NEEDS_DECISION", "NEEDS_MERGE"})
 _EXCEPTION_STATES = frozenset({"HALTED", "DEADLOCKED", "FAILED"})
 _DEMAND_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING"})
 
@@ -58,6 +59,7 @@ class MissionNode:
     pin_model: bool = False
     needs_verification: bool = False
     needs_decomposition: bool = False
+    halt_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,7 @@ class WakeEvent:
     mission_ids: tuple
     recommended_model: str
     reason: str
+    state_fingerprint: str = ""
 
 
 @dataclass(frozen=True)
@@ -200,6 +203,7 @@ def mission_from_dict(raw: Mapping) -> MissionNode:
         pin_model=bool(raw.get("pin_model", False)),
         needs_verification=bool(raw.get("needs_verification", False)),
         needs_decomposition=bool(raw.get("needs_decomposition", False)),
+        halt_reason=str(raw.get("last_halt_reason") or raw.get("halt_reason") or "").strip(),
     )
 
 
@@ -651,35 +655,43 @@ def _efficiency_alert_active(efficiency: Optional[Mapping], has_demand: bool = T
     return avg_c < eff_min or idle_r > MAX_HEALTHY_IDLE_RATIO
 
 
+def _is_human_blocked_node(node: MissionNode) -> bool:
+    return is_human_authority_blocker(node.halt_reason, node.status)
+
+
 def _deadlock_mission_ids(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, stalled_queue: bool) -> tuple:
-    ids = set(_collect_cyclic_ids(cycles)) | set(missing_deps.keys())
+    human_ids = {n.id for n in nodes if _is_human_blocked_node(n)}
+    ids = (set(_collect_cyclic_ids(cycles)) | set(missing_deps.keys())) - human_ids
     for n in nodes:
-        if n.status in _EXCEPTION_STATES:
+        if n.id in human_ids:
+            continue
+        if n.status in _EXCEPTION_STATES or (n.status == "PENDING" and n.attempts >= n.max_attempts):
             ids.add(n.id)
-        elif n.status == "PENDING" and n.attempts >= n.max_attempts:
-            ids.add(n.id)
-        elif stalled_queue and n.status == "PENDING":
+        elif stalled_queue and n.status == "PENDING" and not any(d in human_ids for d in n.depends_on):
             ids.add(n.id)
     return tuple(sorted(ids))
+
+
+def _verify_ids(nodes: Sequence[MissionNode]) -> tuple:
+    return tuple(sorted(n.id for n in nodes if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)))
 
 
 def evaluate_wake_triggers(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, efficiency: Optional[Mapping] = None, stalled_queue: bool = False) -> list:
     events = []
     decomp = tuple(sorted(n.id for n in nodes if n.status == "PENDING" and n.needs_decomposition))
     if decomp:
-        events.append(WakeEvent(WakeTrigger.DAG_DECOMPOSITION, decomp, "neon", "missions require DAG decomposition"))
-    verify = tuple(sorted(
-        n.id for n in nodes
-        if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)
-    ))
+        events.append(WakeEvent(WakeTrigger.DAG_DECOMPOSITION, decomp, "neon", "missions require DAG decomposition", compute_blocker_fingerprint("dag_decomposition", {"mission_ids": list(decomp)})))
+    verify = _verify_ids(nodes)
     if verify:
-        events.append(WakeEvent(WakeTrigger.ANTI_LAZINESS_VERIFICATION, verify, "neon", "completed work requires structural verification"))
+        events.append(WakeEvent(WakeTrigger.ANTI_LAZINESS_VERIFICATION, verify, "neon", "completed work requires structural verification", compute_blocker_fingerprint("anti_laziness_verification", {"mission_ids": list(verify)})))
     deadlocked = _deadlock_mission_ids(nodes, cycles, missing_deps, stalled_queue)
     if deadlocked:
-        events.append(WakeEvent(WakeTrigger.DEADLOCK_EXCEPTION, deadlocked, "neon", "cycle, missing dependency, exception, or stalled queue"))
+        fp = compute_deadlock_fingerprint(deadlocked, {n.id: n for n in nodes if n.id}, cycles, missing_deps)
+        events.append(WakeEvent(WakeTrigger.DEADLOCK_EXCEPTION, deadlocked, "neon", "cycle, missing dependency, exception, or stalled queue", fp))
     has_demand = any(n.status in _DEMAND_STATES for n in nodes)
     if _efficiency_alert_active(efficiency, has_demand=has_demand):
-        events.append(WakeEvent(WakeTrigger.PARADIGM_RFC_REFLECTION, (), "helium", "sustained efficiency alert warrants RFC reflection"))
+        fp = compute_blocker_fingerprint("paradigm_rfc_reflection", {"efficiency": dict(efficiency or {}), "has_demand": has_demand})
+        events.append(WakeEvent(WakeTrigger.PARADIGM_RFC_REFLECTION, (), "helium", "sustained efficiency alert warrants RFC reflection", fp))
     return events
 
 
@@ -759,6 +771,9 @@ def _select_ready_batch(ready: Sequence[MissionNode], held_locks: list, sim_acco
 def _is_queue_stalled(missions: Sequence[MissionNode], ready: Sequence[MissionNode], skipped: Sequence[SkippedMission], active_count: int) -> bool:
     if active_count > 0 or not any(m.status == "PENDING" for m in missions):
         return False
+    human_ids = {m.id for m in missions if _is_human_blocked_node(m)}
+    if not any(m.status == "PENDING" and not any(d in human_ids for d in m.depends_on) for m in missions):
+        return False
     deferred_ids = {s.mission_id for s in skipped if s.reason == "DEFERRED_QUOTA_WAIT"}
     return not (bool(ready) and all(n.id in deferred_ids for n in ready))
 
@@ -777,13 +792,4 @@ def plan_dispatch(missions: Sequence[MissionNode], accounts: Sequence[AccountBud
     skipped.extend(batch_skipped)
     stalled = _is_queue_stalled(missions, ready, skipped, len(running_nodes) + len(dispatches))
     wakes = evaluate_wake_triggers(missions, cycles, missing_deps, efficiency=efficiency, stalled_queue=stalled)
-    return SchedulePlan(
-        dispatches=tuple(dispatches),
-        skipped=tuple(skipped),
-        wake_events=tuple(wakes),
-        cycles=tuple(cycles),
-        missing_deps=missing_deps,
-        active_locks=tuple(sorted(set(held_locks))),
-        projected_concurrency=len(running_nodes) + len(dispatches),
-        pacing=pacing,
-    )
+    return SchedulePlan(tuple(dispatches), tuple(skipped), tuple(wakes), tuple(cycles), missing_deps, tuple(sorted(set(held_locks))), len(running_nodes) + len(dispatches), pacing)
