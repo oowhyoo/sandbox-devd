@@ -734,6 +734,8 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             # 2. One-shot ADR-009 semantic brain wake & exception wake (TURN_COMPLETED) -> auto-reclaimed
             brain_done = cmd_new(store, {"account": "pro", "model": "neon", "title": "GTask Brain (anti_laziness_verification)", "role": "brain:anti_laziness_verification", "prompt": "verify"}, client_factory=cf)
             exc_done = cmd_new(store, {"account": "pro01", "model": "helium", "title": EXCEPTION_WAKE_TITLE, "role": EXCEPTION_WAKE_ROLE, "prompt": "triage"}, client_factory=cf)
+            for rec_done in (meta_done, brain_done):
+                store.update_task(rec_done["task_id"], lambda item: item.update({"turn_seq": 1, "turn_completed_at": "2020-01-01T00:00:00Z", "last_activity_at": "2020-01-01T00:00:00Z"}))
             (root / "missions.json").write_text(json.dumps({"config": {"enabled": False}, "missions": []}), encoding="utf-8")
 
             # 3. Superseded HALTED Brain/Meta/ExceptionWake with live Chrome leases -> auto-reclaimed

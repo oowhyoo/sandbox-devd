@@ -132,10 +132,13 @@ class TestParallelCriticFanOut(unittest.TestCase):
             self.assertFalse(by_mid["CODE-2"].get("skipped", False))
             self.assertEqual(by_mid["CODE-2"]["model"], "neon")
 
-            # Patrol auto-reclaims completed critic leases
+            # Patrol auto-reclaims completed critic leases once past the >=180s grace window
             for acct_leases in state["leases"].values():
                 for lease in acct_leases.values():
                     lease["status"] = "TURN_COMPLETED"
+                    lease["turn_completed_at"] = "2020-01-01T00:00:00Z"
+            for rec in store.list_tasks():
+                store.update_task(rec["task_id"], lambda item: item.update({"turn_seq": 1, "turn_completed_at": "2020-01-01T00:00:00Z", "last_activity_at": "2020-01-01T00:00:00Z"}))
             patrol = cmd_patrol(store, opts={"idle": "2h"}, client_factory=factory)
             self.assertEqual(len(patrol["control_reclaimed_ids"]), 3)
 
