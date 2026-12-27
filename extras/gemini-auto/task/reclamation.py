@@ -181,8 +181,9 @@ def reclaim_mission_leases(
     active_cands = _collect_active_mission_cands(tasks, target_ids, stalled)
     halted_cands = [str(r["task_id"]) for r in store.list_tasks() if r.get("status") == "HALTED" and r.get("task_id") in target_ids]
     seen = set(already_reclaimed)
-    reclaimed = _reclaim_mission_candidates(store, active_cands + halted_cands, seen, client_factory)
-    reclaimed.extend(reclaim_halted_terminal_tasks(store, terminal_ids - seen, client_factory))
+    reclaimed = reclaim_halted_terminal_tasks(store, terminal_ids - seen, client_factory)
+    seen.update(reclaimed)
+    reclaimed.extend(_reclaim_mission_candidates(store, active_cands + halted_cands, seen, client_factory))
     return reclaimed
 
 

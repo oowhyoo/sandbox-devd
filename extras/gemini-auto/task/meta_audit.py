@@ -620,7 +620,9 @@ def _sentinel_reactive_trigger(supervised: Optional[dict], sentinel: Optional[di
     if not isinstance(sentinel, dict) or not sentinel.get("triggered"):
         return ""
     reasons = [str(r) for r in (sentinel.get("reasons") or []) if r]
-    human_blocked = isinstance(supervised, dict) and str(supervised.get("reason") or "") == "all_missions_repo_blocked" and all_repo_blocks_human_authority(supervised)
+    human_blocked = isinstance(supervised, dict) and not supervised.get("dispatched") and (
+        is_human_authority_blocker(supervised.get("reason")) or all_repo_blocks_human_authority(supervised)
+    )
     if human_blocked:
         reasons = [r for r in reasons if r != "concurrency_starvation"]
     return f"l05_sentinel:{reasons[0]}" if reasons else ("" if human_blocked else str(sentinel.get("trigger_reason") or "l05_sentinel"))
