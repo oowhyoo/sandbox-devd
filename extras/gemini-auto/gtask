@@ -432,9 +432,8 @@ def _format_mission(res: dict) -> str:
     if act in ('done', 'integrate'):
         return _format_mission_done(res)
     if act == 'promote':
-        if res.get('parked'):
-            return f"[gtask] Mission {res.get('id')} parked in {res.get('status')} (clarifications={len(res.get('clarification_items') or [])})."
-        return f"[gtask] Mission {res.get('id')} promoted to Epic {res.get('epic_id')} (escalated={bool(res.get('escalated'))})."
+        msg = f"parked in {res.get('status')} (clarifications={len(res.get('clarification_items') or [])})" if res.get('parked') else f"promoted to Epic {res.get('epic_id')} (escalated={bool(res.get('escalated'))})"
+        return f"[gtask] Mission {res.get('id')} {msg}."
     if act == 'add':
         m = res.get('mission') or {}
         return f"[gtask] Mission {res.get('id')} added (P{m.get('priority', 50)}, {m.get('model', 'helium')}, {m.get('repo', '')}{_fmt_mission_sched(m, ', ')})."
@@ -473,12 +472,8 @@ def _handle_epic(args) -> int:
 
 
 def _handle_export(args) -> int:
-    store = TaskStore()
-    opts = {
-        'include_thoughts': args.include_thoughts,
-        'force': args.force,
-    }
-    res = cmd_export(store, args.task_id, opts=opts)
+    opts = {'include_thoughts': args.include_thoughts, 'force': args.force}
+    res = cmd_export(TaskStore(), args.task_id, opts=opts)
     msg = (
         f"[gtask] Export {res['task_id']} ({res['account']}): "
         f"exported={len(res['exported'])} skipped={len(res['skipped'])} "
