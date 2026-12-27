@@ -28,6 +28,7 @@ from task.blocker_routing import (
     is_human_authority_blocker,
     record_blocker_fingerprint,
 )
+from task.critic_fanout import dispatch_critic_fanout, filter_wakes_for_critics
 from task.dag_kernel import (
     AccountBudget,
     BudgetPolicy,
@@ -519,6 +520,7 @@ def _save_dispatcher_state(root: pathlib.Path, summary: dict) -> None:
         "updated_at": utc_now_iso(),
         "last_projected_concurrency": summary.get("projected_concurrency", 0),
         "last_dispatched_count": len(summary.get("dispatched") or []),
+        "last_critic_count": sum(1 for c in (summary.get("critics_dispatched") or []) if not c.get("skipped")),
         "last_wake_count": len(summary.get("wakes_dispatched") or []),
         "pacing": summary.get("pacing") or plan_doc.get("pacing") or {},
         "deferred_missions": deferred,
@@ -614,6 +616,18 @@ def _collect_live_accounts(store: TaskStore, conf: DispatcherConfig, client_fact
     policy = build_budget_policy(store.root, target_concurrency=conf.target_concurrency, max_concurrency=conf.max_concurrency, now_ts=now_ts)
     return snaps, accounts, policy
 
+def _run_lease_gc(store: TaskStore, doc: dict, dry_run: bool, client_factory: Callable) -> dict:
+    if dry_run:
+        return {"reaped": [], "reaped_count": 0, "reaped_task_ids": [], "reaped_lease_ids": [], "grace_skipped": []}
+    return reconcile_live_leases(store, client_factory=client_factory, missions_doc=doc)
+
+def _consume_dispatched_slots(accounts: Sequence[AccountBudget], dispatched: Sequence[dict], dry_run: bool) -> list:
+    out = list(accounts)
+    if not dry_run:
+        for item in dispatched:
+            out = _consume_account_slot(out, str(item.get("account") or ""), str(item.get("model") or "neon"))
+    return out
+
 def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, runtime: dict, efficiency: Optional[dict]) -> Optional[tuple]:
     mpath, client_factory = store.root / DEFAULT_MISSIONS_FILE, runtime["client_factory"]
     lock_ctx = nullcontext() if conf.dry_run else _FileLock(store.root / ".missions.lock")
@@ -623,8 +637,7 @@ def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, runtime: dic
             return None
         transitions = reconcile_running_missions(store, doc, conf, client_factory=client_factory)
         mem_changed = _reconcile_terminal_memory_outcomes(doc, store.root, conf.dry_run)
-        empty_gc = {"reaped": [], "reaped_count": 0, "reaped_task_ids": [], "reaped_lease_ids": [], "grace_skipped": []}
-        lease_gc = empty_gc if conf.dry_run else reconcile_live_leases(store, client_factory=client_factory, missions_doc=doc)
+        lease_gc = _run_lease_gc(store, doc, conf.dry_run, client_factory)
         now_ts = time.time()
         nodes, repo_blocked = _index_missions_with_repo_guard(doc)
         snaps, accounts, policy = _collect_live_accounts(store, conf, client_factory, now_ts)
@@ -635,7 +648,8 @@ def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, runtime: dic
         if not conf.dry_run and (transitions or dispatched or mem_changed):
             write_missions_compacted(mpath, doc)
         human_actions = collect_needs_human_action({"sandboxes": snaps, "repo_blocked": repo_blocked, "missions": doc.get("missions") or ()})
-    return transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc, human_actions), policy
+        raw_missions = [dict(m) for m in (doc.get("missions") or []) if isinstance(m, dict)]
+    return transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc, human_actions, raw_missions), policy
 
 class _NonBlockingFileLock:
     def __init__(self, lock_path: pathlib.Path):
@@ -663,11 +677,7 @@ class _NonBlockingFileLock:
                 os.close(self._fd)
                 self._fd = None
 
-def detect_dispatcher_stale_anomaly(
-    root: pathlib.Path,
-    now_ts: Optional[float] = None,
-    max_age_sec: int = DISPATCHER_STALE_SEC,
-) -> Optional[dict]:
+def detect_dispatcher_stale_anomaly(root: pathlib.Path, now_ts: Optional[float] = None, max_age_sec: int = DISPATCHER_STALE_SEC) -> Optional[dict]:
     doc = _read_json_dict(pathlib.Path(root) / DEFAULT_MISSIONS_FILE)
     raw = doc.get("missions") if doc else None
     if not isinstance(raw, list):
@@ -685,33 +695,27 @@ def detect_dispatcher_stale_anomaly(
     if updated_ts is not None and (ref_now - updated_ts) <= threshold:
         return None
     return {
-        "account": "host",
-        "kind": "dispatcher_stale",
-        "runnable_count": len(ready),
-        "runnable_mission_ids": [n.id for n in ready[:10]],
-        "updated_at": updated_raw,
+        "account": "host", "kind": "dispatcher_stale", "runnable_count": len(ready),
+        "runnable_mission_ids": [n.id for n in ready[:10]], "updated_at": updated_raw,
         "stale_sec": int(ref_now - updated_ts) if updated_ts is not None else -1,
-        "threshold_sec": threshold,
-        "count": len(ready),
-        "window_sec": threshold,
+        "threshold_sec": threshold, "count": len(ready), "window_sec": threshold,
     }
 
-def _dispatch_once_unlocked(
-    store: TaskStore,
-    conf: DispatcherConfig,
-    runtime: dict,
-    efficiency: Optional[dict],
-) -> dict:
+def _dispatch_once_unlocked(store: TaskStore, conf: DispatcherConfig, runtime: dict, efficiency: Optional[dict]) -> dict:
     locked = _plan_locked_missions(store, conf, runtime, efficiency)
     if locked is None:
         return {"ok": True, "configured": False, "dispatched": [], "wakes_dispatched": [], "scheduling_llm_turns": 0}
-    transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc, human_actions), policy = locked
-    wakes_out = dispatch_wake_events(store, plan.wake_events, accounts, conf, client_factory=runtime["client_factory"])
+    transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc, human_actions, raw_missions), policy = locked
+    post_accounts = _consume_dispatched_slots(accounts, dispatched, conf.dry_run)
+    cf = runtime["client_factory"]
+    critics_out = dispatch_critic_fanout(store, raw_missions, post_accounts, conf, client_factory=cf)
+    filtered_wakes = filter_wakes_for_critics(plan.wake_events, critics_out, missions=raw_missions)
+    wakes_out = dispatch_wake_events(store, filtered_wakes, post_accounts, conf, client_factory=cf)
     plan_doc = _serialize_plan(plan, policy)
     summary = {
         "ok": True, "configured": True, "dry_run": conf.dry_run, "scheduling_llm_turns": 0,
         "transitions": transitions, "lease_gc": lease_gc, "dispatched": dispatched,
-        "repo_blocked": repo_blocked, "needs_human_action": human_actions,
+        "critics_dispatched": critics_out, "repo_blocked": repo_blocked, "needs_human_action": human_actions,
         "wakes_dispatched": wakes_out, "projected_concurrency": plan.projected_concurrency,
         "pacing": plan_doc["pacing"],
         "accounts": enrich_dispatch_accounts([summarize_account_quota(a, policy) for a in accounts], snaps),

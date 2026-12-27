@@ -327,7 +327,10 @@ def _apply_lease_update(item: dict, lease: dict, status: str, halt_reason: str) 
     if lease.get("model"):
         item["model"] = str(lease["model"])
     item["last_activity_at"] = utc_now_iso()
-    if status == "HALTED":
+    norm_status = str(status or "").strip().upper()
+    if norm_status:
+        item["lease_status"] = norm_status
+    if norm_status == "HALTED":
         item["status"] = "HALTED"
         item["halt_reason"] = halt_reason
 
@@ -473,6 +476,7 @@ def _raise_send_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
 def _apply_send_metadata(item: dict, doc: dict, model: str, title: str) -> None:
     item["steer_count"] = int(item.get("steer_count") or 0) + 1
     item["status"] = "ACTIVE"
+    item["lease_status"] = "ACTIVE"
     item["last_activity_at"] = utc_now_iso()
     if doc.get("chat_url"):
         item["chat_url"] = merge_chat_url(item.get("chat_url", ""), str(doc["chat_url"]))

@@ -664,9 +664,10 @@ def _append_dispatcher_stale(root: pathlib.Path, anomalies: list) -> None:
         anomalies.append(hit)
 
 
-def _build_patrol_quota_view(root: pathlib.Path, snaps: list) -> tuple:
+def _build_patrol_quota_view(root: pathlib.Path, snaps: list, active_tasks: Optional[list] = None) -> tuple:
     now_ts = time.time()
-    in_flight = collect_in_flight_leases(root)
+    live_statuses = {str(t.get("task_id") or ""): str(t.get("status") or "").upper() for t in (active_tasks or []) if isinstance(t, dict) and t.get("task_id")}
+    in_flight = collect_in_flight_leases(root, live_statuses=live_statuses)
     latest_ext = latest_ext_version(snaps)
     policy = build_budget_policy(root=root, now_ts=now_ts)
     budgets = [
@@ -749,7 +750,7 @@ def cmd_patrol(
     spool_summary = process_spool_inbox(store.root)
     readiness_map = build_parity_readiness_map(snaps)
     parity = run_idle_parity_gate(store.root, snaps, opts=cfg.get("parity_opts"))
-    acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps)
+    acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps, active_tasks=tasks)
     portfolio_patrol = _maybe_run_portfolio(store, snaps, cfg)
     supervised, exception_wake, reactive_meta = _run_patrol_supervision(
         store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed), client_factory,

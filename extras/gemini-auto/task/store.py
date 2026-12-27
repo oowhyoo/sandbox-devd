@@ -252,6 +252,10 @@ def _sync_live_record_fields(record: dict, url: str, meta: dict) -> bool:
         if live_turn > int(record.get("turn_seq") or 0):
             record["turn_seq"] = live_turn
             dirty = True
+        live_st = str(meta.get("status") or "").strip().upper()
+        if live_st and live_st != str(record.get("lease_status") or "").strip().upper():
+            record["lease_status"] = live_st
+            dirty = True
     return dirty
 
 

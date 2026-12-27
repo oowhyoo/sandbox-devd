@@ -371,7 +371,7 @@ def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify
     """Build fresh-context read-only helium L2 Critic prompt with native subagent fan-out."""
     _ = root
     mid = str(mission.get("id") or "M?").strip()
-    repo = str(mission.get("repo") or "").strip() or "(target repo)"
+    repo = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
     task_id = str(mission.get("last_task_id") or "").strip()
     attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
     criteria = str(mission.get("done_criteria") or "").strip()

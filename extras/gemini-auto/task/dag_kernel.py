@@ -35,6 +35,10 @@ _FAILED_UPSTREAM_STATES = frozenset({"FAILED", "BLOCKED", "HALTED", "DEADLOCKED"
 _EXCEPTION_STATES = frozenset({"HALTED", "DEADLOCKED", "FAILED"})
 _DEMAND_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING"})
 _MERGE_STEP_KINDS = frozenset({"merge", "integrate", "shared_checkout"})
+_NON_BURNING_LEASE_STATUSES = frozenset({"TURN_COMPLETED", "COMPLETED", "RELEASED", "HALTED", "ERROR"})
+_BURNING_TASK_STATUSES = frozenset({"ACTIVE", "RUNNING", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL"})
+def is_burning_lease(rec: Mapping) -> bool:
+    return str(rec.get("status") or "").strip().upper() in _BURNING_TASK_STATUSES and str(rec.get("lease_status") or "").strip().upper() not in _NON_BURNING_LEASE_STATUSES
 
 class WakeTrigger(str, Enum):
     """Exact 4 semantic-brain wake triggers authorized by ADR-009."""
@@ -311,8 +315,6 @@ def _downstream_fanout(nodes: Sequence[MissionNode]) -> dict:
             if dep in counts:
                 counts[dep] += 1
     return counts
-
-
 def _build_topo_graph(by_id: Mapping) -> tuple:
     indegree = {nid: len(set(n.depends_on)) for nid, n in by_id.items()}
     children: dict = {nid: [] for nid in by_id}
@@ -320,8 +322,6 @@ def _build_topo_graph(by_id: Mapping) -> tuple:
         for dep in set(n.depends_on):
             children[dep].append(nid)
     return indegree, children
-
-
 def topological_order(nodes: Sequence[MissionNode]) -> list:
     cycles, missing = validate_dag(nodes)
     if cycles:

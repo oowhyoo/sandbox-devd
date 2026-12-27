@@ -11,8 +11,8 @@ Load this reference when operating or inspecting the autonomous DAG dispatcher, 
 - `memory/playbooks.json` — Empirical reusable playbooks (`PB-*`) injected via Top-3 recall (`hits`/`helped` tracked).
 - `accounts/<sandbox>/state/status.json` — Live browser bridge state, `auth_state`, `ext_version`, `usage`, and open `tabs[]` (`HUB`/`PASSIVE`/`LEASED`/`WARM`).
 
-## Host Systemd Timers (`~/.config/systemd/user/`)
+## Host Systemd Units (`~/.config/systemd/user/`)
 
-- `gtask-dispatcher.timer` (2 min) — Deterministic 0-token DAG kernel dispatch tick (`gtask dispatch once`).
-- `gtask-patrol.timer` (2 min) — Standby recovery, dead-lease reaper, quota/memory hygiene, and stateless exception wake.
-- `gtask-meta-observer.timer` (30 min) — Out-of-band `helium` Meta-Triage Sentinel & Architecture Critic.
+- `gtask-dispatcher.service` (long-running `Type=simple`, template: `ops/systemd/gtask-dispatcher.service`) — Event-driven 0-token DAG kernel dispatcher (`gtask dispatch run --fallback-sec 30`) reacting in `<5s` via Linux `inotify` to lease/mission/spool transitions, dispatching workers and concurrent cross-account read-only `helium` L2 Critics for isolated `VERIFY_PENDING` worktrees. Replaces the legacy 2-min `gtask-dispatcher.timer`.
+- `gtask-patrol.timer` (2 min) — Standby recovery, dead-lease reaper, quota/memory hygiene, idle parity reload, and stateless exception wake (`gtask patrol --idle 90m --supervise`).
+- Legacy `gtask-dispatcher.timer` and `gtask-meta-observer.timer` are retired (replaced by event-driven `gtask-dispatcher.service`, L2 Critic fan-out, and batch/reactive L3 Trajectory Miner).
