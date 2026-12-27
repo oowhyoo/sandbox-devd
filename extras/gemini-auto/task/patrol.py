@@ -22,6 +22,7 @@ from task.exception_wake import (
 )
 from task.dag_kernel import compute_pacing_state
 from task.dispatcher import DISPATCHER_STATE_FILE, detect_dispatcher_stale_anomaly
+from task.lease_gc import TERMINAL_MISSION_STATES, reclaim_halted_terminal_tasks, reconcile_live_leases, release_task_lease_quietly
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_audit import META_STATE_FILE, META_TITLE, _count_mission_demand, maybe_trigger_reactive_meta_audit
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_with_archive, run_mission_tick
@@ -344,16 +345,11 @@ def _inspect_active_tasks(store: TaskStore, qstore: QuotaStore, client_factory: 
 
 
 def _terminal_mission_task_ids(root: pathlib.Path) -> set:
-    missions = read_missions_with_archive(root)
-    if not missions:
-        return set()
-    ids = set()
-    for item in missions:
-        if item.get("status") in ("DONE", "PARKED_NEEDS_DECISION"):
-            tid = str(item.get("last_task_id") or "")
-            if tid:
-                ids.add(tid)
-    return ids
+    return {
+        str(item.get("last_task_id") or "")
+        for item in read_missions_with_archive(root)
+        if str(item.get("status") or "").upper() in TERMINAL_MISSION_STATES and str(item.get("last_task_id") or "")
+    }
 
 
 def _safe_reclaim_completed_task(store: TaskStore, tid: str, client_factory: Callable) -> bool:
@@ -365,11 +361,7 @@ def _safe_reclaim_completed_task(store: TaskStore, tid: str, client_factory: Cal
         return False
     if fresh.get("is_generating") or fresh.get("has_pending_card") or int(fresh.get("active_streams") or 0) > 0:
         return False
-    try:
-        cmd_rm(store, tid, client_factory=client_factory)
-    except TaskError:
-        return False
-    return True
+    return release_task_lease_quietly(store, tid, client_factory)
 
 
 def _safe_reclaim_terminal_mission_task(store: TaskStore, tid: str, client_factory: Callable) -> bool:
@@ -377,19 +369,17 @@ def _safe_reclaim_terminal_mission_task(store: TaskStore, tid: str, client_facto
         fresh = cmd_read(store, tid, full=False, client_factory=client_factory)
     except TaskError:
         return False
+    status = str(fresh.get("status") or "").upper()
+    if status in ("HALTED", "FAILED"):
+        return release_task_lease_quietly(store, tid, client_factory)
     if fresh.get("has_pending_card") or int(fresh.get("active_streams") or 0) > 0:
         return False
-    status = str(fresh.get("status") or "")
     if status == "TURN_COMPLETED":
         if fresh.get("is_generating"):
             return False
     elif detect_task_dead_stream_stall(store.root, fresh) is None:
         return False
-    try:
-        cmd_rm(store, tid, client_factory=client_factory)
-    except TaskError:
-        return False
-    return True
+    return release_task_lease_quietly(store, tid, client_factory)
 
 
 _CONTROL_ROLE_TITLES = (
@@ -551,17 +541,18 @@ def _reclaim_finished_mission_leases(
     if not terminal_ids:
         return []
     stalled_ids = stuck_worker_ids if stuck_worker_ids is not None else set()
-    reclaimed = []
+    reclaimed, seen = [], set(already_reclaimed)
     for task in tasks:
         tid = str(task.get("task_id") or "")
-        if not tid or tid in already_reclaimed or tid not in terminal_ids:
+        st = str(task.get("status") or "").upper()
+        if not tid or tid in seen or tid not in terminal_ids:
             continue
-        is_completed = str(task.get("status") or "") == "TURN_COMPLETED"
-        is_stalled = tid in stalled_ids
-        if not is_completed and not is_stalled:
+        if st not in ("TURN_COMPLETED", "HALTED", "FAILED") and tid not in stalled_ids:
             continue
         if _safe_reclaim_terminal_mission_task(store, tid, client_factory):
             reclaimed.append(tid)
+            seen.add(tid)
+    reclaimed.extend(reclaim_halted_terminal_tasks(store, terminal_ids - seen, client_factory))
     return reclaimed
 
 
@@ -699,6 +690,7 @@ def cmd_patrol(
 ) -> dict:
     cfg = opts if isinstance(opts, dict) else {}
     qstore = QuotaStore(root=store.root)
+    lease_gc = reconcile_live_leases(store, client_factory=client_factory)
     snaps = list_account_snapshots(root=store.root, client_factory=client_factory)
     vnc_ux = reconcile_challenge_vnc(store.root, snaps, opts=cfg.get("vnc_opts"))
     for s in snaps:
@@ -731,7 +723,8 @@ def cmd_patrol(
     worktrees_cleaned = _cleanup_terminal_worktrees(store.root)
     mem_maint = run_memory_maintenance(root=store.root)
     mem_summary = get_memory_summary(root=store.root)
-    all_reclaimed = pruned_ids + mission_reclaimed + control_reclaimed
+    gc_tids = list(lease_gc.get("reaped_task_ids") or [])
+    all_reclaimed = list(dict.fromkeys(gc_tids + pruned_ids + mission_reclaimed + control_reclaimed))
     _append_dispatcher_stale(store.root, health_anomalies)
     spool_summary = process_spool_inbox(store.root)
     readiness_map = build_parity_readiness_map(snaps)
@@ -772,6 +765,7 @@ def cmd_patrol(
         "memory": {**mem_summary, "pruned_ids": mem_maint["prune"]["pruned_ids"], "rehabilitated_ids": mem_maint["prune"].get("rehabilitated_ids", [])},
         "reclaimed_count": len(all_reclaimed),
         "reclaimed_ids": all_reclaimed,
+        "lease_gc": lease_gc,
         "mission_reclaimed_ids": mission_reclaimed,
         "control_reclaimed_ids": control_reclaimed,
         "worktrees_cleaned": worktrees_cleaned,

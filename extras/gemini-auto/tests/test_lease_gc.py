@@ -1,0 +1,276 @@
+import datetime
+import json
+import pathlib
+import tempfile
+import time
+import unittest
+
+from account_ctx import add_account
+from task.dispatcher import DispatcherConfig, dispatch_once, reconcile_running_missions
+from task.lease_gc import DEFAULT_LEASE_GRACE_SEC, reconcile_live_leases
+from task.mission import cmd_mission
+from task.patrol import cmd_patrol
+from task.service import cmd_new
+from task.store import TaskStore, write_json_atomic
+
+
+def _iso_offset(seconds_ago: float, base_ts: float) -> str:
+    dt = datetime.datetime.fromtimestamp(base_ts - seconds_ago, tz=datetime.timezone.utc)
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+class _FakeClient:
+    def __init__(self, sock_path, state: dict):
+        self.sock_path = pathlib.Path(sock_path)
+        self.acct = self.sock_path.parent.parent.name
+        self.state = state
+
+    def health(self):
+        return 200, {
+            "ok": True,
+            "auth_state": "OK",
+            "active_leases": len(self.state["leases"].get(self.acct, {})),
+            "ext_version": "4.2.0",
+        }
+
+    def wake_supervisor(self):
+        return 200, {"ok": True}
+
+    def create_lease(self, model, prompt, *, title="", request_id="", idle_timeout_sec=None, files=None):
+        self.state["seq"] += 1
+        lid = f"lease_{self.acct}_{self.state['seq']}"
+        now_iso = _iso_offset(0, time.time())
+        rec = {
+            "lease_id": lid,
+            "account": self.acct,
+            "model": model,
+            "title": title,
+            "prompt": prompt,
+            "status": "RUNNING",
+            "chat_url": f"https://gemini.google.com/app/{lid}",
+            "turn_seq": 1,
+            "created_at": now_iso,
+            "last_activity_at": now_iso,
+        }
+        self.state["leases"].setdefault(self.acct, {})[lid] = rec
+        return 200, {"ok": True, "lease_id": lid, "chat_url": rec["chat_url"], "desired_title": title, "model": model}
+
+    def get_lease(self, lease_id):
+        rec = self.state["leases"].get(self.acct, {}).get(lease_id)
+        if not rec:
+            return 404, {"ok": False, "error": {"code": "ERR_LEASE_NOT_FOUND"}}
+        return 200, {"ok": True, "lease": dict(rec)}
+
+    def list_leases(self):
+        return 200, {"ok": True, "leases": list(self.state["leases"].get(self.acct, {}).values())}
+
+    def release_lease(self, lease_id):
+        removed = self.state["leases"].get(self.acct, {}).pop(lease_id, None)
+        self.state["released"].append((self.acct, lease_id))
+        if removed is None:
+            return 404, {"ok": False}
+        return 200, {"ok": True, "released": True}
+
+
+def _setup_root(tmp: pathlib.Path, accounts=("pro",)) -> tuple:
+    state = {"seq": 0, "leases": {}, "released": []}
+    for name in accounts:
+        ctx = add_account(name, root=tmp)
+        write_json_atomic(
+            ctx.status_file,
+            {"running": True, "auth_state": "OK", "ws_connected": True, "leases": [], "usage": {"current_pct": 10, "weekly_pct": 15}},
+        )
+
+    def _factory(sock_path):
+        return _FakeClient(sock_path, state)
+
+    return TaskStore(root=tmp), state, _factory
+
+
+class LeaseGCInvariantTest(unittest.TestCase):
+    def test_reconcile_running_missions_releases_halted_and_failed_leases(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_root(root)
+            t_halt = cmd_new(store, {"account": "pro", "model": "neon", "title": "M_HALT", "role": "worker", "prompt": "a"}, client_factory=factory)
+            t_fail = cmd_new(store, {"account": "pro", "model": "neon", "title": "M_FAIL", "role": "worker", "prompt": "b"}, client_factory=factory)
+            t_done = cmd_new(store, {"account": "pro", "model": "neon", "title": "M_DONE", "role": "worker", "prompt": "c"}, client_factory=factory)
+            state["leases"]["pro"][t_halt["lease_id"]]["status"] = "HALTED"
+            state["leases"]["pro"][t_halt["lease_id"]]["halt_reason"] = "CAPTCHA_HALT"
+            state["leases"]["pro"][t_fail["lease_id"]]["status"] = "FAILED"
+            doc = {
+                "config": {"enabled": True},
+                "missions": [
+                    {"id": "M_HALT", "status": "IN_PROGRESS", "attempts": 1, "max_attempts": 3, "last_task_id": t_halt["task_id"]},
+                    {"id": "M_FAIL", "status": "IN_PROGRESS", "attempts": 2, "max_attempts": 2, "last_task_id": t_fail["task_id"]},
+                    {"id": "M_DONE", "status": "DONE", "attempts": 1, "last_task_id": t_done["task_id"]},
+                ],
+            }
+            # dry_run must not release any leases
+            reconcile_running_missions(store, json.loads(json.dumps(doc)), DispatcherConfig(dry_run=True), client_factory=factory)
+            self.assertEqual(len(state["leases"]["pro"]), 3)
+
+            transitions = reconcile_running_missions(store, doc, DispatcherConfig(dry_run=False), client_factory=factory)
+            self.assertEqual(len(transitions), 3)
+            self.assertEqual(state["leases"]["pro"], {})
+            self.assertEqual(store.get_task(t_halt["task_id"])["status"], "RELEASED")
+            self.assertEqual(store.get_task(t_fail["task_id"])["status"], "RELEASED")
+            self.assertEqual(store.get_task(t_done["task_id"])["status"], "RELEASED")
+
+    def test_mission_done_releases_browser_lease_atomically(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_root(root)
+            t_work = cmd_new(store, {"account": "pro", "model": "neon", "title": "Mission NORN-11", "role": "worker", "prompt": "work"}, client_factory=factory)
+            write_json_atomic(
+                root / "missions.json",
+                {
+                    "config": {"enabled": True},
+                    "missions": [
+                        {"id": "NORN-11", "status": "IN_PROGRESS", "last_task_id": t_work["task_id"], "title": "Lease GC"},
+                        {"id": "NORN-12", "status": "PENDING", "title": "No task"},
+                    ],
+                },
+            )
+            res = cmd_mission(store, action="done", opts={"id": "NORN-11", "notes": "verified"}, client_factory=factory)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["lease_released"])
+            self.assertEqual(res["released_task_id"], t_work["task_id"])
+            self.assertEqual(state["leases"]["pro"], {})
+            self.assertEqual(store.get_task(t_work["task_id"])["status"], "RELEASED")
+
+            res_no_task = cmd_mission(store, action="done", opts={"id": "NORN-12", "notes": "manual"}, client_factory=factory)
+            self.assertTrue(res_no_task["ok"])
+            self.assertFalse(res_no_task["lease_released"])
+
+    def test_reconcile_live_leases_reaps_orphans_and_terminal_while_preserving_active_and_grace(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_root(root)
+            now_ts = time.time()
+            old_iso = _iso_offset(180, now_ts)
+            fresh_iso = _iso_offset(15, now_ts)
+
+            # Active IN_PROGRESS mission worker (old, must be preserved)
+            t_active_worker = cmd_new(store, {"account": "pro", "model": "neon", "title": "Active Worker", "role": "worker", "prompt": "w"}, client_factory=factory)
+            store.update_task(t_active_worker["task_id"], lambda item: item.__setitem__("created_at", old_iso))
+            state["leases"]["pro"][t_active_worker["lease_id"]]["created_at"] = old_iso
+
+            # Active brain/control task (old, must be preserved)
+            t_brain = cmd_new(store, {"account": "pro", "model": "helium", "title": "Brain", "role": "brain:anti_laziness_verification", "prompt": "b"}, client_factory=factory)
+            store.update_task(t_brain["task_id"], lambda item: item.__setitem__("created_at", old_iso))
+            state["leases"]["pro"][t_brain["lease_id"]]["created_at"] = old_iso
+
+            # Old HALTED task with live lease -> must be reaped
+            t_halted = cmd_new(store, {"account": "pro", "model": "neon", "title": "Halted", "role": "worker", "prompt": "h"}, client_factory=factory)
+            store.update_task(t_halted["task_id"], lambda item: item.update({"status": "HALTED", "created_at": old_iso}))
+            state["leases"]["pro"][t_halted["lease_id"]]["created_at"] = old_iso
+
+            # Old DONE mission task with live lease -> must be reaped
+            t_done_m = cmd_new(store, {"account": "pro", "model": "neon", "title": "Done Mission", "role": "worker", "prompt": "d"}, client_factory=factory)
+            store.update_task(t_done_m["task_id"], lambda item: item.__setitem__("created_at", old_iso))
+            state["leases"]["pro"][t_done_m["lease_id"]]["created_at"] = old_iso
+
+            # Untracked orphan LEASED tab (old -> reaped)
+            state["leases"]["pro"]["lease_orphan_old"] = {
+                "lease_id": "lease_orphan_old",
+                "status": "RUNNING",
+                "created_at": old_iso,
+                "last_activity_at": old_iso,
+            }
+
+            # Brand-new untracked LEASED tab inside 60s creation grace window -> protected
+            state["leases"]["pro"]["lease_brand_new"] = {
+                "lease_id": "lease_brand_new",
+                "status": "RUNNING",
+                "created_at": fresh_iso,
+                "last_activity_at": fresh_iso,
+            }
+
+            missions_doc = {
+                "config": {"enabled": True},
+                "missions": [
+                    {"id": "M_RUN", "status": "IN_PROGRESS", "last_task_id": t_active_worker["task_id"]},
+                    {"id": "M_DONE", "status": "DONE", "last_task_id": t_done_m["task_id"]},
+                ],
+            }
+            write_json_atomic(root / "missions.json", missions_doc)
+
+            gc = reconcile_live_leases(
+                store,
+                client_factory=factory,
+                missions_doc=missions_doc,
+                grace_sec=DEFAULT_LEASE_GRACE_SEC,
+                now_ts=now_ts,
+            )
+            reaped_lids = set(gc["reaped_lease_ids"])
+            self.assertEqual(reaped_lids, {t_halted["lease_id"], t_done_m["lease_id"], "lease_orphan_old"})
+            self.assertEqual([g["lease_id"] for g in gc["grace_skipped"]], ["lease_brand_new"])
+            # Only active worker, active brain, and brand-new grace-protected tab remain
+            remaining = set(state["leases"]["pro"].keys())
+            self.assertEqual(remaining, {t_active_worker["lease_id"], t_brain["lease_id"], "lease_brand_new"})
+            self.assertEqual(store.get_task(t_halted["task_id"])["status"], "RELEASED")
+            self.assertEqual(store.get_task(t_done_m["task_id"])["status"], "RELEASED")
+
+            # Once grace window expires (> 60s later), brand-new untracked tab is reaped too
+            gc2 = reconcile_live_leases(
+                store,
+                client_factory=factory,
+                missions_doc=missions_doc,
+                grace_sec=DEFAULT_LEASE_GRACE_SEC,
+                now_ts=now_ts + 90.0,
+            )
+            self.assertEqual(gc2["reaped_lease_ids"], ["lease_brand_new"])
+            self.assertEqual(set(state["leases"]["pro"].keys()), {t_active_worker["lease_id"], t_brain["lease_id"]})
+
+    def test_dispatcher_and_patrol_reap_orphans_and_halted_missions_in_same_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_root(root)
+            old_iso = _iso_offset(300, time.time())
+
+            # Seed an old orphan LEASED tab not in tasks.json
+            state["leases"].setdefault("pro", {})["lease_zombie_1"] = {
+                "lease_id": "lease_zombie_1",
+                "status": "RUNNING",
+                "last_activity_at": old_iso,
+            }
+            write_json_atomic(
+                root / "missions.json",
+                {
+                    "config": {"enabled": True},
+                    "missions": [
+                        {"id": "M_NEXT", "priority": 10, "status": "PENDING", "repo": "~/non-git-repo", "model": "neon", "title": "Next work"},
+                    ],
+                },
+            )
+            disp = dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1), client_factory=factory)
+            self.assertIn("lease_zombie_1", disp["lease_gc"]["reaped_lease_ids"])
+            self.assertNotIn("lease_zombie_1", state["leases"]["pro"])
+            self.assertEqual(len(disp["dispatched"]), 1)
+            # Invariant: active_leases == running_workers (1) + running_brains (0)
+            self.assertEqual(len(state["leases"]["pro"]), 1)
+
+            # Now seed an old orphan tab + a HALTED mission task and run cmd_patrol
+            t_mhalt = cmd_new(store, {"account": "pro", "model": "neon", "title": "M_HALT_PATROL", "role": "worker", "prompt": "p"}, client_factory=factory)
+            store.update_task(t_mhalt["task_id"], lambda item: item.update({"status": "HALTED", "halt_reason": "TAB_CLOSED"}))
+            state["leases"]["pro"]["lease_zombie_2"] = {
+                "lease_id": "lease_zombie_2",
+                "status": "RUNNING",
+                "last_activity_at": old_iso,
+            }
+            doc = json.loads((root / "missions.json").read_text(encoding="utf-8"))
+            doc["missions"].append({"id": "M_HALT_PATROL", "status": "HALTED", "last_task_id": t_mhalt["task_id"]})
+            write_json_atomic(root / "missions.json", doc)
+
+            pat = cmd_patrol(store, opts={"idle": "2h"}, client_factory=factory)
+            self.assertIn("lease_zombie_2", pat["lease_gc"]["reaped_lease_ids"])
+            self.assertNotIn("lease_zombie_2", state["leases"]["pro"])
+            self.assertNotIn(t_mhalt["lease_id"], state["leases"]["pro"])
+            self.assertEqual(store.get_task(t_mhalt["task_id"])["status"], "RELEASED")
+            # Active M_NEXT worker remains untouched
+            self.assertEqual(len(state["leases"]["pro"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
