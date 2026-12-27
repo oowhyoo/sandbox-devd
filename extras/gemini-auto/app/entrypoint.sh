@@ -21,6 +21,13 @@ OPENBOX_PID=$!
 
 START_URL="${GAUTO_START_URL:-https://gemini.google.com/app}"
 EXT_DIR="${GAUTO_EXT_DIR:-/opt/gauto-ext}"
+if [[ -d /data/extensions ]]; then
+    for extra_ext in /data/extensions/*; do
+        if [[ -f "${extra_ext}/manifest.json" ]]; then
+            EXT_DIR="${EXT_DIR},${extra_ext}"
+        fi
+    done
+fi
 
 PROXY_ARGS=()
 if [[ -n "${GAUTO_PROXY_URL:-}" ]]; then

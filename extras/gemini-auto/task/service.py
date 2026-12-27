@@ -24,7 +24,7 @@ from task.uploads import cleanup_staged_uploads, stage_upload_files, validate_up
 
 VALID_MODELS = ("helium", "neon", "carbon")
 DEFAULT_MAX_STEERS = 5
-DEFAULT_IDLE_SPEC = "2h"
+DEFAULT_IDLE_SPEC = "10m"
 CANONICAL_APP_ORIGIN = "https://gemini.google.com"
 _CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CHAT_PATH_RE = re.compile(r"^/app/([A-Za-z0-9_-]+)/?$")

@@ -5,7 +5,7 @@ from account_ctx import AccountError, list_accounts, load_account
 from swarm.lease_client import UnixLeaseClient
 from task.store import TaskError, TaskStore, parse_duration, parse_iso_ts
 
-DEFAULT_IDLE_SPEC = "2h"
+DEFAULT_IDLE_SPEC = "10m"
 _TERMINAL_WAIT_STATUSES = {"TURN_COMPLETED", "HALTED"}
 DEFAULT_WAIT_TIMEOUT = "10m"
 DEFAULT_WAIT_POLL_SEC = 0.25

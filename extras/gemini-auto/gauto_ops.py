@@ -178,9 +178,30 @@ def detect_lan_ips() -> list:
     return ips or ["127.0.0.1"]
 
 
+DEFAULT_VNC_IDLE_SEC = 900
+
+
 def toggle_vnc(container_name: str, enable: bool, runner=run_cmd) -> None:
     action = "start" if enable else "stop"
     runner(["docker", "exec", container_name, "/opt/gauto/vnc-ctl.sh", action], check=False, capture=True)
+
+
+def reap_idle_vnc(snaps: list, max_idle_sec: int = DEFAULT_VNC_IDLE_SEC, runner=run_cmd) -> list:
+    stopped = []
+    for snap in snaps or []:
+        if not isinstance(snap, dict) or not snap.get("running"):
+            continue
+        cname = str(snap.get("container_name") or f"gemini-auto-{snap.get('name', '')}")
+        if not cname or cname == "gemini-auto-":
+            continue
+        res = runner(
+            ["docker", "exec", cname, "/opt/gauto/vnc-ctl.sh", "idle-stop", str(int(max_idle_sec))],
+            check=False,
+            capture=True,
+        )
+        if getattr(res, "returncode", 1) == 0 and (getattr(res, "stdout", "") or "").strip() == "stopped":
+            stopped.append(str(snap.get("name") or cname))
+    return stopped
 
 
 def graceful_remove_container(container_name: str, info: dict, runner=run_cmd) -> None:

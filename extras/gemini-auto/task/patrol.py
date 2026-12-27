@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from account_ctx import list_accounts, read_account_status
 from app.diag_store import LogQuery, query_logs
+from gauto_ops import reap_idle_vnc
 from swarm.lease_client import UnixLeaseClient
 from task.anomalies import (
     build_task_tab_index,
@@ -43,7 +44,7 @@ from task.store import TaskError, TaskStore, _FileLock, task_title_match_rank, u
 
 PATROL_LOG_MAX_LINES = 200
 STALE_TMP_AGE_SEC = 3600
-DEFAULT_PATROL_IDLE = "90m"
+DEFAULT_PATROL_IDLE = "10m"
 
 
 GUARD_RENEW_MARGIN_SEC = 1200
@@ -443,8 +444,13 @@ def _live_lease_ids_by_account(root: pathlib.Path, client_factory: Callable) -> 
 
 def _control_role_of_task(rec: dict, tracked_ids: dict) -> str:
     role = str(rec.get("role") or "").strip().lower()
+    if role in ("oneshot", "sync_skills"):
+        return "oneshot"
     if role in ("meta_audit", EXCEPTION_WAKE_ROLE) or role.startswith("brain:"):
         return "brain" if role.startswith("brain:") else role
+    title_lc = str(rec.get("title") or rec.get("requested_title") or "").strip().lower()
+    if title_lc.startswith(("sync-skills", "skill sync", "skill archive synchronization")):
+        return "oneshot"
     tid = str(rec.get("task_id") or "")
     for r, title in _CONTROL_ROLE_TITLES:
         if (tid and tracked_ids.get(r) == tid) or task_title_match_rank(rec, title, role=r) > 0:
@@ -499,7 +505,7 @@ def _is_superseded_control(role: str, tid: str, current_ids: dict) -> bool:
 
 
 def _should_reclaim_completed_control(role: str, rec: dict, ctx: dict) -> bool:
-    return role in ("meta_audit", "brain", EXCEPTION_WAKE_ROLE)
+    return role in ("meta_audit", "brain", EXCEPTION_WAKE_ROLE, "oneshot")
 
 
 def _reclaim_completed_control_leases(store: TaskStore, all_tasks: list, ctx: dict, client_factory: Callable) -> list:
@@ -718,6 +724,7 @@ def cmd_patrol(
     repo_health, repo_anomalies = _check_mission_repos(store.root)
     health_anomalies.extend(repo_anomalies)
     woken = _keepalive_guards(store.root, snaps, client_factory)
+    vnc_stopped = reap_idle_vnc(snaps, runner=cfg["vnc_runner"]) if cfg.get("vnc_runner") else (reap_idle_vnc(snaps) if client_factory is UnixLeaseClient else [])
     tasks, quota_hits = _inspect_active_tasks(store, qstore, client_factory)
     idle_spec = str(cfg.get("idle") or DEFAULT_PATROL_IDLE)
     pruned = cmd_prune(store, idle_spec=idle_spec, client_factory=client_factory)
@@ -768,6 +775,7 @@ def cmd_patrol(
         "stuck_worker_tabs": stuck_worker_tabs,
         "repo_health": repo_health,
         "guards_woken": woken,
+        "vnc_stopped": vnc_stopped,
         "active_tasks": tasks,
         "quota_alerts": quota_hits,
         "runnable_demand": _count_mission_demand(store.root)[2],

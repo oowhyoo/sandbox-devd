@@ -428,7 +428,7 @@ def _execute_worker_dispatch(
         "reuse": False,
         "title": f"Mission {decision.mission_id}: {mission.get('title', '')}".strip(),
         "role": "worker",
-        "idle": "2h",
+        "idle": "10m",
         "max_steers": 6,
         "prompt": _build_worker_prompt(mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"]),
     }
