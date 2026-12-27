@@ -19,7 +19,6 @@ from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_
 DEFAULT_MISSIONS_FILE = "missions.json"
 DEFAULT_MISSIONS_ARCHIVE_FILE = "missions_archive.jsonl"
 SELF_INFRA_PREFIXES = ("META-", "ARCH-")
-SELF_INFRA_CAP_RATIO = 0.20
 SELF_INFRA_MIN_PRIORITY = 20
 VALID_MISSION_MODELS = ("helium", "neon", "carbon")
 _TRANSIENT_RUN_KEYS = frozenset({
@@ -292,6 +291,7 @@ def _is_self_infra_card(mid: str) -> bool:
 
 
 def _check_anti_goodhart(doc: dict, mid: str, priority: int, severity: str) -> None:
+    del doc  # queue-ratio cap removed; non-P0 self-infra yields to user tasks via priority floor
     if not _is_self_infra_card(mid):
         return
     if str(severity or "").strip().upper() == "P0":
@@ -301,21 +301,6 @@ def _check_anti_goodhart(doc: dict, mid: str, priority: int, severity: str) -> N
             "ERR_ANTI_GOODHART_PRIORITY",
             f"Non-P0 self-infra mission {mid} requires priority >= {SELF_INFRA_MIN_PRIORITY} (got P{priority})",
             2,
-        )
-    non_done = [
-        m for m in (doc.get("missions") or [])
-        if isinstance(m, dict) and str(m.get("status") or "").upper() != "DONE"
-    ]
-    infra_count = sum(1 for m in non_done if _is_self_infra_card(str(m.get("id") or "")))
-    next_total = len(non_done) + 1
-    next_ratio = (infra_count + 1) / next_total
-    if next_ratio > SELF_INFRA_CAP_RATIO:
-        pct = round(next_ratio * 100.0, 1)
-        raise TaskError(
-            "ERR_ANTI_GOODHART_CAP",
-            f"Self-infra cap exceeded for {mid}: {infra_count + 1}/{next_total} ({pct}%) > 20.0% (exempt only with --severity P0)",
-            2,
-            {"infra_count": infra_count + 1, "queue_total": next_total, "ratio": round(next_ratio, 4)},
         )
 
 

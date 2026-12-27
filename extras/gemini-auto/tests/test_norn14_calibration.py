@@ -295,7 +295,7 @@ class TestNorn14Calibration(unittest.TestCase):
                     ],
                 },
             )
-            # Queue has 1/2 infra already -> adding META-11 (2/3 = 66.7% > 20%) is capped -> enriches META-10
+            # Matching PENDING infra card is enriched via dedup (without relying on a 20% cap)
             res = enqueue_or_enrich_infra_finding(
                 root,
                 {
@@ -308,7 +308,7 @@ class TestNorn14Calibration(unittest.TestCase):
                 now_iso="2026-12-27T10:00:00Z",
             )
             self.assertTrue(res["ok"])
-            self.assertTrue(res["capped"])
+            self.assertFalse(res.get("capped", False))
             self.assertEqual(res["action"], "enriched")
             self.assertEqual(res["enriched_mission_id"], "META-10")
             self.assertEqual(res["l3_evidence_count"], 1)
@@ -332,6 +332,24 @@ class TestNorn14Calibration(unittest.TestCase):
             meta10 = next(m for m in doc["missions"] if m["id"] == "META-10")
             self.assertEqual(len(meta10["l3_evidence"]), 1)
             self.assertIn("14 stale lease reaps", meta10["l3_evidence"][0]["note"])
+
+            # Non-matching infra finding enqueues cleanly even with 0 user missions in queue
+            solo_root = pathlib.Path(td) / "solo_state"
+            solo_root.mkdir(parents=True)
+            solo = enqueue_or_enrich_infra_finding(
+                solo_root,
+                {
+                    "id": "META-12",
+                    "priority": 25,
+                    "repo": "~/projects/sandbox-devd/extras/gemini-auto",
+                    "title": "Add telemetry regression check",
+                    "objective": "Verify telemetry schema stability",
+                },
+                now_iso="2026-12-27T10:10:00Z",
+            )
+            self.assertTrue(solo["ok"])
+            self.assertEqual(solo["action"], "enqueued")
+            self.assertEqual(solo["id"], "META-12")
 
     def test_post_merge_efficacy_delta_records_baseline_and_evaluates_after_2h(self):
         with tempfile.TemporaryDirectory() as td:

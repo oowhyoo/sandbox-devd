@@ -1,4 +1,4 @@
-"""L3 calibration helpers: rolling 24h budget, capped queue enrichment, and post-merge efficacy delta."""
+"""L3 calibration helpers: rolling 24h budget, dedup queue enrichment, and post-merge efficacy delta."""
 
 import json
 import pathlib
@@ -6,7 +6,7 @@ import time
 from typing import Optional
 
 from task.memory import extract_tokens, normalize_repo_path
-from task.mission import DEFAULT_MISSIONS_FILE, _cmd_mission_add, _is_self_infra_card, read_missions, write_missions_compacted
+from task.mission import DEFAULT_MISSIONS_FILE, _cmd_mission_add, read_missions, write_missions_compacted
 from task.store import TaskError, _FileLock, utc_now_iso, write_json_atomic
 
 L3_ROLLING_WINDOW_SEC = 86400
@@ -110,9 +110,8 @@ def _iter_pending_infra_cards(missions: list) -> list:
     out = []
     for card in missions:
         if isinstance(card, dict) and str(card.get("status") or "").upper() == "PENDING":
-            cid = str(card.get("id") or "").strip()
-            if _is_self_infra_card(cid):
-                out.append((cid, card))
+            if is_self_infra_mission(card):
+                out.append((str(card.get("id") or "").strip(), card))
     return out
 
 
@@ -168,14 +167,14 @@ def _append_l3_evidence(card: dict, entry: dict) -> tuple:
 
 
 def enrich_pending_infra_card(root: pathlib.Path, finding: dict, now_iso: str = "") -> dict:
-    """Append concise l3_evidence onto the best matching PENDING infra card when capped."""
+    """Append concise l3_evidence onto the best matching PENDING infra card for dedup."""
     mpath = pathlib.Path(root) / DEFAULT_MISSIONS_FILE
     ts_iso = now_iso or utc_now_iso()
     with _FileLock(mpath.with_name(".missions.lock")):
         doc = read_missions(mpath)
         best = _find_best_pending_infra_card(doc.get("missions") or [], finding) if doc else None
         if best is None:
-            return {"ok": True, "action": "deferred_cap_no_match", "capped": True, "enriched_mission_id": ""}
+            return {"ok": True, "action": "no_match", "capped": False, "enriched_mission_id": ""}
         entry = _build_evidence_entry(finding, ts_iso)
         changed, deduped, count = _append_l3_evidence(best, entry)
         if changed:
@@ -183,7 +182,7 @@ def enrich_pending_infra_card(root: pathlib.Path, finding: dict, now_iso: str = 
         return {
             "ok": True,
             "action": "enriched",
-            "capped": True,
+            "capped": False,
             "deduped": deduped,
             "enriched_mission_id": str(best.get("id") or ""),
             "l3_evidence_count": count,
@@ -192,15 +191,13 @@ def enrich_pending_infra_card(root: pathlib.Path, finding: dict, now_iso: str = 
 
 
 def enqueue_or_enrich_infra_finding(root: pathlib.Path, card_opts: dict, now_iso: str = "") -> dict:
-    """Try to enqueue an infra card; if blocked by <=20% self-infra cap, enrich matching PENDING card."""
+    """Enrich a matching PENDING infra card via dedup; otherwise enqueue directly (P>=20)."""
+    enriched = enrich_pending_infra_card(root, card_opts, now_iso=now_iso)
+    if enriched.get("action") == "enriched":
+        return enriched
     mpath = pathlib.Path(root) / DEFAULT_MISSIONS_FILE
-    try:
-        res = _cmd_mission_add(mpath, card_opts)
-        return {"ok": True, "action": "enqueued", "capped": False, "id": res["id"], "mission": res["mission"]}
-    except TaskError as exc:
-        if exc.code != "ERR_ANTI_GOODHART_CAP":
-            raise
-        return enrich_pending_infra_card(root, card_opts, now_iso=now_iso)
+    res = _cmd_mission_add(mpath, card_opts)
+    return {"ok": True, "action": "enqueued", "capped": False, "id": res["id"], "mission": res["mission"]}
 
 
 def _read_json_file(path: pathlib.Path) -> dict:

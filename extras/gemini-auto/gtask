@@ -625,7 +625,7 @@ def _add_control_parsers(sub) -> None:
     p_miss.add_argument("--objective-file", default="", help="Read mission objective from file for add")
     p_miss.add_argument("--done-criteria", default="", help="Done criteria for add")
     p_miss.add_argument("--depends-on", default="", help="Comma-separated dependency mission IDs")
-    p_miss.add_argument("--severity", default="", help="Optional severity (P0 exempts self-infra cap)")
+    p_miss.add_argument("--severity", default="", help="Optional severity (P0 exempts self-infra priority floor)")
     p_miss.add_argument("--worktree", default="", help="Optional explicit worktree path")
     p_miss.add_argument("--read-only", action="store_true", help="Mark mission as read-only")
     p_miss.add_argument("--allow-guarded", action="store_true", help="Pre-authorize guarded harness file edits during integration")

@@ -7,7 +7,7 @@ Grounded in docs/specs/vnext-06-portfolio-patrol-and-best-practices.md:
 - Signal deduplication (260-char clipped sha256, >=3/8 window suppression, 24h cooldown),
   stagnation/repair-loop circuit breakers, and core-protection guards (Evolver GEP; DGM).
 - Atomic file-locked checkpoints with monotonic fencing epoch (PB-08; Durable Execution).
-- Hard <=20% self-infra cap enforcement (PB-16) and task-typed models (ADR-010).
+- Priority-ordered queue (P>=20 for self-infra), dedup, and task-typed models (ADR-010).
 """
 
 import hashlib
@@ -19,8 +19,6 @@ from typing import Callable, Optional
 
 from task.mission import (
     DEFAULT_MISSIONS_FILE,
-    SELF_INFRA_CAP_RATIO,
-    _is_self_infra_card,
     build_harvester_prompt,
     cmd_mission,
     read_missions,
@@ -330,12 +328,6 @@ def _is_signal_suppressed(signal_id: str, state: dict, now_ts: float) -> str:
     return ""
 
 
-def _would_exceed_self_infra_cap(non_done_missions: list) -> bool:
-    infra_count = sum(1 for m in non_done_missions if _is_self_infra_card(str(m.get("id") or "")))
-    next_total = len(non_done_missions) + 1
-    return ((infra_count + 1) / next_total) > SELF_INFRA_CAP_RATIO
-
-
 def _build_patrol_mission_opts(signal: dict, trigger_kind: str) -> dict:
     rname = re.sub(r"[^A-Za-z0-9]+", "-", str(signal.get("repo_name") or "REPO")).strip("-").upper()[:12]
     short_hash = str(signal.get("signal_id") or "000000").split(":")[-1][:6].upper()
@@ -374,7 +366,7 @@ def record_portfolio_outcome(root: pathlib.Path, repo_name: str, ok: bool, now_t
     return state
 
 
-def _select_candidate(signals: list, state: dict, non_done: list, now_ts: float, blocked_repos: set) -> tuple:
+def _select_candidate(signals: list, state: dict, now_ts: float, blocked_repos: set) -> tuple:
     suppressed = []
     for sig in signals:
         rname = str(sig.get("repo_name") or "")
@@ -384,9 +376,6 @@ def _select_candidate(signals: list, state: dict, non_done: list, now_ts: float,
         sup_reason = _is_signal_suppressed(sig["signal_id"], state, now_ts)
         if sup_reason:
             suppressed.append({"signal_id": sig["signal_id"], "repo": rname, "reason": sup_reason})
-            continue
-        if sig.get("is_self_infra") and _would_exceed_self_infra_cap(non_done):
-            suppressed.append({"signal_id": sig["signal_id"], "repo": rname, "reason": "self_infra_cap_20pct"})
             continue
         return sig, suppressed
     return None, suppressed
@@ -454,8 +443,7 @@ def run_portfolio_patrol(
         now_ts=now_ts,
         fresh_window_hours=float(cfg.get("fresh_window_hours") or DEFAULT_FRESH_LOG_HOURS),
     )
-    _, non_done = _count_active_backlog(store.root)
-    chosen, suppressed = _select_candidate(signals, state, non_done, now_ts, set(guards["repair_loop_repos"]))
+    chosen, suppressed = _select_candidate(signals, state, now_ts, set(guards["repair_loop_repos"]))
 
     dry_run = bool(cfg.get("dry_run"))
     enqueued, enqueue_error = _enqueue_chosen_candidate(store, chosen, elig["trigger_kind"], dry_run, enqueue_fn)
@@ -526,7 +514,7 @@ def build_quota_harvester_prompt(accounts: list, signals: list, root: pathlib.Pa
         f"[Norn Quota Harvester] Expiring 5h quota is sitting idle with zero runnable missions ({acct_desc}).",
         f"Seed signals: {seed_desc}.",
         f"Mission: Perform a strictly READ-ONLY inspection (never edit source files directly) and mint 2-3 zero-conflict, high-ROI micro-missions (tests, docs, or code hygiene) via `~/.local/bin/devctl -- gtask mission add` into {root / DEFAULT_MISSIONS_FILE}.",
-        "Rules: Every minted mission MUST use either `--read-only` or `--worktree true` with disjoint `--lock-scope` so all 2-3 can execute concurrently without conflicts; respect the <=20% self-infra queue cap (priority >= 20); NEVER touch protected harness files (" + protected + ").",
+        "Rules: Every minted mission MUST use either `--read-only` or `--worktree true` with disjoint `--lock-scope` so all 2-3 can execute concurrently without conflicts; deduplicate against existing PENDING cards and keep self-infra priority >= 20 so user tasks preempt; NEVER touch protected harness files (" + protected + ").",
         "Finish cleanly in one turn after enqueuing the 2-3 micro-missions.",
     ])
 

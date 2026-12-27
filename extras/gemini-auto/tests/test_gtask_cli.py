@@ -1114,10 +1114,18 @@ class VNextMissionAndExportTest(unittest.TestCase):
             again = cmd_mission(store, action="done", opts={"id": "U-01", "notes": "repeat"})
             self.assertTrue(again.get("already_done"))
 
-            # With 3 active non-infra missions, adding 1 META = 1/4 (25%) > 20% -> rejected
-            with self.assertRaises(TaskError) as cm_cap:
-                cmd_mission(store, action="add", opts={"id": "META-99", "priority": 25, "title": "Exceeds cap"})
-            self.assertEqual(cm_cap.exception.code, "ERR_ANTI_GOODHART_CAP")
+            # With 3 active non-infra missions, non-P0 META at P>=20 enqueues cleanly (no 20% cap)
+            cap_free = cmd_mission(store, action="add", opts={"id": "META-99", "priority": 25, "title": "No cap"})
+            self.assertTrue(cap_free["ok"])
+            self.assertEqual(cap_free["id"], "META-99")
+
+            # Empty queue (0 user missions) also allows non-P0 self-infra at P>=20
+            empty_root = root / "empty_queue"
+            empty_root.mkdir()
+            empty_store = TaskStore(root=empty_root)
+            solo_meta = cmd_mission(empty_store, action="add", opts={"id": "META-42", "priority": 20, "title": "Solo infra"})
+            self.assertTrue(solo_meta["ok"])
+            self.assertEqual(solo_meta["id"], "META-42")
 
             # P0 outage bypasses cap and floor
             p0_res = cmd_mission(store, action="add", opts={"id": "META-00", "priority": 5, "severity": "P0", "title": "Outage"})

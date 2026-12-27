@@ -182,7 +182,7 @@ class TestPortfolioPatrol(unittest.TestCase):
         self.assertEqual(res["status"], "STAGNATION_PAUSED")
         self.assertTrue(res["guards"]["stagnated"])
 
-    def test_pb16_hard_20pct_self_infra_cap(self):
+    def test_self_infra_enqueues_without_20pct_cap_on_empty_queue(self):
         self._write_missions([])
         infra = _init_fake_repo(self.projects, "gemini-auto")
         (infra / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
@@ -190,8 +190,9 @@ class TestPortfolioPatrol(unittest.TestCase):
 
         snaps = [_make_snap(pct_5h=20.0, mins_5h=40.0, now_ts=self.now)]
         res = run_portfolio_patrol(self.store, snaps, opts={"projects_root": self.projects, "now_ts": self.now})
-        self.assertFalse(res["triggered"])
-        self.assertTrue(any(s["reason"] == "self_infra_cap_20pct" for s in res["suppressed"]))
+        self.assertTrue(res["triggered"])
+        self.assertTrue(res["enqueued"]["id"].startswith("META-PATROL-"))
+        self.assertFalse(any(s["reason"] == "self_infra_cap_20pct" for s in res["suppressed"]))
 
 
 class TestOutcomeDigest(unittest.TestCase):
