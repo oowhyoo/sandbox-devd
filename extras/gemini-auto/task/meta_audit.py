@@ -22,13 +22,20 @@ from task.meta_efficacy import (
     enrich_pending_infra_card, enqueue_or_enrich_infra_finding, evaluate_post_merge_efficacy,
     prune_window_timestamps, record_pre_merge_baseline, record_rolling_run,
 )
-from task.mission import _is_self_infra_card, read_missions_with_archive
+from task.mission import (
+    DEFAULT_MISSIONS_ARCHIVE_FILE,
+    DEFAULT_MISSIONS_FILE,
+    _is_self_infra_card,
+    iter_archived_missions,
+    read_missions,
+)
 from task.protocols import CRITIC_AXES, build_critic_two_axis_rubric, evaluate_critic_verdict
 from task.schedule import is_time_deferred
+from task.dag_kernel import derive_lock_key, mission_from_dict
 from task.sentinel import (
     MINI_OBSERVER_INTERVAL_SEC, MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, MINI_OBSERVER_VERDICTS,
-    build_mini_observer_prompt, count_all_done_missions, evaluate_l05_sentinel, parse_mini_observer_verdict,
-    poll_mini_observer_and_escalate, should_trigger_mini_observer, trigger_mini_observer,
+    _row_running_count, build_mini_observer_prompt, count_all_done_missions, evaluate_l05_sentinel,
+    parse_mini_observer_verdict, poll_mini_observer_and_escalate, should_trigger_mini_observer, trigger_mini_observer,
 )
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.silent_friction import (
@@ -156,9 +163,9 @@ def _mission_lock_key(mission: dict, idx: int) -> str:
     lk = str(mission.get("lock_key") or "").strip().rstrip("/")
     if lk:
         return lk
-    repo = str(mission.get("repo") or "").strip().rstrip("/")
-    if repo:
-        return f"repo:{repo}"
+    derived = derive_lock_key(mission_from_dict(mission))
+    if derived:
+        return derived
     mid = str(mission.get("id") or f"idx:{idx}").strip()
     return f"mission:{mid}"
 
@@ -201,11 +208,6 @@ def _effective_min_concurrency(distinct_repos: int, target: float = MIN_HEALTHY_
     if distinct_repos <= 0:
         return 0.0
     return round(min(float(target), float(distinct_repos)), 2)
-
-
-def _row_running_count(row: dict) -> int:
-    tasks = row.get("active_tasks") or []
-    return sum(1 for t in tasks if isinstance(t, dict) and str(t.get("status") or "") in _RUNNING_STATES)
 
 
 def _classify_row_demand(row: dict, running_cnt: int) -> str:
@@ -337,7 +339,7 @@ def trigger_critic(
     prior = _critic_dedup_hit(spath, dedup_key, bool(cfg.get("force")), now_ts=now_ts, cooldown_sec=int(cfg.get("cooldown_sec") or 0))
     if prior is not None:
         return {"ok": True, "triggered": False, "skipped": True, "reason": "critic_already_dispatched", "mission_id": mid, "task_id": prior.get("task_id", "")}
-    eff_model = str(cfg.get("model") or (select_critic_model(mission) if cfg.get("auto_model") else "helium")).strip().lower()
+    eff_model = str(cfg.get("model") or select_critic_model(mission)).strip().lower()
     acct = str(cfg.get("account") or "").strip()
     changed_files = cfg.get("changed_files")
     modified_docs = detect_modified_agent_docs(mission, changed_files=changed_files)
@@ -383,19 +385,31 @@ def _classify_l3_mission(m: object) -> tuple:
     return is_done, tid, is_eval, is_first_pass
 
 
-def _tally_l3_missions(missions: list) -> tuple:
-    user_done = 0
-    evaluated = 0
-    first_pass_hits = 0
-    recent_task_ids = []
-    for m in missions:
-        is_done, tid, is_eval, is_first_pass = _classify_l3_mission(m)
-        user_done += int(is_done)
-        evaluated += int(is_eval)
-        first_pass_hits += int(is_first_pass)
-        if tid:
-            recent_task_ids.append(tid)
-    return user_done, evaluated, first_pass_hits, recent_task_ids[:10]
+def _collect_l3_rows(records, by_id: dict, unnamed: list) -> None:
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        mid = str(rec.get("id") or "").strip()
+        row = _classify_l3_mission(rec)
+        if mid:
+            by_id[mid] = row
+        else:
+            unnamed.append(row)
+
+
+def _tally_l3_missions_streaming(root: pathlib.Path) -> tuple:
+    mpath = pathlib.Path(root) / DEFAULT_MISSIONS_FILE
+    doc = read_missions(mpath) or {}
+    by_id: dict = {}
+    unnamed: list = []
+    _collect_l3_rows(iter_archived_missions(mpath.with_name(DEFAULT_MISSIONS_ARCHIVE_FILE)), by_id, unnamed)
+    _collect_l3_rows(doc.get("missions") or (), by_id, unnamed)
+    rows = list(by_id.values()) + unnamed
+    user_done = sum(int(r[0]) for r in rows)
+    evaluated = sum(int(r[2]) for r in rows)
+    first_pass_hits = sum(int(r[3]) for r in rows)
+    recent_task_ids = [r[1] for r in reversed(rows) if r[1]][:10]
+    return user_done, evaluated, first_pass_hits, recent_task_ids
 
 
 def _evaluate_l3_due(delta: int, batch_size: int, evaluated: int, rate: float, threshold: float) -> tuple:
@@ -414,7 +428,7 @@ def compute_l3_batch_metrics(
 ) -> dict:
     """Compute batch L3 eligibility from completed user missions and first-pass critic rate."""
     st = state if isinstance(state, dict) else _read_state(root / META_STATE_FILE)
-    user_done, evaluated, first_pass_hits, recent_ids = _tally_l3_missions(read_missions_with_archive(root))
+    user_done, evaluated, first_pass_hits, recent_ids = _tally_l3_missions_streaming(root)
     watermark = int(st.get("last_l3_user_done_count") or 0)
     delta = max(0, user_done - watermark)
     rate = round(first_pass_hits / evaluated, 4) if evaluated > 0 else 1.0

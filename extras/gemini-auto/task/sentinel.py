@@ -7,7 +7,14 @@ import time
 from typing import Callable, Optional
 
 from swarm.lease_client import UnixLeaseClient
-from task.mission import read_missions_with_archive
+from task.mission import (
+    DEFAULT_MISSIONS_ARCHIVE_FILE,
+    DEFAULT_MISSIONS_FILE,
+    iter_archived_missions,
+    read_done_ids,
+    read_missions,
+    read_missions_with_archive,
+)
 from task.service import cmd_new, cmd_read
 from task.store import TaskError, TaskStore, _FileLock, find_active_task_by_role, write_json_atomic
 
@@ -254,12 +261,31 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
     }
 
 
+def _tally_done_records(records, done_ids: set, skip_ids: set) -> int:
+    unnamed = 0
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        mid = str(rec.get("id") or "").strip()
+        if (mid and mid in skip_ids) or str(rec.get("status") or "").strip().upper() != "DONE":
+            continue
+        if mid:
+            done_ids.add(mid)
+        else:
+            unnamed += 1
+    return unnamed
+
+
 def count_all_done_missions(root: pathlib.Path) -> int:
-    """Count all DONE missions (both user and self-infra) across active and archive stores."""
-    return sum(
-        1 for m in read_missions_with_archive(root)
-        if isinstance(m, dict) and str(m.get("status") or "").strip().upper() == "DONE"
-    )
+    """Count all DONE missions unboundedly across active missions, done_ids, and streaming archive."""
+    mpath = pathlib.Path(root) / DEFAULT_MISSIONS_FILE
+    doc = read_missions(mpath) or {}
+    active = [m for m in (doc.get("missions") or ()) if isinstance(m, dict)]
+    active_ids = {str(m.get("id") or "").strip() for m in active if str(m.get("id") or "").strip()}
+    done_ids = set(read_done_ids(doc))
+    unnamed = _tally_done_records(active, done_ids, set())
+    unnamed += _tally_done_records(iter_archived_missions(mpath.with_name(DEFAULT_MISSIONS_ARCHIVE_FILE)), done_ids, active_ids)
+    return len(done_ids) + unnamed
 
 
 def should_trigger_mini_observer(

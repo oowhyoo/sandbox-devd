@@ -7,6 +7,7 @@ from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
 from task.critic import SUBAGENT_FANOUT_INSTRUCTION, build_critic_prompt
+from task.dag_kernel import normalize_lock_scope
 from task.epic_progress import build_epic_prompt_notes as _build_epic_prompt_notes, record_epic_child_progress, requeue_epic_conflict
 from task.integrator import integrate_verified_mission, worktree_is_dirty
 from task.protocols import build_worker_protocol_block
@@ -210,19 +211,19 @@ DEFAULT_ARCHIVE_TAIL_LINES = 200
 DEFAULT_ARCHIVE_TAIL_BYTES = 262144
 
 
+def _parse_archive_line(line: str) -> Optional[dict]:
+    text = line.strip()
+    if not text:
+        return None
+    try:
+        rec = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
 def _parse_archive_lines(lines: list) -> list:
-    out = []
-    for line in lines:
-        text = line.strip()
-        if not text:
-            continue
-        try:
-            rec = json.loads(text)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(rec, dict):
-            out.append(rec)
-    return out
+    return [r for r in (_parse_archive_line(ln) for ln in lines) if r is not None]
 
 
 def read_archived_missions_tail(
@@ -269,14 +270,20 @@ def read_missions_with_archive(
     return out
 
 
-def _read_archived_missions(archive_path: pathlib.Path) -> list:
+def iter_archived_missions(archive_path: pathlib.Path):
     if not archive_path.is_file():
-        return []
+        return
     try:
-        with open(archive_path, "r", encoding="utf-8") as fh:
-            return _parse_archive_lines(fh.readlines())
+        with open(archive_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                rec = _parse_archive_line(line)
+                if rec is not None:
+                    yield rec
     except OSError:
-        return []
+        return
+
+def _read_archived_missions(archive_path: pathlib.Path) -> list:
+    return list(iter_archived_missions(archive_path))
 
 
 def _is_self_infra_card(mid: str) -> bool:
@@ -540,17 +547,15 @@ def _enforce_clean_worktree_for_worker_done(target: dict, mid: str, verified: bo
         )
 
 def _record_verified_done_memory(target: dict, root: pathlib.Path, verified: bool) -> None:
-    if not verified or str(target.get("status") or "").upper() != "DONE":
+    if str(target.get("status") or "").upper() != "DONE" or (not verified and not bool(target.get("read_only"))):
         return
     if target.get("memory_outcome_recorded") is not False:
         return
     pb_ids = [str(pid) for pid in (target.get("memory_playbook_ids") or []) if str(pid)]
-    if not pb_ids:
-        return
-    from task.memory import record_mission_outcome
-
-    record_mission_outcome(pb_ids, helped=True, root=root)
-    target["memory_outcome_recorded"] = True
+    if pb_ids:
+        from task.memory import record_mission_outcome
+        record_mission_outcome(pb_ids, helped=True, root=root)
+        target["memory_outcome_recorded"] = True
 
 
 def _record_merge_efficacy_baseline(root: Optional[pathlib.Path], target: dict, int_res: dict, pre_merge: Optional[dict]) -> None:
@@ -563,7 +568,7 @@ def _record_merge_efficacy_baseline(root: Optional[pathlib.Path], target: dict, 
 
 def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str, root: Optional[pathlib.Path] = None) -> Optional[dict]:
     has_worktree = bool(str(target.get("worktree_branch") or "").strip())
-    if not verified and has_worktree and not bool(target.get("read_only")):
+    if not verified and not bool(target.get("read_only")):
         target.update({"status": "VERIFY_PENDING", "completed_at": now, "needs_verification": True})
         if notes:
             target["notes"] = notes
@@ -707,17 +712,11 @@ def _build_new_mission_card(cfg_opts: dict) -> tuple:
         raise TaskError("ERR_INVALID_ARGS", f"Invalid model {model!r} (expected {', '.join(VALID_MISSION_MODELS)})", 2)
     severity = _norm_str(cfg_opts, "severity").upper()
     card = {
-        "id": mid,
-        "priority": priority,
-        "status": "PENDING",
-        "repo": _norm_str(cfg_opts, "repo"),
-        "model": model,
-        "lock_scope": _norm_str(cfg_opts, "lock_scope"),
-        "title": title,
-        "objective": _norm_str(cfg_opts, "objective"),
+        "id": mid, "priority": priority, "status": "PENDING", "repo": _norm_str(cfg_opts, "repo"),
+        "model": model, "lock_scope": normalize_lock_scope(_norm_str(cfg_opts, "lock_scope")),
+        "title": title, "objective": _norm_str(cfg_opts, "objective"),
         "done_criteria": _norm_str(cfg_opts, "done_criteria"),
-        "depends_on": _parse_depends_on(cfg_opts.get("depends_on")),
-        "created_at": utc_now_iso(),
+        "depends_on": _parse_depends_on(cfg_opts.get("depends_on")), "created_at": utc_now_iso(),
     }
     _attach_optional_fields(card, cfg_opts, severity)
     return card, severity

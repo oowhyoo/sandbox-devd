@@ -396,21 +396,29 @@ def _process_single_wake(store: TaskStore, event: WakeEvent, cfg: DispatcherConf
         record_blocker_fingerprint(ctx["state"], dedup_key, fp, {"last_wake_ts": int(ctx["now_ts"]), "last_wake_at": utc_now_iso(), "last_task_id": entry.get("task_id", ""), "mission_ids": list(event.mission_ids)})
     return entry, _consume_account_slot(ctx["sim_accounts"], choice[0], choice[1])
 
+def _persist_wake_state(state_path: pathlib.Path, last_wakes: dict, state: dict) -> None:
+    with _FileLock(state_path.with_name(".dispatcher_state.lock")):
+        fresh = _read_json_dict(state_path) or {}
+        prev_w = fresh.get("last_wake_ts")
+        fresh["last_wake_ts"] = {**(prev_w if isinstance(prev_w, dict) else {}), **last_wakes}
+        if isinstance(state.get("blocker_fingerprints"), dict):
+            prev_f = fresh.get("blocker_fingerprints")
+            fresh["blocker_fingerprints"] = {**(prev_f if isinstance(prev_f, dict) else {}), **state["blocker_fingerprints"]}
+        write_json_atomic(state_path, fresh)
+
 def dispatch_wake_events(store: TaskStore, wake_events: Sequence[WakeEvent], accounts: Sequence[AccountBudget], cfg: DispatcherConfig, client_factory: Callable = UnixLeaseClient) -> list:
     state_path = store.root / DISPATCHER_STATE_FILE
     state = _read_json_dict(state_path) or {}
-    last_wakes = dict(state.get("last_wake_ts") or {}) if isinstance(state.get("last_wake_ts"), dict) else {}
+    last_wakes = dict(state["last_wake_ts"]) if isinstance(state.get("last_wake_ts"), dict) else {}
     now_ts = time.time()
     ctx = {"state": state, "last_wakes": last_wakes, "now_ts": now_ts, "policy": build_budget_policy(store.root, target_concurrency=cfg.target_concurrency, max_concurrency=cfg.max_concurrency, now_ts=now_ts), "by_id": _load_mission_map(store.root), "sim_accounts": list(accounts), "client_factory": client_factory}
     results = []
     for event in wake_events:
-        if event.trigger not in _AUTHORIZED_WAKE_TRIGGERS:
-            continue
-        entry, ctx["sim_accounts"] = _process_single_wake(store, event, cfg, ctx)
-        results.append(entry)
+        if event.trigger in _AUTHORIZED_WAKE_TRIGGERS:
+            entry, ctx["sim_accounts"] = _process_single_wake(store, event, cfg, ctx)
+            results.append(entry)
     if not cfg.dry_run:
-        state["last_wake_ts"] = last_wakes
-        write_json_atomic(state_path, state)
+        _persist_wake_state(state_path, last_wakes, state)
     return results
 
 
@@ -419,9 +427,9 @@ def _account_usage(root: pathlib.Path, account: str) -> Optional[dict]:
         return None
     try:
         st = read_account_status(resolve_account(explicit=account, root=root))
+        return st.get("usage") if isinstance(st.get("usage"), dict) else None
     except Exception:
         return None
-    return st.get("usage") if isinstance(st.get("usage"), dict) else None
 
 
 def _execute_worker_dispatch(
@@ -516,31 +524,27 @@ def _serialize_plan(plan: SchedulePlan, policy: Optional[BudgetPolicy] = None) -
 
 def _save_dispatcher_state(root: pathlib.Path, summary: dict) -> None:
     path = root / DISPATCHER_STATE_FILE
-    existing = _read_json_dict(path) or {}
     plan_doc = summary.get("plan") if isinstance(summary.get("plan"), dict) else {}
-    deferred = [s for s in (plan_doc.get("skipped") or []) if s.get("reason") == "DEFERRED_QUOTA_WAIT"]
-    existing.update({
-        "updated_at": utc_now_iso(),
-        "last_projected_concurrency": summary.get("projected_concurrency", 0),
-        "last_dispatched_count": len(summary.get("dispatched") or []),
-        "last_critic_count": sum(1 for c in (summary.get("critics_dispatched") or []) if not c.get("skipped")),
-        "last_wake_count": len(summary.get("wakes_dispatched") or []),
-        "pacing": summary.get("pacing") or plan_doc.get("pacing") or {},
-        "deferred_missions": deferred,
-        "needs_human_action": list(summary.get("needs_human_action") or []),
-        "scheduling_llm_tokens": 0,
-        "total_cycles": int(existing.get("total_cycles") or 0) + 1,
-    })
-    write_json_atomic(path, existing)
+    patch = {
+        "updated_at": utc_now_iso(), "last_projected_concurrency": summary.get("projected_concurrency", 0),
+        "last_dispatched_count": len(summary.get("dispatched") or ()), "scheduling_llm_tokens": 0,
+        "last_critic_count": sum(1 for c in (summary.get("critics_dispatched") or ()) if not c.get("skipped")),
+        "last_wake_count": len(summary.get("wakes_dispatched") or ()),
+        "pacing": summary.get("pacing") or plan_doc.get("pacing", {}),
+        "deferred_missions": [s for s in plan_doc.get("skipped", ()) if s.get("reason") == "DEFERRED_QUOTA_WAIT"],
+        "needs_human_action": list(summary.get("needs_human_action") or ()),
+    }
+    with _FileLock(path.with_name(".dispatcher_state.lock")):
+        existing = _read_json_dict(path) or {}
+        existing.update(patch, total_cycles=int(existing.get("total_cycles", 0)) + 1)
+        write_json_atomic(path, existing)
 
 
 def _compute_stagger_delay(account: str, seen_accounts: set, stagger_range: tuple) -> float:
     lo = max(0.0, float(stagger_range[0])) if len(stagger_range) >= 1 else 0.0
     hi = max(lo, float(stagger_range[1])) if len(stagger_range) >= 2 else lo
-    if hi <= 0.0:
-        return 0.0
     bonus = SAME_ACCOUNT_STAGGER_BONUS_SEC if account in seen_accounts else 0.0
-    return round(random.uniform(lo + bonus, hi + bonus), 3)
+    return 0.0 if hi <= 0.0 else round(random.uniform(lo + bonus, hi + bonus), 3)
 
 
 def _maybe_stagger_dispatch(has_prior: bool, account: str, seen_accounts: set, cfg: DispatcherConfig, sleep_fn: Callable) -> None:
@@ -628,6 +632,8 @@ def _consume_dispatched_slots(accounts: Sequence[AccountBudget], dispatched: Seq
     out = list(accounts)
     if not dry_run:
         for item in dispatched:
+            if not isinstance(item, dict) or item.get("skipped") or item.get("triggered") is False or not item.get("account"):
+                continue
             out = _consume_account_slot(out, str(item.get("account") or ""), str(item.get("model") or "neon"))
     return out
 
@@ -712,6 +718,7 @@ def _dispatch_once_unlocked(store: TaskStore, conf: DispatcherConfig, runtime: d
     post_accounts = _consume_dispatched_slots(accounts, dispatched, conf.dry_run)
     cf = runtime["client_factory"]
     critics_out = dispatch_critic_fanout(store, raw_missions, post_accounts, conf, client_factory=cf)
+    post_accounts = _consume_dispatched_slots(post_accounts, critics_out, conf.dry_run)
     filtered_wakes = filter_wakes_for_critics(plan.wake_events, critics_out, missions=raw_missions)
     wakes_out = dispatch_wake_events(store, filtered_wakes, post_accounts, conf, client_factory=cf)
     plan_doc = _serialize_plan(plan, policy)

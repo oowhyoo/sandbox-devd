@@ -274,7 +274,8 @@ def routing_reason_for_account(acct: AccountBudget, policy: BudgetPolicy) -> str
 
 def _elastic_boosted_cap(admittable: Sequence[AccountBudget], base_cap: int, pol: BudgetPolicy) -> int:
     bonus = sum(1 for a in admittable if is_expiring_5h_elastic(a, pol))
-    return min(base_cap + bonus, sum(a.max_leases for a in admittable)) if bonus > 0 else 0
+    quota_cap = sum(compute_account_slot_limit(a, pol) for a in admittable)
+    return min(base_cap + bonus, quota_cap) if bonus > 0 else 0
 
 
 def _explicit_concurrency_cap(policy: BudgetPolicy) -> int:

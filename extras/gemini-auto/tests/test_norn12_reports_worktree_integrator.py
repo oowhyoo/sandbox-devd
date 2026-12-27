@@ -420,14 +420,18 @@ class TestNorn12ReportsWorktreeIntegrator(unittest.TestCase):
             self.assertIn("N16-LIFE", saved_after.get("done_ids") or [])
             self.assertFalse(any(m["id"] == "N16-LIFE" for m in saved_after["missions"]))
 
-            # Step 3: Read-only mission with worktree_branch & non-worktree mission still archive directly on unverified done
+            # Step 3: Read-only mission archives directly; non-read-only non-worktree mission routes through VERIFY_PENDING (NORN-19)
             res_ro = cmd_mission(store, action="done", opts={"id": "N16-RO", "notes": "audit done"})
             self.assertEqual(res_ro["status"], "DONE")
             self.assertEqual(res_ro["archived_count"], 1)
 
-            res_nowt = cmd_mission(store, action="done", opts={"id": "N16-NOWT", "notes": "direct done"})
-            self.assertEqual(res_nowt["status"], "DONE")
-            self.assertEqual(res_nowt["archived_count"], 1)
+            res_nowt = cmd_mission(store, action="done", opts={"id": "N16-NOWT", "notes": "worker done"})
+            self.assertEqual(res_nowt["status"], "VERIFY_PENDING")
+            self.assertTrue(res_nowt.get("needs_verification"))
+            self.assertEqual(res_nowt["archived_count"], 0)
+            res_nowt_v = cmd_mission(store, action="done", opts={"id": "N16-NOWT", "verified": True, "notes": "critic pass"})
+            self.assertEqual(res_nowt_v["status"], "DONE")
+            self.assertEqual(res_nowt_v["archived_count"], 1)
 
 
 if __name__ == "__main__":

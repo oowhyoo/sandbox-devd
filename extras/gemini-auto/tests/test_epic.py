@@ -212,14 +212,14 @@ class EpicInitializerAndMaterializationTest(unittest.TestCase):
             self.assertIn("Wave 1 builds schema", ledger)
 
             # Mark both missions DONE (archiving them into done_ids) and verify recommended_state -> FINAL_VERIFY
-            cmd_mission(store, action="done", opts={"id": "EPIC-42-01", "notes": "done 1"})
+            cmd_mission(store, action="done", opts={"id": "EPIC-42-01", "notes": "done 1", "verified": True})
             st_mid = cmd_epic(store, action="status", opts={"id": "EPIC-42"})
             self.assertEqual(st_mid["counts"]["done"], 1)
             self.assertEqual(st_mid["counts"]["pending"], 1)
             self.assertEqual(st_mid["progress_pct"], 50.0)
             self.assertEqual(st_mid["recommended_state"], EPIC_STATE_RUNNING)
 
-            cmd_mission(store, action="done", opts={"id": "EPIC-42-02", "notes": "done 2"})
+            cmd_mission(store, action="done", opts={"id": "EPIC-42-02", "notes": "done 2", "verified": True})
             st_end = cmd_epic(store, action="status", opts={"id": "EPIC-42"})
             self.assertEqual(st_end["counts"]["done"], 2)
             self.assertEqual(st_end["progress_pct"], 100.0)

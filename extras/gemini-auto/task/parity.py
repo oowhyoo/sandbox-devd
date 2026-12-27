@@ -9,7 +9,7 @@ import time
 from typing import Callable, Optional
 
 from task.router import latest_ext_version, parse_ext_version
-from task.store import write_json_atomic
+from task.store import _FileLock, write_json_atomic
 from task.vnc_ux import is_account_challenged
 
 PARITY_STATE_FILE = "parity_state.json"
@@ -96,7 +96,7 @@ def evaluate_sandbox_readiness(snap: dict, latest_ext: tuple = ()) -> dict:
         "ext_version": ext_ver or "unknown",
         "ext_lagging": ext_lagging,
         **warm_fields,
-        "parity_ready": bool(running and auth_ok and not ext_lagging and warm is not None),
+        "parity_ready": bool(running and auth_ok and not ext_lagging and warm_fields["warm_pool_ready"]),
         "readiness_reason": ",".join(reasons) if reasons else "ok",
         "readiness_reasons": reasons,
     }
@@ -273,8 +273,13 @@ def run_idle_parity_gate(root: pathlib.Path, snaps: list, opts: Optional[dict] =
     readiness = build_parity_readiness_map(snaps, disk_version=disk_version)
     candidates, deferred, triggered = _eval_parity_snaps(snaps, readiness, {**cfg, "auto_reload": auto_reload}, ctx)
     if triggered:
-        state["last_attempts"] = ctx["last_attempts"]
-        write_json_atomic(pathlib.Path(root) / PARITY_STATE_FILE, state)
+        lock_path = pathlib.Path(root) / ".parity_state.lock"
+        with _FileLock(lock_path):
+            fresh = _read_parity_state(root)
+            merged_last = dict(fresh.get("last_attempts") or {}) if isinstance(fresh.get("last_attempts"), dict) else {}
+            merged_last.update(ctx["last_attempts"])
+            fresh["last_attempts"] = merged_last
+            write_json_atomic(pathlib.Path(root) / PARITY_STATE_FILE, fresh)
     return {
         "latest_ext_version": _latest_ext_label(snaps, disk_version=disk_version),
         "self_sandbox": ctx["self_sandbox"],

@@ -161,6 +161,18 @@ def _finalize_integrated(repo_raw: str, mission: dict, primary_branch: str, payl
     }
 
 
+def _finalize_no_changes(repo_raw: str, mission: dict, primary_branch: str, payload: dict) -> dict:
+    wt_path = str(mission.get("worktree_path", "")).strip()
+    cleaned = cleanup_clean_worktree(repo_raw, wt_path) if wt_path else False
+    return {
+        "status": "NO_CHANGES",
+        "branch": str(mission.get("worktree_branch", "")).strip(),
+        "primary_branch": primary_branch,
+        "worktree_cleaned": cleaned,
+        **payload,
+    }
+
+
 def _resolve_epic_diff(git_root: pathlib.Path, target_head: str, branch: str) -> tuple:
     br_proc = run_git(git_root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], check=False)
     if br_proc.returncode != 0 or not br_proc.stdout.strip():
@@ -216,7 +228,7 @@ def _integrate_into_epic_branch(
     }
     wt_dirty = _worktree_is_dirty(str(mission.get("worktree_path", "")))
     if commit_count == 0 and not wt_dirty:
-        return {"status": "NO_CHANGES", "branch": branch, "primary_branch": primary_branch, "integrated_sha": target_head[:7], **base_meta}
+        return _finalize_no_changes(repo_raw, mission, primary_branch, {"integrated_sha": target_head[:7], **base_meta})
     if wt_dirty:
         return _needs_merge_result(mission, primary_branch, "worktree_uncommitted_changes", base_meta)
     guarded = touches_guarded_harness_files(changed)
@@ -249,7 +261,7 @@ def integrate_verified_mission(mission: dict) -> dict:
     commit_count = _count_ahead(git_root, merge_base, branch_head)
     base_meta = {"commit_count": commit_count, "diff_summary": summary, "changed_files": changed[:_MAX_REPORTED_FILES]}
     if commit_count == 0 and not _worktree_is_dirty(str(mission.get("worktree_path", ""))):
-        return {"status": "NO_CHANGES", "branch": branch, "primary_branch": primary_branch, "integrated_sha": primary_head[:7], **base_meta}
+        return _finalize_no_changes(repo_raw, mission, primary_branch, {"integrated_sha": primary_head[:7], **base_meta})
     blocked = _preflight_integration(mission, primary_state, base_meta, changed)
     if blocked is not None:
         return blocked

@@ -94,6 +94,8 @@ class MissionNode:
     epic_id: str = ""
     integration_branch: str = ""
     progress_file: str = ""
+    tags: tuple = ()
+    critic_model: str = ""
 
 
 @dataclass(frozen=True)
@@ -140,7 +142,10 @@ def _norm_worktree(val: object, mission_id: str) -> str:
     return f"auto:{mission_id}" if val is True else ("" if (val is False or val is None) else str(val).strip())
 def normalize_lock_scope(raw: str) -> str:
     cleaned = str(raw or "").strip().replace("\\", "/").lower()
-    return cleaned if (not cleaned or cleaned == "none") else "/".join(p for p in cleaned.split("/") if p and p != ".")
+    if not cleaned or cleaned == "none":
+        return cleaned
+    normed = posixpath.normpath(cleaned).lstrip("/")
+    return "" if normed == "." else normed
 def _sf(raw: Mapping, key: str, default: str = "") -> str:
     val = raw.get(key)
     return default if val is None else (str(val).strip() or default)
@@ -162,6 +167,8 @@ def mission_from_dict(raw: Mapping) -> MissionNode:
         avoid_account=_sf(raw, "avoid_account"), merge_step=merge_step,
         epic_id=_sf(raw, "epic_id"), integration_branch=_sf(raw, "integration_branch"),
         progress_file=_sf(raw, "progress_file"),
+        tags=_norm_str_tuple(raw.get("tags")),
+        critic_model=_sf(raw, "critic_model").lower(),
     )
 def _opt_num(val: object) -> Optional[float]:
     return None if (isinstance(val, bool) or not isinstance(val, (int, float))) else float(val)
@@ -430,10 +437,33 @@ def _deadlock_mission_ids(nodes: Sequence[MissionNode], cycles: Sequence[tuple],
     return tuple(sorted(ids))
 
 
+_DOC_CRITIC_TAGS = frozenset({"doc", "docs", "artifact", "read_only", "readonly"})
+
+
+def select_critic_model(mission: Mapping) -> str:
+    if not isinstance(mission, Mapping):
+        return "neon"
+    explicit = str(mission.get("critic_model") or "").strip().lower()
+    if explicit:
+        return explicit
+    if bool(mission.get("read_only")):
+        return "helium"
+    scope = normalize_lock_scope(str(mission.get("lock_scope") or ""))
+    mid = str(mission.get("id") or "").strip().upper()
+    tags = {str(t).strip().lower() for t in (mission.get("tags") or ()) if str(t).strip()}
+    if scope.startswith(("docs", "doc")) or scope.endswith(".md") or mid.startswith(("DOC-", "AUDIT-")) or bool(tags & _DOC_CRITIC_TAGS):
+        return "helium"
+    return "neon"
+
+
 def _critic_model_for_node(node: MissionNode) -> str:
-    scope = node.lock_scope
-    is_doc = node.read_only or scope.startswith(("docs", "doc")) or scope.endswith(".md") or node.id.upper().startswith(("DOC-", "AUDIT-"))
-    return "helium" if is_doc else "neon"
+    return select_critic_model({
+        "id": node.id,
+        "read_only": node.read_only,
+        "lock_scope": node.lock_scope,
+        "tags": node.tags,
+        "critic_model": node.critic_model,
+    })
 
 def _critic_wake_events(nodes: Sequence[MissionNode]) -> list:
     pending = sorted((n for n in nodes if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)), key=lambda n: (n.priority, n.id))

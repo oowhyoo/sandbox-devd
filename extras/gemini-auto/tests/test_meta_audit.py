@@ -189,14 +189,14 @@ class TestL2CriticAndL3TrajectoryMiner(unittest.TestCase):
             self.assertEqual(skipped["reason"], "critic_skip")
             self.assertEqual(len(stubs["pro"].created), 0)
 
-            # 2. VERIFY_PENDING triggers read-only helium Critic with PASS|REJECT|PARK
+            # 2. VERIFY_PENDING triggers unified Critic model (neon for code missions) with PASS|REJECT|PARK
             res_vp = trigger_critic(
                 store,
                 {"id": "FEAT-1", "status": "VERIFY_PENDING", "attempts": 1, "repo": "~/repo", "last_task_id": "t_abc123"},
                 client_factory=cf,
             )
             self.assertTrue(res_vp["triggered"])
-            self.assertEqual(res_vp["model"], "helium")
+            self.assertEqual(res_vp["model"], "neon")
             self.assertEqual(res_vp["role"], CRITIC_ROLE)
             self.assertEqual(res_vp["verdicts"], ["PASS", "REJECT", "PARK"])
             prompt_vp = stubs["pro"].created[0][1]

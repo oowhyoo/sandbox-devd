@@ -3,10 +3,12 @@ from typing import Callable, Optional
 
 from account_ctx import AccountError, list_accounts, load_account
 from swarm.lease_client import UnixLeaseClient
+from task.quota import is_captcha_cooldown_reason
 from task.store import TaskError, TaskStore, parse_duration, parse_iso_ts
+from task.tier_quota import BudgetPolicy, DEFAULT_HARD_5H_PCT
 
 DEFAULT_IDLE_SPEC = "10m"
-SATURATED_5H_PCT = 95.0
+SATURATED_5H_PCT = DEFAULT_HARD_5H_PCT
 _TERMINAL_WAIT_STATUSES = {"TURN_COMPLETED", "HALTED"}
 DEFAULT_WAIT_TIMEOUT = "10m"
 DEFAULT_WAIT_POLL_SEC = 0.25
@@ -155,13 +157,13 @@ def resolve_idle_anchor_ts(lease: dict, task: dict) -> float:
     )
 
 
-def _usage_saturation_reason(usage: object) -> str:
+def _usage_saturation_reason(usage: object, hard_5h_pct: float = DEFAULT_HARD_5H_PCT) -> str:
     if not isinstance(usage, dict):
         return ""
     cur = usage.get("current_pct")
     if isinstance(cur, bool) or not isinstance(cur, (int, float)):
         return ""
-    return f"quota_5h_pct:{int(cur)}" if float(cur) >= SATURATED_5H_PCT else ""
+    return f"quota_5h_pct:{int(cur)}" if float(cur) >= float(hard_5h_pct) else ""
 
 
 def _cooldown_saturation_reason(quota: object, task_model: str) -> str:
@@ -169,7 +171,7 @@ def _cooldown_saturation_reason(quota: object, task_model: str) -> str:
         return ""
     want_model = str(task_model or "").strip().lower()
     for cd in quota.get("cooldowns") or []:
-        if not isinstance(cd, dict):
+        if not isinstance(cd, dict) or is_captcha_cooldown_reason(cd.get("reason")):
             continue
         cd_model = str(cd.get("model") or "").strip().lower()
         if cd_model == "*" or (want_model and cd_model == want_model):
@@ -177,10 +179,11 @@ def _cooldown_saturation_reason(quota: object, task_model: str) -> str:
     return ""
 
 
-def saturated_account_reason(snap: dict, task_model: str = "") -> str:
+def saturated_account_reason(snap: dict, task_model: str = "", policy: Optional[BudgetPolicy] = None) -> str:
     if not snap.get("running") or str(snap.get("auth_state") or "") != "OK":
         return ""
-    return _usage_saturation_reason(snap.get("usage")) or _cooldown_saturation_reason(snap.get("quota"), task_model)
+    hard_pct = policy.hard_5h_pct if policy is not None else BudgetPolicy().hard_5h_pct
+    return _usage_saturation_reason(snap.get("usage"), hard_pct) or _cooldown_saturation_reason(snap.get("quota"), task_model)
 
 
 def _is_idle_completed(lease: dict, task: dict, override_sec: int, now_ts: float) -> bool:

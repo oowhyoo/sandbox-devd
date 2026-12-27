@@ -88,7 +88,7 @@ class VNext13CriticFanoutTest(unittest.TestCase):
             critics = first["critics_dispatched"]
             self.assertEqual([c["mission_id"] for c in critics], ["WT-1", "WT-2", "WT-3"])
             self.assertTrue(all(c["triggered"] and not c["skipped"] for c in critics))
-            self.assertTrue(all(c["model"] == "helium" and c["role"] == "critic" for c in critics))
+            self.assertTrue(all(c["model"] == "neon" and c["role"] == "critic" for c in critics))
             self.assertEqual({c["account"] for c in critics}, {"pro", "pro01", "ultra"})
 
             # Critic prompts point to each mission's isolated worktree_path

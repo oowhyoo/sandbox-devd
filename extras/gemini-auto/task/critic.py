@@ -115,17 +115,7 @@ def should_trigger_critic(mission: dict) -> tuple:
     return False, "not_eligible"
 
 
-def select_critic_model(mission: dict) -> str:
-    if not isinstance(mission, dict):
-        return "neon"
-    if bool(mission.get("read_only")):
-        return "helium"
-    scope = str(mission.get("lock_scope") or "").strip().lower()
-    mid = str(mission.get("id") or "").strip().upper()
-    tags = {str(t).strip().lower() for t in (mission.get("tags") or []) if str(t).strip()}
-    if scope.startswith(("docs", "doc")) or scope.endswith(".md") or mid.startswith(("DOC-", "AUDIT-")) or bool(tags & {"doc", "docs", "artifact", "read_only", "readonly"}):
-        return "helium"
-    return "neon"
+from task.dag_kernel import select_critic_model
 
 
 def _critic_prompt_fields(mission: dict) -> dict:

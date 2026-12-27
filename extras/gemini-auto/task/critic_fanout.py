@@ -14,6 +14,7 @@ from task.dag_kernel import (
     WakeTrigger,
     _consume_account_slot,
     select_account_and_model,
+    select_critic_model,
 )
 from task.meta_audit import (
     CRITIC_ROLE,
@@ -71,7 +72,7 @@ def plan_critic_fanout(
     accounts: Sequence[AccountBudget],
     policy: Optional[BudgetPolicy] = None,
     dedup_checker: Optional[Callable[[Mapping], Optional[dict]]] = None,
-    default_model: str = DEFAULT_CRITIC_MODEL,
+    default_model: str = "",
 ) -> list:
     pol = policy or BudgetPolicy()
     candidates = [m for m in missions if is_isolated_verify_pending(m)]
@@ -85,7 +86,7 @@ def plan_critic_fanout(
         if prior is not None:
             planned.append({"mission": mission, "mission_id": mid, "skipped": True, "reason": "critic_already_dispatched", "task_id": prior.get("task_id", "")})
             continue
-        model = str(mission.get("critic_model") or default_model or DEFAULT_CRITIC_MODEL).strip().lower()
+        model = str(mission.get("critic_model") or default_model or select_critic_model(mission)).strip().lower()
         node = MissionNode(id=f"critic:{mid}", model=model, read_only=True)
         choice = _pick_critic_account(node, sim_accounts, used_accounts, pol)
         if choice is None:

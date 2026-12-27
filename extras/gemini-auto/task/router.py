@@ -194,7 +194,7 @@ def is_usage_fresh(
         return False
     fetched_at = usage.get("fetched_at")
     if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)) or fetched_at <= 0:
-        return True
+        return False
     ref = time.time() if now_ts is None else float(now_ts)
     return (ref - float(fetched_at)) <= max_age_sec
 
@@ -243,12 +243,18 @@ def _extract_cooldowns(quota: dict) -> tuple:
 
 def _resolve_lease_breakdown(snap: dict, quota: dict, in_flight_models: tuple, in_flight_meta: Optional[dict]) -> dict:
     meta = in_flight_meta if isinstance(in_flight_meta, dict) else {}
-    active = int(snap.get("active_leases") or 0)
+    has_live_active = "active_leases" in snap and snap.get("active_leases") is not None
+    active = max(0, int(snap.get("active_leases") or 0))
     ctrl_models = meta.get("control_models", snap.get("control_in_flight_models") or ())
     raw_ctrl = meta.get("active_control_leases", quota.get("active_control_leases"))
     ctrl_leases = len(ctrl_models) if raw_ctrl is None else max(0, int(raw_ctrl))
     raw_worker = meta.get("active_worker_leases", quota.get("active_worker_leases"))
-    worker_leases = max(0, active - ctrl_leases) if raw_worker is None else max(0, int(raw_worker))
+    if has_live_active:
+        ctrl_leases = min(ctrl_leases, active)
+        worker_leases = max(0, active - ctrl_leases)
+    else:
+        worker_leases = max(0, int(raw_worker or 0))
+        active = ctrl_leases + worker_leases
     return {
         "active_leases": active,
         "active_worker_leases": worker_leases,

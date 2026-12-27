@@ -6,7 +6,7 @@ import time
 from typing import Callable, Optional
 
 import gauto_ops
-from task.store import write_json_atomic
+from task.store import _FileLock, write_json_atomic
 
 VNC_UX_STATE_FILE = "vnc_ux_state.json"
 VNC_AUTO_STOP_GRACE_SEC = 30.0
@@ -233,5 +233,16 @@ def reconcile_challenge_vnc(
             needs_human.append(human)
         by_account[str(snap["name"])] = info
     if dirty:
-        write_json_atomic(pathlib.Path(root) / VNC_UX_STATE_FILE, {"accounts": accounts})
+        _persist_vnc_ux_accounts(root, accounts, set(by_account.keys()))
     return {"actions": actions, "needs_human_action": needs_human, "by_account": by_account}
+
+
+def _persist_vnc_ux_accounts(root: pathlib.Path, accounts: dict, touched: set) -> None:
+    with _FileLock(pathlib.Path(root) / ".vnc_ux_state.lock"):
+        fresh = read_vnc_ux_state(root)["accounts"]
+        for acct_name in touched:
+            if acct_name in accounts:
+                fresh[acct_name] = accounts[acct_name]
+            else:
+                fresh.pop(acct_name, None)
+        write_json_atomic(pathlib.Path(root) / VNC_UX_STATE_FILE, {"accounts": fresh})
