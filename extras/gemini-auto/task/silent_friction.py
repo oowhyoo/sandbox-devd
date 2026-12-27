@@ -87,9 +87,35 @@ def _parse_audit_line(line: str) -> Optional[dict]:
     return rec if isinstance(rec, dict) else None
 
 
+_SPOOL_404_ERR_TOKENS = ("file not found", "no such file", "404")
+
+
+def _is_not_found_status(rec: dict) -> bool:
+    http_status = rec.get("http_status")
+    if isinstance(http_status, int) and not isinstance(http_status, bool):
+        return http_status == 404
+    if http_status is not None:
+        return str(http_status).strip() == "404"
+    if not _is_nonzero_exit(rec):
+        return False
+    err_text = str(rec.get("err") or "").lower()
+    return any(tok in err_text for tok in _SPOOL_404_ERR_TOKENS)
+
+
+def _is_spool_outbox_404_poll(rec: dict) -> bool:
+    op = str(rec.get("op") or rec.get("tool") or rec.get("cmd") or "").strip().lower()
+    if op != "read_file" or not _is_not_found_status(rec):
+        return False
+    path_blob = " ".join(str(rec.get(k) or "") for k in ("cmd_head", "path", "err")).replace("\\", "/").lower()
+    return "spool/outbox/" in path_blob or path_blob.endswith("spool/outbox")
+
+
 def _accumulate_audit_record(summary: dict, rec: dict) -> None:
     if str(rec.get("record_kind") or "").strip() == "client_timing":
         summary["excluded_client_timing"] += 1
+        return
+    if _is_spool_outbox_404_poll(rec):
+        summary["spool_poll_404_count"] += 1
         return
     summary["records_analyzed"] += 1
     if _is_policy_deny_record(rec):
@@ -97,17 +123,18 @@ def _accumulate_audit_record(summary: dict, rec: dict) -> None:
     if not _is_nonzero_exit(rec):
         return
     summary["nonzero_exits"] += 1
-    tool_name = str(rec.get("tool") or rec.get("cmd") or "").strip()
+    tool_name = str(rec.get("tool") or rec.get("op") or rec.get("cmd") or "").strip()
     if tool_name == "edit_file":
         summary["edit_failures"] += 1
 
 
 def summarize_devd_audit(audit_path: pathlib.Path = DEFAULT_DEVD_AUDIT_PATH, max_lines: int = 500) -> dict:
-    """Summarize devd audit.jsonl excluding noisy client_timing records."""
+    """Summarize devd audit.jsonl excluding noisy client_timing and spool/outbox 404 polls."""
     summary = {
         "path": str(audit_path),
         "records_analyzed": 0,
         "excluded_client_timing": 0,
+        "spool_poll_404_count": 0,
         "policy_denies": 0,
         "nonzero_exits": 0,
         "edit_failures": 0,

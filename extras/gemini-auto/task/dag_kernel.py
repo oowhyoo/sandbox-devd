@@ -417,8 +417,43 @@ def _efficiency_alert_active(efficiency: Optional[Mapping], has_demand: bool = T
     return avg_c < eff_min or idle_r > MAX_HEALTHY_IDLE_RATIO
 
 
-def _is_demand_node(node: MissionNode, now_ts: Optional[float] = None) -> bool:
-    return node.status in _DEMAND_STATES and not (node.status == "PENDING" and is_time_deferred(node.run_at, now_ts))
+def _has_failed_dep(node: MissionNode, by_id: Mapping) -> bool:
+    return any(d in by_id and by_id[d].status in _FAILED_UPSTREAM_STATES for d in node.depends_on)
+
+
+def _expand_scheduled_step(pending: Sequence[MissionNode], by_id: Mapping, sched: set) -> bool:
+    changed = False
+    for n in pending:
+        if n.id in sched or not n.depends_on or _has_failed_dep(n, by_id):
+            continue
+        if any(d in sched for d in n.depends_on):
+            sched.add(n.id)
+            changed = True
+    return changed
+
+
+def _transitive_scheduled_wait_ids(
+    nodes: Sequence[MissionNode],
+    now_ts: Optional[float] = None,
+    seed_ids: Optional[set] = None,
+) -> set:
+    by_id = {n.id: n for n in nodes if n.id}
+    pending = [n for n in nodes if n.id and n.status == "PENDING"]
+    sched = set(seed_ids or ())
+    sched.update(n.id for n in pending if is_time_deferred(n.run_at, now_ts))
+    while _expand_scheduled_step(pending, by_id, sched):
+        pass
+    return sched
+
+
+def _is_demand_node(node: MissionNode, now_ts: Optional[float] = None, sched_ids: Optional[set] = None) -> bool:
+    if node.status not in _DEMAND_STATES:
+        return False
+    if node.status != "PENDING":
+        return True
+    if sched_ids is not None:
+        return node.id not in sched_ids
+    return not is_time_deferred(node.run_at, now_ts)
 
 
 def _is_human_blocked_node(node: MissionNode) -> bool:
@@ -427,13 +462,14 @@ def _is_human_blocked_node(node: MissionNode) -> bool:
 
 def _deadlock_mission_ids(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, stalled_queue: bool, now_ts: Optional[float] = None) -> tuple:
     human_ids = {n.id for n in nodes if _is_human_blocked_node(n)}
+    sched_ids = _transitive_scheduled_wait_ids(nodes, now_ts=now_ts)
     ids = (set(_collect_cyclic_ids(cycles)) | set(missing_deps.keys())) - human_ids
     for n in nodes:
         if n.id in human_ids:
             continue
         if n.status in _EXCEPTION_STATES or (n.status == "PENDING" and n.attempts >= n.max_attempts):
             ids.add(n.id)
-        elif stalled_queue and n.status == "PENDING" and not is_time_deferred(n.run_at, now_ts) and not any(d in human_ids for d in n.depends_on):
+        elif stalled_queue and n.status == "PENDING" and n.id not in sched_ids and not any(d in human_ids for d in n.depends_on):
             ids.add(n.id)
     return tuple(sorted(ids))
 
@@ -481,7 +517,8 @@ def _evaluate_wake_triggers(nodes: Sequence[MissionNode], dag_issues: tuple, eff
     if deadlocked:
         fp = compute_deadlock_fingerprint(deadlocked, {n.id: n for n in nodes if n.id}, cycles, missing_deps)
         events.append(WakeEvent(WakeTrigger.DEADLOCK_EXCEPTION, deadlocked, "neon", "cycle, missing dependency, exception, or stalled queue", fp))
-    has_demand = any(_is_demand_node(n, now_ts) for n in nodes)
+    sched_ids = _transitive_scheduled_wait_ids(nodes, now_ts=now_ts)
+    has_demand = any(_is_demand_node(n, now_ts, sched_ids=sched_ids) for n in nodes)
     if _efficiency_alert_active(efficiency, has_demand=has_demand):
         fp = compute_blocker_fingerprint("paradigm_rfc_reflection", {"efficiency": dict(efficiency or {}), "has_demand": has_demand})
         events.append(WakeEvent(WakeTrigger.PARADIGM_RFC_REFLECTION, (), "helium", "sustained efficiency alert warrants RFC reflection", fp))
@@ -503,7 +540,9 @@ def _has_unhandled_halt_or_deadlock(missions: Sequence[MissionNode], sig: Mappin
     now_ts = sig.get("now_ts")
     cycles, missing = validate_dag(missions)
     ready, skipped = resolve_ready_missions(missions, now_ts=now_ts)
-    sched_ids = {s.mission_id for s in skipped if s.reason == "scheduled_wait"}
+    sched_ids = _transitive_scheduled_wait_ids(
+        missions, now_ts=now_ts, seed_ids={s.mission_id for s in skipped if s.reason == "scheduled_wait"}
+    )
     runnable_pending = sum(1 for m in missions if m.status == "PENDING" and m.id not in sched_ids)
     stalled = active == 0 and runnable_pending > 0 and (not ready or bool(sig.get("repo_blocked_all")))
     return bool(_deadlock_mission_ids(missions, cycles, missing, stalled, now_ts=now_ts))
@@ -560,18 +599,19 @@ def _select_ready_batch(ready: Sequence[MissionNode], held_locks: list, sim_acco
         slots_left -= 1
     return dispatches, skipped
 
-def _has_actionable_pending(missions: Sequence[MissionNode], sched_ids: set, human_ids: set) -> bool:
+def _has_actionable_pending(missions: Sequence[MissionNode], sched_ids: set, human_ids: set, now_ts: Optional[float] = None) -> bool:
+    eff_sched = _transitive_scheduled_wait_ids(missions, now_ts=now_ts, seed_ids=sched_ids)
     for m in missions:
-        if m.status == "PENDING" and m.id not in sched_ids and not any(d in human_ids for d in m.depends_on):
+        if m.status == "PENDING" and m.id not in eff_sched and not any(d in human_ids for d in m.depends_on):
             return True
     return False
 
-def _is_queue_stalled(missions: Sequence[MissionNode], ready: Sequence[MissionNode], skipped: Sequence[SkippedMission], active_count: int) -> bool:
+def _is_queue_stalled(missions: Sequence[MissionNode], ready: Sequence[MissionNode], skipped: Sequence[SkippedMission], active_count: int, now_ts: Optional[float] = None) -> bool:
     if active_count > 0:
         return False
     sched_ids = {s.mission_id for s in skipped if s.reason == "scheduled_wait"}
     human_ids = {m.id for m in missions if _is_human_blocked_node(m)}
-    if not _has_actionable_pending(missions, sched_ids, human_ids):
+    if not _has_actionable_pending(missions, sched_ids, human_ids, now_ts=now_ts):
         return False
     deferred_ids = {s.mission_id for s in skipped if s.reason == "DEFERRED_QUOTA_WAIT"}
     return not (bool(ready) and all(n.id in deferred_ids for n in ready))
@@ -588,6 +628,6 @@ def plan_dispatch(missions: Sequence[MissionNode], accounts: Sequence[AccountBud
     slots_left = max(0, cap - len(running_nodes))
     dispatches, batch_skipped = _select_ready_batch(ready, held_locks, sim_accounts, pol, (cap, slots_left, now_ts))
     skipped.extend(batch_skipped)
-    stalled = _is_queue_stalled(missions, ready, skipped, len(running_nodes) + len(dispatches))
+    stalled = _is_queue_stalled(missions, ready, skipped, len(running_nodes) + len(dispatches), now_ts=now_ts)
     wakes = _evaluate_wake_triggers(missions, (cycles, missing_deps), efficiency, stalled, now_ts)
     return SchedulePlan(tuple(dispatches), tuple(skipped), tuple(wakes), tuple(cycles), missing_deps, tuple(sorted(set(held_locks))), len(running_nodes) + len(dispatches), pacing)

@@ -251,6 +251,7 @@ def capture_friction_snapshot(
         "devd_records_analyzed": analyzed,
         "devd_policy_denies": int(audit.get("policy_denies") or 0),
         "devd_nonzero_exits": int(audit.get("nonzero_exits") or 0),
+        "devd_spool_poll_404_count": int(audit.get("spool_poll_404_count") or 0),
         "wake_count": wakes,
         "demand_idle_ratio": float(eff.get("demand_idle_ratio") or 0.0),
     }
