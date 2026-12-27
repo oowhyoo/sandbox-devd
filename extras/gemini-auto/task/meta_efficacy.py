@@ -58,7 +58,9 @@ def apply_p0_failure_circuit_breaker(mission: dict, reason: str = "", now_iso: s
             mission["p0_last_failure_reason"] = str(reason)
         return "PARKED_NEEDS_DECISION"
     mission["status"] = "PENDING"
+    mission["needs_verification"] = False
     mission.pop("last_halt_reason", None)
+    mission.pop("critic_exhausted", None)
     return "PENDING"
 
 
@@ -97,12 +99,12 @@ def is_p0_control_plane_signal(signal_or_finding: object) -> bool:
         return False
     if sig == "needs_merge_integration_loop" and reason and is_human_authority_blocker(reason):
         return False
-    if sig in _REPEATED_P0_SIGNALS and cnt is not None and cnt < 2:
+    if sig in _REPEATED_P0_SIGNALS and (cnt is None or cnt < 2):
         return False
     if sig == "bridge_ws_disconnected":
         if pers is False:
             return False
-        if pers is not True and cnt is not None and cnt < 2:
+        if pers is not True and (cnt is None or cnt < 2):
             return False
     return True
 

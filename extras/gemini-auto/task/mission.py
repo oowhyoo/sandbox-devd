@@ -505,7 +505,7 @@ def _apply_needs_merge_state(target: dict, int_res: dict, notes: str, now: str) 
         if notes:
             target["notes"] = notes
         return int_res
-    if apply_p0_failure_circuit_breaker(target, reason=reason, now_iso=now) == "PARKED_NEEDS_DECISION":
+    if apply_p0_failure_circuit_breaker(target, reason=reason, now_iso=now) is not None:
         if notes:
             target["notes"] = notes
         return int_res

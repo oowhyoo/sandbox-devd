@@ -79,6 +79,18 @@ class TestNorn39P0WhitelistAndSoakAbort(unittest.TestCase):
                 {"signal": "needs_merge_integration_loop", "repeat_count": 3, "reason": "AUTH_REQUIRED"}
             )
         )
+        # Fail-closed: omitted repeat_count/count on repeated signals and omitted persistent/count on bridge_ws_disconnected
+        self.assertFalse(meta_efficacy.is_p0_control_plane_signal("deadlock_exception"))
+        self.assertFalse(meta_efficacy.is_p0_control_plane_signal({"signal": "deadlock_exception"}))
+        self.assertFalse(meta_efficacy.is_p0_control_plane_signal("dispatch_stalled"))
+        self.assertFalse(meta_efficacy.is_p0_control_plane_signal({"signal": "dispatch_stalled"}))
+        self.assertFalse(meta_efficacy.is_p0_control_plane_signal("needs_merge_integration_loop"))
+        self.assertFalse(meta_efficacy.is_p0_control_plane_signal({"signal": "needs_merge_integration_loop", "reason": "cherry_pick_conflict"}))
+        self.assertFalse(meta_efficacy.is_p0_control_plane_signal("bridge_ws_disconnected"))
+        self.assertFalse(meta_efficacy.is_p0_control_plane_signal({"signal": "bridge_ws_disconnected"}))
+        self.assertFalse(meta_efficacy.is_p0_control_plane_signal({"signal": "bridge_ws_disconnected", "count": 1}))
+        self.assertTrue(meta_efficacy.is_p0_control_plane_signal({"signal": "bridge_ws_disconnected", "persistent": True}))
+        self.assertTrue(meta_efficacy.is_p0_control_plane_signal({"signal": "bridge_ws_disconnected", "count": 2}))
 
     def test_enqueue_p0_assigns_p1_forbids_run_at_and_downgrades_non_whitelisted(self):
         # Non-whitelisted L3 finding requesting severity="P0" is downgraded to regular P20
@@ -322,6 +334,16 @@ class TestNorn39P0FastLaneAndCircuitBreaker(unittest.TestCase):
         self.assertEqual(ready, [])
         self.assertEqual(skipped[0].reason, "p0_circuit_breaker")
 
+        # Integration failure on 1st failure returns P0 to PENDING instead of NEEDS_MERGE
+        m_int1 = {
+            "id": "META-P0-INT1", "priority": 1, "severity": "P0", "status": "VERIFY_PENDING",
+            "repo": "/tmp/sandbox-devd/extras/gemini-auto", "attempts": 1, "p0_failures": 0, "needs_verification": True,
+        }
+        _apply_needs_merge_state(m_int1, {"status": "NEEDS_MERGE", "reason": "branch_not_found"}, "fail1", "2026-12-28T00:00:00Z")
+        self.assertEqual(m_int1["status"], "PENDING")
+        self.assertEqual(m_int1["p0_failures"], 1)
+        self.assertFalse(m_int1["needs_verification"])
+
         # Integration failure on 2nd failure parks P0 instead of NEEDS_MERGE
         m_int = {
             "id": "META-P0-INT", "priority": 1, "severity": "P0", "status": "VERIFY_PENDING",
@@ -330,6 +352,23 @@ class TestNorn39P0FastLaneAndCircuitBreaker(unittest.TestCase):
         _apply_needs_merge_state(m_int, {"status": "NEEDS_MERGE", "reason": "branch_not_found"}, "fail", "2026-12-28T00:00:00Z")
         self.assertEqual(m_int["status"], "PARKED_NEEDS_DECISION")
         self.assertEqual(m_int["last_halt_reason"], "p0_circuit_breaker_tripped")
+
+        # Critic exhaustion on 1st failure returns P0 to PENDING instead of HALTED; 2nd failure parks
+        m_crit = {
+            "id": "META-P0-CRIT", "priority": 1, "severity": "P0", "status": "VERIFY_PENDING",
+            "repo": "/tmp/sandbox-devd/extras/gemini-auto", "attempts": 1, "p0_failures": 0, "needs_verification": True,
+        }
+        critic_fanout._apply_critic_exhausted_status(m_crit, "2026-12-28T00:00:00Z")
+        self.assertEqual(m_crit["status"], "PENDING")
+        self.assertEqual(m_crit["p0_failures"], 1)
+        self.assertFalse(m_crit["needs_verification"])
+        self.assertFalse(m_crit.get("critic_exhausted", False))
+
+        m_crit["status"] = "VERIFY_PENDING"
+        critic_fanout._apply_critic_exhausted_status(m_crit, "2026-12-28T00:01:00Z")
+        self.assertEqual(m_crit["status"], "PARKED_NEEDS_DECISION")
+        self.assertEqual(m_crit["last_halt_reason"], "p0_circuit_breaker_tripped")
+        self.assertTrue(m_crit["critic_exhausted"])
 
     def test_patrol_supervision_triggers_immediate_dispatch_when_l3_enqueues_p0(self):
         tick_calls = []
@@ -356,6 +395,50 @@ class TestNorn39P0FastLaneAndCircuitBreaker(unittest.TestCase):
             patrol._run_patrol_supervision(self.store, {"supervise": True}, state, mock.MagicMock())
         self.assertEqual(len(tick_calls), 2)
         self.assertTrue(tick_calls[1]["force"])
+
+    def test_meta_audit_wires_p0_whitelist_into_prompt_and_reactive_triggers(self):
+        # Prompt bundle surfaces P0_CONTROL_PLANE_SIGNALS and P0_FAST_LANE_TRIGGER flag
+        prompt_std = meta_audit._build_meta_prompt_bundle(self.root, 1, "batch_10", {"p0_fast_lane": False})
+        for sig in meta_audit.P0_CONTROL_PLANE_SIGNALS:
+            self.assertIn(sig, prompt_std)
+        self.assertNotIn("P0_FAST_LANE_TRIGGER=true", prompt_std)
+
+        prompt_p0 = meta_audit._build_meta_prompt_bundle(self.root, 2, "l05_sentinel:verify_pending_critic_deadlock", {"p0_fast_lane": True})
+        self.assertIn("P0_FAST_LANE_TRIGGER=true", prompt_p0)
+
+        # Reactive L3 trigger classifies whitelisted P0 signals vs non-whitelisted/single-occurrence
+        spath = self.root / meta_audit.META_STATE_FILE
+        spath.write_text(json.dumps({"enabled": True, "reactive_cooldown_sec": 0, "last_run_ts": 0, "last_reactive_ts": 0}), encoding="utf-8")
+        fake_new = mock.MagicMock(return_value={"task_id": "t_l3_1", "account": "ultra", "model": "neon", "reused": False})
+        with mock.patch("task.meta_audit.cmd_new", fake_new), \
+             mock.patch("task.meta_audit._prepare_sentinel", return_value=(None, False)):
+            out_p0 = meta_audit.maybe_trigger_reactive_meta_audit(
+                self.store,
+                supervised={},
+                health_anomalies=[],
+                sentinel={"triggered": True, "reasons": ["verify_pending_critic_deadlock"]},
+            )
+            self.assertTrue(out_p0["triggered"])
+            self.assertTrue(out_p0["p0_fast_lane"])
+            self.assertIn("P0_FAST_LANE_TRIGGER=true", fake_new.call_args[0][1]["prompt"])
+
+            spath.write_text(json.dumps({"enabled": True, "reactive_cooldown_sec": 0, "last_run_ts": 0, "last_reactive_ts": 0}), encoding="utf-8")
+            out_single_ws = meta_audit.maybe_trigger_reactive_meta_audit(
+                self.store,
+                supervised={},
+                health_anomalies=[{"kind": "bridge_ws_disconnected"}],
+            )
+            self.assertTrue(out_single_ws["triggered"])
+            self.assertFalse(out_single_ws["p0_fast_lane"])
+
+            spath.write_text(json.dumps({"enabled": True, "reactive_cooldown_sec": 0, "last_run_ts": 0, "last_reactive_ts": 0}), encoding="utf-8")
+            out_pers_ws = meta_audit.maybe_trigger_reactive_meta_audit(
+                self.store,
+                supervised={},
+                health_anomalies=[{"kind": "bridge_ws_disconnected", "persistent": True}],
+            )
+            self.assertTrue(out_pers_ws["triggered"])
+            self.assertTrue(out_pers_ws["p0_fast_lane"])
 
 
 class TestNorn39AttentionFirewall(unittest.TestCase):

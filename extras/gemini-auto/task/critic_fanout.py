@@ -82,8 +82,11 @@ def _apply_critic_exhausted_status(m: dict, now_iso: str) -> None:
         apply_routine_auto_drop(m, reason="critic_exhausted", now_iso=now_iso)
         m["critic_exhausted"] = True
         return
-    if apply_p0_failure_circuit_breaker(m, reason="critic_exhausted", now_iso=now_iso) == "PARKED_NEEDS_DECISION":
+    p0_status = apply_p0_failure_circuit_breaker(m, reason="critic_exhausted", now_iso=now_iso)
+    if p0_status == "PARKED_NEEDS_DECISION":
         m["critic_exhausted"] = True
+        return
+    if p0_status == "PENDING":
         return
     m.update({
         "status": "HALTED",

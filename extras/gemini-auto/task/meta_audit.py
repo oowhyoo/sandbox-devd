@@ -6,32 +6,20 @@ from typing import Callable, Optional
 from swarm.lease_client import UnixLeaseClient
 from task.blocker_routing import all_repo_blocks_human_authority, is_human_authority_blocker
 from task.critic import (
-    AGENT_DOC_AUDIT_ITEMS,
-    CRITIC_MAX_DISPATCHES,
-    CRITIC_ROLE,
-    CRITIC_TITLE,
-    CRITIC_VERDICTS,
-    build_critic_prompt,
-    critic_dedup_key,
-    detect_modified_agent_docs,
-    is_critic_exhausted,
-    select_critic_model,
-    should_trigger_critic,
+    AGENT_DOC_AUDIT_ITEMS, CRITIC_MAX_DISPATCHES, CRITIC_ROLE, CRITIC_TITLE, CRITIC_VERDICTS,
+    build_critic_prompt, critic_dedup_key, detect_modified_agent_docs, is_critic_exhausted,
+    select_critic_model, should_trigger_critic,
 )
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_efficacy import (
     DEFAULT_MAX_BATCH_RUNS_24H, DEFAULT_MAX_REACTIVE_RUNS_24H, EFFICACY_VERIFY_DELAY_SEC,
     L3_ROLLING_WINDOW_SEC, P0_CONTROL_PLANE_SIGNALS, capture_friction_snapshot, check_rolling_budget,
     enrich_pending_infra_card, enqueue_or_enrich_infra_finding, evaluate_post_merge_efficacy,
-    is_p0_control_plane_signal, is_p0_self_infra_mission, is_self_infra_mission,
-    prune_window_timestamps, record_pre_merge_baseline, record_rolling_run,
+    is_p0_control_plane_signal, is_self_infra_mission, prune_window_timestamps,
+    record_pre_merge_baseline, record_rolling_run,
 )
 from task.mission import (
-    DEFAULT_MISSIONS_ARCHIVE_FILE,
-    DEFAULT_MISSIONS_FILE,
-    iter_archived_missions,
-    read_done_ids,
-    read_missions,
+    DEFAULT_MISSIONS_ARCHIVE_FILE, DEFAULT_MISSIONS_FILE, iter_archived_missions, read_done_ids, read_missions,
 )
 from task.protocols import CRITIC_AXES, build_critic_two_axis_rubric, evaluate_critic_verdict
 from task.dag_kernel import derive_lock_key, mission_from_dict
@@ -49,13 +37,7 @@ from task.silent_friction import (
     load_devd_audit_records, sample_recent_done_tasks, summarize_devd_audit, summarize_prompt_health,
 )
 from task.store import (
-    TaskError,
-    TaskStore,
-    _FileLock,
-    find_active_task_by_role,
-    parse_iso_ts,
-    utc_now_iso,
-    write_json_atomic,
+    TaskError, TaskStore, _FileLock, find_active_task_by_role, parse_iso_ts, utc_now_iso, write_json_atomic,
 )
 
 META_STATE_FILE = "meta_audit_state.json"
@@ -531,29 +513,21 @@ def _build_meta_prompt_bundle(root: pathlib.Path, run_no: int, reason: str, bund
         f"inactive={mem['playbooks_inactive']} episodes={mem['episodes_total']}. "
         f"{format_silent_friction_summary(sf)} {format_prompt_health_summary(ph)}"
     )
+    if bundle.get("p0_fast_lane"):
+        metric_line += " P0_FAST_LANE_TRIGGER=true."
+    p0_list = ", ".join(sorted(P0_CONTROL_PLANE_SIGNALS))
     return " ".join([
         f"You are the L3 Batch Trajectory Miner & System Auditor (Run #{run_no}, trigger={reason}). Audit systemic friction across workers, scheduling, and quota ROI—not individual PR reviews.",
         metric_line,
         "STAGE 1 (Read-Only Static State): First read `/home/ffmx_debian/.local/share/gemini-auto/snapshot.json` and `/home/ffmx_debian/.local/share/gemini-auto/meta_audit_state.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`) to inspect sandboxes, idle/expiring quota, TURN_COMPLETED lease bloat, VERIFY_PENDING queues, and patrol/dispatcher health; never invent nonexistent CLI status flags or write temporary python helper scripts.",
         "STAGE 2 (Silent-Friction, DONE-Task Sampling & Drift Audit): (a) Mine ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\") and sample 1-2 recent DONE tasks (first 3 turns) directly via atomic File-Spool for `gtask export` (write `{\"id\":\"l3-exp-<task_id>\",\"cwd\":\"/home/ffmx_debian\",\"argv\":[\"gtask\",\"export\",\"<task_id>\"]}` to `/home/ffmx_debian/.local/share/gemini-auto/spool/inbox/l3-exp-<task_id>.json` via `~/.local/bin/devctl write_file`, then read `/home/ffmx_debian/.local/share/gemini-auto/spool/outbox/l3-exp-<task_id>.json` via `~/.local/bin/devctl read_file`; never invoke `devctl -- gtask export` directly) to flag POLICY_DECISION_DENY, sandbox-vs-host telemetry gaps, cold-start path/warmup waste, and high-churn retries; (b) inspect `git log`, normalized quota ROI in quota_state.json, idle account headroom, and systemd vs. control-plane.md drift; (c) flag bloated/drifting SKILL.md or AGENTS.md (changelogs, --help caches, no-ops).",
-        f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, propose minimal concise SKILL.md / bootstrap fixes for recurring warmup waste (no verbose instruction bloat), then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20 so user tasks P1-P19 always preempt; never P5-P15) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic, deduplicating or appending concise `l3_evidence` notes onto matching PENDING infra cards instead of duplicating work; (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
+        f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, propose minimal concise SKILL.md / bootstrap fixes for recurring warmup waste (no verbose instruction bloat), then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20 so user tasks P1-P19 always preempt; never P5-P15; ONLY whitelisted P0_CONTROL_PLANE_SIGNALS [{p0_list}] may use severity=P0 / P1 fast lane with no run_at and single-flight <=1) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic, deduplicating or appending concise `l3_evidence` notes onto matching PENDING infra cards instead of duplicating work; (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
         "Zero-Deny Recovery & Guardrails: if POLICY_DECISION_DENY occurs, use atomic File-Spool (`~/.local/bin/devctl write_file /home/ffmx_debian/.local/share/gemini-auto/spool/inbox/<id>.json` + `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/spool/outbox/<id>.json`); never touch live devd, restart containers, bypass hooks or CAPTCHA/login, or delete user data.",
     ])
 
 
-def _build_meta_prompt(
-    root: pathlib.Path,
-    run_no: int,
-    reason: str = "batch_l3",
-    metrics: Optional[dict] = None,
-    memory_summary: Optional[dict] = None,
-) -> str:
-    return _build_meta_prompt_bundle(
-        root,
-        run_no,
-        reason,
-        {"metrics": metrics, "memory_summary": memory_summary},
-    )
+def _build_meta_prompt(root: pathlib.Path, run_no: int, reason: str = "batch_l3", metrics: Optional[dict] = None, memory_summary: Optional[dict] = None) -> str:
+    return _build_meta_prompt_bundle(root, run_no, reason, {"metrics": metrics, "memory_summary": memory_summary})
 
 
 def _supervised_reactive_trigger(supervised: Optional[dict]) -> str:
@@ -599,6 +573,21 @@ def _sentinel_reactive_trigger(supervised: Optional[dict], sentinel: Optional[di
     return f"l05_sentinel:{reasons[0]}" if reasons else ("" if human_blocked else str(sentinel.get("trigger_reason") or "l05_sentinel"))
 
 
+def _is_p0_reactive_trigger(trigger: str, state: dict, health_anomalies: Optional[list]) -> bool:
+    sig = str(trigger or "").strip()
+    for pfx in ("l05_sentinel:", "anomaly_", "supervised_"):
+        if sig.startswith(pfx):
+            sig = sig[len(pfx):]
+            break
+    same = str(state.get("last_reactive_trigger") or "") == trigger
+    rep = (int(state.get("reactive_repeat_count") or 0) + 1) if same else 1
+    pers = any(
+        isinstance(a, dict) and str(a.get("kind") or "") == sig and a.get("persistent") is True
+        for a in (health_anomalies or ())
+    )
+    return is_p0_control_plane_signal({"signal": sig, "repeat_count": rep, "persistent": pers or None})
+
+
 def maybe_trigger_reactive_meta_audit(
     store: TaskStore,
     supervised: Optional[dict],
@@ -621,9 +610,10 @@ def maybe_trigger_reactive_meta_audit(
     last_ts = max(float(state.get("last_reactive_ts") or 0), float(state.get("last_run_ts") or 0))
     if (now_ts - last_ts) < cooldown:
         return {"skipped": True, "reason": "reactive_cooldown", "trigger": trigger, "cooldown_sec": cooldown}
+    p0_fast_lane = _is_p0_reactive_trigger(trigger, state, health_anomalies)
     out = run_trajectory_audit(
         store,
-        opts={"force": True, "model": DEFAULT_L3_MODEL, "reason": trigger, "run_kind": "reactive", "now_ts": now_ts},
+        opts={"force": True, "model": DEFAULT_L3_MODEL, "reason": trigger, "run_kind": "reactive", "now_ts": now_ts, "p0_fast_lane": p0_fast_lane},
         client_factory=client_factory,
     )
     if out.get("ok") and not out.get("skipped"):
@@ -755,8 +745,9 @@ def run_trajectory_audit(
     devd_audit = summarize_devd_audit(audit_path)
     efficacy = evaluate_post_merge_efficacy(store.root, now_ts=now_ts, devd_audit_path=audit_path)
     prompt_health = summarize_prompt_health(store.root)
+    p0_fast_lane = bool(cfg.get("p0_fast_lane"))
     prompt_bundle = {
-        "metrics": metrics, "memory_summary": mem_summary,
+        "metrics": metrics, "memory_summary": mem_summary, "p0_fast_lane": p0_fast_lane,
         "l3_metrics": l3_metrics, "silent_friction": silent_friction, "prompt_health": prompt_health,
     }
     prompt = _build_meta_prompt_bundle(store.root, int(state.get("runs_completed") or 0) + 1, reason, prompt_bundle)
@@ -785,7 +776,7 @@ def run_trajectory_audit(
         "trigger": reason, "task_id": res.get("task_id"), "account": res.get("account"), "model": res.get("model"),
         "reused": bool(res.get("reused")), "rotated": rotated, "metrics": metrics, "l3_metrics": l3_metrics,
         "devd_audit": devd_audit, "silent_friction": silent_friction, "prompt_health": prompt_health,
-        "efficacy": efficacy, "memory": mem_summary, "memory_maintenance": mem_maint,
+        "efficacy": efficacy, "memory": mem_summary, "memory_maintenance": mem_maint, "p0_fast_lane": p0_fast_lane,
     }
 
 
