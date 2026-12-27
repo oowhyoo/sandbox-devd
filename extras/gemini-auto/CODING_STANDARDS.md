@@ -1,6 +1,6 @@
 # Coding Standards — `gemini-auto` (Review Judgement Rules)
 
-Mechanical rules (line caps, AST complexity, zero `global`, banned text/pixel regexes, banned `chrome.runtime.reload(` and `Runtime.evaluate`) are enforced deterministically by `./ops/harnesscheck.py`. Reviewers enforce the judgement calls below:
+Mechanical rules (line caps, AST complexity, zero `global`, banned text/pixel regexes, banned `chrome.runtime.reload(` and `Runtime.evaluate`, and `SKILL.md` changelog/size gates) are enforced deterministically by `./ops/harnesscheck.py`. Reviewers enforce the judgement calls below:
 
 ## 1. Priority-Ordered DOM Fallback Selectors
 
@@ -15,3 +15,7 @@ Mechanical rules (line caps, AST complexity, zero `global`, banned text/pixel re
 ## 3. Parent-Repo Guardrail Respect
 
 - Never edit parent-repository anti-tamper guardrail files (`../../ops/verify-harness.sh`, `../../ops/harnesscheck/main.go`) without explicit human checkpoint approval; wire subproject verification hooks cleanly through `.git/hooks/pre-commit`.
+
+## 4. Agent-Consumed Docs (`SKILL.md`, `AGENTS.md`, `docs/`)
+
+- When a diff touches `SKILL.md`, `AGENTS.md`, or agent-facing docs, apply the `writing-for-agents` Review Checklist: zero changelog/history sediment, zero environment caching (`--help`/config dumps), zero no-op or tutorial fluff, positive-first framing, progressive disclosure into pointer-reached references, and one sharp trigger per branch.

@@ -16,6 +16,9 @@ PIXEL_THRESHOLD_RE = re.compile(
 
 MAX_PY_FILE_LINES = 800
 MAX_JS_FILE_LINES = 800
+MAX_SKILL_MD_LINES = 150
+MAX_SKILL_MD_BYTES = 12288
+SKILL_SEDIMENT_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?:changelog|history|version\s+history)\b", re.IGNORECASE)
 MAX_CYCLO = 15
 MAX_COGNITIVE = 15
 MAX_NESTING = 4
@@ -138,6 +141,35 @@ def check_agents_md(errs: list) -> None:
         errs.append("AGENTS.md: contains invisible Unicode control characters")
 
 
+def verify_skill_md_content(rel: str, text: str) -> list:
+    errs = []
+    lines = text.splitlines()
+    if len(lines) > MAX_SKILL_MD_LINES:
+        errs.append(f"{rel}: {len(lines)} lines > {MAX_SKILL_MD_LINES}")
+    size_bytes = len(text.encode("utf-8"))
+    if size_bytes > MAX_SKILL_MD_BYTES:
+        errs.append(f"{rel}: {size_bytes} bytes > {MAX_SKILL_MD_BYTES}")
+    in_fence = False
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and SKILL_SEDIMENT_HEADING_RE.match(line):
+            errs.append(f"{rel}:{idx}: forbidden changelog/history heading ({line.strip()})")
+    return errs
+
+
+def discover_skill_md_targets() -> list:
+    return sorted(p for p in REPO.rglob("SKILL.md") if ".git" not in p.parts)
+
+
+def check_skill_docs(errs: list) -> None:
+    for path in discover_skill_md_targets():
+        rel = str(path.relative_to(REPO))
+        errs.extend(verify_skill_md_content(rel, path.read_text(encoding="utf-8")))
+
+
 def parse_semver(ver: str) -> tuple:
     parts = str(ver or "").strip().split(".")
     if len(parts) < 2 or not all(p.isdigit() for p in parts):
@@ -186,6 +218,7 @@ def check_extension_version_bump(errs: list) -> None:
 def main() -> None:
     errs = []
     check_agents_md(errs)
+    check_skill_docs(errs)
     for p in discover_py_targets():
         check_python_file(p, errs)
     check_all_js(errs)
@@ -194,7 +227,7 @@ def main() -> None:
         for e in errs:
             print("FAIL:", e)
         sys.exit(2)
-    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, single-source extension JS <=800L + syntax, AGENTS.md budget).")
+    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, single-source extension JS <=800L + syntax, AGENTS.md & SKILL.md gates).")
 
 
 if __name__ == "__main__":

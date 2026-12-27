@@ -5,6 +5,16 @@ from typing import Callable, Optional
 
 from swarm.lease_client import UnixLeaseClient
 from task.blocker_routing import all_repo_blocks_human_authority, is_human_authority_blocker
+from task.critic import (
+    AGENT_DOC_AUDIT_ITEMS,
+    CRITIC_ROLE,
+    CRITIC_TITLE,
+    CRITIC_VERDICTS,
+    build_critic_prompt,
+    detect_modified_agent_docs,
+    select_critic_model,
+    should_trigger_critic,
+)
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.mission import _is_self_infra_card, read_missions_with_archive
 from task.protocols import CRITIC_AXES, build_critic_two_axis_rubric, evaluate_critic_verdict
@@ -30,9 +40,6 @@ META_AUDIT_DIR_REL = "~/.local/share/gemini-auto/audits"
 META_REPORT_REL = "~/.local/share/gemini-auto/audits/meta-system-audit.md"
 _REACTIVE_BACKOFF_SCHEDULE = (900, 3600, 14400)
 META_TITLE = "GTask L3 Trajectory Miner"
-CRITIC_TITLE = "GTask L2 Critic"
-CRITIC_ROLE = "critic"
-CRITIC_VERDICTS = ("PASS", "REJECT", "PARK")
 DEFAULT_MIN_INTERVAL_SEC = 1500
 DEFAULT_REACTIVE_COOLDOWN_SEC = 900
 DEFAULT_MAX_RUNS = 24
@@ -48,7 +55,6 @@ L3_MIN_EVALUATED_MISSIONS = 2
 DEFAULT_DEVD_AUDIT_PATH = pathlib.Path.home() / ".local" / "share" / "devd" / "audit.jsonl"
 _RUNNING_STATES = ("RUNNING", "ACTIVE", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL")
 _DEMAND_STATES = ("PENDING", "IN_PROGRESS", "VERIFY_PENDING")
-_CRITIC_FAILURE_STATES = ("FAILED", "HALTED", "PENDING", "RETRY_PENDING")
 _TERMINAL_EVAL_STATES = ("DONE", "FAILED", "PARKED_NEEDS_DECISION", "HALTED")
 _REACTIVE_SUPERVISED_REASONS = (
     "all_missions_repo_blocked",
@@ -285,59 +291,7 @@ def compute_system_efficiency_metrics(
     }
 
 
-def should_trigger_critic(mission: dict) -> tuple:
-    """L2 Critic gate: fire on VERIFY_PENDING or attempt>=2 failure; bypass when critic_skip=True."""
-    if not isinstance(mission, dict):
-        return False, "invalid_mission"
-    if bool(mission.get("critic_skip")):
-        return False, "critic_skip"
-    status = str(mission.get("status") or "").strip().upper()
-    if status == "VERIFY_PENDING":
-        return True, "verify_pending"
-    attempts = int(mission.get("attempts") or mission.get("attempt") or 0)
-    if attempts >= 2 and status in _CRITIC_FAILURE_STATES:
-        return True, "attempt_gte_2"
-    return False, "not_eligible"
-
-
-def select_critic_model(mission: dict) -> str:
-    if not isinstance(mission, dict):
-        return "neon"
-    if bool(mission.get("read_only")):
-        return "helium"
-    scope = str(mission.get("lock_scope") or "").strip().lower()
-    mid = str(mission.get("id") or "").strip().upper()
-    tags = {str(t).strip().lower() for t in (mission.get("tags") or []) if str(t).strip()}
-    if scope.startswith(("docs", "doc")) or scope.endswith(".md") or mid.startswith(("DOC-", "AUDIT-")) or bool(tags & {"doc", "docs", "artifact", "read_only", "readonly"}):
-        return "helium"
-    return "neon"
-
-
-def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
-    """Build fresh-context read-only helium two-axis L2 Critic prompt."""
-    _ = root
-    mid = str(mission.get("id") or "M?").strip()
-    target = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
-    branch = str(mission.get("worktree_branch") or "").strip()
-    branch_note = f", branch={branch}" if branch else ""
-    task_id = str(mission.get("last_task_id") or "").strip()
-    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
-    objective = str(mission.get("objective") or "").strip()
-    criteria = str(mission.get("done_criteria") or "").strip()
-    read_cmd = f"`devctl -- gtask read {task_id}`" if task_id else "`devctl -- gtask ls`"
-    parts = [
-        f"[GTask L2 Critic] Read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={target}{branch_note}).",
-        f"STAGE 1 (Primary Evidence): Run `devctl -- gtask snapshot --json`, inspect `git diff` and test output in {target}, and check worker trajectory tail via {read_cmd}.",
-    ]
-    if objective:
-        parts.append(f"Objective: {objective}")
-    if criteria:
-        parts.append(f"Done Criteria: {criteria}")
-    parts.extend([
-        build_critic_two_axis_rubric(mid),
-        "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
-    ])
-    return " ".join(parts)
+# Critic eligibility, prompt synthesis, and agent-doc diff audit live in task.critic.
 
 
 def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: Optional[float] = None, cooldown_sec: int = 0) -> Optional[dict]:
@@ -386,6 +340,8 @@ def trigger_critic(
         return {"ok": True, "triggered": False, "skipped": True, "reason": "critic_already_dispatched", "mission_id": mid, "task_id": prior.get("task_id", "")}
     eff_model = str(cfg.get("model") or (select_critic_model(mission) if cfg.get("auto_model") else "helium")).strip().lower()
     acct = str(cfg.get("account") or "").strip()
+    changed_files = cfg.get("changed_files")
+    modified_docs = detect_modified_agent_docs(mission, changed_files=changed_files)
     task_opts = {
         "account": acct or None,
         "auto": not bool(acct),
@@ -397,14 +353,19 @@ def trigger_critic(
         "idle": "30m",
         "auto_release": True,
         "max_steers": 4,
-        "prompt": build_critic_prompt(mission, store.root, reason=reason),
+        "prompt": build_critic_prompt(mission, store.root, reason=reason, changed_files=modified_docs),
     }
     try:
         res = cmd_new(store, task_opts, client_factory=client_factory)
     except TaskError as exc:
         return {"ok": False, "triggered": False, "error": exc.code, "message": exc.message, "mission_id": mid}
     _record_critic_dispatch(spath, dedup_key, {"task_id": res.get("task_id", ""), "ts": now_ts, "reason": reason, "model": eff_model})
-    return {"ok": True, "triggered": True, "skipped": False, "reason": reason, "mission_id": mid, "attempt": attempt, "task_id": res.get("task_id", ""), "account": res.get("account", acct), "model": eff_model, "role": CRITIC_ROLE, "verdicts": list(CRITIC_VERDICTS), "axes": list(CRITIC_AXES)}
+    return {
+        "ok": True, "triggered": True, "skipped": False, "reason": reason, "mission_id": mid,
+        "attempt": attempt, "task_id": res.get("task_id", ""), "account": res.get("account", acct),
+        "model": eff_model, "role": CRITIC_ROLE, "verdicts": list(CRITIC_VERDICTS),
+        "axes": list(CRITIC_AXES), "agent_doc_audit": bool(modified_docs), "modified_agent_docs": modified_docs,
+    }
 
 
 def _is_policy_deny_record(rec: dict) -> bool:
