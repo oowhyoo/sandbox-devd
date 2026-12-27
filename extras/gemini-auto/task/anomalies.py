@@ -6,6 +6,7 @@ from typing import Optional
 
 from account_ctx import read_account_status, resolve_account
 from app.diag_store import DIAG_FILENAME, extract_chat_id
+from task.store import parse_iso_ts
 
 _SANDBOX_HALT_KINDS = {
     "captcha_breaker_halt": "captcha_challenge",
@@ -13,6 +14,14 @@ _SANDBOX_HALT_KINDS = {
     "auth_required": "auth_required",
     "stale_auth_tab_closed": "auth_required",
 }
+_HALT_AUTH_STATES = frozenset({"AUTH_REQUIRED", "CAPTCHA_HALT"})
+_HALT_STOP_REASONS = frozenset({
+    "captcha_challenge",
+    "captcha_halt",
+    "captcha_breaker_halt",
+    "auth_required",
+    "stale_auth_tab_closed",
+})
 _APPROVAL_TAIL_LINES = 400
 DEAD_STREAM_STALL_IDLE_SEC = 300
 _REMOTE_THINKING_IDLE_RE = re.compile(r"REMOTE_THINKING\s*\(\s*idle\s+(\d+)s(?:\s*/\s*\d+s)?\s*\)", re.IGNORECASE)
@@ -71,10 +80,81 @@ def _match_anomaly_row(row: dict, chat_id: str) -> dict:
     return {}
 
 
-def _collect_approval_state(ctx, chat_id: str) -> tuple:
+def _coerce_epoch(raw: object) -> float:
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if val > 0.0 else 0.0
+    text = str(raw).strip()
+    if not text:
+        return 0.0
+    try:
+        val = float(text)
+        return val if val > 0.0 else 0.0
+    except ValueError:
+        parsed = parse_iso_ts(text)
+        return parsed if parsed and parsed > 0.0 else 0.0
+
+
+def _row_epoch(row: dict) -> float:
+    ep = _coerce_epoch(row.get("epoch"))
+    return ep if ep > 0.0 else _coerce_epoch(row.get("ts"))
+
+
+def _read_ctx_status(ctx) -> dict:
+    status_path = getattr(ctx, "status_file", None)
+    if status_path is None:
+        status_path = ctx.state_dir / "status.json"
+    if not isinstance(status_path, pathlib.Path) or not status_path.is_file():
+        return {}
+    try:
+        doc = json.loads(status_path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _status_reflects_halt(status: dict) -> bool:
+    if not isinstance(status, dict) or not status:
+        return False
+    auth_state = str(status.get("auth_state") or "").strip().upper()
+    if auth_state in _HALT_AUTH_STATES:
+        return True
+    stop_reason = str(status.get("stop_reason") or "").strip().lower()
+    return bool(
+        stop_reason
+        and (stop_reason in _HALT_STOP_REASONS or "captcha" in stop_reason or "auth" in stop_reason)
+    )
+
+
+def _latest_guard_recovery_epoch(status: dict, events_rows: list) -> float:
+    best = 0.0
+    mode = str(status.get("mode") or "").strip().lower()
+    stop_reason = str(status.get("stop_reason") or "").strip()
+    if mode == "guard" and not stop_reason and not _status_reflects_halt(status):
+        best = _coerce_epoch(status.get("started_at"))
+    for row in events_rows:
+        if str(row.get("kind") or "").lower() != "config_reloaded":
+            continue
+        if str(row.get("mode") or "").strip().lower() != "guard":
+            continue
+        ep = _row_epoch(row)
+        if ep > best:
+            best = ep
+    return best
+
+
+def _sandbox_halt_is_stale(row: dict, cutoff_epoch: float, status_halted: bool) -> bool:
+    if status_halted or cutoff_epoch <= 0.0:
+        return False
+    return _row_epoch(row) < cutoff_epoch
+
+
+def _collect_approval_state_from_rows(rows: list, chat_id: str) -> tuple:
     best = 0.0
     sigs = set()
-    for row in _read_jsonl_tail(ctx.events_file, max_lines=_APPROVAL_TAIL_LINES):
+    for row in rows:
         if str(row.get("kind") or "").lower() != "auto_approved":
             continue
         if not _row_matches_chat(row, chat_id):
@@ -86,6 +166,13 @@ def _collect_approval_state(ctx, chat_id: str) -> tuple:
         if sig:
             sigs.add(sig)
     return best, sigs
+
+
+def _collect_approval_state(ctx, chat_id: str) -> tuple:
+    return _collect_approval_state_from_rows(
+        _read_jsonl_tail(ctx.events_file, max_lines=_APPROVAL_TAIL_LINES),
+        chat_id,
+    )
 
 
 def _lease_shows_active_progress(lease: dict) -> bool:
@@ -113,18 +200,25 @@ def _card_skip_is_transient(
     return skip_epoch > 0.0 and not lease.get("has_pending_card") and (time.time() - skip_epoch) < 3.0
 
 
-def _find_halt_anomaly(ctx, chat_url: str, lease=None) -> dict:
+def _find_halt_anomaly(ctx, chat_url: str, lease=None, task_created_at=None) -> dict:
     chat_id = extract_chat_id(chat_url)
-    approved_epoch, approved_sigs = _collect_approval_state(ctx, chat_id)
+    events_rows = _read_jsonl_tail(ctx.events_file, max_lines=_APPROVAL_TAIL_LINES)
+    approved_epoch, approved_sigs = _collect_approval_state_from_rows(events_rows, chat_id)
     lease_info = lease if isinstance(lease, dict) else {}
-    for path in (ctx.state_dir / DIAG_FILENAME, ctx.events_file):
-        for row in reversed(_read_jsonl_tail(path)):
+    status = _read_ctx_status(ctx)
+    status_halted = _status_reflects_halt(status)
+    cutoff_epoch = max(_coerce_epoch(task_created_at), _latest_guard_recovery_epoch(status, events_rows))
+    diag_rows = _read_jsonl_tail(ctx.state_dir / DIAG_FILENAME)
+    for rows in (diag_rows, events_rows[-200:]):
+        for row in reversed(rows):
             hit = _match_anomaly_row(row, chat_id)
             if not hit:
                 continue
             if hit["kind"] == "card_skipped" and _card_skip_is_transient(
                 row, approved_epoch, lease_info, approved_sigs=approved_sigs
             ):
+                continue
+            if hit["kind"] != "card_skipped" and _sandbox_halt_is_stale(row, cutoff_epoch, status_halted):
                 continue
             return hit
     return {}

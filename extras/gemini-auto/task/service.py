@@ -403,7 +403,12 @@ def cmd_read(
         _raise_read_error(store, record, ctx, (st, doc))
     lease = doc.get("lease") if isinstance(doc.get("lease"), dict) else {}
     chat_url = str(lease.get("chat_url") or record.get("chat_url") or "")
-    anomaly = _find_halt_anomaly(ctx, chat_url, lease=lease)
+    anomaly = _find_halt_anomaly(
+        ctx,
+        chat_url,
+        lease=lease,
+        task_created_at=record.get("created_at"),
+    )
     eff_status, halt_reason = _resolve_halt_state(
         str(lease.get("status") or record.get("status") or "ACTIVE"),
         anomaly,
