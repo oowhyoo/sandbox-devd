@@ -586,5 +586,49 @@ class TestSilentFrictionAndDoneSampling(unittest.TestCase):
             self.assertTrue(res2["skipped"])
             self.assertEqual(res2["reason"], "batch_threshold_not_met")
 
+class TestL3UnlimitedCaps(unittest.TestCase):
+    def test_defaults_are_unlimited_zero(self):
+        from task.meta_audit import DEFAULT_MAX_RUNS, _default_state
+        from task.meta_efficacy import DEFAULT_MAX_BATCH_RUNS_24H, DEFAULT_MAX_REACTIVE_RUNS_24H
+
+        self.assertEqual(DEFAULT_MAX_BATCH_RUNS_24H, 0)
+        self.assertEqual(DEFAULT_MAX_REACTIVE_RUNS_24H, 0)
+        self.assertEqual(DEFAULT_MAX_RUNS, 0)
+        st = _default_state()
+        self.assertEqual(st["max_runs"], 0)
+        self.assertEqual(st["max_batch_runs_24h"], 0)
+        self.assertEqual(st["max_reactive_runs_24h"], 0)
+
+    def test_check_rolling_budget_zero_and_negative_mean_unlimited_while_positive_enforces(self):
+        from task.meta_efficacy import check_rolling_budget
+
+        now_ts = 1_800_000_000.0
+        many_ts = [int(now_ts - i * 60) for i in range(1, 31)]
+
+        for kind, max_key, ts_key, expected_reason in (
+            ("batch", "max_batch_runs_24h", "batch_run_timestamps", "rolling_24h_budget_exhausted"),
+            ("reactive", "max_reactive_runs_24h", "reactive_run_timestamps", "reactive_24h_budget_exhausted"),
+        ):
+            for unlimited_val in (None, 0, -1):
+                st = {ts_key: many_ts}
+                if unlimited_val is not None:
+                    st[max_key] = unlimited_val
+                ok, info = check_rolling_budget(st, kind, now_ts)
+                self.assertTrue(ok, f"{kind} with {max_key}={unlimited_val} should be unlimited")
+                self.assertEqual(info["runs_24h"], 30)
+                self.assertEqual(info["max_runs_24h"], 0)
+
+            ok_pos, info_pos = check_rolling_budget({ts_key: many_ts, max_key: 5}, kind, now_ts)
+            self.assertFalse(ok_pos)
+            self.assertEqual(info_pos["reason"], expected_reason)
+            self.assertEqual(info_pos["runs_24h"], 30)
+            self.assertEqual(info_pos["max_runs_24h"], 5)
+
+            ok_under, info_under = check_rolling_budget({ts_key: many_ts[:2], max_key: 5}, kind, now_ts)
+            self.assertTrue(ok_under)
+            self.assertEqual(info_under["runs_24h"], 2)
+            self.assertEqual(info_under["max_runs_24h"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()

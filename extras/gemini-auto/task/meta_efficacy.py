@@ -10,8 +10,8 @@ from task.mission import DEFAULT_MISSIONS_FILE, _cmd_mission_add, _is_self_infra
 from task.store import TaskError, _FileLock, utc_now_iso, write_json_atomic
 
 L3_ROLLING_WINDOW_SEC = 86400
-DEFAULT_MAX_BATCH_RUNS_24H = 6
-DEFAULT_MAX_REACTIVE_RUNS_24H = 6
+DEFAULT_MAX_BATCH_RUNS_24H = 0
+DEFAULT_MAX_REACTIVE_RUNS_24H = 0
 EFFICACY_VERIFY_DELAY_SEC = 7200
 MAX_L3_EVIDENCE_ITEMS = 8
 MAX_EFFICACY_RECORDS = 50
@@ -58,7 +58,10 @@ def _budget_keys(run_kind: str) -> tuple:
 def check_rolling_budget(state: dict, run_kind: str, now_ts: float) -> tuple:
     ts_key, max_key, default_max, reason = _budget_keys(run_kind)
     recent = prune_window_timestamps(state.get(ts_key), now_ts, L3_ROLLING_WINDOW_SEC)
-    limit = max(1, int(state.get(max_key) or default_max))
+    raw_limit = state.get(max_key)
+    limit = int(default_max if raw_limit is None else raw_limit)
+    if limit <= 0:
+        return True, {"runs_24h": len(recent), "max_runs_24h": 0}
     if len(recent) >= limit:
         return False, {
             "ok": True,
