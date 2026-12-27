@@ -9,7 +9,8 @@ from task.blocker_routing import (
     record_blocker_fingerprint,
 )
 from task.protocols import build_exception_wake_protocol_block
-from task.service import cmd_new, cmd_rm
+from task.reclamation import stop_and_release_task_quietly
+from task.service import cmd_new
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
 
 EXCEPTION_WAKE_ROLE = "exception_wake"
@@ -69,10 +70,7 @@ def _rotate_single_stalled_mission(store: TaskStore, mission: dict, stall: dict,
             "task_id": tid,
             "idle_sec": int(stall.get("idle_sec") or 0),
         }
-    try:
-        cmd_rm(store, tid, client_factory=client_factory)
-    except TaskError:
-        pass
+    stop_and_release_task_quietly(store, tid, client_factory)
     mission["status"] = "PENDING"
     mission["stall_rotations"] = rots + 1
     mission["attempts"] = max(0, int(mission.get("attempts") or 1) - 1)

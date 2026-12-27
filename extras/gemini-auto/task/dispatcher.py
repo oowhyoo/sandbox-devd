@@ -37,8 +37,8 @@ from task.memory import build_prompt_memory_block, record_mission_outcome
 from task.meta_audit import CRITIC_ROLE, CRITIC_TITLE, build_critic_prompt, select_critic_model
 from task.policy_recovery import recover_policy_tainted_mission
 from task.mission import (
-    DEFAULT_MISSIONS_FILE, _build_worker_prompt, build_done_id_stubs, check_worker_repo_readonly, compact_skipped_entry, guard_worker_repo,
-    write_missions_compacted,
+    DEFAULT_MISSIONS_FILE, _build_worker_prompt, build_done_id_stubs,
+    check_worker_repo_readonly, compact_skipped_entry, guard_worker_repo, write_missions_compacted,
 )
 from task.repo_guard import should_use_worktree
 from task.parity import enrich_dispatch_accounts
@@ -46,17 +46,12 @@ from task.portfolio_patrol import maybe_wake_quota_harvester
 from task.protocols import build_worker_protocol_block
 from task.quota import QuotaStore
 from task.reclamation import (
-    reclaim_completed_mission_leases,
-    record_mission_attempt,
-    release_superseded_task_quietly,
+    build_worktree_busy_skip, reclaim_completed_mission_leases, record_mission_attempt,
+    release_superseded_task_quietly, stop_superseded_worktree_workers, worker_turn_completed_grace_reason,
 )
 from task.router import (
-    build_account_budget,
-    build_budget_policy,
-    collect_in_flight_leases,
-    latest_ext_version,
-    list_account_snapshots,
-    summarize_account_quota,
+    build_account_budget, build_budget_policy, collect_in_flight_leases,
+    latest_ext_version, list_account_snapshots, summarize_account_quota,
 )
 from task.lease_gc import reconcile_live_leases, reconcile_terminal_mission_leases, release_task_lease_quietly
 from task.service import cmd_new, cmd_read
@@ -223,9 +218,9 @@ def _build_failure_event(mission: dict, kind: str, summary: str) -> dict:
 def _read_lease_status(store: TaskStore, task_id: str, client_factory: Callable) -> tuple:
     try:
         snap = cmd_read(store, task_id, full=True, client_factory=client_factory)
-        return str(snap.get("status") or "").upper(), str(snap.get("halt_reason") or ""), str(snap.get("latest_response") or "")
+        return str(snap.get("status") or "").upper(), str(snap.get("halt_reason") or ""), snap
     except TaskError:
-        return "RELEASED", "task_missing", ""
+        return "RELEASED", "task_missing", {}
 
 
 def _transition_completed_mission(
@@ -262,10 +257,12 @@ def _transition_non_running_mission(store: TaskStore, mission: dict, task_info: 
     return {"mission_id": mid, "task_id": task_id, "from": "IN_PROGRESS", "to": next_st, "lease_status": status}
 
 
-def _reconcile_completed_turn(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, ctx: dict) -> dict:
+def _reconcile_completed_turn(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, ctx: dict) -> Optional[dict]:
     taint = detect_policy_tainted(ctx["latest_resp"])
     if taint:
         return recover_policy_tainted_mission(store, doc, mission, taint, ctx)
+    if worker_turn_completed_grace_reason(mission, ctx.get("snap") or {}, store.get_task(ctx["task_id"])):
+        return None
     return _transition_completed_mission(store, mission, ctx["task_id"], cfg, ctx["client_factory"])
 
 
@@ -274,11 +271,11 @@ def _reconcile_single_mission(store: TaskStore, doc: dict, mission: dict, cfg: D
     task_id = str(mission.get("last_task_id") or "")
     if not task_id:
         return None
-    status, halt_reason, latest_resp = _read_lease_status(store, task_id, client_factory)
+    status, halt_reason, snap = _read_lease_status(store, task_id, client_factory)
     if status in _RUNNING_TASK_STATES:
         return None
     if status == "TURN_COMPLETED":
-        ctx = {"client_factory": client_factory, "dry_run": cfg.dry_run, "task_id": task_id, "latest_resp": latest_resp}
+        ctx = {"client_factory": client_factory, "dry_run": cfg.dry_run, "task_id": task_id, "snap": snap, "latest_resp": str(snap.get("latest_response") or "")}
         return _reconcile_completed_turn(store, doc, mission, cfg, ctx)
     return _transition_non_running_mission(store, mission, (mid, task_id, status, halt_reason), cfg, client_factory)
 
@@ -426,13 +423,19 @@ def _account_usage(root: pathlib.Path, account: str) -> Optional[dict]:
         return None
 
 
-def _execute_worker_dispatch(
-    store: TaskStore,
-    mission: dict,
-    decision: DispatchDecision,
-    repo_ctx: dict,
-    client_factory: Callable,
-) -> dict:
+def _attach_worker_repo_metadata(mission: dict, out: dict, repo_state: Optional[dict], wt_info: Optional[dict]) -> None:
+    if repo_state and repo_state.get("commit_deferred"):
+        out["commit_deferred"] = True
+    if repo_state and repo_state.get("dirty") and (wt_info or mission.get("read_only")):
+        out["dirty_main_checkout"] = True
+    if wt_info:
+        mission["worktree_path"], mission["worktree_branch"] = wt_info["worktree_path"], wt_info["branch"]
+        out["worktree_path"], out["worktree_branch"] = wt_info["worktree_path"], wt_info["branch"]
+        if wt_info.get("base_branch"):
+            out["base_branch"] = wt_info["base_branch"]
+
+
+def _execute_worker_dispatch(store: TaskStore, mission: dict, decision: DispatchDecision, repo_ctx: dict, client_factory: Callable) -> dict:
     wt_info, repo_state = repo_ctx.get("worktree"), repo_ctx.get("repo_state")
     commit_contract_active = bool(wt_info and not (repo_state and repo_state.get("commit_deferred")))
     next_attempt = int(mission.get("attempts") or 0) + 1
@@ -444,8 +447,10 @@ def _execute_worker_dispatch(
     opts = {
         "account": decision.account, "auto": False, "model": decision.model, "fallback": False, "reuse": False,
         "title": f"Mission {decision.mission_id}: {mission.get('title', '')}".strip(),
-        "role": "worker", "idle": "10m", "auto_release": True, "max_steers": 6, "prompt": prompt,
+        "role": "worker", "idle": "10m", "auto_release": False, "max_steers": 6, "prompt": prompt,
     }
+    if wt_info:
+        stop_superseded_worktree_workers(store, mission, client_factory)
     res = cmd_new(store, opts, client_factory=client_factory)
     mission.pop("ephemeral_avoid_hint", None)
     mission.pop("avoid_account", None)
@@ -457,7 +462,7 @@ def _execute_worker_dispatch(
         decision.mission_id, decision.account, decision.model, _account_usage(store.root, decision.account)
     )
     mission.update({
-        "status": "IN_PROGRESS", "attempts": int(mission.get("attempts") or 0) + 1,
+        "status": "IN_PROGRESS", "attempts": next_attempt,
         "last_task_id": new_tid, "last_account": decision.account,
         "last_model": decision.model, "last_run_at": utc_now_iso(), "lock_key": decision.lock_key,
         "quota_start": qstart, "memory_playbook_ids": mem["playbook_ids"], "memory_outcome_recorded": False,
@@ -469,17 +474,7 @@ def _execute_worker_dispatch(
         "reason": decision.reason, "quota_start": qstart, "memory_playbook_ids": mem["playbook_ids"],
         "injected_protocols": proto["protocols"], "prompt_health": prompt_health,
     }
-    if repo_state and repo_state.get("commit_deferred"):
-        out["commit_deferred"] = True
-    if repo_state and repo_state.get("dirty") and (wt_info or mission.get("read_only")):
-        out["dirty_main_checkout"] = True
-    if wt_info:
-        mission["worktree_path"] = wt_info["worktree_path"]
-        mission["worktree_branch"] = wt_info["branch"]
-        out["worktree_path"] = wt_info["worktree_path"]
-        out["worktree_branch"] = wt_info["branch"]
-        if wt_info.get("base_branch"):
-            out["base_branch"] = wt_info["base_branch"]
+    _attach_worker_repo_metadata(mission, out, repo_state, wt_info)
     return out
 
 
@@ -563,6 +558,7 @@ def _apply_plan_dispatches(store: TaskStore, doc: dict, plan: SchedulePlan, cfg:
             dispatched.append({"mission_id": dec.mission_id, "account": dec.account, "model": dec.model, "downshifted": dec.downshifted, "lock_key": dec.lock_key, "dry_run": True})
             continue
         skip_out, wt_info, repo_state = guard_worker_repo(doc, mission, store.root)
+        skip_out = skip_out or build_worktree_busy_skip(store, doc, mission, wt_info)
         if skip_out is not None:
             repo_blocked.append(compact_skipped_entry(skip_out))
             continue

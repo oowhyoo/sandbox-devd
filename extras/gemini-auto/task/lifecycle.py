@@ -192,7 +192,7 @@ def _is_idle_completed(lease: dict, task: dict, override_sec: int, now_ts: float
         return False
     if not is_lease_safe_to_reclaim(lease, task):
         return False
-    if task.get("auto_release"):
+    if task.get("auto_release") and str(task.get("role") or "").strip().lower() != "worker":
         return True
     threshold = override_sec or int(
         task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or parse_duration(DEFAULT_IDLE_SPEC)

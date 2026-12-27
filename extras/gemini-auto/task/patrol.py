@@ -35,21 +35,14 @@ from task.policy_recovery import handle_patrol_policy_taint
 from task.portfolio_patrol import run_portfolio_patrol
 from task.quota import QuotaStore, detect_quota_signal
 from task.reclamation import (
-    reclaim_mission_leases,
-    reclaim_saturated_sandbox_leases,
-    safe_reclaim_completed_task,
-    safe_reclaim_terminal_mission_task,
+    collect_in_progress_worker_ids, reclaim_mission_leases, reclaim_saturated_sandbox_leases,
+    safe_reclaim_completed_task, safe_reclaim_terminal_mission_task,
 )
 from task.snapshot import write_snapshot_file
 from task.repo_guard import cleanup_clean_worktree, inspect_repo_state
 from task.router import (
-    build_account_budget,
-    build_budget_policy,
-    collect_in_flight_leases,
-    detect_ext_version_drift,
-    latest_ext_version,
-    list_account_snapshots,
-    summarize_account_quota,
+    build_account_budget, build_budget_policy, collect_in_flight_leases,
+    detect_ext_version_drift, latest_ext_version, list_account_snapshots, summarize_account_quota,
 )
 from task.service import cmd_ls, cmd_prune, cmd_read, cmd_rm
 from task.skills_sync import auto_sync_idle_sandboxes
@@ -455,7 +448,12 @@ def _is_superseded_control(role: str, tid: str, current_ids: dict) -> bool:
 
 
 def _should_reclaim_completed_control(role: str, rec: dict, ctx: dict) -> bool:
-    return role in ("meta_audit", MINI_OBSERVER_ROLE, "observer", "brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE, "oneshot", "commit_worker") or bool(rec.get("auto_release"))
+    raw_role = str(rec.get("role") or "").strip().lower()
+    if raw_role == "worker" or str(rec.get("task_id") or "") in (ctx.get("in_progress_workers") or ()):
+        return False
+    return role in ("meta_audit", MINI_OBSERVER_ROLE, "observer", "brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE, "oneshot", "commit_worker") or (
+        bool(rec.get("auto_release")) and raw_role in ("", "oneshot", "sync_skills")
+    )
 
 
 def _reclaim_completed_control_leases(store: TaskStore, all_tasks: list, ctx: dict, client_factory: Callable) -> list:
@@ -501,6 +499,7 @@ def _reclaim_control_and_audit_halted_leases(store: TaskStore, tasks: list, alre
         "tracked": tracked_ids, "current": current_ids, "done": set(already_reclaimed),
         "live_status": {str(t.get("task_id") or ""): str(t.get("status") or "") for t in tasks},
         "live_leases": _live_lease_ids_by_account(store.root, client_factory),
+        "in_progress_workers": collect_in_progress_worker_ids(store.root),
     }
     completed_reclaimed = _reclaim_completed_control_leases(store, all_tasks, ctx, client_factory)
     halted_reclaimed, halted_anomalies = _audit_halted_leases(store, all_tasks, ctx, client_factory)

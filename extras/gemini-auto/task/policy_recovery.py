@@ -181,10 +181,8 @@ def enqueue_consolidation_mission(
 
 
 def _release_tainted_lease(store: TaskStore, task_id: str, client_factory: Callable) -> None:
-    try:
-        cmd_rm(store, task_id, client_factory=client_factory)
-    except TaskError:
-        pass
+    from task.reclamation import stop_and_release_task_quietly
+    stop_and_release_task_quietly(store, task_id, client_factory)
 
 
 def _apply_taint_retry_transition(mission: dict, sig: str, blocked_cmd: str, reason: str) -> tuple:
