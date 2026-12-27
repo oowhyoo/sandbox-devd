@@ -255,6 +255,37 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
         self.assertEqual(len(actions), 1)
         self.assertEqual(actions[0]["blocker_type"], "NEEDS_MERGE")
 
+    def test_patrol_supervise_deadlock_does_not_double_wake_or_ping_pong_fingerprints(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            store, state, factory = _setup_root(root, {"pro": {"running": True, "auth_state": "OK"}})
+            write_json_atomic(root / "missions.json", {
+                "config": {"enabled": True},
+                "missions": [{"id": "DEAD-1", "priority": 10, "repo": "~/r1", "status": "HALTED", "last_halt_reason": "tool_crash"}],
+            })
+
+            # Tick 1: dispatcher spawns exactly 1 brain:deadlock_exception; patrol must NOT spawn a duplicate exception_wake
+            pat1 = cmd_patrol(store, opts={"supervise": True}, client_factory=factory)
+            self.assertEqual(len(pat1["supervised"]["wakes_dispatched"]), 1)
+            self.assertFalse(pat1["supervised"]["wakes_dispatched"][0].get("skipped"))
+            self.assertIsNone(pat1["exception_wake"])
+            self.assertEqual(len(state["pro"]["created"]), 1)
+            fp1 = pat1["supervised"]["wakes_dispatched"][0]["state_fingerprint"]
+            dstate1 = json.loads((root / DISPATCHER_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(dstate1["blocker_fingerprints"]["deadlock_exception"]["fingerprint"], fp1)
+
+            # Tick 2: unchanged deadlock emits 0 new wakes (no fingerprint ping-pong storm)
+            pat2 = cmd_patrol(store, opts={"supervise": True}, client_factory=factory)
+            self.assertTrue(pat2["supervised"]["wakes_dispatched"][0].get("skipped"))
+            self.assertIsNone(pat2["exception_wake"])
+            self.assertEqual(len(state["pro"]["created"]), 1)
+
+            # Direct exception_wake with deadlock_exception must not clobber dispatcher deadlock_exception fingerprint
+            w = wake_exception_handler(store, ["deadlock_exception"], opts={"now_ts": 2000, "cooldown_sec": 60}, client_factory=factory)
+            self.assertEqual(w["action"], "spawned")
+            dstate2 = json.loads((root / DISPATCHER_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(dstate2["blocker_fingerprints"]["deadlock_exception"]["fingerprint"], fp1)
+
 
 if __name__ == "__main__":
     unittest.main()

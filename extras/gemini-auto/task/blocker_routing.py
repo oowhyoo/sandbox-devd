@@ -107,7 +107,8 @@ def compute_deadlock_fingerprint(deadlocked: Sequence[str], by_id: Mapping, cycl
 def compute_exception_fingerprint(triggers: Sequence[str], context: Optional[Mapping] = None) -> tuple:
     """Return (blocker_type, state_fingerprint) for exception wake deduplication."""
     norm_trigs = sorted({str(t).strip().lower() for t in (triggers or ()) if str(t).strip()})
-    blocker_type = ",".join(norm_trigs)
+    joined = ",".join(norm_trigs)
+    blocker_type = f"exception_wake:{joined}" if joined else "exception_wake"
     payload = {"triggers": norm_trigs}
     if isinstance(context, Mapping) and context:
         payload["context"] = _canonicalize_value(context)

@@ -165,9 +165,6 @@ def collect_exception_triggers(health_anomalies: Sequence[dict], supervised: Opt
         sup_reason = str(supervised.get("reason") or "").strip()
         if not is_human_authority_blocker(sup_reason):
             _add_unique(found, sup_reason, HARD_ANOMALY_KINDS)
-        for w in supervised.get("wakes_dispatched") or ():
-            if isinstance(w, dict) and not w.get("skipped"):
-                _add_unique(found, str(w.get("trigger") or "").strip(), NEON_TRIGGERS)
     return found
 
 
