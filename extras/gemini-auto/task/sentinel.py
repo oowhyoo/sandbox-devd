@@ -17,7 +17,7 @@ from task.mission import (
 )
 from task.schedule import is_time_deferred
 from task.service import cmd_new, cmd_read
-from task.store import TaskError, TaskStore, _FileLock, find_active_task_by_role, write_json_atomic
+from task.store import TaskError, TaskStore, _FileLock, find_active_task_by_role, parse_iso_ts, write_json_atomic
 
 SENTINEL_IDLE_EXPIRING_MINS = 120.0
 SENTINEL_IDLE_MAX_PCT = 30.0
@@ -267,6 +267,61 @@ def _effective_runnable_demand(
     return min(raw_demand, eff)
 
 
+def _read_critic_history(root: pathlib.Path) -> dict:
+    path = root / "meta_audit_state.json"
+    if not path.exists():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    hist = doc.get("critic_history") if isinstance(doc, dict) else None
+    return hist if isinstance(hist, dict) else {}
+
+
+def _is_verify_pending_stalled(m: dict, hist: dict, active_ids: set, ts_now: float) -> bool:
+    if str(m.get("status") or "").strip().upper() != "VERIFY_PENDING":
+        return False
+    mid = str(m.get("id") or "").strip()
+    attempt = int(m.get("attempts") or m.get("attempt") or 1)
+    entry = hist.get(f"{mid}:{attempt}:verify_pending")
+    if isinstance(entry, dict) and str(entry.get("task_id") or "").strip() in active_ids:
+        return False
+    ref_ts = float(entry.get("ts") or 0) if isinstance(entry, dict) else 0.0
+    if ref_ts <= 0:
+        ref_ts = parse_iso_ts(m.get("completed_at")) or 0.0
+    return ref_ts > 0 and (ts_now - ref_ts) >= 900
+
+
+def detect_stalled_verify_pending(
+    root: pathlib.Path,
+    missions: list,
+    tasks: list,
+    now_ts: Optional[float] = None,
+) -> Optional[dict]:
+    """Flag VERIFY_PENDING missions stalled >=15m without an ACTIVE Critic session."""
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    hist = _read_critic_history(root)
+    active_ids = {
+        str(t.get("task_id") or "").strip()
+        for t in (tasks or ())
+        if isinstance(t, dict) and str(t.get("status") or "").strip().upper() == "ACTIVE"
+    }
+    stalled = [
+        str(m.get("id") or "").strip()
+        for m in (missions or ())
+        if isinstance(m, dict) and _is_verify_pending_stalled(m, hist, active_ids, ts_now)
+    ]
+    if not stalled:
+        return None
+    return {
+        "kind": "verify_pending_critic_deadlock",
+        "mission_ids": stalled,
+        "count": len(stalled),
+        "detail": f"{len(stalled)} VERIFY_PENDING mission(s) stalled >=15m without an active Critic: {stalled}",
+    }
+
+
 def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dict:
     """Run all 0-token L0.5 deterministic efficiency sentinel checks."""
     data = ctx if isinstance(ctx, dict) else {}
@@ -282,6 +337,7 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
         starvation,
         detect_repeated_policy_tainted(missions, anomalies=data.get("health_anomalies") or [], tasks=tasks),
         detect_repeated_zero_commit_reopens(missions),
+        detect_stalled_verify_pending(root, missions, tasks, now_ts=data.get("now_ts")),
     )
     findings.extend(item for item in candidates if item is not None)
     reasons = [str(f.get("kind") or "") for f in findings if f.get("kind")]

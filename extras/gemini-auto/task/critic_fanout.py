@@ -111,7 +111,7 @@ def dispatch_critic_fanout(
         now_ts=now_ts,
     )
     spath = store.root / META_STATE_FILE
-    dedup = lambda m: _critic_dedup_hit(spath, _critic_dedup_key(m), bool(cfg.force))
+    dedup = lambda m: _critic_dedup_hit(spath, _critic_dedup_key(m), bool(cfg.force), now_ts=now_ts)
     planned = plan_critic_fanout(missions, accounts, policy=policy, dedup_checker=dedup)
     results: list = []
     for item in planned:

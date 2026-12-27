@@ -293,6 +293,17 @@ def compute_system_efficiency_metrics(
 # Critic eligibility, prompt synthesis, and agent-doc diff audit live in task.critic.
 
 
+def _is_dead_critic_retryable(spath: pathlib.Path, entry: dict, now_ts: Optional[float]) -> bool:
+    tid = str(entry.get("task_id") or "").strip()
+    if not tid or int(entry.get("dispatches") or 1) >= 3:
+        return False
+    rec = TaskStore(spath.parent).get_task(tid) if (spath.parent / "tasks.json").exists() else None
+    if rec is None or str(rec.get("status") or "").strip().upper() == "ACTIVE":
+        return False
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    return (ts_now - float(entry.get("ts") or 0)) >= 120
+
+
 def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: Optional[float] = None, cooldown_sec: int = 0) -> Optional[dict]:
     if force:
         return None
@@ -302,6 +313,8 @@ def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: 
         return None
     if cooldown_sec > 0 and now_ts is not None and (now_ts - float(entry.get("ts") or 0)) >= cooldown_sec:
         return None
+    if _is_dead_critic_retryable(spath, entry, now_ts):
+        return None
     return entry
 
 
@@ -310,7 +323,8 @@ def _record_critic_dispatch(spath: pathlib.Path, dedup_key: str, entry: dict) ->
         fresh["critic_runs"] = int(fresh.get("critic_runs") or 0) + 1
         hist = fresh.get("critic_history")
         hist = dict(hist) if isinstance(hist, dict) else {}
-        hist[dedup_key] = entry
+        prev = hist.get(dedup_key) if isinstance(hist.get(dedup_key), dict) else {}
+        hist[dedup_key] = {**entry, "dispatches": int(prev.get("dispatches") or 0) + 1}
         if len(hist) > 200:
             hist = {k: hist[k] for k in list(hist.keys())[-200:]}
         fresh["critic_history"] = hist
