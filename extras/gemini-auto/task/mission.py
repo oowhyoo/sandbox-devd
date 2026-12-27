@@ -539,14 +539,11 @@ def _find_mission_by_id(missions: list, mid: str) -> Optional[dict]:
 
 
 def _apply_mission_done_fields(target: dict, notes: str, verified: bool, now: str) -> None:
-    target["status"] = "DONE"
-    target["completed_at"] = now
-    target["needs_verification"] = False
+    target.update({"status": "DONE", "completed_at": now, "needs_verification": False})
     if notes:
         target["notes"] = notes
     if verified:
-        target["verified"] = True
-        target["verified_at"] = now
+        target.update({"verified": True, "verified_at": now})
 
 
 def _enforce_clean_worktree_for_worker_done(target: dict, mid: str, verified: bool) -> None:
@@ -564,17 +561,20 @@ def _enforce_clean_worktree_for_worker_done(target: dict, mid: str, verified: bo
         )
 
 def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str) -> Optional[dict]:
-    if not verified or not str(target.get("worktree_branch") or "").strip():
+    has_worktree = bool(str(target.get("worktree_branch") or "").strip())
+    if not verified and has_worktree and not bool(target.get("read_only")):
+        target.update({"status": "VERIFY_PENDING", "completed_at": now, "needs_verification": True})
+        if notes:
+            target["notes"] = notes
+        return None
+    if not verified or not has_worktree:
         _apply_mission_done_fields(target, notes, verified, now)
         return None
     int_res = integrate_verified_mission(target)
     if int_res.get("status") != "SKIPPED":
         target["integration"] = int_res
     if int_res.get("status") == "NEEDS_MERGE":
-        target["status"] = "NEEDS_MERGE"
-        target["verified"] = True
-        target["verified_at"] = now
-        target["needs_verification"] = False
+        target.update({"status": "NEEDS_MERGE", "verified": True, "verified_at": now, "needs_verification": False})
         if notes:
             target["notes"] = notes
         return int_res
@@ -582,13 +582,7 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     return int_res
 
 
-def _finalize_done_side_effects(
-    store: TaskStore,
-    root: pathlib.Path,
-    last_task_id: str,
-    report_ctx: tuple,
-    client_factory: Callable,
-) -> tuple:
+def _finalize_done_side_effects(store: TaskStore, root: pathlib.Path, last_task_id: str, report_ctx: tuple, client_factory: Callable) -> tuple:
     from task.lease_gc import release_task_lease_quietly
 
     report_snapshot, notes, int_res = report_ctx
@@ -596,17 +590,12 @@ def _finalize_done_side_effects(
     report_path = append_mission_report(root, report_snapshot, notes=notes, extra={"integration": int_res} if int_res else None)
     return lease_released, report_path
 
-def _cmd_mission_done(
-    store: TaskStore,
-    mpath: pathlib.Path,
-    cfg_opts: dict,
-    client_factory: Callable = UnixLeaseClient,
-) -> dict:
+
+def _cmd_mission_done(store: TaskStore, mpath: pathlib.Path, cfg_opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
     mid = str(cfg_opts.get("id") or "").strip()
     if not mid:
         raise TaskError("ERR_INVALID_ARGS", "gtask mission done requires <ID>", 2)
-    notes = str(cfg_opts.get("notes") or "").strip()
-    verified = bool(cfg_opts.get("verified"))
+    notes, verified = str(cfg_opts.get("notes") or "").strip(), bool(cfg_opts.get("verified"))
     with _FileLock(mpath.with_name(".missions.lock")):
         fresh = read_missions(mpath)
         if not fresh:
@@ -629,7 +618,8 @@ def _cmd_mission_done(
     )
     return _build_mission_done_payload(mid, final_status, verified, {
         "archived_count": archived, "done_ids_count": done_count, "lease_released": lease_released,
-        "report_path": str(report_path), "rearmed": rearmed, "last_task_id": last_task_id, "integration": int_res,
+        "report_path": str(report_path), "rearmed": rearmed, "last_task_id": last_task_id,
+        "integration": int_res, "needs_verification": bool(report_snapshot.get("needs_verification")),
     })
 
 
@@ -639,7 +629,9 @@ def _build_mission_done_payload(mid: str, final_status: str, verified: bool, met
         "archived_count": meta["archived_count"], "done_ids_count": meta["done_ids_count"],
         "lease_released": meta["lease_released"], "report_path": meta["report_path"],
     }
-    if meta.get("rearmed") is not None:
+    if meta.get("needs_verification"):
+        out["needs_verification"] = True
+    if final_status == "DONE" and meta.get("rearmed") is not None:
         out["rearmed"] = True
         out["next_run_at"] = str(meta["rearmed"].get("run_at") or "")
     if meta.get("lease_released"):
@@ -649,12 +641,7 @@ def _build_mission_done_payload(mid: str, final_status: str, verified: bool, met
     return out
 
 
-def _cmd_mission_integrate(
-    store: TaskStore,
-    mpath: pathlib.Path,
-    cfg_opts: dict,
-    client_factory: Callable = UnixLeaseClient,
-) -> dict:
+def _cmd_mission_integrate(store: TaskStore, mpath: pathlib.Path, cfg_opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
     opts = dict(cfg_opts)
     opts["verified"] = True
     res = _cmd_mission_done(store, mpath, opts, client_factory=client_factory)
