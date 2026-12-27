@@ -573,6 +573,22 @@ def get_epic_status(store: TaskStore, epic_id: str) -> dict:
     return {"ok": True, "action": "status", "id": eid, **st}
 
 
+def _cmd_epic_materialize(store: TaskStore, cfg: dict) -> dict:
+    plan = _load_plan_dict(str(cfg.get("plan_file") or ""), cfg.get("plan"))
+    if plan is None:
+        raise TaskError("ERR_INVALID_ARGS", "gtask epic materialize requires --plan-file", 2)
+    return materialize_epic_plan(store, str(cfg.get("id") or ""), plan)
+
+
+def _cmd_epic_gate(store: TaskStore, act: str, cfg: dict, client_factory: Callable) -> dict:
+    from task.epic_gate import apply_epic_verdict, run_epic_final_gate
+
+    eid = str(cfg.get("id") or "")
+    if act == "verify":
+        return run_epic_final_gate(store, eid, opts=cfg, client_factory=client_factory)
+    return apply_epic_verdict(store, eid, str(cfg.get("verdict") or ""), notes=str(cfg.get("notes") or ""), fix_opts=cfg)
+
+
 def cmd_epic(
     store: TaskStore,
     action: str = "ls",
@@ -588,19 +604,18 @@ def cmd_epic(
     if act == "status":
         return get_epic_status(store, str(cfg.get("id") or ""))
     if act == "materialize":
-        plan = _load_plan_dict(str(cfg.get("plan_file") or ""), cfg.get("plan"))
-        if plan is None:
-            raise TaskError("ERR_INVALID_ARGS", "gtask epic materialize requires --plan-file", 2)
-        return materialize_epic_plan(store, str(cfg.get("id") or ""), plan)
+        return _cmd_epic_materialize(store, cfg)
+    if act in ("verify", "verdict"):
+        return _cmd_epic_gate(store, act, cfg, client_factory)
     hint = nested_action_hint("gtask", "epic", act)
     msg = f"Unknown epic action: {act!r}" + (f". {hint}" if hint else "")
     raise TaskError("ERR_INVALID_ARGS", msg, 2)
 
 
 def add_epic_parser(sub) -> None:
-    p = sub.add_parser("epic", help="Manage long-horizon Epics (add | ls | status | materialize)")
-    p.add_argument("action", nargs="?", default="ls", help="add | ls | status | materialize")
-    p.add_argument("target_id", nargs="?", default="", help="Epic ID for status or materialize")
+    p = sub.add_parser("epic", help="Manage long-horizon Epics (add | ls | status | materialize | verify | verdict)")
+    p.add_argument("action", nargs="?", default="ls", help="add | ls | status | materialize | verify | verdict")
+    p.add_argument("target_id", nargs="?", default="", help="Epic ID for status, materialize, verify, or verdict")
     p.add_argument("--id", dest="epic_id", default="", help="Epic ID for add")
     p.add_argument("--title", default="", help="Epic title for add")
     p.add_argument("--goal", default="", help="High-level Epic goal for add")
@@ -613,7 +628,11 @@ def add_epic_parser(sub) -> None:
     p.add_argument("--progress-file", default="", help="Override progress.md handoff ledger path")
     p.add_argument("--plan-file", default="", help="JSON DAG plan file to materialize immediately")
     p.add_argument("--spawn", action="store_true", help="Spawn read-only Initializer planning session on add")
-    p.add_argument("--notes", default="", help="Optional initial notes")
+    p.add_argument("--verdict", default="", help="Final E2E Critic verdict (PASS | REJECT | PARK)")
+    p.add_argument("--fix-title", default="", help="Targeted fix child title on REJECT verdict")
+    p.add_argument("--fix-objective", default="", help="Targeted fix child objective on REJECT verdict")
+    p.add_argument("--fix-criteria", default="", help="Targeted fix child done_criteria on REJECT verdict")
+    p.add_argument("--notes", default="", help="Optional notes or verdict rationale")
     p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
 
@@ -637,6 +656,10 @@ def extract_epic_cli_opts(args) -> dict:
         "progress_file": args.progress_file,
         "plan_file": args.plan_file,
         "spawn": bool(args.spawn),
+        "verdict": getattr(args, "verdict", ""),
+        "fix_title": getattr(args, "fix_title", ""),
+        "fix_objective": getattr(args, "fix_objective", ""),
+        "fix_criteria": getattr(args, "fix_criteria", ""),
         "notes": args.notes,
     }
 
@@ -657,20 +680,24 @@ def _format_epic_status_text(res: dict) -> str:
     return "\n".join(lines)
 
 
-def format_epic_text(res: dict) -> str:
-    act = res.get("action")
-    if act == "add":
-        epic = res.get("epic") or {}
-        extra = ""
-        if res.get("materialized"):
-            extra = f" | materialized={res['materialized'].get('created_count', 0)}"
-        elif res.get("initializer"):
-            extra = f" | initializer={res['initializer'].get('task_id', '')}"
-        return f"[gtask] Epic {epic.get('id')} added ({epic.get('status')}, branch={epic.get('integration_branch', '')}){extra}."
-    if act == "materialize":
-        return f"[gtask] Epic {res.get('id')} materialized {res.get('created_count', 0)} mission(s) -> {res.get('epic', {}).get('status', '')}."
-    if act == "status":
-        return _format_epic_status_text(res)
+def _format_epic_add_text(res: dict) -> str:
+    epic = res.get("epic") or {}
+    extra = ""
+    if res.get("materialized"):
+        extra = f" | materialized={res['materialized'].get('created_count', 0)}"
+    elif res.get("initializer"):
+        extra = f" | initializer={res['initializer'].get('task_id', '')}"
+    return f"[gtask] Epic {epic.get('id')} added ({epic.get('status')}, branch={epic.get('integration_branch', '')}){extra}."
+
+
+def _format_epic_verdict_text(res: dict) -> str:
+    extra = f" | summary={res.get('delivery_summary_file', '')}" if res.get("delivery_summary_file") else ""
+    if res.get("fix_mission_id"):
+        extra = f" | fix={res['fix_mission_id']}"
+    return f"[gtask] Epic {res.get('id')} verdict={res.get('verdict')} -> {res.get('status')}{extra}."
+
+
+def _format_epic_list_text(res: dict) -> str:
     epics = res.get("epics") or []
     if not epics:
         return "[gtask] No epics registered."
@@ -682,3 +709,18 @@ def format_epic_text(res: dict) -> str:
             f"{e.get('integration_branch', '')} | {e.get('title', '')}"
         )
     return "\n".join(lines)
+
+
+def format_epic_text(res: dict) -> str:
+    act = res.get("action")
+    if act == "add":
+        return _format_epic_add_text(res)
+    if act == "materialize":
+        return f"[gtask] Epic {res.get('id')} materialized {res.get('created_count', 0)} mission(s) -> {res.get('epic', {}).get('status', '')}."
+    if act == "status":
+        return _format_epic_status_text(res)
+    if act == "verify":
+        return f"[gtask] Epic {res.get('id')} final E2E gate: {res.get('outcome', '')} (regression={res.get('regression', {}).get('summary', '')})."
+    if act == "verdict":
+        return _format_epic_verdict_text(res)
+    return _format_epic_list_text(res)

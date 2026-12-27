@@ -777,6 +777,12 @@ def run_trajectory_audit(
     }
 
 
+def trigger_epic_critic(store: TaskStore, epic: dict, regression: dict, opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
+    from task.epic_gate import trigger_epic_critic as _trigger
+
+    return _trigger(store, epic, regression, opts=opts, client_factory=client_factory)
+
+
 def cmd_meta_audit(
     store: TaskStore,
     force: bool = False,

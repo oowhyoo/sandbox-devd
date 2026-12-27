@@ -693,18 +693,21 @@ def _build_patrol_quota_view(root: pathlib.Path, snaps: list) -> tuple:
 
 def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_factory: Callable) -> tuple:
     if not cfg.get("supervise"):
-        return None, None, None
+        return None, None, None, None
+    from task.epic_gate import reconcile_epics_final_gate
+
     health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed = state
     rot_stalls, wake_anoms = prepare_supervision_anomalies(store, health_anomalies, stuck_worker_tabs, acct_quota, client_factory)
     all_reclaimed.extend(rot_stalls)
     supervised = run_mission_tick(store, client_factory=client_factory)
+    epic_gate = reconcile_epics_final_gate(store, opts=cfg.get("epic_opts"), client_factory=client_factory)
     exc_triggers = collect_exception_triggers(wake_anoms, supervised)
     exception_wake = None
     if exc_triggers:
         exc_ctx = {"health_anomalies": wake_anoms[:5], "pacing": pacing_summary, "quota_alerts": quota_hits}
         exception_wake = wake_exception_handler(store, exc_triggers, opts={"context": exc_ctx}, client_factory=client_factory)
     reactive_meta = maybe_trigger_reactive_meta_audit(store, supervised, wake_anoms, client_factory=client_factory)
-    return supervised, exception_wake, reactive_meta
+    return supervised, exception_wake, reactive_meta, epic_gate
 
 def cmd_patrol(
     store: TaskStore,
@@ -748,7 +751,7 @@ def cmd_patrol(
     parity = run_idle_parity_gate(store.root, snaps, opts=cfg.get("parity_opts"))
     acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps)
     portfolio_patrol = _maybe_run_portfolio(store, snaps, cfg)
-    supervised, exception_wake, reactive_meta = _run_patrol_supervision(
+    supervised, exception_wake, reactive_meta, epic_gate = _run_patrol_supervision(
         store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed), client_factory,
     )
     needs_human = _collect_patrol_human_actions(store.root, snaps, sandbox_alerts, health_anomalies, supervised)
@@ -782,6 +785,7 @@ def cmd_patrol(
         "supervised": supervised,
         "exception_wake": exception_wake,
         "reactive_meta": reactive_meta,
+        "epic_gate": epic_gate,
         "spool": spool_summary,
     }
     _append_patrol_log(store.root, entry)
