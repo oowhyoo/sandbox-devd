@@ -26,6 +26,7 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
   let maxTabs = 8;
   let appOrigin = 'https://gemini.google.com';
   let tabStaggerSec = 10.0;
+  let captchaGraceMs = 20000;
   let totalApproved = 0;
   let lastActivitySec = Date.now() / 1000;
   let ws = null;
@@ -62,6 +63,7 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
     getMaxTabs: () => maxTabs,
     getAppOrigin: () => appOrigin,
     getTabStaggerSec: () => tabStaggerSec,
+    getCaptchaGraceMs: () => captchaGraceMs,
     getTotalApproved: () => totalApproved,
     getLastActivitySec: () => lastActivitySec,
     isWsConnected: () => Boolean(ws && ws.readyState === WebSocket.OPEN),
@@ -84,6 +86,7 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
     getLeasedNormUrls: () => (leaseCtl ? leaseCtl.getLeasedNormUrls(self.GautoPool.normUrl) : []),
     getAuthState: () => (pool ? pool.getAuthState() : 'CHECKING'),
     isCaptchaHalt: () => Boolean(pool && pool.isCaptchaHalt()),
+    isTabCaptchaConfirmed: (tabId, now) => Boolean(pool && pool.isTabCaptchaConfirmed(tabId, now)),
     getPoolRec: (tabId) => (pool ? pool.getRec(tabId) : null),
     getHubTabId: () => (pool ? pool.getHubTabId() : 0),
     onLeaseReport: (tabId, rec) => { if (leaseCtl) leaseCtl.onLeaseReport(tabId, rec); },
@@ -149,6 +152,11 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
     }
     if (msg.passive_guard !== undefined) passiveGuard = Boolean(msg.passive_guard);
     if (msg.tab_stagger_sec !== undefined) tabStaggerSec = Number(msg.tab_stagger_sec) || tabStaggerSec;
+    if (msg.captcha_grace_ms !== undefined && Number.isFinite(Number(msg.captcha_grace_ms))) {
+      captchaGraceMs = Math.max(0, Number(msg.captcha_grace_ms));
+    } else if (msg.captcha_grace_sec !== undefined && Number.isFinite(Number(msg.captcha_grace_sec))) {
+      captchaGraceMs = Math.max(0, Math.round(Number(msg.captcha_grace_sec) * 1000));
+    }
     if (Number(msg.total_approved) > totalApproved) totalApproved = Number(msg.total_approved);
     if (Number(msg.total_refreshes) > 0) pool.setSeedRefreshes(Number(msg.total_refreshes));
     await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, stopReason: serverStopReason, appOrigin, passiveGuard } });

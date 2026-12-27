@@ -16,14 +16,17 @@ _RELEASED_TASK_STATES = frozenset({"RELEASED", "COMPLETED", "DONE", "CLOSED", "P
 
 
 def has_active_sorry_tab(doc: Optional[dict]) -> bool:
-    """Return True if any tab in status/snapshot is currently on /sorry, recaptcha, or CAPTCHA_HALT."""
+    """Return True if any tab is on /sorry, recaptcha, or CAPTCHA_HALT (ignoring CAPTCHA_PENDING grace)."""
     if not isinstance(doc, dict):
         return False
     for tab in doc.get("tabs") or []:
         if not isinstance(tab, dict):
             continue
+        state = str(tab.get("state") or "").strip().upper()
+        if state == "CAPTCHA_PENDING":
+            continue
         url = str(tab.get("url") or "").lower()
-        if "/sorry" in url or "recaptcha" in url or str(tab.get("state") or "").upper() == "CAPTCHA_HALT":
+        if "/sorry" in url or "recaptcha" in url or state == "CAPTCHA_HALT":
             return True
     return False
 
@@ -148,6 +151,38 @@ def _find_recovery_account(mission: dict, snaps_by_name: dict, snaps: list) -> t
     return (failover, "healthy_failover_available") if failover else ("", "")
 
 
+def _apply_challenge_recovery(
+    mission: dict,
+    halt_reason: str,
+    target_acct: str,
+    via: str,
+    max_attempts: int,
+) -> dict:
+    now_iso = utc_now_iso()
+    next_attempts = int(mission.get("captcha_recovery_attempts") or 0) + 1
+    mission["status"] = "PENDING"
+    mission.pop("last_halt_reason", None)
+    mission.pop("halt_reason", None)
+    if str(mission.get("avoid_account") or "").strip() == target_acct:
+        mission.pop("avoid_account", None)
+    mission["captcha_recovery_attempts"] = next_attempts
+    mission["last_captcha_recovered_at"] = now_iso
+    max_exec = max(1, int(mission.get("max_attempts") or 3))
+    if int(mission.get("attempts") or 0) >= max_exec:
+        mission["attempts"] = max(0, max_exec - 1)
+    mission["notes"] = (
+        f"Auto-recovered from stale {halt_reason} ({via}:{target_acct}, "
+        f"attempt {next_attempts}/{max_attempts}) at {now_iso}"
+    )
+    return {
+        "mission_id": str(mission.get("id") or ""),
+        "prev_halt_reason": halt_reason,
+        "account": target_acct,
+        "via": via,
+        "captcha_recovery_attempts": next_attempts,
+    }
+
+
 def _recover_one_challenge_mission(
     mission: dict,
     tasks_by_id: dict,
@@ -166,27 +201,7 @@ def _recover_one_challenge_mission(
     target_acct, via = _find_recovery_account(mission, snaps_by_name, snaps)
     if not target_acct:
         return None
-    now_iso = utc_now_iso()
-    next_attempts = rec_attempts + 1
-    mission["status"] = "PENDING"
-    mission.pop("last_halt_reason", None)
-    mission.pop("halt_reason", None)
-    mission["captcha_recovery_attempts"] = next_attempts
-    mission["last_captcha_recovered_at"] = now_iso
-    max_exec = max(1, int(mission.get("max_attempts") or 3))
-    if int(mission.get("attempts") or 0) >= max_exec:
-        mission["attempts"] = max(0, max_exec - 1)
-    mission["notes"] = (
-        f"Auto-recovered from stale {halt_reason} ({via}:{target_acct}, "
-        f"attempt {next_attempts}/{max_attempts}) at {now_iso}"
-    )
-    return {
-        "mission_id": str(mission.get("id") or ""),
-        "prev_halt_reason": halt_reason,
-        "account": target_acct,
-        "via": via,
-        "captcha_recovery_attempts": next_attempts,
-    }
+    return _apply_challenge_recovery(mission, halt_reason, target_acct, via, max_attempts)
 
 
 def _normalize_skip_ids(skip_ids: object) -> set:
@@ -244,6 +259,11 @@ def recover_cleared_challenge_missions(
         if recovered:
             write_missions_compacted(mpath, doc)
         return recovered
+
+
+def recovered_challenge_mission_ids(recovered: list) -> list:
+    """Extract non-empty mission IDs from recover_cleared_challenge_missions results."""
+    return [str(item.get("mission_id") or "") for item in (recovered or []) if isinstance(item, dict) and item.get("mission_id")]
 
 
 def resolve_lan_ip(lan_ip_fn: Optional[Callable] = None) -> str:

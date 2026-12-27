@@ -28,12 +28,16 @@
     }
   }
 
+  function isCaptchaUrl(raw) {
+    return /\/sorry\b|recaptcha/i.test(String(raw || ''));
+  }
+
   function isAuthOrCaptchaUrl(raw) {
     try {
       const u = new URL(raw);
-      return u.hostname === 'accounts.google.com' || u.pathname.startsWith('/sorry');
+      return u.hostname === 'accounts.google.com' || isCaptchaUrl(raw);
     } catch (_) {
-      return false;
+      return isCaptchaUrl(raw);
     }
   }
 
@@ -143,7 +147,10 @@
       const hubId = ctx.getHubTabId ? ctx.getHubTabId() : 0;
       if (slot.tabId === hubId || ctx.isLeased(slot.tabId)) return { ok: false, disown: true };
       const poolRec = ctx.getPoolRec ? ctx.getPoolRec(slot.tabId) : null;
-      if (poolRec?.captchaChallenge) return { ok: false, recycleReason: 'captcha' };
+      if (poolRec?.captchaChallenge) {
+        const confirmed = ctx.isTabCaptchaConfirmed ? ctx.isTabCaptchaConfirmed(slot.tabId, now) : true;
+        return { ok: false, recycleReason: confirmed ? 'captcha' : '' };
+      }
       if (poolRec?.authRequired) return { ok: false, recycleReason: 'auth_broken' };
       if ((now - slot.createdAt) >= WARM_MAX_AGE_MS) return { ok: false, recycleReason: 'stale_ttl' };
       return { ok: true, recycleReason: '' };
@@ -205,6 +212,9 @@
     function onTabUrlChanged(tabId, url) {
       if (!slot || slot.tabId !== tabId || !url) return;
       if (!isHubAppUrl(url)) {
+        if (isCaptchaUrl(url) && ctx.isTabCaptchaConfirmed && !ctx.isTabCaptchaConfirmed(tabId, Date.now())) {
+          return;
+        }
         const reason = isAuthOrCaptchaUrl(url) ? 'auth_or_captcha_redirect' : 'url_drift';
         recycleSlot(reason).catch(() => {});
       }
@@ -257,7 +267,11 @@
         return;
       }
       const poolRec = ctx.getPoolRec ? ctx.getPoolRec(live.id) : null;
-      if (poolRec?.captchaChallenge) { await recycleSlot('captcha'); return; }
+      if (poolRec?.captchaChallenge || (live.url && isCaptchaUrl(live.url))) {
+        const confirmed = ctx.isTabCaptchaConfirmed ? ctx.isTabCaptchaConfirmed(live.id, now) : true;
+        if (confirmed) await recycleSlot('captcha');
+        return;
+      }
       if (poolRec?.authRequired) { await recycleSlot('auth_broken'); return; }
       if (live.url && !isHubAppUrl(live.url)) {
         await recycleSlot(isAuthOrCaptchaUrl(live.url) ? 'auth_or_captcha_redirect' : 'url_drift');

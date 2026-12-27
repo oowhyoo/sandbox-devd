@@ -22,6 +22,7 @@ function createWarmHarness({
   let curAuth = authState;
   let curCaptcha = captchaHalt;
   let curHubId = hubTabId;
+  let tabCaptchaConfirmedFn = () => true;
   let activeLeases = 0;
   let composerOk = composerReady;
   let curUsage = cachedUsage;
@@ -76,6 +77,7 @@ function createWarmHarness({
     getCachedUsage: () => curUsage,
     isLeased: (tabId) => leasedTabIds.has(tabId),
     getPoolRec: (tabId) => poolRecs.get(tabId) || null,
+    isTabCaptchaConfirmed: (tabId, now) => tabCaptchaConfirmedFn(tabId, now),
     emitEvent: (kind, fields = {}) => events.push({ kind, fields, ts: clock.now() }),
     markDirty: () => {},
     ensureTabInjected: async (tabId) => { injectedTabs.push(tabId); }
@@ -95,6 +97,7 @@ function createWarmHarness({
     setMode: (v) => { curMode = v; },
     setAuthState: (v) => { curAuth = v; },
     setCaptchaHalt: (v) => { curCaptcha = Boolean(v); },
+    setTabCaptchaConfirmed: (fn) => { tabCaptchaConfirmedFn = typeof fn === 'function' ? fn : () => Boolean(fn); },
     setHubTabId: (v) => { curHubId = v; },
     setActiveLeaseCount: (v) => { activeLeases = v; },
     setComposerReady: (v) => { composerOk = v; },
@@ -292,5 +295,36 @@ runHarnessTests([
   ['hydrate_timeout_and_capacity_and_hub_safety', testHydrateTimeoutAndCapacityAndHubSafety],
   ['rehydrate_persists_across_sw_restart_and_rpc_control', testRehydratePersistsAcrossSwRestartAndRpcControl],
   ['quota_gate_blocks_hot_and_allows_cool_or_null', testQuotaGateBlocksHotAndAllowsCoolOrNull],
-  ['challenge_pauses_replenish_and_rpc', testChallengePausesReplenishAndRpc]
+  ['challenge_pauses_replenish_and_rpc', testChallengePausesReplenishAndRpc],
+  ['captcha_pending_does_not_recycle_warm_tab_until_confirmed', async function testWarmCaptchaPendingGrace() {
+    const h = createWarmHarness({ composerReady: true });
+    await h.warm.reconcile();
+    h.advance(2500);
+    await h.warm.reconcile();
+    const tid = h.warm.getStatus().tab_id;
+    assert(tid && h.warm.getStatus().ready, 'Warm tab should be ready');
+
+    // Tab enters transient /sorry during grace window (not confirmed yet)
+    const tabObj = h.tabs.find((t) => t.id === tid);
+    tabObj.url = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app';
+    h.poolRecs.set(tid, { captchaChallenge: true });
+    h.setTabCaptchaConfirmed(false);
+
+    h.warm.onTabUrlChanged(tid, tabObj.url);
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(h.closedTabIds.includes(tid), false, 'onTabUrlChanged must not recycle warm tab during CAPTCHA_PENDING grace');
+
+    await h.warm.reconcile();
+    assert.strictEqual(h.closedTabIds.includes(tid), false, 'reconcile must not recycle warm tab during CAPTCHA_PENDING grace');
+    assert.strictEqual(h.warm.getStatus().tab_id, tid, 'Warm slot must remain intact during grace');
+
+    // Claiming during CAPTCHA_PENDING returns null without recycling the tab
+    assert.strictEqual(h.warm.claimTab(), null, 'Must not claim a CAPTCHA_PENDING warm tab');
+    assert.strictEqual(h.closedTabIds.includes(tid), false, 'claimTab must not recycle during CAPTCHA_PENDING grace');
+
+    // Once grace expires (confirmed=true), reconcile recycles the warm tab
+    h.setTabCaptchaConfirmed(true);
+    await h.warm.reconcile();
+    assert.strictEqual(h.closedTabIds.includes(tid), true, 'Must recycle warm tab once CAPTCHA is confirmed after grace');
+  }]
 ]);

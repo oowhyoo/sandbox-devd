@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import pathlib
 import random
@@ -31,6 +32,17 @@ class BridgeHTTPError(Exception):
         self.extra = dict(extra or {})
 
 
+def _env_non_negative_float(name: str, default: float) -> float:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return max(0.0, val) if math.isfinite(val) else default
+
+
 @dataclass
 class BridgeConfig:
     state_dir: pathlib.Path = field(default_factory=lambda: pathlib.Path(os.environ.get("GAUTO_STATE_DIR", "/data/state")))
@@ -39,6 +51,7 @@ class BridgeConfig:
     ws_port: int = field(default_factory=lambda: int(os.environ.get("GAUTO_BRIDGE_PORT", "9223")))
     app_origin: str = field(default_factory=lambda: os.environ.get("GAUTO_APP_ORIGIN", "https://gemini.google.com").rstrip("/"))
     tab_stagger_sec: float = field(default_factory=lambda: float(os.environ.get("GAUTO_TAB_STAGGER_SEC", "10.0")))
+    captcha_grace_sec: float = field(default_factory=lambda: _env_non_negative_float("GAUTO_CAPTCHA_GRACE_SEC", 20.0))
     spawn_min_interval_sec: float = field(default_factory=lambda: max(0.0, float(os.environ.get("GAUTO_SPAWN_MIN_INTERVAL_SEC", "4.0"))))
     spawn_jitter_max_sec: float = field(default_factory=lambda: max(0.0, float(os.environ.get("GAUTO_SPAWN_JITTER_MAX_SEC", "3.0"))))
     ws_wait_sec: float = 3.0
@@ -263,7 +276,7 @@ class ExtensionBridge:
             self.dirty = True
 
     def _mode_frame(self) -> dict:
-        return {"id": "mode", "type": "SET_MODE", "mode": self.mode, "stop_reason": self.standby_reason, "max_tabs": self.max_tabs, "passive_guard": bool(self.passive_guard), "app_origin": self.cfg.app_origin, "tab_stagger_sec": self.cfg.tab_stagger_sec, "total_approved": self.summary["total_approved"], "total_refreshes": self.summary["total_refreshes"]}
+        return {"id": "mode", "type": "SET_MODE", "mode": self.mode, "stop_reason": self.standby_reason, "max_tabs": self.max_tabs, "passive_guard": bool(self.passive_guard), "app_origin": self.cfg.app_origin, "tab_stagger_sec": self.cfg.tab_stagger_sec, "captcha_grace_sec": self.cfg.captcha_grace_sec, "total_approved": self.summary["total_approved"], "total_refreshes": self.summary["total_refreshes"]}
 
     async def _send_ws_json(self, doc: dict) -> bool:
         if not self.ws_writer or self.ws_writer.is_closing():
@@ -333,8 +346,11 @@ class ExtensionBridge:
         for t in self.summary.get("tabs") or []:
             if not isinstance(t, dict):
                 continue
+            state = str(t.get("state") or "").strip().upper()
+            if state == "CAPTCHA_PENDING":
+                continue
             url = str(t.get("url") or "").lower()
-            if "/sorry" in url or "recaptcha" in url or str(t.get("state") or "") == "CAPTCHA_HALT":
+            if "/sorry" in url or "recaptcha" in url or state == "CAPTCHA_HALT":
                 return False
         return True
 

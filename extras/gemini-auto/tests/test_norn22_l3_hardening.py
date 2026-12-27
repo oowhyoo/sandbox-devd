@@ -35,7 +35,7 @@ class _HealthyStubClient:
         return self
 
     def health(self):
-        return 200, {"ok": True, "auth_state": "OK", "active_leases": self._active_leases, "ext_version": "4.0.25"}
+        return 200, {"ok": True, "auth_state": "OK", "active_leases": self._active_leases, "ext_version": "4.0.26"}
 
 
 class TestNorn22RunnableDemandAndPolicyTaint(unittest.TestCase):

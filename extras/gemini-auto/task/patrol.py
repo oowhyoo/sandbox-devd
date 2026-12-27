@@ -48,7 +48,7 @@ from task.service import cmd_ls, cmd_prune, cmd_read, cmd_rm
 from task.skills_sync import auto_sync_idle_sandboxes
 from task.spool import process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, task_title_match_rank, utc_now_iso, write_json_atomic, write_text_atomic
-from task.vnc_ux import clear_recovered_captcha_cooldowns, is_account_challenged, reconcile_challenge_vnc, recover_cleared_challenge_missions
+from task.vnc_ux import clear_recovered_captcha_cooldowns, is_account_challenged, reconcile_challenge_vnc, recover_cleared_challenge_missions, recovered_challenge_mission_ids
 
 PATROL_LOG_MAX_LINES = 200
 STALE_TMP_AGE_SEC = 3600
@@ -702,6 +702,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     _attach_vnc_state(snaps, vnc_ux)
     sandbox_alerts = _record_sandbox_halts(snaps, qstore, vnc_by_acct=vnc_ux["by_account"])
     challenge_recovered = recover_cleared_challenge_missions(store, snaps)
+    captcha_missions_recovered = recovered_challenge_mission_ids(challenge_recovered)
     health_anomalies = _check_sandbox_health(store.root, snaps, store=store)
     stuck_worker_tabs = extract_stuck_worker_tabs(health_anomalies)
     _reconcile_completed_mission_roi(store.root, snaps, qstore)
@@ -756,6 +757,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
         "pacing": pacing_summary,
         "routing_deferrals": routing_deferrals,
         "sandbox_alerts": sandbox_alerts,
+        "captcha_missions_recovered": captcha_missions_recovered,
         "needs_human_action": needs_human or vnc_ux["needs_human_action"],
         "vnc_actions": vnc_ux["actions"],
         "challenge_missions_recovered": challenge_recovered,

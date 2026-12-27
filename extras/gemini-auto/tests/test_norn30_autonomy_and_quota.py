@@ -51,7 +51,7 @@ class _FakeClient:
             "ok": True,
             "auth_state": self._state.get("auth_state", "OK"),
             "active_leases": self._state.get("active_leases", 0),
-            "ext_version": "4.0.25",
+            "ext_version": "4.0.26",
             "warm_pool": {"ready": True, "hits": 1, "misses": 0},
         }
 

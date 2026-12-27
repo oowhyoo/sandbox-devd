@@ -8,7 +8,7 @@ const {
   runHarnessTests
 } = require('./sw_vm_common');
 
-function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true, mode = 'guard', stopReason = null, passiveGuard = true } = {}) {
+function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true, mode = 'guard', stopReason = null, passiveGuard = true, captchaGraceMs = 20000 } = {}) {
   const clock = createVirtualClock(1_000_000);
   const tabFake = createFakeChromeTabs({ initialTabs, startId: 100, clock });
   const { tabs, sentMessages, closedTabIds, reloadedTabIds } = tabFake;
@@ -24,6 +24,7 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
   let curMode = mode;
   let curStopReason = stopReason;
   let curPassiveGuard = Boolean(passiveGuard);
+  let curCaptchaGraceMs = captchaGraceMs;
 
   const sandbox = loadSwModule(['bg_pool_challenge.js', 'bg_pool.js'], { clock, chrome: { tabs: tabFake.api } });
 
@@ -40,6 +41,7 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
     getMaxTabs: () => maxTabs,
     getAppOrigin: () => 'https://gemini.google.com',
     getTabStaggerSec: () => tabStaggerSec,
+    getCaptchaGraceMs: () => curCaptchaGraceMs,
     getTotalApproved: () => 0,
     getLastActivitySec: () => clock.now() / 1000,
     isWsConnected: () => wsUp,
@@ -78,6 +80,7 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
     getStopReason: () => curStopReason,
     setMode: (m, reason = null) => { curMode = m; curStopReason = reason; },
     setPassiveGuard: (v) => { curPassiveGuard = Boolean(v); },
+    setCaptchaGraceMs: (v) => { curCaptchaGraceMs = v; },
     setWarmPoolStatus: (v) => { warmPoolStatus = v; },
     setWsConnected: (v) => { wsUp = Boolean(v); },
     now: clock.now,
@@ -555,6 +558,8 @@ async function testStaleCaptchaHubAutoReopensOnceAndRecovers() {
   });
   h.reportTab(2, { url: 'https://gemini.google.com/app', hasAppShell: true });
   await h.pool.reconcile();
+  h.advance(20000);
+  await h.pool.reconcile();
   assert.strictEqual(h.pool.isCaptchaHalt(), false, 'First stale /sorry hub tab should auto-reopen and clear captchaHalt');
   assert(h.closedTabIds.includes(1), 'Stale /sorry hub tab should be closed');
   const reopened = h.tabs.find((t) => !t.pinned && t.url === 'https://gemini.google.com/app');
@@ -569,6 +574,7 @@ async function testPersistentCaptchaHaltsAfterBoundedRetry() {
   const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=live';
   const h = createPoolHarness({
     maxTabs: 6,
+    captchaGraceMs: 0,
     initialTabs: [
       { id: 1, url: sorryUrl, pinned: true, title: 'https://gemini.google.com/app' }
     ]
@@ -883,6 +889,8 @@ runHarnessTests([
       ]
     });
     await h.pool.reconcile();
+    h.advance(20000);
+    await h.pool.reconcile();
     const sorryTab = h.tabs.find((t) => t.id === 2);
     assert.strictEqual(sorryTab.active, true, 'Expected /sorry tab to be auto-activated');
     assert(
@@ -1051,6 +1059,7 @@ runHarnessTests([
     h.reportTab(1, { url: leasedUrl, anyPendingCard: true, captchaChallenge: false, hasAppShell: true });
     h.reportTab(2, { url: passiveUrl, anyPendingCard: false, captchaChallenge: false, hasAppShell: true });
     h.reportTab(3, { url: sorryUrl, anyPendingCard: false, captchaChallenge: true, hasAppShell: false });
+    h.advance(20000);
     await h.pool.reconcile();
 
     const summary = await h.pool.buildSummary();
@@ -1148,5 +1157,110 @@ runHarnessTests([
       h.events.some((e) => e.kind === 'remote_stall_refreshed' && e.fields.url === chatUrl),
       'Must emit remote_stall_refreshed targeting canonical lease.chatUrl'
     );
+  }],
+  ['captcha_pending_grace_suppresses_halt_focus_close_and_reload', async function testCaptchaPendingGraceSuppressesActions() {
+    const okUrl = 'https://gemini.google.com/app/ok00000001';
+    const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app/chat0002';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      mode: 'guard',
+      passiveGuard: true,
+      initialTabs: [
+        { id: 1, url: okUrl, pinned: false, active: true },
+        { id: 2, url: 'https://gemini.google.com/app/chat0002', pinned: false, active: false }
+      ]
+    });
+    h.reportTab(1, { url: okUrl, hasAppShell: true });
+    h.reportTab(2, { url: 'https://gemini.google.com/app/chat0002', hasAppShell: true, isGenerating: true, domState: 'THINKING' });
+    // Advance so tab 2 would otherwise be considered stalled (>120s), then hit /sorry
+    h.advance(130000);
+    h.reportTab(2, { url: sorryUrl, captchaChallenge: true, hasAppShell: false, isGenerating: true });
+    await h.pool.reconcile();
+
+    const summary1 = await h.pool.buildSummary();
+    const dto2 = summary1.tabs.find((t) => t.url === sorryUrl);
+    assert.strictEqual(summary1.captcha_halt, false, 'Global captcha_halt must stay false during 20s grace');
+    assert.strictEqual(h.pool.isCaptchaHalt(), false, 'isCaptchaHalt() must stay false during 20s grace');
+    assert.strictEqual(dto2.state, 'CAPTCHA_PENDING', 'Challenged tab must report CAPTCHA_PENDING during grace');
+    assert.strictEqual(dto2.captcha_challenge, false, 'Confirmed captcha_challenge flag must stay false during grace');
+    assert.strictEqual(h.tabs.find((t) => t.id === 2).active, false, 'Must NOT focus tab during CAPTCHA_PENDING grace');
+    assert.strictEqual(h.closedTabIds.length, 0, 'Must NOT close/reopen tab during CAPTCHA_PENDING grace');
+    assert.strictEqual(h.reloadedTabIds.length, 0, 'checkStallAndReload must stay frozen during CAPTCHA_PENDING grace');
+
+    // Still under 20s (19s) -> remains CAPTCHA_PENDING
+    h.advance(19000);
+    await h.pool.reconcile();
+    const summary2 = await h.pool.buildSummary();
+    assert.strictEqual(summary2.captcha_halt, false, 'Must remain non-halted at 19s (<20s)');
+    assert.strictEqual(summary2.tabs.find((t) => t.url === sorryUrl).state, 'CAPTCHA_PENDING');
+    assert.strictEqual(h.closedTabIds.length, 0);
+  }],
+  ['captcha_pending_in_grace_recovery_resets_timer_seamlessly', async function testCaptchaPendingInGraceRecovery() {
+    const chatUrl = 'https://gemini.google.com/app/chat0003';
+    const sorryUrl = 'https://www.google.com/sorry/index?continue=' + chatUrl;
+    const h = createPoolHarness({
+      maxTabs: 4,
+      mode: 'guard',
+      passiveGuard: true,
+      initialTabs: [{ id: 1, url: chatUrl, pinned: false, active: false }]
+    });
+    h.leaseByTabId.set(1, 'ls_recover');
+    h.reportTab(1, { url: sorryUrl, captchaChallenge: true, hasAppShell: false });
+    await h.pool.reconcile();
+    assert.strictEqual(h.pool.isCaptchaHalt(), false);
+    assert(h.pool.getRec(1).captchaFirstSeenAt > 0, 'captchaFirstSeenAt must be recorded on first detection');
+
+    // Clears after 10s -> seamless recovery, captchaFirstSeenAt reset to 0
+    h.advance(10000);
+    h.reportTab(1, { url: chatUrl, captchaChallenge: false, hasAppShell: true });
+    await h.pool.reconcile();
+    assert.strictEqual(h.pool.getRec(1).captchaFirstSeenAt, 0, 'captchaFirstSeenAt must reset to 0 on recovery');
+    const sOk = await h.pool.buildSummary();
+    assert.strictEqual(sOk.captcha_halt, false);
+    assert.strictEqual(sOk.tabs[0].state, 'WATCHING');
+
+    // Second transient hit gets a fresh full 20s window (advancing 15s is still CAPTCHA_PENDING)
+    h.reportTab(1, { url: sorryUrl, captchaChallenge: true, hasAppShell: false });
+    h.advance(15000);
+    await h.pool.reconcile();
+    assert.strictEqual(h.pool.isCaptchaHalt(), false, 'Second transient hit must get a fresh 20s grace window');
+    const sPending = await h.pool.buildSummary();
+    assert.strictEqual(sPending.tabs[0].state, 'CAPTCHA_PENDING');
+  }],
+  ['captcha_pending_escalates_to_captcha_halt_after_grace_and_custom_grace', async function testCaptchaEscalatesAfterGrace() {
+    const chatUrl = 'https://gemini.google.com/app/chat0004';
+    const sorryUrl = 'https://www.google.com/sorry/index?continue=' + chatUrl;
+    const h = createPoolHarness({
+      maxTabs: 4,
+      mode: 'guard',
+      passiveGuard: true,
+      initialTabs: [{ id: 1, url: chatUrl, pinned: false, active: false }]
+    });
+    h.leaseByTabId.set(1, 'ls_escalate');
+    h.reportTab(1, { url: sorryUrl, captchaChallenge: true, hasAppShell: false });
+    await h.pool.reconcile();
+    assert.strictEqual(h.pool.isCaptchaHalt(), false);
+
+    // Advance >= 20s -> escalates to full CAPTCHA_HALT and focuses challenge tab
+    h.advance(20000);
+    await h.pool.reconcile();
+    const sHalt = await h.pool.buildSummary();
+    assert.strictEqual(h.pool.isCaptchaHalt(), true, 'Must escalate to captchaHalt after >= 20s');
+    assert.strictEqual(sHalt.captcha_halt, true);
+    assert.strictEqual(sHalt.tabs[0].state, 'CAPTCHA_HALT');
+    assert.strictEqual(sHalt.tabs[0].captcha_challenge, true);
+    assert.strictEqual(h.tabs[0].active, true, 'Must focus challenged tab after grace expiry');
+
+    // Custom captchaGraceMs=0 escalates immediately without waiting
+    const hZero = createPoolHarness({
+      maxTabs: 4,
+      mode: 'guard',
+      captchaGraceMs: 0,
+      initialTabs: [{ id: 2, url: sorryUrl, pinned: false, active: false }]
+    });
+    hZero.leaseByTabId.set(2, 'ls_zero');
+    hZero.reportTab(2, { url: sorryUrl, captchaChallenge: true, hasAppShell: false });
+    await hZero.pool.reconcile();
+    assert.strictEqual(hZero.pool.isCaptchaHalt(), true, 'captchaGraceMs=0 must escalate immediately');
   }]
 ]);

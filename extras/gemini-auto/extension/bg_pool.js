@@ -129,10 +129,10 @@
       let r = byTabId.get(tabId);
       if (!r) {
         const now = Date.now();
+        const initCap = isCaptchaUrl(initUrl);
         r = {
-          tabId, docId: '', awaitingNewDocFrom: '', docInvalidTs: 0,
-          url: initUrl, intendedUrl: initUrl, title: title || '',
-          authRequired: isAuthUrl(initUrl), hasAppShell: false, captchaChallenge: isCaptchaUrl(initUrl),
+          tabId, docId: '', awaitingNewDocFrom: '', docInvalidTs: 0, url: initUrl, intendedUrl: initUrl, title: title || '',
+          authRequired: isAuthUrl(initUrl), hasAppShell: false, captchaChallenge: initCap, captchaFirstSeenAt: initCap ? now : 0,
           isTaskChat: null, domState: 'IDLE', isGenerating: false, anyPendingCard: false,
           phase: 'IDLE', turnSeq: 0, baselineRespCount: 0, respCount: 0, latestResponse: '',
           sidebarPrio: 0, sidebarLinks: [], activeStreams: new Set(), lastStreamEndTs: 0,
@@ -164,7 +164,7 @@
         r.reloadTimes = [];
       }
       r.authRequired = isAuthUrl(newUrl);
-      r.captchaChallenge = isCaptchaUrl(newUrl);
+      syncTabCaptchaState(r, newUrl, false, now);
     }
 
     function onStreamStart(tabId, reqId) {
@@ -210,7 +210,7 @@
       r.title = report.title || tab.title || r.title;
       r.authRequired = Boolean(report.authRequired) || isAuthUrl(r.url);
       r.hasAppShell = Boolean(report.hasAppShell) && !r.authRequired;
-      r.captchaChallenge = Boolean(report.captchaChallenge) || isCaptchaUrl(r.url);
+      syncTabCaptchaState(r, r.url, report.captchaChallenge, now);
       if (report.isTaskChat !== undefined && r.hasAppShell) {
         const detectedTask = Boolean(report.isTaskChat) || Boolean(report.anyPendingCard) || r.sidebarPrio > 0;
         if (detectedTask) { r.isTaskChat = true; r.wasTaskChat = true; }
@@ -281,16 +281,30 @@
       ctx.markDirty();
     }
 
+    function getCaptchaGraceMs() {
+      const raw = ctx.getCaptchaGraceMs ? ctx.getCaptchaGraceMs() : 20000;
+      return Number.isFinite(Number(raw)) ? Math.max(0, Number(raw)) : 20000;
+    }
+    function syncTabCaptchaState(r, url, challenged, now) {
+      const active = Boolean(challenged) || isCaptchaUrl(url);
+      r.captchaChallenge = active;
+      r.captchaFirstSeenAt = active ? (r.captchaFirstSeenAt || now) : 0;
+      return active;
+    }
+    function isTabCaptchaConfirmed(r, url, now = Date.now()) {
+      if (!r || !(r.captchaChallenge || isCaptchaUrl(url || r.url))) return false;
+      const graceMs = getCaptchaGraceMs();
+      if (graceMs <= 0) return true;
+      r.captchaFirstSeenAt = r.captchaFirstSeenAt || now;
+      return (now - r.captchaFirstSeenAt) >= graceMs;
+    }
     function computeStateLabel(tab, r, now) {
-      if (r.captchaChallenge || isCaptchaUrl(r.url)) return 'CAPTCHA_HALT';
+      const u = tab?.url || r.url;
+      if (r.captchaChallenge || isCaptchaUrl(u)) return isTabCaptchaConfirmed(r, u, now) ? 'CAPTCHA_HALT' : 'CAPTCHA_PENDING';
       if (r.authRequired || isAuthUrl(r.url)) return ctx.getMode() === 'login' ? 'SIGNING_IN' : 'AUTH_REQUIRED';
       if (ctx.getMode() === 'login') return r.hasAppShell ? 'LOGIN_READY' : 'SIGNING_IN';
-      if (r.anyPendingCard || r.domState === 'WAITING_APPROVAL') {
-        return (now - r.lastClickTs) < 25000 ? 'WAITING_CARD_COMMIT' : 'WAITING_APPROVAL';
-      }
-      if (r.sidebarPrio >= 2 && (now - r.lastClickTs) >= 25000) {
-        return isStaleFlag(r) ? 'STALE_FLAG' : 'WAITING_APPROVAL';
-      }
+      if (r.anyPendingCard || r.domState === 'WAITING_APPROVAL') return (now - r.lastClickTs) < 25000 ? 'WAITING_CARD_COMMIT' : 'WAITING_APPROVAL';
+      if (r.sidebarPrio >= 2 && (now - r.lastClickTs) >= 25000) return isStaleFlag(r) ? 'STALE_FLAG' : 'WAITING_APPROVAL';
       if (r.reloadBudgetExhausted) return 'RELOAD_BUDGET_PAUSED';
       if (!r.isGenerating) return 'WATCHING';
       const idleSec = Math.max(0, Math.round((now - r.lastMutTs) / 1000));
@@ -299,12 +313,11 @@
 
     function updateAuthVerdict(tabs, now) {
       const prevAuth = authState;
-      let newestOk = 0, newestAuth = 0, hasPendingRecent = false;
-      let anyCap = false, authTrigger = null;
+      let newestOk = 0, newestAuth = 0, hasPendingRecent = false, anyCap = false, authTrigger = null;
       for (const t of tabs) {
         const r = ensureRec(t.id, t.url, t.title);
         const u = t.url || r.url;
-        if (isCaptchaUrl(u) || r.captchaChallenge) anyCap = true;
+        if (syncTabCaptchaState(r, u, r.captchaChallenge, now) && isTabCaptchaConfirmed(r, u, now)) anyCap = true;
         if (isAuthUrl(u)) {
           r.authRequired = true; r.hasAppShell = false; r.sampleTs = r.sampleTs || now;
         }
@@ -630,6 +643,7 @@
       resolveTabRole,
       getAuthState: () => authState,
       isCaptchaHalt: () => captchaHalt,
+      isTabCaptchaConfirmed,
       setLastTabOpenTs: (ts) => { lastTabOpenTs = ts; }
     });
 
@@ -652,7 +666,7 @@
           return;
         }
         if (captchaHalt || authState === 'AUTH_REQUIRED') {
-          await challenge.focusChallengeTab(managed);
+          await challenge.focusChallengeTab(managed, now);
         } else {
           challenge.resetFocus();
           await challenge.maybeAutoResumeGuard(managed);
@@ -709,28 +723,24 @@
           url: t.url || r.url, intended_url: r.intendedUrl || t.url || r.url,
           title: t.title || r.title || '', is_hub: false, role,
           lease_id: leaseId || null, state: r.stateLabel, dom_state: r.domState,
-          captcha_challenge: Boolean(r.captchaChallenge || isCaptchaUrl(t.url || r.url)),
+          captcha_challenge: isTabCaptchaConfirmed(r, t.url || r.url, now),
           is_task_chat: Boolean(r.isTaskChat), active_streams: r.activeStreams.size,
           bytes_rx: 0, quiet_sec: null
         };
       });
       return {
-        auth_state: authState, captcha_halt: captchaHalt,
-        passive_guard: passiveGuardEnabled(),
-        signed_in_account: authState === 'AUTH_REQUIRED' ? null : signedInAccount,
-        sidebar_hot: sidebarHot,
-        active_leases: ctx.getActiveLeaseCount(),
-        last_activity_ts: ctx.getLastActivitySec(),
-        total_approved: ctx.getTotalApproved(),
-        total_refreshes: totalRefreshes,
+        auth_state: authState, captcha_halt: captchaHalt, passive_guard: passiveGuardEnabled(),
+        signed_in_account: authState === 'AUTH_REQUIRED' ? null : signedInAccount, sidebar_hot: sidebarHot,
+        active_leases: ctx.getActiveLeaseCount(), last_activity_ts: ctx.getLastActivitySec(),
+        total_approved: ctx.getTotalApproved(), total_refreshes: totalRefreshes,
         usage: ctx.getCachedUsage ? ctx.getCachedUsage() : null,
-        warm_pool: ctx.getWarmPoolStatus ? ctx.getWarmPoolStatus() : null,
-        tabs: tabsDto
+        warm_pool: ctx.getWarmPoolStatus ? ctx.getWarmPoolStatus() : null, tabs: tabsDto
       };
     }
 
     return {
       normUrl, isCaptchaUrl, ensureRec, getRec: (id) => byTabId.get(id),
+      isTabCaptchaConfirmed: (id, now = Date.now()) => { const r = byTabId.get(id); return isTabCaptchaConfirmed(r, r?.url || '', now); },
       markNavigating, onStreamStart, onStreamEnd, onNetworkError, onContentReport,
       noteClick: (id) => {
         const r = byTabId.get(id);

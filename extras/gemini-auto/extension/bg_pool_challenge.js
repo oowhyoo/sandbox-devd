@@ -27,14 +27,14 @@
     return u.startsWith(origin) || isAuthUrl(u) || isCaptchaUrl(u) || u === 'about:blank';
   }
 
-  function createChallengeHelper({ ctx, byTabId, ensureRec, resolveTabRole, getAuthState, isCaptchaHalt, setLastTabOpenTs }) {
+  function createChallengeHelper({ ctx, byTabId, ensureRec, resolveTabRole, getAuthState, isCaptchaHalt, isTabCaptchaConfirmed, setLastTabOpenTs }) {
     let captchaRecoverTimes = [];
     let lastFocusedChallengeTabId = 0;
 
     async function tryRecoverCaptchaTabs(managed, origin, now) {
       const capTabs = managed.filter((t) => {
         const r = ensureRec(t.id, t.url, t.title);
-        return isCaptchaUrl(t.url || '') || r.captchaChallenge;
+        return isTabCaptchaConfirmed ? isTabCaptchaConfirmed(r, t.url || '', now) : (isCaptchaUrl(t.url || '') || r.captchaChallenge);
       });
       if (capTabs.length === 0) return false;
       if (capTabs.some((t) => ctx.isLeased(t.id))) return false;
@@ -62,10 +62,13 @@
       return reopenedAny;
     }
 
-    async function focusChallengeTab(managed) {
+    async function focusChallengeTab(managed, now = Date.now()) {
       const captchaHalt = isCaptchaHalt();
       const target = captchaHalt
-        ? managed.find((t) => isCaptchaUrl(t.url || '') || ensureRec(t.id, t.url).captchaChallenge)
+        ? managed.find((t) => {
+            const r = ensureRec(t.id, t.url);
+            return isTabCaptchaConfirmed ? isTabCaptchaConfirmed(r, t.url || '', now) : (isCaptchaUrl(t.url || '') || r.captchaChallenge);
+          })
         : (managed.find((t) => isAuthUrl(t.url || '')) || managed.find((t) => ensureRec(t.id, t.url).authRequired));
       if (!target?.id) { lastFocusedChallengeTabId = 0; return; }
       if (!target.active) {

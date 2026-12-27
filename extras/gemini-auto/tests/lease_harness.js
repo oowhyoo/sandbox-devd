@@ -12,6 +12,7 @@ function createLeaseHarness() {
   const clock = createVirtualClock(2_000_000);
   let authState = 'OK';
   let captchaHalt = false;
+  let tabCaptchaConfirmedFn = () => true;
   const poolRecs = new Map();
   const sessionStore = { gautoLeases: {} };
   const events = [];
@@ -108,6 +109,7 @@ function createLeaseHarness() {
     getHubTabId: () => 1,
     isCaptchaHalt: () => captchaHalt,
     getAuthState: () => authState,
+    isTabCaptchaConfirmed: (tabId, now) => tabCaptchaConfirmedFn(tabId, now),
     getPoolRec: (tabId) => poolRecs.get(tabId) || null,
     onContentReport: (tab, _docId, report) => {
       const prev = poolRecs.get(tab.id) || { activeStreams: new Set(), lastClickTs: 0, awaitingNewDocFrom: '' };
@@ -132,6 +134,7 @@ function createLeaseHarness() {
     sentTabMessages: tabFake.sentMessages,
     advance: clock.advance,
     now: clock.now,
+    setTabCaptchaConfirmed: (fn) => { tabCaptchaConfirmedFn = typeof fn === 'function' ? fn : () => Boolean(fn); },
     setActuateBehavior: (fn) => { actuateBehavior = fn; },
     setWaitAttachmentsBehavior: (fn) => { waitAttachmentsBehavior = fn; },
     setFileInputNodeId: (id) => { fileInputNodeId = id; },
@@ -620,5 +623,26 @@ runHarnessTests([
     rec.captchaChallenge = true;
     const chalView = await h.leaseCtl.handleRpc('get_lease', { lease_id: lid });
     assert.strictEqual(chalView.data.lease.status, 'CAPTCHA_HALT', 'Challenged leased tab itself must report CAPTCHA_HALT');
+  }],
+  ['leased_tab_reports_captcha_pending_during_grace_and_escalates_after', async function testLeasedTabCaptchaPendingGrace() {
+    const h = createLeaseHarness();
+    const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Transient sorry test', model: 'neon' });
+    const lid = created.data.lease_id;
+    const tid = Number(created.data.target_id);
+    h.poolRecs.set(tid, { captchaChallenge: true, turnSeq: 1, phase: 'THINKING', isGenerating: true, anyPendingCard: false, activeStreams: new Set(), lastClickTs: 0, awaitingNewDocFrom: '' });
+    h.setTabCaptchaConfirmed(false);
+    h.setCaptchaHalt(false);
+
+    const pendingView = await h.leaseCtl.handleRpc('get_lease', { lease_id: lid });
+    assert.strictEqual(pendingView.data.lease.status, 'CAPTCHA_PENDING', 'Leased tab must report CAPTCHA_PENDING during grace window');
+
+    // New dispatch is not blocked by ERR_CAPTCHA_HALT during grace window
+    const created2 = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Second task during grace', model: 'neon' });
+    assert.strictEqual(created2.httpStatus, 201);
+
+    // After grace expiry -> escalates to CAPTCHA_HALT
+    h.setTabCaptchaConfirmed(true);
+    const haltView = await h.leaseCtl.handleRpc('get_lease', { lease_id: lid });
+    assert.strictEqual(haltView.data.lease.status, 'CAPTCHA_HALT', 'Leased tab must escalate to CAPTCHA_HALT after grace');
   }]
 ]);

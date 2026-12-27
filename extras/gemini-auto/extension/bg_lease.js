@@ -301,7 +301,10 @@
     function computeLeaseStatus(lease, tabAlive, rec, now) {
       if (!tabAlive) return 'TAB_CLOSED';
       if (lease.dispatching) return 'RUNNING';
-      if (rec?.captchaChallenge) return 'CAPTCHA_HALT';
+      if (rec?.captchaChallenge) {
+        const confirmed = ctx.isTabCaptchaConfirmed ? ctx.isTabCaptchaConfirmed(lease.tabId, now) : true;
+        return confirmed ? 'CAPTCHA_HALT' : 'CAPTCHA_PENDING';
+      }
       if (ctx.getAuthState() === 'AUTH_REQUIRED' || rec?.authRequired) return 'AUTH_REQUIRED';
       if (rec && !rec.awaitingNewDocFrom && rec.turnSeq === lease.turnSeq) {
         const quiet = lease.sawTurnActivity && rec.activeStreams.size === 0 && !rec.isGenerating && !rec.anyPendingCard && (rec.lastClickTs === 0 || (now - rec.lastClickTs) >= 10000);
