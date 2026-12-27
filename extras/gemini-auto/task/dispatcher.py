@@ -20,6 +20,7 @@ from typing import Callable, Optional, Sequence
 
 from account_ctx import list_accounts, read_account_status, resolve_account
 from swarm.lease_client import UnixLeaseClient
+from task.critic_fanout import dispatch_critic_fanout, filter_wakes_for_critics
 from task.dag_kernel import (
     AccountBudget,
     BudgetPolicy,
@@ -28,6 +29,7 @@ from task.dag_kernel import (
     SchedulePlan,
     WakeEvent,
     WakeTrigger,
+    _consume_account_slot,
     account_from_dict,
     mission_from_dict,
     plan_dispatch,
@@ -523,6 +525,7 @@ def _save_dispatcher_state(root: pathlib.Path, summary: dict) -> None:
         "updated_at": utc_now_iso(),
         "last_projected_concurrency": summary.get("projected_concurrency", 0),
         "last_dispatched_count": len(summary.get("dispatched") or []),
+        "last_critic_count": sum(1 for c in (summary.get("critics_dispatched") or []) if not c.get("skipped")),
         "last_wake_count": len(summary.get("wakes_dispatched") or []),
         "pacing": summary.get("pacing") or plan_doc.get("pacing") or {},
         "deferred_missions": deferred,
@@ -598,7 +601,8 @@ def _plan_locked_missions(
         repo_blocked.extend(post_blocked)
         if not conf.dry_run and (transitions or dispatched or mem_changed):
             write_missions_compacted(mpath, doc)
-    return transitions, dispatched, repo_blocked, plan, (accounts, snaps), policy
+        raw_missions = [dict(m) for m in (doc.get("missions") or []) if isinstance(m, dict)]
+    return transitions, dispatched, repo_blocked, plan, (accounts, snaps, raw_missions), policy
 
 
 class _NonBlockingFileLock:
@@ -671,8 +675,14 @@ def _dispatch_once_unlocked(
     locked = _plan_locked_missions(store, conf, client_factory, efficiency)
     if locked is None:
         return {"ok": True, "configured": False, "dispatched": [], "wakes_dispatched": [], "scheduling_llm_turns": 0}
-    transitions, dispatched, repo_blocked, plan, (accounts, snaps), policy = locked
-    wakes_out = dispatch_wake_events(store, plan.wake_events, accounts, conf, client_factory=client_factory)
+    transitions, dispatched, repo_blocked, plan, (accounts, snaps, raw_missions), policy = locked
+    post_accounts = list(accounts)
+    if not conf.dry_run:
+        for item in dispatched:
+            post_accounts = _consume_account_slot(post_accounts, str(item.get("account") or ""), str(item.get("model") or "neon"))
+    critics_out = dispatch_critic_fanout(store, raw_missions, post_accounts, conf, client_factory=client_factory)
+    filtered_wakes = filter_wakes_for_critics(plan.wake_events, critics_out, missions=raw_missions)
+    wakes_out = dispatch_wake_events(store, filtered_wakes, post_accounts, conf, client_factory=client_factory)
     plan_doc = _serialize_plan(plan, policy)
     summary = {
         "ok": True,
@@ -681,6 +691,7 @@ def _dispatch_once_unlocked(
         "scheduling_llm_turns": 0,
         "transitions": transitions,
         "dispatched": dispatched,
+        "critics_dispatched": critics_out,
         "repo_blocked": repo_blocked,
         "wakes_dispatched": wakes_out,
         "projected_concurrency": plan.projected_concurrency,

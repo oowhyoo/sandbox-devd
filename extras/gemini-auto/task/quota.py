@@ -6,6 +6,7 @@ import time
 from typing import Optional
 
 from account_ctx import resolve_root
+from task.dag_kernel import is_burning_lease
 from task.store import TaskStore, _FileLock, write_json_atomic
 
 QUOTA_VERSION = 1
@@ -17,11 +18,19 @@ def is_control_plane_role(role: object) -> bool:
     return norm in CONTROL_PLANE_ROLES or norm.startswith("brain:")
 
 
-def classify_account_leases(tasks: list, account: str = "") -> dict:
+def _is_active_burning_record(rec: object, live_map: dict) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    live_st = live_map.get(str(rec.get("task_id") or "")) or live_map.get(str(rec.get("lease_id") or ""))
+    return is_burning_lease({**rec, "lease_status": live_st} if live_st else rec)
+
+
+def classify_account_leases(tasks: list, account: str = "", live_statuses: Optional[dict] = None) -> dict:
     want = str(account or "").strip()
+    live_map = live_statuses if isinstance(live_statuses, dict) else {}
     grouped: dict = {}
     for rec in tasks or []:
-        if not isinstance(rec, dict) or rec.get("status") != "ACTIVE":
+        if not _is_active_burning_record(rec, live_map):
             continue
         acct = str(rec.get("account") or "").strip()
         if not acct or (want and acct != want):

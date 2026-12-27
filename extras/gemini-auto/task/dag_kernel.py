@@ -31,6 +31,14 @@ _HALT_STATES = frozenset({"AUTH_REQUIRED", "CAPTCHA_HALT"})
 _FAILED_UPSTREAM_STATES = frozenset({"FAILED", "BLOCKED", "HALTED", "DEADLOCKED", "PARKED_NEEDS_DECISION"})
 _EXCEPTION_STATES = frozenset({"HALTED", "DEADLOCKED", "FAILED"})
 _DEMAND_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING"})
+_NON_BURNING_LEASE_STATUSES = frozenset({"TURN_COMPLETED", "COMPLETED", "RELEASED", "HALTED", "ERROR"})
+_BURNING_TASK_STATUSES = frozenset({"ACTIVE", "RUNNING", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL"})
+
+
+def is_burning_lease(rec: Mapping) -> bool:
+    st = str(rec.get("status") or "").strip().upper()
+    lst = str(rec.get("lease_status") or "").strip().upper()
+    return st in _BURNING_TASK_STATUSES and lst not in _NON_BURNING_LEASE_STATUSES
 
 
 class WakeTrigger(str, Enum):
@@ -192,7 +200,7 @@ def mission_from_dict(raw: Mapping) -> MissionNode:
         status=str(raw.get("status") or "PENDING").strip().upper(),
         model=str(raw.get("model") or "neon").strip().lower(),
         depends_on=deps,
-        worktree=_norm_worktree(raw.get("worktree"), mid),
+        worktree=_norm_worktree(raw.get("worktree") or raw.get("worktree_path"), mid),
         lock_scope=normalize_lock_scope(str(raw.get("lock_scope") or "")),
         read_only=bool(raw.get("read_only", False)),
         attempts=max(0, int(raw.get("attempts", 0))),

@@ -443,7 +443,7 @@ def _live_lease_ids_by_account(root: pathlib.Path, client_factory: Callable) -> 
 
 def _control_role_of_task(rec: dict, tracked_ids: dict) -> str:
     role = str(rec.get("role") or "").strip().lower()
-    if role in ("meta_audit", EXCEPTION_WAKE_ROLE) or role.startswith("brain:"):
+    if role in ("meta_audit", "critic", EXCEPTION_WAKE_ROLE) or role.startswith("brain:"):
         return "brain" if role.startswith("brain:") else role
     tid = str(rec.get("task_id") or "")
     for r, title in _CONTROL_ROLE_TITLES:
@@ -499,7 +499,7 @@ def _is_superseded_control(role: str, tid: str, current_ids: dict) -> bool:
 
 
 def _should_reclaim_completed_control(role: str, rec: dict, ctx: dict) -> bool:
-    return role in ("meta_audit", "brain", EXCEPTION_WAKE_ROLE)
+    return role in ("meta_audit", "critic", "brain", EXCEPTION_WAKE_ROLE)
 
 
 def _reclaim_completed_control_leases(store: TaskStore, all_tasks: list, ctx: dict, client_factory: Callable) -> list:
@@ -673,9 +673,10 @@ def _append_dispatcher_stale(root: pathlib.Path, anomalies: list) -> None:
         anomalies.append(hit)
 
 
-def _build_patrol_quota_view(root: pathlib.Path, snaps: list) -> tuple:
+def _build_patrol_quota_view(root: pathlib.Path, snaps: list, active_tasks: Optional[list] = None) -> tuple:
     now_ts = time.time()
-    in_flight = collect_in_flight_leases(root)
+    live_statuses = {str(t.get("task_id") or ""): str(t.get("status") or "").upper() for t in (active_tasks or []) if isinstance(t, dict) and t.get("task_id")}
+    in_flight = collect_in_flight_leases(root, live_statuses=live_statuses)
     latest_ext = latest_ext_version(snaps)
     policy = build_budget_policy(root=root, now_ts=now_ts)
     budgets = [
@@ -742,7 +743,7 @@ def cmd_patrol(
     spool_summary = process_spool_inbox(store.root)
     readiness_map = build_parity_readiness_map(snaps)
     parity = run_idle_parity_gate(store.root, snaps, opts=cfg.get("parity_opts"))
-    acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps)
+    acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps, active_tasks=tasks)
     portfolio_patrol = _maybe_run_portfolio(store, snaps, cfg)
     supervised = None
     exception_wake = None

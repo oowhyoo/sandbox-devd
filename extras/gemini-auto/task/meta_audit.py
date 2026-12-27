@@ -290,7 +290,7 @@ def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify
     """Build fresh-context read-only helium L2 Critic prompt."""
     _ = root
     mid = str(mission.get("id") or "M?").strip()
-    repo = str(mission.get("repo") or "").strip() or "(target repo)"
+    repo = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
     task_id = str(mission.get("last_task_id") or "").strip()
     attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
     criteria = str(mission.get("done_criteria") or "").strip()
@@ -360,9 +360,12 @@ def trigger_critic(
             "mission_id": mid,
             "task_id": prior.get("task_id", ""),
         }
+    acct = str(cfg.get("account") or "").strip()
+    model = str(cfg.get("model") or "helium").strip().lower()
     task_opts = {
-        "auto": True,
-        "model": "helium",
+        "account": acct,
+        "auto": not bool(acct),
+        "model": model,
         "fallback": False,
         "reuse": False,
         "title": f"{CRITIC_TITLE}: {mid}",
@@ -386,7 +389,7 @@ def trigger_critic(
         "attempt": attempt,
         "task_id": res.get("task_id", ""),
         "account": res.get("account", ""),
-        "model": "helium",
+        "model": model,
         "role": CRITIC_ROLE,
         "verdicts": list(CRITIC_VERDICTS),
     }

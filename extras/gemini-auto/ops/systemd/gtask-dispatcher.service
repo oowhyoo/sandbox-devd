@@ -1,0 +1,13 @@
+[Unit]
+Description=GTask ADR-009 Event-Driven DAG Dispatcher (inotify <5s)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gtask dispatch run --fallback-sec 30
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

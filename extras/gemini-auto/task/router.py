@@ -159,12 +159,12 @@ def is_usage_fresh(
     return (ref - float(fetched_at)) <= max_age_sec
 
 
-def collect_in_flight_leases(root=None) -> dict:
+def collect_in_flight_leases(root=None, live_statuses: Optional[dict] = None) -> dict:
     try:
         tasks = TaskStore(root=root).list_tasks()
     except Exception:
         return {}
-    return classify_account_leases(tasks)
+    return classify_account_leases(tasks, live_statuses=live_statuses)
 
 
 def collect_in_flight_models(root=None) -> dict:
