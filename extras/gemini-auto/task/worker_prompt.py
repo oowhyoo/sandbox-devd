@@ -3,7 +3,6 @@
 import pathlib
 from typing import Optional
 
-from task.critic import SUBAGENT_FANOUT_INSTRUCTION
 from task.epic_progress import build_epic_prompt_notes
 from task.prompt_health import strip_conflicting_memory_block
 from task.protocols import build_worker_protocol_block
@@ -15,31 +14,21 @@ def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Op
     if repo_state and repo_state.get("commit_deferred"):
         base_ref = repo_state.get("merge_base_ref") or "origin/main"
         notes.append(
-            f"[commit_deferred: pre-commit hook blocks commits due to historical harness drift vs {base_ref}; "
-            "do NOT edit guarded harness files—implement, verify full tests/harness gates, "
-            "and leave verified changes ready for human commit]"
+            f"[commit_deferred: hook blocks commits vs {base_ref}; "
+            "do not edit guarded harness files—verify tests/harness and leave ready for human commit]"
         )
     elif worktree:
         mid = mission.get("id", "M?")
         branch = worktree["branch"]
-        notes.append(
-            f"[commit_contract: before running `devctl -- gtask mission done {mid}`, "
-            f"stage and git commit all verified changes on branch {branch} so the worktree is clean]"
-        )
+        notes.append(f"[commit_contract: commit verified changes on {branch} before `gtask mission done {mid}`]")
     dirty_main = bool(
         (worktree and worktree.get("dirty_main_checkout"))
         or (repo_state and repo_state.get("dirty") and (worktree or mission.get("read_only")))
     )
     if dirty_main:
-        notes.append(
-            "[dirty_main_checkout: user main checkout has uncommitted dirty files; "
-            "operate strictly read-only or inside your isolated worktree branched from HEAD and never mutate the main checkout]"
-        )
+        notes.append("[dirty_main_checkout: main checkout is dirty; work only in this worktree/read-only and never mutate main]")
     elif repo_state and repo_state.get("dirty") and not worktree:
-        notes.append(
-            "[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; "
-            "never run git reset/checkout on unrelated files]"
-        )
+        notes.append("[dirty_checkout: preserve unrelated staged/unstaged files; never git reset/checkout them]")
     return notes
 
 
@@ -52,7 +41,7 @@ def _build_worker_prompt(
 ) -> str:
     mid = mission.get("id", "M?")
     target = worktree["target_path"] if worktree else mission.get("repo", "")
-    wt_note = f" [isolated worktree branch: {worktree['branch']}; edit only inside this worktree]" if worktree else ""
+    wt_note = f" [worktree: {worktree['branch']}]" if worktree else ""
     report_hint = format_report_path_hint(root)
     commit_contract_active = bool(worktree and not (repo_state and repo_state.get("commit_deferred")))
 
@@ -77,17 +66,15 @@ def _build_worker_prompt(
         advisory.append(proto["text"])
 
     constraints = [f"- {item}" for item in advisory] + [
-        "- Engineering: optimize the whole chain structurally (no band-aid patches); fix root causes within repo harness gates; read target functions once and batch cohesive multi-hunk edits per file before running one combined verification pass; enqueue deeper out-of-scope systemic issues via `devctl -- gtask mission add`.",
-        f"- Workflow: {SUBAGENT_FANOUT_INSTRUCTION} Follow repo AGENTS.md/GLOSSARY.md/ADRs; keep `devctl` commands atomic (no `&&` chains); avoid sidebar pollution; delegate sub-tasks via `devctl -- gtask` when beneficial.",
-        f"- Completion: when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (appends to {report_hint} without dirtying Git; never append mission reports to Git-tracked docs).",
-        "- Guardrails: never touch live devd, restart your own container, bypass pre-commit hooks (`--no-verify`), delete user data/backups, or bypass CAPTCHA/login.",
+        "- Rules: root-cause fixes within harness gates; batch cohesive multi-hunk edits; fan out >=2 modules/axes via `invoke_subagent`; atomic `devctl` (no `&&`).",
+        f"- Done: `devctl -- gtask mission done {mid} --notes \"...\"` ({report_hint}); never touch devd, restart own container, use `--no-verify`, delete data, or bypass CAPTCHA/login.",
     ]
 
     sections = [
         f"Execute Mission {mid}: {mission.get('title', '')}\nTarget: {target}{wt_note}",
         f"Objective: {objective}",
-        f"Done Criteria (mandatory primary verification): {done_criteria}",
-        "Constraints & Workflow:\n" + "\n".join(constraints),
+        f"Done Criteria: {done_criteria}",
+        "Constraints:\n" + "\n".join(constraints),
     ]
     if cleaned_memory:
         sections.append(f"Playbooks:\n{cleaned_memory}")

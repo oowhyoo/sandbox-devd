@@ -7,6 +7,7 @@ import time
 from typing import Callable, Optional
 
 from swarm.lease_client import UnixLeaseClient
+from task.critic import critic_dedup_key
 from task.mission import (
     DEFAULT_MISSIONS_ARCHIVE_FILE,
     DEFAULT_MISSIONS_FILE,
@@ -234,8 +235,11 @@ def is_mission_runnable_now(
 ) -> bool:
     """Return True iff mission is active or PENDING with satisfied deps, not time-deferred, and not dirty-blocked."""
     st = str(m.get("status") or "").upper()
-    if st in ("IN_PROGRESS", "VERIFY_PENDING"):
+    if st == "IN_PROGRESS":
         return True
+    if st == "VERIFY_PENDING":
+        reason = str(m.get("halt_reason") or m.get("last_halt_reason") or "").strip().lower()
+        return not m.get("critic_exhausted") and reason != "critic_exhausted"
     if st != "PENDING" or is_time_deferred(m.get("run_at"), now_ts):
         return False
     return not _has_unsatisfied_dep(m, done_ids) and not _is_dirty_repo_blocked(m, dirty_repos)
@@ -284,7 +288,7 @@ def _is_verify_pending_stalled(m: dict, hist: dict, active_ids: set, ts_now: flo
         return False
     mid = str(m.get("id") or "").strip()
     attempt = int(m.get("attempts") or m.get("attempt") or 1)
-    entry = hist.get(f"{mid}:{attempt}:verify_pending")
+    entry = hist.get(critic_dedup_key(m)) or hist.get(f"{mid}:{attempt}:verify_pending")
     if isinstance(entry, dict) and str(entry.get("task_id") or "").strip() in active_ids:
         return False
     ref_ts = float(entry.get("ts") or 0) if isinstance(entry, dict) else 0.0

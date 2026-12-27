@@ -16,6 +16,7 @@ from task.dag_kernel import (
     select_account_and_model,
     select_critic_model,
 )
+from task.critic import critic_dedup_key
 from task.meta_audit import (
     CRITIC_ROLE,
     META_STATE_FILE,
@@ -23,8 +24,9 @@ from task.meta_audit import (
     should_trigger_critic,
     trigger_critic,
 )
+from task.mission import DEFAULT_MISSIONS_FILE, read_missions, write_missions_compacted
 from task.router import build_budget_policy
-from task.store import TaskStore
+from task.store import TaskStore, _FileLock, utc_now_iso
 
 def mission_worktree_path(mission: Mapping) -> str:
     raw = mission.get("worktree_path") or mission.get("worktree")
@@ -59,9 +61,56 @@ def _pick_critic_account(
 
 
 def _critic_dedup_key(mission: Mapping) -> str:
-    mid = str(mission.get("id") or "").strip()
-    attempt = int(mission.get("attempts") or mission.get("attempt") or 1)
-    return f"{mid}:{attempt}:verify_pending"
+    return critic_dedup_key(mission, "verify_pending")
+
+
+def _exhausted_mission_id(m: object, exhausted_keys: dict) -> str:
+    if not isinstance(m, dict):
+        return ""
+    mid = str(m.get("id") or "").strip()
+    if mid not in exhausted_keys or str(m.get("status") or "").strip().upper() != "VERIFY_PENDING":
+        return ""
+    return mid if _critic_dedup_key(m) == exhausted_keys[mid] else ""
+
+
+def _halt_exhausted_verify_pending(root, exhausted_keys: dict) -> set:
+    mpath = root / DEFAULT_MISSIONS_FILE
+    if not exhausted_keys or not mpath.is_file():
+        return set()
+    halted: set = set()
+    with _FileLock(root / ".missions.lock"):
+        doc = read_missions(mpath)
+        items = doc.get("missions") if isinstance(doc, dict) else None
+        if not isinstance(items, list):
+            return set()
+        now_iso = utc_now_iso()
+        for m in items:
+            mid = _exhausted_mission_id(m, exhausted_keys)
+            if not mid:
+                continue
+            m.update({
+                "status": "HALTED",
+                "halt_reason": "critic_exhausted",
+                "last_halt_reason": "critic_exhausted",
+                "critic_exhausted": True,
+                "halted_at": now_iso,
+            })
+            halted.add(mid)
+        if halted:
+            write_missions_compacted(mpath, doc)
+    return halted
+
+
+def _dedup_plan_entry(mission: Mapping, mid: str, prior: Mapping) -> dict:
+    is_exh = bool(prior.get("exhausted"))
+    return {
+        "mission": mission,
+        "mission_id": mid,
+        "skipped": True,
+        "reason": "critic_exhausted" if is_exh else "critic_already_dispatched",
+        "exhausted": is_exh,
+        "task_id": prior.get("task_id", ""),
+    }
 
 
 def plan_critic_fanout(
@@ -81,7 +130,7 @@ def plan_critic_fanout(
         mid = str(mission.get("id") or "").strip()
         prior = dedup_checker(mission) if dedup_checker is not None else None
         if prior is not None:
-            planned.append({"mission": mission, "mission_id": mid, "skipped": True, "reason": "critic_already_dispatched", "task_id": prior.get("task_id", "")})
+            planned.append(_dedup_plan_entry(mission, mid, prior))
             continue
         model = str(mission.get("critic_model") or default_model or select_critic_model(mission)).strip().lower()
         node = MissionNode(id=f"critic:{mid}", model=model, read_only=True)
@@ -94,6 +143,19 @@ def plan_critic_fanout(
         sim_accounts = _consume_account_slot(sim_accounts, acct_name, eff_model)
         planned.append({"mission": mission, "mission_id": mid, "skipped": False, "account": acct_name, "model": eff_model, "worktree_path": mission_worktree_path(mission)})
     return planned
+
+
+def _skipped_critic_row(item: Mapping, halted_ids: set) -> dict:
+    row = {"mission_id": item["mission_id"], "skipped": True, "reason": item["reason"]}
+    if item.get("exhausted"):
+        row["exhausted"] = True
+        if item["mission_id"] in halted_ids:
+            row["halted"] = True
+    if item.get("task_id"):
+        row["task_id"] = item["task_id"]
+    if item.get("model"):
+        row["model"] = item["model"]
+    return row
 
 
 def dispatch_critic_fanout(
@@ -113,15 +175,16 @@ def dispatch_critic_fanout(
     spath = store.root / META_STATE_FILE
     dedup = lambda m: _critic_dedup_hit(spath, _critic_dedup_key(m), bool(cfg.force), now_ts=now_ts)
     planned = plan_critic_fanout(missions, accounts, policy=policy, dedup_checker=dedup)
+    exhausted_keys = {
+        item["mission_id"]: _critic_dedup_key(item["mission"])
+        for item in planned
+        if item.get("skipped") and item.get("exhausted")
+    }
+    halted_ids = set() if cfg.dry_run else _halt_exhausted_verify_pending(store.root, exhausted_keys)
     results: list = []
     for item in planned:
         if item.get("skipped"):
-            row = {"mission_id": item["mission_id"], "skipped": True, "reason": item["reason"]}
-            if item.get("task_id"):
-                row["task_id"] = item["task_id"]
-            if item.get("model"):
-                row["model"] = item["model"]
-            results.append(row)
+            results.append(_skipped_critic_row(item, halted_ids))
             continue
         if cfg.dry_run:
             results.append({
@@ -144,7 +207,9 @@ def dispatch_critic_fanout(
 def _handled_critic_ids(critics_out: Sequence[Mapping], missions: Sequence[Mapping]) -> set:
     handled: set = set()
     for c in critics_out or ():
-        if isinstance(c, Mapping) and (not c.get("skipped") or c.get("reason") == "critic_already_dispatched"):
+        if not isinstance(c, Mapping) or c.get("exhausted") or c.get("reason") == "critic_exhausted":
+            continue
+        if not c.get("skipped") or c.get("reason") == "critic_already_dispatched":
             handled.add(str(c.get("mission_id") or ""))
     for m in missions or ():
         if isinstance(m, Mapping) and m.get("critic_skip"):

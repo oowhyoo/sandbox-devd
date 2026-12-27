@@ -141,7 +141,7 @@ class TestNorn23MemoryPackingAndConflicts(unittest.TestCase):
         self.assertEqual(mem["text"], "")
         conflicts = mem.get("conflicts") or []
         conflict_ids = {c["playbook_id"] for c in conflicts}
-        self.assertEqual(conflict_ids, {"PB-01", "PB-03"})
+        self.assertEqual(conflict_ids, {"PB-01"})
         self.assertTrue(all(c["signal"] == "playbook_conflict" for c in conflicts))
 
     def test_wildcard_helped_attribution_scoped_prevents_freeriding_above_prune_threshold(self):
@@ -322,6 +322,112 @@ class TestNorn23WorkerPromptAndL3Telemetry(unittest.TestCase):
         self.assertIn("instruction_conflict_hits=", meta_prompt)
         self.assertIn("playbook_conflicts=1", meta_prompt)
         self.assertIn("alert=True", meta_prompt)
+
+    def test_pb03_skipped_during_recall_under_commit_contract_and_kept_for_commit_deferred(self):
+        from task.prompt_health import analyze_prompt_health
+        from task.worker_prompt import _build_worker_prompt
+
+        store = MemoryStore(root=self.root)
+        _write_pb_doc(store, [
+            {
+                "id": "PB-03",
+                "repos": ["~/projects/sandbox-devd"],
+                "tags": ["git", "harness", "commit_deferred"],
+                "title": "Two-Tier Harness Guard",
+                "rule": "Under commit_deferred, leave verified changes ready for human commit.",
+                "active": True,
+                "hits": 10,
+                "helped": 5,
+            },
+            {
+                "id": "PB-02",
+                "repos": ["~/projects/sandbox-devd"],
+                "tags": ["git", "harness"],
+                "title": "Quill Safety",
+                "rule": "Use Quill paragraph nodes for multiline prompts.",
+                "active": True,
+                "hits": 8,
+                "helped": 6,
+            },
+        ])
+        base_mission = {
+            "id": "M-PB03",
+            "repo": "~/projects/sandbox-devd/extras/gemini-auto",
+            "tags": ["git", "harness"],
+            "title": "Verify harness and commit",
+            "objective": "Fix git harness check and commit verified changes.",
+            "done_criteria": "All tests pass.",
+        }
+        mem_contract = build_prompt_memory_block(
+            {**base_mission, "commit_contract_active": True}, root=self.root, mark_hits=False
+        )
+        self.assertNotIn("PB-03", mem_contract["playbook_ids"])
+        self.assertIn("PB-02", mem_contract["playbook_ids"])
+        self.assertEqual(mem_contract["conflicts"], [])
+        wt = {"target_path": "/tmp/wt/m-pb03", "branch": "mission/m-pb03", "worktree_path": "/tmp/wt/m-pb03"}
+        prompt = _build_worker_prompt(
+            base_mission, self.root, worktree=wt, repo_state={"commit_deferred": False}, memory_block=mem_contract["text"]
+        )
+        health = analyze_prompt_health(prompt, base_mission, memory_meta=mem_contract, commit_contract_active=True)
+        self.assertEqual(health["instruction_conflict_hits"], 0)
+
+        # PB-03 remains active and is still recalled for commit_deferred repos
+        mem_deferred = build_prompt_memory_block(
+            {**base_mission, "commit_contract_active": False}, root=self.root, mark_hits=False
+        )
+        self.assertIn("PB-03", mem_deferred["playbook_ids"])
+
+    def test_worker_prompt_deduplicates_conflict_retry_and_repair_headers_and_trims_boilerplate(self):
+        from task.prompt_health import analyze_prompt_health
+        from task.worker_prompt import _build_worker_prompt
+
+        mission = {
+            "id": "M-DEDUP",
+            "title": "Fix critic dedup deadlock, PB-03 recall conflict, and prompt bloat",
+            "repo": "/tmp/demo-repo",
+            "objective": (
+                "Include completed_at in _critic_dedup_key so post-repair mission done gets a fresh Critic dispatch budget; "
+                "stop filter_wakes_for_critics from marking exhausted dead critics as handled and transition exhausted "
+                "VERIFY_PENDING cards to bounded HALTED/critic_exhausted; skip commit_deferred playbooks during Top-3 recall "
+                "under commit_contract_active; deduplicate repair vs merge-conflict headers and trim static worker boilerplate."
+            ),
+            "done_criteria": (
+                "Regression tests cover post-repair Critic dedup reset, critic_exhausted exit and runnable_demand exclusion, "
+                "PB-03 recall suppression under commit_contract_active, single deduplicated conflict/repair header, and "
+                "control-plane.md systemd alignment; full unittest suite, tests.test_harness_gates, and ./ops/verify-harness.sh PASS."
+            ),
+            "conflict_context": {
+                "integration_branch": "epic/e1",
+                "conflicts": ["task/a.py"],
+                "retry": 1,
+            },
+            "repair_context": {
+                "round": 1,
+                "max_rounds": 2,
+                "instructions": "Integration into epic/e1 hit cherry_pick_conflict on task/a.py. Rebase and re-verify.",
+            },
+        }
+        wt = {"target_path": "/tmp/wt/m-dedup", "branch": "mission/m-dedup", "worktree_path": "/tmp/wt/m-dedup"}
+        prompt_both = _build_worker_prompt(mission, self.root, worktree=wt, repo_state={"commit_deferred": False})
+        self.assertIn("[Integration Repair Round 1/2:", prompt_both)
+        self.assertNotIn("[Merge Conflict Retry #1:", prompt_both)
+
+        # Without repair_context, legacy conflict_context header still renders
+        mission_conflict_only = {k: v for k, v in mission.items() if k != "repair_context"}
+        prompt_conflict_only = _build_worker_prompt(mission_conflict_only, self.root, worktree=wt, repo_state={"commit_deferred": False})
+        self.assertIn("[Merge Conflict Retry #1:", prompt_conflict_only)
+        self.assertNotIn("[Integration Repair Round", prompt_conflict_only)
+
+        # Standard mission without repair/conflict context stays under 0.45 boilerplate ratio
+        clean_mission = {
+            **{k: v for k, v in mission.items() if k not in ("repair_context", "conflict_context")},
+            "task_type": "audit",
+        }
+        prompt_clean = _build_worker_prompt(clean_mission, self.root, worktree=wt, repo_state={"commit_deferred": False})
+        health = analyze_prompt_health(
+            prompt_clean, clean_mission, memory_meta={"conflicts": [], "truncated_count": 0}, commit_contract_active=True
+        )
+        self.assertLess(health["boilerplate_ratio"], 0.45)
 
 
 if __name__ == "__main__":

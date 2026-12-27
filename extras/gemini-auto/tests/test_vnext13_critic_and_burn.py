@@ -209,9 +209,11 @@ class VNext13SystemdAndDocsTest(unittest.TestCase):
         self.assertIn("WantedBy=default.target", svc)
 
         doc = (ROOT / "skill" / "norn" / "references" / "control-plane.md").read_text(encoding="utf-8")
-        self.assertIn("gtask-dispatcher.service", doc)
-        self.assertIn("ops/systemd/gtask-dispatcher.service", doc)
-        self.assertIn("inotify", doc)
+        self.assertNotIn("gtask-dispatcher.service", doc)
+        self.assertIn("gtask-patrol.timer", doc)
+        self.assertIn("gtask-patrol.service", doc)
+        self.assertIn("gtask-spool.path", doc)
+        self.assertIn("gtask-spool.service", doc)
 
 
 if __name__ == "__main__":

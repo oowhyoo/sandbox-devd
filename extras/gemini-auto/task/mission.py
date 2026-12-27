@@ -504,6 +504,9 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     has_worktree = bool(str(target.get("worktree_branch") or "").strip())
     if not verified and not bool(target.get("read_only")):
         target.update({"status": "VERIFY_PENDING", "completed_at": now, "needs_verification": True})
+        target.pop("critic_exhausted", None)
+        if str(target.get("halt_reason") or "").strip().lower() == "critic_exhausted":
+            target.pop("halt_reason", None)
         if notes:
             target["notes"] = notes
         return None

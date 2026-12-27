@@ -18,6 +18,5 @@ Load this reference when operating or inspecting the autonomous DAG dispatcher, 
 
 ## Host Systemd Units (`~/.config/systemd/user/`)
 
-- `gtask-dispatcher.service` (long-running `Type=simple`, template: `ops/systemd/gtask-dispatcher.service`) — Event-driven 0-token DAG kernel dispatcher (`gtask dispatch run --fallback-sec 30`) reacting in `<5s` via Linux `inotify` to lease/mission/spool transitions, dispatching workers and concurrent cross-account read-only `helium` L2 Critics for isolated `VERIFY_PENDING` worktrees.
-- `gtask-patrol.timer` (2 min) -> `gtask-patrol.service` (`gtask patrol --idle 90m --supervise`) — Standby recovery, dead-lease reaper, quota/memory hygiene, idle parity reload, and stateless exception wake.
+- `gtask-patrol.timer` (2 min) -> `gtask-patrol.service` (`gtask patrol --idle 90m --supervise`) — Standby recovery, dead-lease reaper, quota/memory hygiene, idle parity reload, inline DAG dispatch, and stateless exception wake.
 - `gtask-spool.path` -> `gtask-spool.service` — Watches `spool/inbox/` and executes queued host commands into `spool/outbox/`.

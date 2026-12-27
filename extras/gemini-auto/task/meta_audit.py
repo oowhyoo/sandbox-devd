@@ -7,11 +7,14 @@ from swarm.lease_client import UnixLeaseClient
 from task.blocker_routing import all_repo_blocks_human_authority, is_human_authority_blocker
 from task.critic import (
     AGENT_DOC_AUDIT_ITEMS,
+    CRITIC_MAX_DISPATCHES,
     CRITIC_ROLE,
     CRITIC_TITLE,
     CRITIC_VERDICTS,
     build_critic_prompt,
+    critic_dedup_key,
     detect_modified_agent_docs,
+    is_critic_exhausted,
     select_critic_model,
     should_trigger_critic,
 )
@@ -294,7 +297,7 @@ def compute_system_efficiency_metrics(
 
 def _is_dead_critic_retryable(spath: pathlib.Path, entry: dict, now_ts: Optional[float]) -> bool:
     tid = str(entry.get("task_id") or "").strip()
-    if not tid or int(entry.get("dispatches") or 1) >= 3:
+    if not tid or int(entry.get("dispatches") or 1) >= CRITIC_MAX_DISPATCHES:
         return False
     rec = TaskStore(spath.parent).get_task(tid) if (spath.parent / "tasks.json").exists() else None
     if rec is None or str(rec.get("status") or "").strip().upper() == "ACTIVE":
@@ -314,7 +317,7 @@ def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: 
         return None
     if _is_dead_critic_retryable(spath, entry, now_ts):
         return None
-    return entry
+    return {**entry, "exhausted": True} if is_critic_exhausted(spath, entry) else entry
 
 
 def _record_critic_dispatch(spath: pathlib.Path, dedup_key: str, entry: dict) -> None:
@@ -344,7 +347,7 @@ def trigger_critic(
     if not eligible:
         return {"ok": True, "triggered": False, "skipped": True, "reason": reason, "mission_id": mid}
     attempt = int(mission.get("attempts") or mission.get("attempt") or 1)
-    dedup_key = f"{mid}:{attempt}:{reason}"
+    dedup_key = critic_dedup_key(mission, reason)
     now_ts = int(time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"]))
     spath = store.root / META_STATE_FILE
     prior = _critic_dedup_hit(spath, dedup_key, bool(cfg.get("force")), now_ts=now_ts, cooldown_sec=int(cfg.get("cooldown_sec") or 0))

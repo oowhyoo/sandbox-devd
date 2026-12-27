@@ -55,6 +55,76 @@ class CriticDeadlockRecoveryTests(unittest.TestCase):
             self.assertEqual(res["trigger_reason"], "l05_sentinel:verify_pending_critic_deadlock")
             self.assertEqual(res["findings"][0]["mission_ids"], ["M-1"])
 
+    def test_post_repair_completed_at_resets_critic_dedup_budget(self):
+        from task.critic_fanout import _critic_dedup_key
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store = TaskStore(root)
+            store.create_task({"task_id": "t_c1", "status": "RELEASED", "role": "critic", "account": "pro"})
+            spath = root / META_STATE_FILE
+
+            pre_repair = {"id": "M-REP", "status": "VERIFY_PENDING", "attempts": 1, "completed_at": "2026-12-27T01:00:00Z"}
+            key1 = _critic_dedup_key(pre_repair)
+            self.assertIn("2026-12-27T01:00:00Z", key1)
+            for ts in (1000, 1200, 1400):
+                _record_critic_dispatch(spath, key1, {"task_id": "t_c1", "ts": ts})
+            hit = _critic_dedup_hit(spath, key1, False, now_ts=2000)
+            self.assertIsNotNone(hit)
+            self.assertTrue(hit.get("exhausted"))
+
+            # Post-repair gtask mission done updates completed_at -> fresh dedup key and budget
+            post_repair = {**pre_repair, "completed_at": "2026-12-27T02:00:00Z"}
+            key2 = _critic_dedup_key(post_repair)
+            self.assertNotEqual(key1, key2)
+            self.assertIsNone(_critic_dedup_hit(spath, key2, False, now_ts=2000))
+
+    def test_exhausted_critic_unhandled_in_wakes_halts_card_and_excludes_runnable_demand(self):
+        from task.critic_fanout import _critic_dedup_key, dispatch_critic_fanout, filter_wakes_for_critics
+        from task.dag_kernel import AccountBudget, MissionNode, WakeTrigger, evaluate_wake_triggers
+        from task.dispatcher import DispatcherConfig
+        from task.mission import read_missions
+        from task.sentinel import is_mission_runnable_now
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store = TaskStore(root)
+            store.create_task({"task_id": "t_dead", "status": "RELEASED", "role": "critic", "account": "pro"})
+            mission = {
+                "id": "M-EXH",
+                "status": "VERIFY_PENDING",
+                "attempts": 1,
+                "worktree_path": "/tmp/wt/m-exh",
+                "completed_at": "2026-12-27T01:00:00Z",
+            }
+            (root / "missions.json").write_text(json.dumps({"missions": [mission]}), encoding="utf-8")
+            spath = root / META_STATE_FILE
+            key = _critic_dedup_key(mission)
+            for ts in (1000, 1200, 1400):
+                _record_critic_dispatch(spath, key, {"task_id": "t_dead", "ts": ts})
+
+            accounts = [AccountBudget(name="pro", active_leases=0, max_leases=5)]
+            critics_out = dispatch_critic_fanout(store, [mission], accounts, DispatcherConfig(target_concurrency=2))
+            self.assertEqual(len(critics_out), 1)
+            self.assertEqual(critics_out[0]["reason"], "critic_exhausted")
+            self.assertTrue(critics_out[0].get("exhausted"))
+            self.assertTrue(critics_out[0].get("halted"))
+
+            # filter_wakes_for_critics must NOT swallow exhausted dead critics as handled
+            nodes = [MissionNode(id="M-EXH", status="VERIFY_PENDING", worktree="/tmp/wt/m-exh")]
+            wakes = evaluate_wake_triggers(nodes, (), {})
+            filtered = filter_wakes_for_critics(wakes, critics_out, missions=[mission])
+            self.assertEqual(len(filtered), 1)
+            self.assertEqual(filtered[0].trigger, WakeTrigger.ANTI_LAZINESS_VERIFICATION)
+            self.assertEqual(filtered[0].mission_ids, ("M-EXH",))
+
+            # Card transitioned to bounded HALTED / critic_exhausted and excluded from runnable_demand
+            saved = read_missions(root / "missions.json")["missions"][0]
+            self.assertEqual(saved["status"], "HALTED")
+            self.assertEqual(saved["halt_reason"], "critic_exhausted")
+            self.assertFalse(is_mission_runnable_now(saved, set()))
+            self.assertFalse(is_mission_runnable_now({**mission, "halt_reason": "critic_exhausted"}, set()))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,12 +1,32 @@
 import pathlib
 import subprocess
-from typing import Optional
+from typing import Mapping, Optional
 
 from task.protocols import build_critic_two_axis_rubric
+from task.store import TaskStore
 
 CRITIC_TITLE = "GTask L2 Critic"
 CRITIC_ROLE = "critic"
 CRITIC_VERDICTS = ("PASS", "REJECT", "PARK")
+CRITIC_MAX_DISPATCHES = 3
+
+
+def critic_dedup_key(mission: Mapping, reason: str = "verify_pending") -> str:
+    mid = str(mission.get("id") or "").strip()
+    attempt = int(mission.get("attempts") or mission.get("attempt") or 1)
+    completed_at = str(mission.get("completed_at") or "").strip()
+    base = f"{mid}:{attempt}:{reason}"
+    return f"{base}:{completed_at}" if completed_at else base
+
+
+def is_critic_exhausted(spath: pathlib.Path, entry: Optional[Mapping]) -> bool:
+    if not isinstance(entry, Mapping) or int(entry.get("dispatches") or 1) < CRITIC_MAX_DISPATCHES:
+        return False
+    tid = str(entry.get("task_id") or "").strip()
+    if not tid:
+        return True
+    rec = TaskStore(spath.parent).get_task(tid) if (spath.parent / "tasks.json").exists() else None
+    return rec is None or str(rec.get("status") or "").strip().upper() != "ACTIVE"
 SUBAGENT_FANOUT_INSTRUCTION = (
     "In-slot parallelism: whenever this task spans >=2 independent modules, file groups, or review axes, "
     "natively fan out parallel read-only exploration/analysis via `invoke_subagent` in the same turn before synthesizing."

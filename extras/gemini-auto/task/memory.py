@@ -12,6 +12,7 @@ from task.prompt_health import (
     compact_playbook_summary,
     compact_playbooks_doc,
     filter_conflicting_playbooks,
+    is_commit_deferred_playbook,
     pack_recall_segments,
 )
 from task.store import _FileLock, parse_iso_ts, utc_now_iso, write_json_atomic, write_text_atomic
@@ -475,11 +476,14 @@ class MemoryStore:
         tags: Optional[list] = None,
         query_text: str = "",
         top_k: int = DEFAULT_TOP_K,
+        commit_contract_active: bool = False,
     ) -> list:
         doc = self.load_playbooks()
         query_tokens = extract_tokens(query_text, tags)
         scored = []
         for pb in doc["playbooks"]:
+            if commit_contract_active and is_commit_deferred_playbook(pb):
+                continue
             key = _score_playbook(pb, repo, query_tokens)
             if key is not None:
                 scored.append((key, dict(pb)))
@@ -649,11 +653,18 @@ def build_prompt_memory_block(
     tags = mission.get("tags") if isinstance(mission.get("tags"), list) else []
     objective_text = f"{mission.get('objective') or ''}\n{mission.get('done_criteria') or ''}"
     query_text = f"{mission.get('title') or ''} {objective_text}"
-    candidates = store.recall(repo=repo, tags=tags, query_text=query_text, top_k=max(top_k * 2, top_k + 3))
+    commit_contract_active = bool(mission.get("commit_contract_active") or mission.get("commit_contract"))
+    candidates = store.recall(
+        repo=repo,
+        tags=tags,
+        query_text=query_text,
+        top_k=max(top_k * 2, top_k + 3),
+        commit_contract_active=commit_contract_active,
+    )
     filtered, conflicts = filter_conflicting_playbooks(
         candidates,
         objective_text=objective_text,
-        commit_contract_active=bool(mission.get("commit_contract_active") or mission.get("commit_contract")),
+        commit_contract_active=commit_contract_active,
     )
     packed = pack_recall_segments(filtered[: max(0, int(top_k))], max_chars=max_chars)
     pb_ids = [str(pb.get("id") or "") for pb in packed["packed"] if pb.get("id")]

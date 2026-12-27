@@ -313,6 +313,9 @@ def build_epic_progress_tail(
 
 
 def _format_conflict_retry_note(mission: dict) -> str:
+    repair_ctx = mission.get("repair_context")
+    if isinstance(repair_ctx, dict) and str(repair_ctx.get("instructions") or "").strip():
+        return ""
     conflict_ctx = mission.get("conflict_context")
     if not isinstance(conflict_ctx, dict) or not conflict_ctx:
         return ""
