@@ -6,6 +6,7 @@ from typing import Callable, Optional
 from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
+from task.epic_progress import build_epic_progress_tail, record_epic_child_progress
 from task.integrator import integrate_verified_mission
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
 from task.reports import append_mission_report, format_report_path_hint
@@ -325,6 +326,27 @@ def _check_anti_goodhart(doc: dict, mid: str, priority: int, severity: str) -> N
         )
 
 
+def _build_epic_prompt_notes(mission: dict, root: pathlib.Path) -> list:
+    notes = []
+    epic_bits = [
+        f"{label}={_norm_str(mission, key)}"
+        for label, key in (("epic", "epic_id"), ("branch", "integration_branch"), ("progress", "progress_file"))
+        if _norm_str(mission, key)
+    ]
+    if epic_bits:
+        notes.append(f"[Epic Context: {' | '.join(epic_bits)}; read progress ledger before editing and never mutate main/user branch]")
+    progress_tail = build_epic_progress_tail(mission, root)
+    if progress_tail:
+        notes.append(progress_tail)
+    conflict_ctx = mission.get("conflict_context")
+    if isinstance(conflict_ctx, dict) and conflict_ctx:
+        c_branch = _norm_str(conflict_ctx, "integration_branch") or _norm_str(mission, "integration_branch") or "epic"
+        c_files = ", ".join(str(f) for f in (conflict_ctx.get("conflicts") or [])[:6]) or "see git status"
+        c_retry = int(conflict_ctx.get("retry") or mission.get("merge_conflict_retries") or 1)
+        notes.append(f"[Merge Conflict Retry #{c_retry}: wave-merge into {c_branch} conflicted on {c_files}; rebase/reconcile onto {c_branch} and re-verify without touching main]")
+    return notes
+
+
 def _build_worker_prompt(
     mission: dict,
     root: pathlib.Path,
@@ -336,8 +358,6 @@ def _build_worker_prompt(
     target = worktree["target_path"] if worktree else mission.get("repo", "")
     wt_note = f" [isolated worktree branch: {worktree['branch']}; edit only inside this worktree]" if worktree else ""
     report_hint = format_report_path_hint(root)
-    obj = mission.get("objective", "")
-    criteria = mission.get("done_criteria", "")
     notes = []
     if repo_state and repo_state.get("commit_deferred"):
         base_ref = repo_state.get("merge_base_ref") or "origin/main"
@@ -348,20 +368,14 @@ def _build_worker_prompt(
         )
     if repo_state and repo_state.get("dirty") and not worktree:
         notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
-    epic_bits = [
-        f"{label}={str(mission.get(key) or '').strip()}"
-        for label, key in (("epic", "epic_id"), ("branch", "integration_branch"), ("progress", "progress_file"))
-        if str(mission.get(key) or "").strip()
-    ]
-    if epic_bits:
-        notes.append(f"[Epic Context: {' | '.join(epic_bits)}; read progress ledger before editing and never mutate main/user branch]")
+    notes.extend(_build_epic_prompt_notes(mission, root))
     if memory_block:
         notes.append(str(memory_block).strip())
     parts = [
         f"Execute Mission {mid}: {mission.get('title', '')} (target: {target}{wt_note}).",
         *notes,
-        f"Objective: {obj}",
-        f"Done Criteria (mandatory primary verification): {criteria}",
+        f"Objective: {mission.get('objective', '')}",
+        f"Done Criteria (mandatory primary verification): {mission.get('done_criteria', '')}",
         "Engineering bar: optimize the whole chain structurally—NO minimal band-aid patches; fix root causes and clean architectural seams within repo harness gates; read target functions once and batch cohesive multi-hunk edits per file before running one combined verification pass; if you uncover a deeper systemic issue outside this card, add a prioritized structural follow-up card via `devctl -- gtask mission add`.",
         "Rules: Use in-session subagents for parallel exploration to avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
         f"when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (which automatically appends to the out-of-tree runtime report ledger at {report_hint} without dirtying Git; do not append mission reports to Git-tracked docs).",
@@ -442,7 +456,8 @@ def guard_worker_repo(doc: dict, mission: dict, root: pathlib.Path) -> tuple:
     mid = str(mission.get("id") or "M00")
     if should_use_worktree(state, cfg, mission):
         try:
-            wt = prepare_mission_worktree(str(mission.get("repo") or ""), mid, root / "worktrees")
+            base_branch = str(mission.get("integration_branch") or "").strip()
+            wt = prepare_mission_worktree(str(mission.get("repo") or ""), mid, root / "worktrees", base_branch=base_branch)
             return None, wt, state
         except SwarmGitError as exc:
             return _skip_repo_outcome(mid, "repo_worktree_failed", state, {"error": exc.message}), None, state
@@ -503,6 +518,37 @@ def _apply_mission_done_fields(target: dict, notes: str, verified: bool, now: st
         target["verified_at"] = now
 
 
+_MAX_EPIC_CONFLICT_RETRIES = 2
+_CONFLICT_MERGE_REASONS = frozenset({"cherry_pick_conflict", "fast_forward_failed"})
+
+
+def _requeue_epic_conflict(target: dict, int_res: dict, notes: str, now: str) -> bool:
+    int_branch = str(target.get("integration_branch") or "").strip()
+    if not int_branch or int_res.get("reason") not in _CONFLICT_MERGE_REASONS:
+        return False
+    retries = int(target.get("merge_conflict_retries") or 0)
+    if retries >= _MAX_EPIC_CONFLICT_RETRIES:
+        return False
+    conflicts = list(int_res.get("conflicts") or [])
+    target["status"] = "PENDING"
+    target["verified"] = False
+    target["needs_verification"] = False
+    target["merge_conflict_retries"] = retries + 1
+    target["conflict_context"] = {
+        "integration_branch": int_branch,
+        "conflicts": conflicts,
+        "error": str(int_res.get("error") or "")[:300],
+        "retry": retries + 1,
+        "recorded_at": now,
+    }
+    c_summary = ", ".join(conflicts[:4]) or str(int_res.get("reason") or "conflict")
+    prefix = f"Requeued after merge conflict into {int_branch} ({c_summary})"
+    target["notes"] = f"{prefix}; {notes}" if notes else prefix
+    int_res["requeued"] = True
+    int_res["retry"] = retries + 1
+    return True
+
+
 def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str) -> Optional[dict]:
     if not verified or not str(target.get("worktree_branch") or "").strip():
         _apply_mission_done_fields(target, notes, verified, now)
@@ -511,6 +557,8 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     if int_res.get("status") != "SKIPPED":
         target["integration"] = int_res
     if int_res.get("status") == "NEEDS_MERGE":
+        if _requeue_epic_conflict(target, int_res, notes, now):
+            return int_res
         target["status"] = "NEEDS_MERGE"
         target["verified"] = True
         target["verified_at"] = now
@@ -518,6 +566,7 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
         if notes:
             target["notes"] = notes
         return int_res
+    target.pop("conflict_context", None)
     _apply_mission_done_fields(target, notes, verified, now)
     return int_res
 
@@ -534,6 +583,8 @@ def _finalize_done_side_effects(
     report_snapshot, notes, int_res = report_ctx
     lease_released = release_task_lease_quietly(store, last_task_id, client_factory) if last_task_id else False
     report_path = append_mission_report(root, report_snapshot, notes=notes, extra={"integration": int_res} if int_res else None)
+    if report_snapshot.get("epic_id") or report_snapshot.get("progress_file"):
+        record_epic_child_progress(root, report_snapshot, notes=notes, integration=int_res)
     return lease_released, report_path
 
 def _cmd_mission_done(

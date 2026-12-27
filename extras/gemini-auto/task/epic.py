@@ -8,9 +8,18 @@ import pathlib
 import re
 from typing import Callable, Optional, Sequence
 
+from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
 from task.dag_kernel import mission_from_dict, topological_order, validate_dag
+from task.epic_progress import (
+    append_progress_entry,
+    build_epic_progress_tail,
+    progress_log_path,
+    read_progress_entries,
+    record_epic_child_progress,
+    render_progress_log_section,
+)
 from task.mission import (
     DEFAULT_MISSIONS_FILE,
     VALID_MISSION_MODELS,
@@ -19,6 +28,7 @@ from task.mission import (
     read_missions_with_archive,
     write_missions_compacted,
 )
+from task.repo_guard import ensure_epic_branch
 from task.service import cmd_new
 from task.store import (
     TaskError,
@@ -122,10 +132,32 @@ def _escape_md_cell(raw: object) -> str:
     return text.replace("|", "\\|") if text else "-"
 
 
-def render_progress_ledger(epic: dict, missions: Sequence[dict]) -> str:
-    eid = str(epic.get("id") or "EPIC")
-    title = str(epic.get("title") or "").strip()
+def _render_child_dag_lines(missions: Sequence[dict]) -> list:
+    if not missions:
+        return ["_No child missions materialized yet (awaiting Initializer planning pass)._"]
+    rows = ["| ID | Status | Depends On | Done Criteria | Notes |", "| :--- | :--- | :--- | :--- | :--- |"]
+    for m in missions:
+        deps = ", ".join(str(d) for d in (m.get("depends_on") or []) if str(d).strip()) or "-"
+        rows.append(
+            f"| {_escape_md_cell(m.get('id'))} "
+            f"| {_escape_md_cell(m.get('status', 'PENDING'))} "
+            f"| {_escape_md_cell(deps)} "
+            f"| {_escape_md_cell(m.get('done_criteria'))} "
+            f"| {_escape_md_cell(m.get('notes'))} |"
+        )
+    return rows
+
+
+def render_progress_ledger(
+    epic: dict,
+    missions: Sequence[dict],
+    entries: Optional[Sequence[dict]] = None,
+) -> str:
+    eid = _s(epic, "id", "EPIC")
+    title = _s(epic, "title")
     header = f"# Epic Progress: {eid}" + (f" — {title}" if title else "")
+    goal = _s(epic, "goal", title) or "(no goal specified)"
+    notes = _s(epic, "notes") or "_None yet._"
     lines = [
         header,
         "",
@@ -133,35 +165,31 @@ def render_progress_ledger(epic: dict, missions: Sequence[dict]) -> str:
         f"- **Repo:** `{epic.get('repo', '')}`",
         f"- **Integration Branch:** `{epic.get('integration_branch', '')}`",
         f"- **Spec:** `{epic.get('spec_file', '')}`",
-        f"- **Updated:** `{epic.get('updated_at') or utc_now_iso()}`",
+        f"- **Updated:** `{_s(epic, 'updated_at', utc_now_iso())}`",
         "",
         "## Goal",
-        str(epic.get("goal") or title or "(no goal specified)").strip(),
+        goal,
         "",
         "## Child Mission DAG",
+        *_render_child_dag_lines(missions),
+        "",
+        "## Handoff Notes",
+        notes,
     ]
-    if not missions:
-        lines.append("_No child missions materialized yet (awaiting Initializer planning pass)._")
-    else:
-        lines.append("| ID | Status | Depends On | Done Criteria | Notes |")
-        lines.append("| :--- | :--- | :--- | :--- | :--- |")
-        for m in missions:
-            deps = ", ".join(str(d) for d in (m.get("depends_on") or []) if str(d).strip()) or "-"
-            lines.append(
-                f"| {_escape_md_cell(m.get('id'))} "
-                f"| {_escape_md_cell(m.get('status', 'PENDING'))} "
-                f"| {_escape_md_cell(deps)} "
-                f"| {_escape_md_cell(m.get('done_criteria'))} "
-                f"| {_escape_md_cell(m.get('notes'))} |"
-            )
-    notes = str(epic.get("notes") or "").strip()
-    lines.extend(["", "## Handoff Notes", notes if notes else "_None yet._", ""])
+    if entries:
+        lines.extend(render_progress_log_section(entries))
+    lines.append("")
     return "\n".join(lines)
 
 
-def write_progress_ledger(epic: dict, missions: Sequence[dict]) -> pathlib.Path:
+def write_progress_ledger(
+    epic: dict,
+    missions: Sequence[dict],
+    entries: Optional[Sequence[dict]] = None,
+) -> pathlib.Path:
     pfile = pathlib.Path(str(epic.get("progress_file") or "")).expanduser()
-    write_text_atomic(pfile, render_progress_ledger(epic, missions))
+    log_entries = read_progress_entries(pfile) if entries is None else list(entries)
+    write_text_atomic(pfile, render_progress_ledger(epic, missions, entries=log_entries))
     return pfile
 
 
@@ -487,6 +515,13 @@ def materialize_epic_plan(store: TaskStore, epic_id: str, plan: dict) -> dict:
     cards = _insert_epic_children(mpath, epic_snap, plan)
     new_ids = [c["id"] for c in cards]
     updated_epic = _record_materialized_epic(epath, eid, new_ids, _s(plan, "notes"))
+    repo_raw = _s(updated_epic, "repo")
+    int_branch = _s(updated_epic, "integration_branch")
+    if repo_raw and int_branch:
+        try:
+            ensure_epic_branch(repo_raw, int_branch)
+        except SwarmGitError:
+            pass
     all_missions = read_missions_with_archive(store.root)
     done_ids = read_done_ids(read_missions(mpath))
     status = compute_epic_status(updated_epic, all_missions, done_ids)

@@ -1,10 +1,12 @@
 """Safe post-verification Integrator for isolated worktree missions."""
 
 import pathlib
+import shutil
+import tempfile
 from typing import Optional
 
-from swarm.git_ops import SwarmGitError, ensure_git_identity_env, ensure_git_repo, run_git
-from task.repo_guard import GUARDRAIL_CONFIGS, cleanup_clean_worktree, inspect_repo_state
+from swarm.git_ops import SwarmGitError, ensure_git_identity_env, ensure_git_repo, prune_worktree, run_git
+from task.repo_guard import GUARDRAIL_CONFIGS, cleanup_clean_worktree, ensure_epic_branch, inspect_repo_state
 from task.store import utc_now_iso
 
 _MAX_REPORTED_FILES = 50
@@ -159,8 +161,75 @@ def _finalize_integrated(repo_raw: str, mission: dict, primary_branch: str, payl
     }
 
 
+def _resolve_epic_diff(git_root: pathlib.Path, target_head: str, branch: str) -> tuple:
+    br_proc = run_git(git_root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], check=False)
+    if br_proc.returncode != 0 or not br_proc.stdout.strip():
+        return "", "", "", []
+    branch_head = br_proc.stdout.strip()
+    mb_proc = run_git(git_root, ["merge-base", target_head, branch_head], check=False)
+    merge_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 else target_head
+    summary, changed = _diff_summary_and_files(git_root, merge_base, branch_head)
+    return branch_head, merge_base, summary, changed
+
+
+def _integrate_in_ephemeral_worktree(
+    git_root: pathlib.Path,
+    integration_branch: str,
+    target_head: str,
+    branch: str,
+    merge_base: str,
+) -> tuple:
+    tmp_parent = pathlib.Path(tempfile.mkdtemp(prefix="norn-epic-int-"))
+    tmp_wt = tmp_parent / "wt"
+    try:
+        add = run_git(git_root, ["worktree", "add", str(tmp_wt), integration_branch], check=False)
+        if add.returncode != 0:
+            err = (add.stderr or add.stdout or "").strip()[-400:]
+            return False, "ephemeral_worktree_failed", {"error": err}
+        return _try_integrate_commits(tmp_wt, target_head, branch, merge_base)
+    finally:
+        prune_worktree(git_root, tmp_wt)
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+
+
+def _integrate_into_epic_branch(
+    git_root: pathlib.Path,
+    repo_raw: str,
+    mission: dict,
+    integration_branch: str,
+) -> dict:
+    branch = str(mission.get("worktree_branch", "")).strip()
+    primary_state = inspect_repo_state(repo_raw)
+    primary_branch = str(primary_state.get("branch", ""))
+    if primary_branch == integration_branch:
+        return _needs_merge_result(mission, primary_branch, "integration_branch_checked_out_in_primary", {"integration_branch": integration_branch})
+    target_head = ensure_epic_branch(repo_raw, integration_branch)["sha"]
+    branch_head, merge_base, summary, changed = _resolve_epic_diff(git_root, target_head, branch)
+    if not branch_head:
+        return _needs_merge_result(mission, primary_branch, "branch_not_found", {"integration_branch": integration_branch})
+    commit_count = _count_ahead(git_root, merge_base, branch_head)
+    base_meta = {
+        "integration_branch": integration_branch,
+        "commit_count": commit_count,
+        "diff_summary": summary,
+        "changed_files": changed[:_MAX_REPORTED_FILES],
+    }
+    wt_dirty = _worktree_is_dirty(str(mission.get("worktree_path", "")))
+    if commit_count == 0 and not wt_dirty:
+        return {"status": "NO_CHANGES", "branch": branch, "primary_branch": primary_branch, "integrated_sha": target_head[:7], **base_meta}
+    if wt_dirty:
+        return _needs_merge_result(mission, primary_branch, "worktree_uncommitted_changes", base_meta)
+    guarded = touches_guarded_harness_files(changed)
+    if guarded:
+        return _needs_merge_result(mission, primary_branch, "guarded_harness_files_touched", {**base_meta, "guarded_files": guarded})
+    ok, method, extra = _integrate_in_ephemeral_worktree(git_root, integration_branch, target_head, branch, merge_base)
+    if not ok:
+        return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
+    return _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
+
+
 def integrate_verified_mission(mission: dict) -> dict:
-    """Safely integrate a verified worktree mission into the primary branch or mark NEEDS_MERGE."""
+    """Safely integrate a verified worktree mission into epic/<id> or primary branch, else NEEDS_MERGE."""
     branch = str(mission.get("worktree_branch", "")).strip()
     repo_raw = str(mission.get("repo", "")).strip()
     if not branch or not repo_raw:
@@ -169,6 +238,9 @@ def integrate_verified_mission(mission: dict) -> dict:
         git_root = ensure_git_repo(pathlib.Path(repo_raw))
     except SwarmGitError:
         return {"status": "SKIPPED", "reason": "not_git_repo"}
+    integration_branch = str(mission.get("integration_branch") or "").strip()
+    if integration_branch:
+        return _integrate_into_epic_branch(git_root, repo_raw, mission, integration_branch)
     primary_state = inspect_repo_state(repo_raw)
     primary_branch = str(primary_state.get("branch", ""))
     primary_head, branch_head, merge_base, summary, changed = _resolve_branch_diff(git_root, branch)
