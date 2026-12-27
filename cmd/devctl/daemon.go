@@ -87,7 +87,9 @@ type poolDaemon struct {
 	updating       atomic.Bool
 	needRestart    atomic.Bool
 	stopping       atomic.Bool
+	sockUnlinked   atomic.Bool
 	sockFile       string
+	sockInfo       os.FileInfo
 	selfPath       string
 	selfSHA256     string
 
@@ -232,12 +234,12 @@ func (d *poolDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/_daemon/stop" {
 		d.stopping.Store(true)
-		_ = os.Remove(d.sockFile)
+		d.unlinkOwnSocket()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 		go func() {
 			time.Sleep(5 * time.Millisecond)
-			_ = d.srv.Close()
+			d.closeServer()
 		}()
 		return
 	}
@@ -248,9 +250,26 @@ func (d *poolDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	d.proxyUpstream(w, r)
 }
 
+func (d *poolDaemon) unlinkOwnSocket() {
+	if !d.sockUnlinked.CompareAndSwap(false, true) || d.sockFile == "" {
+		return
+	}
+	if curInfo, err := os.Stat(d.sockFile); err == nil && (d.sockInfo == nil || os.SameFile(d.sockInfo, curInfo)) {
+		_ = os.Remove(d.sockFile)
+	}
+}
+
+func (d *poolDaemon) closeServer() {
+	d.stopping.Store(true)
+	d.unlinkOwnSocket()
+	if d.srv != nil {
+		_ = d.srv.Close()
+	}
+}
+
 func (d *poolDaemon) onRequestDone() {
 	if d.activeReqs.Add(-1) == 0 && d.needRestart.Load() {
-		go func() { _ = d.srv.Close() }()
+		go d.closeServer()
 	}
 }
 
@@ -446,7 +465,7 @@ func (d *poolDaemon) backgroundLoop(stopCh <-chan struct{}) {
 func (d *poolDaemon) onKeepaliveTick() {
 	idleFor := time.Since(time.Unix(0, d.lastClientNano.Load()))
 	if idleFor > idleTimeout && d.activeReqs.Load() == 0 {
-		_ = d.srv.Close()
+		d.closeServer()
 		return
 	}
 	wireAge := time.Since(time.Unix(0, d.lastWireNano.Load()))
@@ -511,6 +530,7 @@ func runPoolDaemon() int {
 	mySockInfo, _ := os.Stat(spath)
 	daemon := newPoolDaemon(cfg)
 	daemon.sockFile = spath
+	daemon.sockInfo = mySockInfo
 	srv := &http.Server{Handler: daemon, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	daemon.srv = srv
 	stopCh := make(chan struct{})
@@ -518,8 +538,5 @@ func runPoolDaemon() int {
 	_ = srv.Serve(ln)
 	close(stopCh)
 	daemon.closeAll()
-	if curInfo, err := os.Stat(spath); err == nil && mySockInfo != nil && os.SameFile(mySockInfo, curInfo) {
-		_ = os.Remove(spath)
-	}
 	return 0
 }

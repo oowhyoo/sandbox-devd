@@ -105,7 +105,7 @@ func (d *poolDaemon) maybeSelfUpdate(baseURL, wantSHA string) {
 		d.selfSHA256 = strings.ToLower(wantSHA)
 		d.needRestart.Store(true)
 		if d.activeReqs.Load() == 0 {
-			_ = d.srv.Close()
+			d.closeServer()
 		}
 	}
 }
@@ -236,13 +236,15 @@ func ensurePoolDaemon() error {
 }
 
 func stopPoolDaemon() int {
-	if _, err := os.Stat(sockPath()); err == nil {
+	spath := sockPath()
+	if _, err := os.Stat(spath); err == nil {
 		resp, err := newUnixPoolClient(2*time.Second).Post("http://unix/_daemon/stop", "application/json", nil)
 		if err == nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 		}
 	}
+	sharedUnixTransport(spath).CloseIdleConnections()
 	return 0
 }
 
