@@ -119,7 +119,7 @@ if [ "${GITHUB_ACTIONS:-false}" != "true" ] && git rev-parse --verify HEAD >/dev
   GATE_DIFF_REF="HEAD"
 fi
 
-# 4. Decoupled local (working-tree/staged vs HEAD) + CI (vs merge-base) anti-tamper lock & advisory diff telemetry
+# 4. Decoupled local (working-tree/staged vs HEAD) + CI (vs merge-base) anti-tamper lock
 if [ "${#GUARDRAIL_CONFIGS[@]}" -gt 0 ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   TAMPERED=0
   if ! git diff --quiet HEAD -- "${GUARDRAIL_CONFIGS[@]}" 2>/dev/null \
@@ -134,14 +134,6 @@ if [ "${#GUARDRAIL_CONFIGS[@]}" -gt 0 ] && git rev-parse --is-inside-work-tree >
     echo "FAIL: Guardrail config, hook, CI workflow, or harness script modified." >&2
     echo "Revert changes to guarded files and request human review before altering harness rules." >&2
     exit 2
-  fi
-fi
-
-if [ -n "$BASE_REF" ]; then
-  DIFF_LINES=$(git diff --numstat "$BASE_REF" -- . ':!docs/**' ':!extras/gemini-auto/**' ':!*go.sum*' \
-    | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {add+=$1; del+=$2} END {print add+del+0}')
-  if [ "$DIFF_LINES" -gt 600 ]; then
-    echo "WARN: Core diff vs merge-base is ${DIFF_LINES} lines (advisory; sweet spot ~200 lines)." >&2
   fi
 fi
 
