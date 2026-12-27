@@ -160,7 +160,16 @@ def run_export(client: HistoryClient, store: HistoryStore, opts: dict, sleep_fn:
         "progress": bool(opts.get("progress")),
     }
     target_ids = _resolve_export_ids(store, opts)
-    with store.lock():
+    if not cfg["force"] and target_ids:
+        index_doc = store.load_index()
+        if all(store.is_exported(cid, index_doc=index_doc) for cid in target_ids):
+            return {
+                "ok": True, "attempted": len(target_ids),
+                "exported": [], "skipped": list(target_ids), "failed": [], "incomplete": [],
+                "aborted_reason": None, "remaining_ids": [],
+            }
+    lock_wait_sec = max(0.0, float(opts.get("lock_wait_sec") or 0.0))
+    with store.lock(wait_timeout_sec=lock_wait_sec):
         return _run_export_loop(client, store, target_ids, cfg, sleep_fn)
 
 

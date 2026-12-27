@@ -682,6 +682,9 @@ def cmd_rm(
     return result
 
 
+DEFAULT_EXPORT_LOCK_WAIT_SEC = 15.0
+
+
 def cmd_export(
     store: TaskStore,
     task_id: str,
@@ -707,11 +710,14 @@ def cmd_export(
         if history_client_factory is not None
         else HistoryClient(ctx.sock_path, status_file=ctx.status_file, tasks_file=store.tasks_path)
     )
+    raw_lock_wait = cfg_opts.get("lock_wait_sec")
+    lock_wait_sec = DEFAULT_EXPORT_LOCK_WAIT_SEC if raw_lock_wait is None else max(0.0, float(raw_lock_wait))
     export_opts = {
         "ids": chat_id,
         "force": bool(cfg_opts.get("force")),
         "include_thoughts_md": bool(cfg_opts.get("include_thoughts")),
         "delay_range": str(cfg_opts.get("delay_range") or "0.2,0.5"),
+        "lock_wait_sec": lock_wait_sec,
         "progress": False,
     }
     try:

@@ -262,12 +262,18 @@ def _effective_runnable_demand(
     raw_demand: int,
     now_ts: Optional[float] = None,
 ) -> int:
+    """Compute worker concurrency_starvation demand, excluding VERIFY_PENDING (owned by detect_stalled_verify_pending)."""
     dict_missions = [m for m in (missions or []) if isinstance(m, dict)]
     if not dict_missions:
         return raw_demand
     done_ids = {str(m.get("id") or "").strip() for m in dict_missions if str(m.get("status") or "").upper() == "DONE"}
     dirty_repos = _dirty_repo_set(anomalies)
-    eff = sum(1 for m in dict_missions if is_mission_runnable_now(m, done_ids, dirty_repos, now_ts=now_ts))
+    eff = sum(
+        1
+        for m in dict_missions
+        if str(m.get("status") or "").strip().upper() != "VERIFY_PENDING"
+        and is_mission_runnable_now(m, done_ids, dirty_repos, now_ts=now_ts)
+    )
     return min(raw_demand, eff)
 
 

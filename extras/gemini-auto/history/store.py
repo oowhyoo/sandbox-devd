@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 import pathlib
+import time
 from typing import Optional
 
 from history.client import HistoryError
@@ -31,18 +32,26 @@ def write_json_atomic(path: pathlib.Path, doc: dict) -> None:
 
 
 class HistoryLock:
-    def __init__(self, lock_path: pathlib.Path):
+    def __init__(self, lock_path: pathlib.Path, wait_timeout_sec: float = 0.0, poll_interval_sec: float = 0.1):
         self.lock_path = pathlib.Path(lock_path)
+        self.wait_timeout_sec = max(0.0, float(wait_timeout_sec or 0.0))
+        self.poll_interval_sec = max(0.01, float(poll_interval_sec or 0.1))
         self._fd: Optional[int] = None
 
     def __enter__(self):
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(fd)
-            raise HistoryError("ERR_HISTORY_LOCKED", f"history job already running ({self.lock_path})", 409) from exc
+        deadline = time.monotonic() + self.wait_timeout_sec
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    os.close(fd)
+                    raise HistoryError("ERR_HISTORY_LOCKED", f"history job already running ({self.lock_path})", 409) from exc
+                time.sleep(min(self.poll_interval_sec, remaining))
         self._fd = fd
         os.ftruncate(fd, 0)
         os.write(fd, f"{os.getpid()}\n".encode("ascii"))
@@ -119,8 +128,8 @@ class HistoryStore:
         self.lock_path = self.data_dir / "history.lock"
         self.report_path = self.data_dir / "delete-report.json"
 
-    def lock(self) -> HistoryLock:
-        return HistoryLock(self.lock_path)
+    def lock(self, wait_timeout_sec: float = 0.0) -> HistoryLock:
+        return HistoryLock(self.lock_path, wait_timeout_sec=wait_timeout_sec)
 
     def load_index(self) -> dict:
         if not self.index_path.exists():
