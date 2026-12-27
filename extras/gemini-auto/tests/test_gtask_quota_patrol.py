@@ -184,18 +184,22 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             self.assertFalse(qres["accounts"]["pro"]["cooldowns"], "CAPTCHA_HALT must be live-gated, not placed in 30m cooldown")
             self.assertTrue(qres["accounts"]["pro01"]["cooldowns"])
 
-    def test_patrol_proactive_ttl_renewal_and_quota_refresh(self):
+    def test_patrol_skips_guard_ttl_keepalive_wakes_standby_and_refreshes_quota(self):
         import time
+        import task.patrol as patrol_mod
+
+        self.assertFalse(hasattr(patrol_mod, "GUARD_RENEW_MARGIN_SEC"))
+        self.assertFalse(hasattr(patrol_mod, "_expiring_soon"))
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             _setup_accounts(root)
             now = time.time()
-            # pro is in guard mode with only 300s of TTL left (<= 1200s margin) -> proactive renew!
+            # pro is in guard mode -> patrol must NOT send proactive TTL-renewal wake RPCs
             (root / "accounts" / "pro" / "state" / "status.json").write_text(
                 json.dumps({"running": True, "auth_state": "OK", "mode": "guard", "ttl_sec": 7200, "started_at": now - 6900}),
                 encoding="utf-8",
             )
-            # pro01 is in standby due to idle_timeout -> must be woken!
+            # pro01 is in standby due to idle_timeout -> still recovered by patrol
             (root / "accounts" / "pro01" / "state" / "status.json").write_text(
                 json.dumps({"running": True, "auth_state": "OK", "mode": "standby", "stop_reason": "idle_timeout"}),
                 encoding="utf-8",
@@ -205,9 +209,9 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             cf = _FakeClient(stubs)
             res = cmd_patrol(store, opts={"idle": "2h"}, client_factory=cf)
             reasons = {w["account"]: w["prev_reason"] for w in res["guards_woken"]}
-            self.assertEqual(reasons.get("pro"), "ttl_renew")
+            self.assertNotIn("pro", reasons)
             self.assertEqual(reasons.get("pro01"), "idle_timeout")
-            self.assertEqual(stubs["pro"].wakes, 1)
+            self.assertEqual(getattr(stubs["pro"], "wakes", 0), 0)
             self.assertEqual(stubs["pro01"].wakes, 1)
 
             qres = cmd_quota(store, action="status", opts={"refresh": True}, client_factory=cf)

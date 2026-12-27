@@ -48,9 +48,6 @@ STALE_TMP_AGE_SEC = 3600
 DEFAULT_PATROL_IDLE = "10m"
 
 
-GUARD_RENEW_MARGIN_SEC = 1200
-
-
 def _refresh_account_usage(acct, client_factory: Callable, force: bool = False, max_age_sec: int = 300) -> Optional[dict]:
     client = client_factory(acct.sock_path)
     if not hasattr(client, "get_usage"):
@@ -107,36 +104,20 @@ def cmd_quota(
 _SAFE_STANDBY_REASONS = {"", "ttl_expired", "idle_timeout"}
 
 
-def _expiring_soon(limit_sec: int, ref_ts: float, now_ts: float) -> bool:
-    return limit_sec > 0 and ref_ts > 0 and (limit_sec - (now_ts - ref_ts)) <= GUARD_RENEW_MARGIN_SEC
-
-
-def _guard_renewal_reason(st_doc: dict, now_ts: float) -> str:
-    mode = str(st_doc.get("mode") or "")
-    if mode == "standby":
-        reason = str(st_doc.get("stop_reason") or "").lower()
-        return (reason or "standby") if reason in _SAFE_STANDBY_REASONS else ""
-    if mode != "guard":
-        return ""
-    if _expiring_soon(int(st_doc.get("ttl_sec") or 0), float(st_doc.get("started_at") or 0.0), now_ts):
-        return "ttl_renew"
-    if _expiring_soon(int(st_doc.get("idle_limit_sec") or 0), float(st_doc.get("last_activity_ts") or 0.0), now_ts):
-        return "idle_renew"
-    return ""
-
-
 def _try_wake_sandbox(acct, client_factory: Callable) -> Optional[dict]:
     st_doc = read_account_status(acct)
-    trigger = _guard_renewal_reason(st_doc, time.time())
-    if not trigger:
+    if str(st_doc.get("mode") or "") != "standby":
+        return None
+    reason = str(st_doc.get("stop_reason") or "").lower()
+    if reason not in _SAFE_STANDBY_REASONS:
         return None
     code, doc = client_factory(acct.sock_path).wake_supervisor()
     if code == 200 and doc.get("ok"):
-        return {"account": acct.name, "prev_reason": trigger}
+        return {"account": acct.name, "prev_reason": reason or "standby"}
     return None
 
 
-def _keepalive_guards(root, snaps: list, client_factory: Callable) -> list:
+def _refresh_guards_and_usage(root, snaps: list, client_factory: Callable) -> list:
     woken = []
     by_name = {a.name: a for a in list_accounts(root=root)}
     for s in snaps:
@@ -729,7 +710,7 @@ def cmd_patrol(
     _reconcile_completed_mission_roi(store.root, snaps, qstore)
     repo_health, repo_anomalies = _check_mission_repos(store.root)
     health_anomalies.extend(repo_anomalies)
-    woken = _keepalive_guards(store.root, snaps, client_factory)
+    woken = _refresh_guards_and_usage(store.root, snaps, client_factory)
     vnc_stopped = reap_idle_vnc(snaps, runner=cfg["vnc_runner"]) if cfg.get("vnc_runner") else (reap_idle_vnc(snaps) if client_factory is UnixLeaseClient else [])
     tasks, quota_hits = _inspect_active_tasks(store, qstore, client_factory)
     idle_spec = str(cfg.get("idle") or DEFAULT_PATROL_IDLE)

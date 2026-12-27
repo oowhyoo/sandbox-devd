@@ -14,5 +14,5 @@ Load this reference when operating or inspecting the autonomous DAG dispatcher, 
 ## Host Systemd Timers (`~/.config/systemd/user/`)
 
 - `gtask-dispatcher.timer` (2 min) — Deterministic 0-token DAG kernel dispatch tick (`gtask dispatch once`).
-- `gtask-patrol.timer` (2 min) — Guard TTL keepalive, dead-lease reaper, quota/memory hygiene, and stateless exception wake.
+- `gtask-patrol.timer` (2 min) — Standby recovery, dead-lease reaper, quota/memory hygiene, and stateless exception wake.
 - `gtask-meta-observer.timer` (30 min) — Out-of-band `helium` Meta-Triage Sentinel & Architecture Critic.

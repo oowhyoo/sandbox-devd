@@ -135,7 +135,7 @@ def read_saved_control(ctx: account_ctx.AccountContext) -> dict:
                 return doc
         except Exception:
             pass
-    return {"mode": "guard", "ttl_sec": 7200, "idle_sec": 2700, "max_tabs": 6}
+    return {"mode": "guard", "ttl_sec": 0, "idle_sec": 0, "max_tabs": 6}
 
 
 def write_control(ctx: account_ctx.AccountContext, doc: dict) -> None:
@@ -249,6 +249,7 @@ def ensure_container_running(ctx: account_ctx.AccountContext, port=None, runner=
     mac_addr = f"02:42:ac:11:{b0:02x}:{b1:02x}"
     docker_cmd = [
         "docker", "run", "-d", "--init",
+        "--restart=unless-stopped",
         "--name", ctx.container_name,
         "--hostname", f"gemini-auto-{ctx.name}",
         "--mac-address", mac_addr,

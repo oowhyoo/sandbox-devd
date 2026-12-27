@@ -188,7 +188,7 @@ def _start_account(ctx: account_ctx.AccountContext, args) -> None:
     for _ in range(24):
         time.sleep(0.5)
         st = account_ctx.read_account_status(ctx)
-        if st and abs(float(st.get("started_at") or 0) - launch_ts) < 0.05 and st.get("auth_state") in ("OK", "AUTH_REQUIRED"):
+        if st and float(st.get("started_at") or 0) >= launch_ts - 0.05 and st.get("auth_state") in ("OK", "AUTH_REQUIRED"):
             break
     _render_single_status(ctx, as_json=False)
 
@@ -520,8 +520,8 @@ def build_parser():
     p_start = sub.add_parser("start", help="Switch to or start background auto-approve guard")
     _add_account_flag(p_start)
     p_start.add_argument("--all", action="store_true", help="Start all registered Account Sandboxes")
-    p_start.add_argument("--ttl", type=parse_duration, default=parse_duration("2h"), help="Max runtime before auto-stop (default: 2h, 0=unlimited)")
-    p_start.add_argument("--idle", type=parse_duration, default=parse_duration("45m"), help="Auto-stop after inactivity (default: 45m, 0=unlimited)")
+    p_start.add_argument("--ttl", type=parse_duration, default=0, help="Max runtime before auto-stop (default: 0=unlimited)")
+    p_start.add_argument("--idle", type=parse_duration, default=0, help="Auto-stop after inactivity (default: 0=unlimited)")
     p_start.add_argument("--max-tabs", type=int, default=6, help="Max concurrent Gemini tabs (default: 6)")
     p_start.add_argument("--vnc", action="store_true", help="Keep noVNC enabled for live visual observation")
     p_start.add_argument("--port", type=int, default=None, help="Host port for noVNC web UI (default: account vnc_port)")

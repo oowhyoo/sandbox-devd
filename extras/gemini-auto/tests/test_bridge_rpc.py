@@ -658,6 +658,31 @@ class BridgeRPCTests(unittest.TestCase):
             st2 = json.loads((td / "status.json").read_text(encoding="utf-8"))
             self.assertEqual(st2["dead_stream_refreshes_24h"], 3)
 
+    def test_norn05_persistent_guard_defaults_and_startup_mode_started_ts_reset(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            cfg = BridgeConfig(state_dir=td, sock_path=td / "s.sock", ws_port=0)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GAUTO_TTL_SEC", None)
+                os.environ.pop("GAUTO_IDLE_SEC", None)
+                bridge_default = ExtensionBridge(cfg)
+            self.assertEqual((bridge_default.ttl_sec, bridge_default.idle_sec), (0, 0))
+            self.assertIsNone(bridge_default._evaluate_breaker_reason(time.time() + 100_000))
+
+            stale_ts = time.time() - 86400
+            (td / "control.json").write_text(
+                json.dumps({"mode": "guard", "ttl_sec": 3600, "idle_sec": 0, "max_tabs": 6, "started_at": stale_ts}),
+                encoding="utf-8",
+            )
+            before = time.time()
+            bridge_restart = ExtensionBridge(cfg)
+            after = time.time()
+            self.assertGreaterEqual(bridge_restart.mode_started_ts, before - 0.1)
+            self.assertLessEqual(bridge_restart.mode_started_ts, after + 0.1)
+            self.assertIsNone(bridge_restart._evaluate_breaker_reason(after))
+
 
 if __name__ == "__main__":
     unittest.main()
