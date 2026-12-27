@@ -764,29 +764,14 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     handlers = {
-        "accounts": _handle_accounts,
-        "new": _handle_new,
-        "attach": _handle_attach,
-        "ls": _handle_ls,
-        "read": _handle_read,
-        "send": _handle_send,
-        "stop": _handle_stop,
-        "wait": _handle_wait,
-        "rm": _handle_rm,
-        "prune": _handle_prune,
-        "quota": _handle_quota,
-        "patrol": _handle_patrol,
-        "mission": _handle_mission,
-        "epic": _handle_epic,
-        "repo": _handle_repo,
-        "export": _handle_export,
-        "meta-audit": _handle_meta_audit,
-        "dispatch": _handle_dispatch,
-        "board": _handle_board,
-        "digest": _handle_digest,
-        "snapshot": _handle_snapshot,
-        "sync-skills": _handle_sync_skills,
-        "capabilities": lambda a: _handle_capabilities(a, parser),
+        "accounts": _handle_accounts, "new": _handle_new, "attach": _handle_attach,
+        "ls": _handle_ls, "read": _handle_read, "send": _handle_send,
+        "stop": _handle_stop, "wait": _handle_wait, "rm": _handle_rm, "prune": _handle_prune,
+        "quota": _handle_quota, "patrol": _handle_patrol, "mission": _handle_mission,
+        "epic": _handle_epic, "repo": _handle_repo, "export": _handle_export,
+        "meta-audit": _handle_meta_audit, "dispatch": _handle_dispatch,
+        "board": _handle_board, "digest": _handle_digest, "snapshot": _handle_snapshot,
+        "sync-skills": _handle_sync_skills, "capabilities": lambda a: _handle_capabilities(a, parser),
     }
     try:
         return handlers[args.cmd](args)

@@ -53,6 +53,24 @@ def _format_repair_note(mission: dict) -> str:
     return f"[Integration Repair Round {rnd}/{mx}: {instr}]"
 
 
+def _collect_worker_advisory(
+    mission: dict, root: pathlib.Path, worktree: Optional[dict], repo_state: Optional[dict]
+) -> list:
+    advisory = _repo_advisory_notes(mission, worktree, repo_state) + build_epic_prompt_notes(mission, root)
+    repair_note = _format_repair_note(mission)
+    if repair_note:
+        advisory.append(repair_note)
+    if mission.get("ephemeral_avoid_hint"):
+        advisory.append(str(mission["ephemeral_avoid_hint"]).strip())
+    proto = build_worker_protocol_block(mission)
+    if proto["text"]:
+        advisory.append(proto["text"])
+    promote_rule = build_explore_promote_block(mission)
+    if promote_rule:
+        advisory.append(promote_rule)
+    return advisory
+
+
 def _build_worker_prompt(
     mission: dict,
     root: pathlib.Path,
@@ -74,18 +92,7 @@ def _build_worker_prompt(
         commit_contract_active=commit_contract_active,
     )
 
-    advisory = _repo_advisory_notes(mission, worktree, repo_state) + build_epic_prompt_notes(mission, root)
-    repair_note = _format_repair_note(mission)
-    if repair_note:
-        advisory.append(repair_note)
-    if mission.get("ephemeral_avoid_hint"):
-        advisory.append(str(mission["ephemeral_avoid_hint"]).strip())
-    proto = build_worker_protocol_block(mission)
-    if proto["text"]:
-        advisory.append(proto["text"])
-    promote_rule = build_explore_promote_block(mission)
-    if promote_rule:
-        advisory.append(promote_rule)
+    advisory = _collect_worker_advisory(mission, root, worktree, repo_state)
 
     contract_lines = [_build_contract_line(mid, report_hint, worktree, commit_contract_active)] + [
         f"- {item}" for item in advisory
