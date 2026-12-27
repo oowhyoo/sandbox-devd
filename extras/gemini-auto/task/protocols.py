@@ -14,15 +14,13 @@ TDD_PROTOCOL_NAME = "tdd"
 DIAGNOSING_BUGS_PROTOCOL_NAME = "diagnosing-bugs"
 
 TDD_PROTOCOL_BLOCK = (
-    "[Protocol: tdd] Red-green vertical slices at public seams: "
-    "write 1 failing behavior test first (confirm red for the right reason) -> "
-    "minimal green code -> verify target suite; never mock internals or weaken assertions."
+    "[Protocol: tdd] Red-green at public seams: "
+    "failing behavior test first -> minimal green code -> verify target suite."
 )
 
 DIAGNOSING_BUGS_PROTOCOL_BLOCK = (
-    "[Protocol: diagnosing-bugs] No band-aid fixes: "
-    "reproduce with a tight red-capable signal -> isolate the failing invariant via falsifiable hypotheses -> "
-    "apply minimal root fix + seam regression test -> re-run repro and remove debug logs."
+    "[Protocol: diagnosing-bugs] Reproduce tightly -> "
+    "isolate failing invariant -> minimal root fix + seam regression test."
 )
 
 _CODE_TASK_TYPES = frozenset({
@@ -58,6 +56,8 @@ _NON_CODE_TASK_TYPES = frozenset({
 
 _NON_CODE_ID_PREFIXES = ("DOC-", "DOCS-", "AUDIT-", "RFC-", "RESEARCH-", "PLAN-", "REVIEW-")
 _CODE_ID_PREFIXES = ("FEAT-", "BUG-", "FIX-")
+_BUGFIX_DIAGNOSE_TYPES = frozenset({"bugfix", "bug", "fix", "diagnose", "diagnosis", "debug"})
+_BUGFIX_DIAGNOSE_ID_PREFIXES = ("BUG-", "FIX-", "DIAG-")
 
 _CODE_KEYWORD_RE = re.compile(
     r"\b(feat|feature|bug|bugfix|fix|fixes|regression|implement|refactor|patch|endpoint|handler|module|parser|unittest|pytest)\b",
@@ -65,6 +65,15 @@ _CODE_KEYWORD_RE = re.compile(
 )
 _NON_CODE_KEYWORD_RE = re.compile(
     r"\b(doc|docs|documentation|readme|audit|research|report|rfc|proposal|survey|inventory|digest|changelog)\b",
+    re.IGNORECASE,
+)
+_BUGFIX_DIAGNOSE_KEYWORD_RE = re.compile(
+    r"\b(bug|bugfix|fix|fixes|diagnose|diagnosis|debug|regression)\b",
+    re.IGNORECASE,
+)
+_TDD_MENTION_RE = re.compile(r"\b(?:tdd|red[-/\s]?green)\b", re.IGNORECASE)
+_L2_REJECT_RE = re.compile(
+    r"\b(?:l2\s+reject|critic\s+reject|standards_axis\s*[:=]\s*fail|spec_axis\s*[:=]\s*fail)\b|\bREJECT\b",
     re.IGNORECASE,
 )
 _NON_INCIDENT_WAKE_TRIGGERS = frozenset({"rfc", "paradigm_rfc_reflection"})
@@ -196,17 +205,67 @@ def is_code_feature_or_bugfix_mission(mission: dict) -> bool:
     return False
 
 
+def _objective_mentions_tdd(mission: dict) -> bool:
+    return bool(_TDD_MENTION_RE.search(str(mission.get("objective") or "")))
+
+
+def _has_l2_reject(mission: dict) -> bool:
+    for key in ("last_verdict", "critic_verdict", "verdict"):
+        if str(mission.get(key) or "").strip().upper() == "REJECT":
+            return True
+    for key in ("reject_reason", "last_reject_reason", "reject_reasons"):
+        if mission.get(key):
+            return True
+    return bool(_L2_REJECT_RE.search(str(mission.get("notes") or "")))
+
+
+def _bugfix_tag_classification(mission: dict) -> Optional[bool]:
+    tags = mission.get("tags")
+    if not isinstance(tags, (list, tuple)):
+        return None
+    norm = {str(t or "").strip().lower() for t in tags if str(t or "").strip()}
+    if norm & _BUGFIX_DIAGNOSE_TYPES:
+        return True
+    if norm & _NON_CODE_TASK_TYPES:
+        return False
+    return None
+
+
+def _is_bugfix_or_diagnose_mission(mission: dict) -> bool:
+    if bool(mission.get("read_only")):
+        return False
+    task_type = _explicit_task_type(mission)
+    if task_type:
+        return task_type in _BUGFIX_DIAGNOSE_TYPES
+    tag_match = _bugfix_tag_classification(mission)
+    if tag_match is not None:
+        return tag_match
+    mid = str(mission.get("id") or "").strip().upper()
+    if mid.startswith(_BUGFIX_DIAGNOSE_ID_PREFIXES):
+        return True
+    if mid.startswith(_NON_CODE_ID_PREFIXES):
+        return False
+    text = f"{mission.get('title') or ''} {mission.get('objective') or ''}".strip()
+    return bool(text and _BUGFIX_DIAGNOSE_KEYWORD_RE.search(text))
+
+
+def _needs_diagnosing_bugs(mission: dict) -> bool:
+    if bool(mission.get("repair_context")) or _has_l2_reject(mission):
+        return True
+    return _is_bugfix_or_diagnose_mission(mission)
+
+
 def build_worker_protocol_block(mission: dict, attempt: Optional[int] = None) -> dict:
     """Select compact on-demand protocols for a worker mission stage (zero bloat by default)."""
     if not isinstance(mission, dict):
         return {"protocols": [], "text": ""}
+    _ = attempt
     protocols = []
     blocks = []
-    if is_code_feature_or_bugfix_mission(mission):
+    if is_code_feature_or_bugfix_mission(mission) and not _objective_mentions_tdd(mission):
         protocols.append(TDD_PROTOCOL_NAME)
         blocks.append(TDD_PROTOCOL_BLOCK)
-    eff_attempt = int(mission.get("attempts") or 0) if attempt is None else int(attempt)
-    if eff_attempt >= 2:
+    if _needs_diagnosing_bugs(mission):
         protocols.append(DIAGNOSING_BUGS_PROTOCOL_NAME)
         blocks.append(DIAGNOSING_BUGS_PROTOCOL_BLOCK)
     return {"protocols": protocols, "text": " ".join(blocks)}

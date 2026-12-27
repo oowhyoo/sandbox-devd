@@ -221,21 +221,31 @@ class TestNorn23WorkerPromptAndL3Telemetry(unittest.TestCase):
         )
         # Clean multiline section breaks
         self.assertIn("\n\n", prompt)
-        # Mission / Objective / Done Criteria come BEFORE Constraints and Playbooks
+        # Mission / Objective / Done Criteria come BEFORE Contract and Playbooks
         idx_obj = prompt.index("Objective:")
         idx_done = prompt.index("Done Criteria")
-        idx_constraints = prompt.index("Constraints")
+        idx_contract = prompt.index("Contract:")
         idx_playbooks = prompt.index("Playbooks:")
         self.assertLess(idx_obj, idx_done)
-        self.assertLess(idx_done, idx_constraints)
-        self.assertLess(idx_constraints, idx_playbooks)
-        # No hardcoded sandbox-devd unittest example
-        self.assertNotIn("python3 -m unittest", prompt)
-        # Deduplicated --no-verify (appears once) and core workflow invariants preserved
+        self.assertLess(idx_done, idx_contract)
+        self.assertLess(idx_contract, idx_playbooks)
+        # No hardcoded sandbox-devd unittest example or deleted out-of-scope boilerplate
+        for banned in (
+            "python3 -m unittest",
+            "CAPTCHA",
+            "sidebar",
+            "devd",
+            "restart own container",
+            "delete data",
+            "invoke_subagent",
+            "batch cohesive multi-hunk edits",
+            "no `&&`",
+        ):
+            self.assertNotIn(banned, prompt)
+        # Deduplicated --no-verify (appears once) and positive Contract preserved
         self.assertEqual(prompt.count("--no-verify"), 1)
-        self.assertIn("batch cohesive multi-hunk edits", prompt)
-        self.assertIn("invoke_subagent", prompt)
         self.assertIn("gtask mission done M-STRUCT", prompt)
+        self.assertIn("File-Spool", prompt)
         # commit_deferred playbook suppressed when commit_contract is active
         self.assertIn("commit_contract", prompt)
         self.assertNotIn("commit_deferred", prompt)
@@ -418,7 +428,7 @@ class TestNorn23WorkerPromptAndL3Telemetry(unittest.TestCase):
         self.assertIn("[Merge Conflict Retry #1:", prompt_conflict_only)
         self.assertNotIn("[Integration Repair Round", prompt_conflict_only)
 
-        # Standard mission without repair/conflict context stays under 0.45 boilerplate ratio
+        # Standard mission without repair/conflict context stays under 450 fixed overhead chars
         clean_mission = {
             **{k: v for k, v in mission.items() if k not in ("repair_context", "conflict_context")},
             "task_type": "audit",
@@ -428,6 +438,54 @@ class TestNorn23WorkerPromptAndL3Telemetry(unittest.TestCase):
             prompt_clean, clean_mission, memory_meta={"conflicts": [], "truncated_count": 0}, commit_contract_active=True
         )
         self.assertLess(health["boilerplate_ratio"], 0.45)
+        self.assertLessEqual(health["fixed_overhead_chars"], 450)
+        self.assertNotIn("prompt_bloat", health["alerts"])
+
+    def test_fixed_overhead_chars_gates_bloat_without_false_flagging_short_tasks(self):
+        from task.prompt_health import (
+            analyze_prompt_health,
+            format_prompt_health_summary,
+            record_prompt_health_dispatch,
+            summarize_prompt_health,
+        )
+        from task.worker_prompt import _build_worker_prompt
+
+        short_mission = {
+            "id": "M-SHORT",
+            "task_type": "doc",
+            "title": "Fix typo",
+            "repo": "/tmp/demo-repo",
+            "objective": "Fix typo in README.",
+            "done_criteria": "README updated.",
+        }
+        wt = {"target_path": "/tmp/wt/m-short", "branch": "mission/m-short", "worktree_path": "/tmp/wt/m-short"}
+        mem_block = "[Memory Top-1] PB-02 (Quill Safety): Use Quill paragraph nodes for multiline prompts."
+        prompt = _build_worker_prompt(
+            short_mission,
+            self.root,
+            worktree=wt,
+            repo_state={"commit_deferred": False},
+            memory_block=mem_block,
+        )
+        health = analyze_prompt_health(prompt, short_mission, commit_contract_active=True)
+        # Even though ratio > 0.75 on a tiny task, fixed_overhead_chars <= 450 so prompt_bloat does NOT fire
+        self.assertGreater(health["boilerplate_ratio"], 0.75)
+        self.assertLessEqual(health["fixed_overhead_chars"], 450)
+        self.assertNotIn("prompt_bloat", health["alerts"])
+
+        rec = record_prompt_health_dispatch(self.root, short_mission, prompt, commit_contract_active=True)
+        self.assertEqual(rec["fixed_overhead_chars"], health["fixed_overhead_chars"])
+        summary = summarize_prompt_health(self.root)
+        self.assertEqual(summary["avg_fixed_overhead_chars"], health["fixed_overhead_chars"])
+        self.assertEqual(summary["max_fixed_overhead_chars"], health["fixed_overhead_chars"])
+        self.assertFalse(summary["prompt_health_alert"])
+        self.assertIn(f"fixed_overhead={health['fixed_overhead_chars']}", format_prompt_health_summary(summary))
+
+        # Static overhead > 600 chars still triggers prompt_bloat even when total chars <= 2400
+        bloated_template = prompt + "\n\n" + ("static_pad " * 40)
+        bloated_health = analyze_prompt_health(bloated_template, short_mission, commit_contract_active=True)
+        self.assertGreater(bloated_health["fixed_overhead_chars"], 600)
+        self.assertIn("prompt_bloat", bloated_health["alerts"])
 
 
 if __name__ == "__main__":

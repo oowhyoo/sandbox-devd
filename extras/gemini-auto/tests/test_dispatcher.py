@@ -777,7 +777,8 @@ class VNextCompactionTest(unittest.TestCase):
 
             prompt = _build_worker_prompt(pending_card, root)
             self.assertIn("gtask mission done M-NEXT", prompt)
-            self.assertIn("batch cohesive multi-hunk edits", prompt)
+            self.assertIn("Contract:", prompt)
+            self.assertIn("File-Spool", prompt)
 
 
 if __name__ == "__main__":

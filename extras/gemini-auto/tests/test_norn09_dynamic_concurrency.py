@@ -210,7 +210,8 @@ class PromptSubagentFanoutTest(unittest.TestCase):
             "scheduled",
         )
         self.assertEqual(critic_p, meta_critic_p)
-        for prompt in (worker_p, critic_p, harvester_p, patrol_opts["objective"]):
+        self.assertNotIn("invoke_subagent", worker_p)
+        for prompt in (critic_p, harvester_p, patrol_opts["objective"]):
             self.assertIn("invoke_subagent", prompt)
             self.assertIn(">=2", prompt)
 

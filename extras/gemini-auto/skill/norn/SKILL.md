@@ -24,6 +24,7 @@ allowed-tools: execute_bash
 - **Atomic calls only:** Invoke `~/.local/bin/devctl -- gtask ...` without globs (`*`, `?`), `&&` chains, or raw 16-hex `ghistory` IDs (use `gtask export <task_id>`). On `POLICY_DECISION_DENY`, write `spool/inbox` via atomic `devctl write_file` and read `spool/outbox` via `devctl read_file` (no `&&`, `--wait`, or `--no-trunc` on `read_file`; see `devctl`'s `facets/spool-fallback.md`).
 - **HALTED anomalies:** Never bypass `AUTH_REQUIRED`, `CAPTCHA_HALT`, `CARD_BLOCKED`, or `TAB_CLOSED`; report `halt_reason`, `chat_url`, and `vnc_port` to the user.
 - **Worktree code work:** Use `gswarm` (or `gtask mission add`) for multi-module Git repo work requiring worktree isolation and verification gates.
+- **Spec pointers (>1500 chars):** Place specs longer than 1500 chars under repo `docs/specs/` or `docs/exec-plans/` and pass a concise path pointer in `--objective`.
 
 ## References (load via `get_skill_resources` only when needed)
 

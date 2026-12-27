@@ -15,21 +15,30 @@ def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Op
         base_ref = repo_state.get("merge_base_ref") or "origin/main"
         notes.append(
             f"[commit_deferred: hook blocks commits vs {base_ref}; "
-            "do not edit guarded harness files—verify tests/harness and leave ready for human commit]"
+            "leave guarded harness files untouched, verify tests/harness, and leave ready for human commit]"
         )
-    elif worktree:
-        mid = mission.get("id", "M?")
-        branch = worktree["branch"]
-        notes.append(f"[commit_contract: commit verified changes on {branch} before `gtask mission done {mid}`]")
     dirty_main = bool(
         (worktree and worktree.get("dirty_main_checkout"))
         or (repo_state and repo_state.get("dirty") and (worktree or mission.get("read_only")))
     )
     if dirty_main:
-        notes.append("[dirty_main_checkout: main checkout is dirty; work only in this worktree/read-only and never mutate main]")
+        notes.append("[dirty_main_checkout: main checkout is dirty; work only in this worktree/read-only and keep main untouched]")
     elif repo_state and repo_state.get("dirty") and not worktree:
-        notes.append("[dirty_checkout: preserve unrelated staged/unstaged files; never git reset/checkout them]")
+        notes.append("[dirty_checkout: preserve unrelated staged/unstaged files]")
     return notes
+
+
+def _build_contract_line(
+    mid: str,
+    report_hint: str,
+    worktree: Optional[dict],
+    commit_contract_active: bool,
+) -> str:
+    done_cmd = f'`devctl -- gtask mission done {mid} --notes "..."` ({report_hint}; File-Spool if policy-blocked)'
+    if commit_contract_active and worktree:
+        branch = worktree["branch"]
+        return f"- [commit_contract: commit verified changes on {branch} (keep hooks; no --no-verify)], then {done_cmd}."
+    return f"- Keep git hooks intact (no --no-verify); finish via {done_cmd}."
 
 
 def _format_repair_note(mission: dict) -> str:
@@ -75,16 +84,15 @@ def _build_worker_prompt(
     if proto["text"]:
         advisory.append(proto["text"])
 
-    constraints = [f"- {item}" for item in advisory] + [
-        "- Rules: root-cause fixes within harness gates; batch cohesive multi-hunk edits; fan out >=2 modules/axes via `invoke_subagent`; atomic `devctl` (no `&&`).",
-        f"- Done: `devctl -- gtask mission done {mid} --notes \"...\"` ({report_hint}); never touch devd, restart own container, use `--no-verify`, delete data, or bypass CAPTCHA/login.",
+    contract_lines = [_build_contract_line(mid, report_hint, worktree, commit_contract_active)] + [
+        f"- {item}" for item in advisory
     ]
 
     sections = [
         f"Execute Mission {mid}: {mission.get('title', '')}\nTarget: {target}{wt_note}",
         f"Objective: {objective}",
         f"Done Criteria: {done_criteria}",
-        "Constraints:\n" + "\n".join(constraints),
+        "Contract:\n" + "\n".join(contract_lines),
     ]
     if cleaned_memory:
         sections.append(f"Playbooks:\n{cleaned_memory}")

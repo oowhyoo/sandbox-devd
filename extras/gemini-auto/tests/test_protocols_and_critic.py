@@ -9,7 +9,9 @@ from task.exception_wake import wake_exception_handler
 from task.meta_audit import CRITIC_AXES, build_critic_prompt, evaluate_critic_verdict, trigger_critic
 from task.mission import DEFAULT_MISSIONS_FILE, _build_worker_prompt
 from task.protocols import (
+    DIAGNOSING_BUGS_PROTOCOL_BLOCK,
     DIAGNOSING_BUGS_PROTOCOL_NAME,
+    TDD_PROTOCOL_BLOCK,
     TDD_PROTOCOL_NAME,
     build_worker_protocol_block,
     is_code_feature_or_bugfix_mission,
@@ -141,14 +143,16 @@ class OnDemandProtocolInjectionTest(unittest.TestCase):
                 self.assertNotIn("[Protocol: tdd]", prompt)
                 self.assertNotIn("[Protocol: diagnosing-bugs]", prompt)
 
-    def test_feature_and_bugfix_code_missions_inject_tdd_only_on_first_attempt(self):
-        code_missions = [
+    def test_protocol_blocks_stay_within_120_char_budget(self):
+        self.assertLessEqual(len(TDD_PROTOCOL_BLOCK), 120)
+        self.assertLessEqual(len(DIAGNOSING_BUGS_PROTOCOL_BLOCK), 120)
+
+    def test_feature_missions_inject_tdd_unless_objective_already_mentions_tdd_or_red_green(self):
+        feature_missions = [
             {"id": "FEAT-1", "task_type": "feature", "title": "Add token bucket", "attempts": 1},
-            {"id": "BUG-2", "task_type": "bugfix", "title": "Fix lock leak", "attempts": 1},
-            {"id": "M-20", "tags": ["fix"], "title": "Handle edge case", "attempts": 1},
             {"id": "M-21", "title": "Implement parser module", "attempts": 0},
         ]
-        for mission in code_missions:
+        for mission in feature_missions:
             with self.subTest(mission_id=mission["id"]):
                 block = build_worker_protocol_block(mission)
                 self.assertEqual(block["protocols"], [TDD_PROTOCOL_NAME])
@@ -156,20 +160,58 @@ class OnDemandProtocolInjectionTest(unittest.TestCase):
                 self.assertIn("[Protocol: tdd]", prompt)
                 self.assertNotIn("[Protocol: diagnosing-bugs]", prompt)
 
-    def test_retry_missions_inject_diagnosing_bugs_protocol(self):
-        doc_retry = {"id": "DOC-2", "task_type": "doc", "title": "Update docs", "attempts": 2}
-        doc_block = build_worker_protocol_block(doc_retry)
-        self.assertEqual(doc_block["protocols"], [DIAGNOSING_BUGS_PROTOCOL_NAME])
-        doc_prompt = _build_worker_prompt(doc_retry, pathlib.Path("/tmp/state"))
-        self.assertNotIn("[Protocol: tdd]", doc_prompt)
-        self.assertIn("[Protocol: diagnosing-bugs]", doc_prompt)
+        for obj in ("Implement parser using TDD vertical slices.", "Add token bucket with red-green tests."):
+            with self.subTest(objective=obj):
+                mission = {"id": "FEAT-TDD", "task_type": "feature", "title": "Add feature", "objective": obj}
+                block = build_worker_protocol_block(mission)
+                self.assertEqual(block["protocols"], [])
+                self.assertNotIn("[Protocol: tdd]", _build_worker_prompt(mission, pathlib.Path("/tmp/state")))
 
-        bug_retry = {"id": "BUG-9", "task_type": "bugfix", "title": "Fix race", "attempts": 2}
-        bug_block = build_worker_protocol_block(bug_retry)
-        self.assertEqual(bug_block["protocols"], [TDD_PROTOCOL_NAME, DIAGNOSING_BUGS_PROTOCOL_NAME])
-        bug_prompt = _build_worker_prompt(bug_retry, pathlib.Path("/tmp/state"))
-        self.assertIn("[Protocol: tdd]", bug_prompt)
-        self.assertIn("[Protocol: diagnosing-bugs]", bug_prompt)
+    def test_diagnosing_bugs_triggers_on_bugfix_repair_or_l2_reject_not_blind_attempt(self):
+        blind_doc_retry = {"id": "DOC-2", "task_type": "doc", "title": "Update docs", "attempts": 2}
+        self.assertEqual(build_worker_protocol_block(blind_doc_retry)["protocols"], [])
+
+        blind_feat_retry = {"id": "FEAT-2", "task_type": "feature", "title": "Add exporter", "attempts": 3}
+        self.assertEqual(build_worker_protocol_block(blind_feat_retry)["protocols"], [TDD_PROTOCOL_NAME])
+
+        bug_missions = [
+            {"id": "BUG-2", "task_type": "bugfix", "title": "Fix lock leak", "attempts": 1},
+            {"id": "M-20", "tags": ["fix"], "title": "Handle edge case", "attempts": 1},
+        ]
+        for mission in bug_missions:
+            with self.subTest(mission_id=mission["id"]):
+                block = build_worker_protocol_block(mission)
+                self.assertEqual(block["protocols"], [TDD_PROTOCOL_NAME, DIAGNOSING_BUGS_PROTOCOL_NAME])
+
+        diagnose_only = {"id": "DIAG-1", "task_type": "diagnose", "title": "Diagnose latency spike", "attempts": 1}
+        self.assertEqual(build_worker_protocol_block(diagnose_only)["protocols"], [DIAGNOSING_BUGS_PROTOCOL_NAME])
+
+        repair_doc = {
+            "id": "DOC-REPAIR",
+            "task_type": "doc",
+            "title": "Update docs",
+            "attempts": 2,
+            "repair_context": {"round": 1, "max_rounds": 2, "instructions": "Rebase conflict."},
+        }
+        self.assertEqual(build_worker_protocol_block(repair_doc)["protocols"], [DIAGNOSING_BUGS_PROTOCOL_NAME])
+
+        l2_reject_doc = {
+            "id": "DOC-REJECT",
+            "task_type": "doc",
+            "title": "Update docs",
+            "attempts": 2,
+            "last_verdict": "REJECT",
+        }
+        self.assertEqual(build_worker_protocol_block(l2_reject_doc)["protocols"], [DIAGNOSING_BUGS_PROTOCOL_NAME])
+
+        l2_reject_notes = {
+            "id": "AUDIT-REJECT",
+            "task_type": "audit",
+            "title": "Audit ledger",
+            "attempts": 2,
+            "notes": "L2 REJECT: SPEC_AXIS=FAIL missing edge case",
+        }
+        self.assertEqual(build_worker_protocol_block(l2_reject_notes)["protocols"], [DIAGNOSING_BUGS_PROTOCOL_NAME])
 
     def test_dispatcher_selectively_injects_protocols_across_first_attempt_and_retry(self):
         with tempfile.TemporaryDirectory() as td:
@@ -189,7 +231,7 @@ class OnDemandProtocolInjectionTest(unittest.TestCase):
                     "task_type": "doc",
                     "repo": str(root / "repo-doc"),
                     "title": "Update handbook",
-                    "attempts": 0,
+                    "attempts": 1,
                 },
                 {
                     "id": "FEAT-1",
@@ -202,7 +244,7 @@ class OnDemandProtocolInjectionTest(unittest.TestCase):
                     "attempts": 0,
                 },
                 {
-                    "id": "AUDIT-RETRY",
+                    "id": "AUDIT-REJECT",
                     "priority": 12,
                     "status": "PENDING",
                     "model": "helium",
@@ -210,6 +252,7 @@ class OnDemandProtocolInjectionTest(unittest.TestCase):
                     "repo": str(root / "repo-audit"),
                     "title": "Verify audit ledger",
                     "attempts": 1,
+                    "last_verdict": "REJECT",
                 },
             ]
             write_json_atomic(root / DEFAULT_MISSIONS_FILE, {"config": {"enabled": True}, "missions": missions})
@@ -217,12 +260,12 @@ class OnDemandProtocolInjectionTest(unittest.TestCase):
             by_mid = {d["mission_id"]: d for d in res["dispatched"]}
             self.assertEqual(by_mid["DOC-1"]["injected_protocols"], [])
             self.assertEqual(by_mid["FEAT-1"]["injected_protocols"], [TDD_PROTOCOL_NAME])
-            self.assertEqual(by_mid["AUDIT-RETRY"]["injected_protocols"], [DIAGNOSING_BUGS_PROTOCOL_NAME])
+            self.assertEqual(by_mid["AUDIT-REJECT"]["injected_protocols"], [DIAGNOSING_BUGS_PROTOCOL_NAME])
 
             all_prompts = [row[1] for stub in stubs.values() for row in stub.created]
             doc_prompt = next(p for p in all_prompts if "Execute Mission DOC-1:" in p)
             feat_prompt = next(p for p in all_prompts if "Execute Mission FEAT-1:" in p)
-            retry_prompt = next(p for p in all_prompts if "Execute Mission AUDIT-RETRY:" in p)
+            reject_prompt = next(p for p in all_prompts if "Execute Mission AUDIT-REJECT:" in p)
 
             self.assertNotIn("[Protocol: tdd]", doc_prompt)
             self.assertNotIn("[Protocol: diagnosing-bugs]", doc_prompt)
@@ -230,8 +273,8 @@ class OnDemandProtocolInjectionTest(unittest.TestCase):
             self.assertIn("[Protocol: tdd]", feat_prompt)
             self.assertNotIn("[Protocol: diagnosing-bugs]", feat_prompt)
 
-            self.assertNotIn("[Protocol: tdd]", retry_prompt)
-            self.assertIn("[Protocol: diagnosing-bugs]", retry_prompt)
+            self.assertNotIn("[Protocol: tdd]", reject_prompt)
+            self.assertIn("[Protocol: diagnosing-bugs]", reject_prompt)
 
     def test_exception_wake_injects_diagnosing_bugs_on_p0_only(self):
         p0_prompt = build_exception_prompt(["bridge_ws_disconnected"], {"account": "pro"})

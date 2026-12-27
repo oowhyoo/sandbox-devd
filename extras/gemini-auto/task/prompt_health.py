@@ -12,6 +12,7 @@ PROMPT_HEALTH_FILE = "prompt_health.jsonl"
 PROMPT_HEALTH_LOCK = ".prompt_health.lock"
 MAX_PROMPT_HEALTH_RECORDS = 200
 PROMPT_BLOAT_CHARS = 2400
+MAX_FIXED_OVERHEAD_CHARS = 600
 MAX_BOILERPLATE_RATIO = 0.75
 MAX_INJECTABLE_SUMMARY_CHARS = 180
 DEFAULT_PB01_NARROW_RULE = (
@@ -32,6 +33,8 @@ _NEGATION_WINDOW_RE = re.compile(
     re.IGNORECASE,
 )
 _MEMORY_PREFIX_RE = re.compile(r"^\[Memory Top-\d+\]\s*")
+_PLAYBOOKS_SECTION_RE = re.compile(r"(?:\n\n|\A)Playbooks:\n.*?(?=\n\n|\Z)", re.DOTALL)
+_MEMORY_LINE_RE = re.compile(r"(?:^|\n)[^\n]*\[Memory Top-\d+\][^\n]*")
 _DANGLING_TAIL_WORDS = frozenset({
     "a", "an", "and", "as", "at", "by", "e.g", "for", "from",
     "i.e", "in", "of", "on", "or", "over", "the", "to", "via", "with",
@@ -260,9 +263,17 @@ def _count_rendered_conflicts(prompt: str, objective_text: str) -> int:
     return hits
 
 
-def _compute_health_alerts(chars: int, ratio: float, trunc: int, conflicts: int) -> list:
+def _compute_playbooks_chars(prompt: str) -> int:
+    text = str(prompt or "")
+    matches = list(_PLAYBOOKS_SECTION_RE.finditer(text))
+    if matches:
+        return sum(m.end() - m.start() for m in matches)
+    return sum(m.end() - m.start() for m in _MEMORY_LINE_RE.finditer(text))
+
+
+def _compute_health_alerts(chars: int, fixed_overhead: int, trunc: int, conflicts: int) -> list:
     alerts = []
-    if chars > PROMPT_BLOAT_CHARS or ratio > MAX_BOILERPLATE_RATIO:
+    if chars > PROMPT_BLOAT_CHARS or fixed_overhead > MAX_FIXED_OVERHEAD_CHARS:
         alerts.append("prompt_bloat")
     if trunc > 0:
         alerts.append("memory_truncation")
@@ -282,6 +293,8 @@ def analyze_prompt_health(
     objective = str(mission.get("objective") or "")
     done_criteria = str(mission.get("done_criteria") or "")
     signal_chars = min(prompt_chars, len(str(mission.get("title") or "")) + len(objective) + len(done_criteria))
+    playbooks_chars = _compute_playbooks_chars(text)
+    fixed_overhead_chars = max(0, prompt_chars - playbooks_chars - signal_chars)
     boilerplate_ratio = round(max(0, prompt_chars - signal_chars) / prompt_chars, 4) if prompt_chars else 0.0
 
     meta = memory_meta if isinstance(memory_meta, dict) else {}
@@ -289,11 +302,12 @@ def analyze_prompt_health(
     conflicts = list(meta.get("conflicts") or [])
     instruction_conflict_hits = len(conflicts) + _count_rendered_conflicts(text, f"{objective}\n{done_criteria}")
     conflict_ids = sorted({str(c.get("playbook_id") or "") for c in conflicts if c.get("playbook_id")})
-    alerts = _compute_health_alerts(prompt_chars, boilerplate_ratio, memory_truncated_count, instruction_conflict_hits)
+    alerts = _compute_health_alerts(prompt_chars, fixed_overhead_chars, memory_truncated_count, instruction_conflict_hits)
     return {
         "mission_id": str(mission.get("id") or ""),
         "ts": utc_now_iso(),
         "prompt_chars": prompt_chars,
+        "fixed_overhead_chars": fixed_overhead_chars,
         "boilerplate_ratio": boilerplate_ratio,
         "memory_truncated_count": memory_truncated_count,
         "instruction_conflict_hits": instruction_conflict_hits,
@@ -352,22 +366,27 @@ def summarize_prompt_health(root: pathlib.Path, limit: int = 20) -> dict:
     if not records:
         return {
             "samples": 0, "avg_prompt_chars": 0, "max_prompt_chars": 0,
+            "avg_fixed_overhead_chars": 0, "max_fixed_overhead_chars": 0,
             "avg_boilerplate_ratio": 0.0, "max_boilerplate_ratio": 0.0,
             "memory_truncated_count": 0, "instruction_conflict_hits": 0,
             "playbook_conflict_count": 0, "alert_reasons": [], "prompt_health_alert": False,
         }
     chars = [int(r.get("prompt_chars") or 0) for r in records]
+    overheads = [int(r.get("fixed_overhead_chars") or 0) for r in records]
     ratios = [float(r.get("boilerplate_ratio") or 0.0) for r in records]
     trunc = sum(int(r.get("memory_truncated_count") or 0) for r in records)
     conflicts = sum(int(r.get("instruction_conflict_hits") or 0) for r in records)
     pb_conflicts = sum(len(r.get("playbook_conflict_ids") or []) for r in records)
     avg_chars = round(sum(chars) / len(chars))
+    avg_overhead = round(sum(overheads) / len(overheads))
     avg_ratio = round(sum(ratios) / len(ratios), 4)
-    reasons = _compute_health_alerts(avg_chars, avg_ratio, trunc, conflicts)
+    reasons = _compute_health_alerts(avg_chars, avg_overhead, trunc, conflicts)
     return {
         "samples": len(records),
         "avg_prompt_chars": avg_chars,
         "max_prompt_chars": max(chars),
+        "avg_fixed_overhead_chars": avg_overhead,
+        "max_fixed_overhead_chars": max(overheads),
         "avg_boilerplate_ratio": avg_ratio,
         "max_boilerplate_ratio": round(max(ratios), 4),
         "memory_truncated_count": trunc,
@@ -384,6 +403,7 @@ def format_prompt_health_summary(report: dict) -> str:
     return (
         f"PROMPT_HEALTH: samples={r.get('samples', 0)} "
         f"avg_chars={r.get('avg_prompt_chars', 0)} max_chars={r.get('max_prompt_chars', 0)} "
+        f"fixed_overhead={r.get('avg_fixed_overhead_chars', 0)} "
         f"boilerplate_ratio={r.get('avg_boilerplate_ratio', 0.0)} "
         f"memory_truncated_count={r.get('memory_truncated_count', 0)} "
         f"instruction_conflict_hits={r.get('instruction_conflict_hits', 0)} "
