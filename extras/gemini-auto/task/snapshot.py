@@ -350,6 +350,32 @@ def _compact_task_row(rec: dict) -> dict:
     return out
 
 
+def _collect_snapshot_human_actions(root: pathlib.Path, sandboxes: list, patrol: dict) -> list:
+    mdoc = read_missions(root / DEFAULT_MISSIONS_FILE) or {}
+    return collect_needs_human_action({
+        "existing": patrol.get("needs_human_action") or [],
+        "sandboxes": sandboxes,
+        "health_anomalies": patrol.get("health_anomalies") or [],
+        "missions": mdoc.get("missions") or [],
+    })
+
+
+def _build_snapshot_summary(sandboxes: list, flat_tabs: list, active_tasks: list, missions: dict, needs_human: list) -> dict:
+    return {
+        "sandboxes_total": len(sandboxes),
+        "sandboxes_running": sum(1 for s in sandboxes if s["running"]),
+        "needs_human_action": len(needs_human),
+        "needs_human_action_count": len(needs_human),
+        "tabs_total": len(flat_tabs),
+        "leases_active": sum(s["active_leases"] for s in sandboxes),
+        "free_slots_total": sum(s["free_slots"] for s in sandboxes),
+        "active_tasks": len(active_tasks),
+        "missions_total": missions["total"],
+        "missions_done": missions["counts"]["DONE"],
+        "missions_in_progress": missions["counts"]["IN_PROGRESS"],
+        "missions_pending": missions["counts"]["PENDING"],
+    }
+
 def cmd_snapshot(
     store: TaskStore,
     account: str = "",
@@ -362,10 +388,6 @@ def cmd_snapshot(
     vnc_state = read_vnc_ux_state(root)
     inspected = [_inspect_snapshot_sandbox(ctx, refresh_usage, client_factory, vnc_state=vnc_state) for ctx in accounts]
     sandboxes = [row for row, _ in inspected]
-    human_actions = [
-        {"account": s["name"], "reason": s.get("stop_reason") or s.get("recent_halt_reason") or s["auth_state"].lower(), "vnc_port": s["vnc_port"], "vnc_url": s["vnc_url"]}
-        for s in sandboxes if s.get("needs_human_action")
-    ]
     flat_tabs = [_compact_snapshot_tab(row["name"], t) for row, tabs in inspected for t in tabs]
     ls_res = cmd_ls(store, account=account, show_all=False, client_factory=client_factory)
     active_tasks = [_compact_task_row(r) for r in (ls_res.get("tasks") or [])]
@@ -373,37 +395,17 @@ def cmd_snapshot(
     patrol = _snapshot_patrol(root)
     dispatcher = _snapshot_dispatcher(root)
     meta_triage = _snapshot_meta_triage(root, store)
-    mdoc = read_missions(root / DEFAULT_MISSIONS_FILE) or {}
-    needs_human = collect_needs_human_action({
-        "existing": patrol.get("needs_human_action") or [],
-        "sandboxes": sandboxes,
-        "health_anomalies": patrol.get("health_anomalies") or [],
-        "missions": mdoc.get("missions") or [],
-    })
-    summary = {
-        "sandboxes_total": len(sandboxes),
-        "sandboxes_running": sum(1 for s in sandboxes if s["running"]),
-        "needs_human_action": len(human_actions),
-        "tabs_total": len(flat_tabs),
-        "leases_active": sum(s["active_leases"] for s in sandboxes),
-        "free_slots_total": sum(s["free_slots"] for s in sandboxes),
-        "active_tasks": len(active_tasks),
-        "missions_total": missions["total"],
-        "missions_done": missions["counts"]["DONE"],
-        "missions_in_progress": missions["counts"]["IN_PROGRESS"],
-        "missions_pending": missions["counts"]["PENDING"],
-        "needs_human_action_count": len(needs_human),
-    }
+    needs_human = _collect_snapshot_human_actions(root, sandboxes, patrol)
+    summary = _build_snapshot_summary(sandboxes, flat_tabs, active_tasks, missions, needs_human)
     return {
         "ok": True,
         "generated_at": utc_now_iso(),
         "summary": summary,
-        "needs_human_action": human_actions,
+        "needs_human_action": needs_human,
         "sandboxes": sandboxes,
         "tabs": flat_tabs,
         "tasks": active_tasks,
         "missions": missions,
-        "needs_human_action": needs_human,
         "patrol": patrol,
         "dispatcher": dispatcher,
         "meta_triage": meta_triage,

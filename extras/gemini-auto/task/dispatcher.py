@@ -83,7 +83,6 @@ _IN_NONBLOCK = 0x00000800
 _IN_CLOEXEC = 0x00080000
 _IN_WATCH_MASK = 0x00000002 | 0x00000008 | 0x00000080 | 0x00000100
 
-
 @dataclass(frozen=True)
 class DispatcherConfig:
     target_concurrency: int = DEFAULT_TARGET_CONCURRENCY
@@ -94,14 +93,12 @@ class DispatcherConfig:
     dry_run: bool = False
     force: bool = False
 
-
 def _load_libc():
     try:
         name = ctypes.util.find_library("c") or "libc.so.6"
         return ctypes.CDLL(name, use_errno=True)
     except OSError:
         return None
-
 
 def _drain_fd(fd: int) -> None:
     while True:
@@ -110,7 +107,6 @@ def _drain_fd(fd: int) -> None:
                 return
         except OSError:
             return
-
 
 class LeaseEventWatcher:
     """Wait/poll-free OS event watcher using Linux inotify + self-pipe fallback."""
@@ -187,7 +183,6 @@ class LeaseEventWatcher:
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
-
 def _read_json_dict(path: pathlib.Path) -> Optional[dict]:
     if not path.is_file():
         return None
@@ -196,7 +191,6 @@ def _read_json_dict(path: pathlib.Path) -> Optional[dict]:
     except (OSError, json.JSONDecodeError):
         return None
     return doc if isinstance(doc, dict) else None
-
 
 def _load_efficiency(root: pathlib.Path) -> Optional[dict]:
     patrol = _read_json_dict(root / PATROL_STATUS_FILE)
@@ -589,13 +583,16 @@ def _index_missions_with_repo_guard(doc: dict) -> tuple:
         nodes.append(mission_from_dict(stub))
     return nodes, repo_blocked
 
+def _collect_live_accounts(store: TaskStore, conf: DispatcherConfig, client_factory: Callable, now_ts: float) -> tuple:
+    snaps = list_account_snapshots(root=store.root, client_factory=client_factory)
+    if not conf.dry_run:
+        clear_recovered_captcha_cooldowns(QuotaStore(root=store.root), snaps)
+    in_flight, latest_ext = collect_in_flight_leases(store.root), latest_ext_version(snaps)
+    accounts = [build_account_budget(s, latest_ext=latest_ext, now_ts=now_ts, in_flight_meta=in_flight.get(s["name"])) for s in snaps]
+    policy = build_budget_policy(store.root, target_concurrency=conf.target_concurrency, max_concurrency=conf.max_concurrency, now_ts=now_ts)
+    return snaps, accounts, policy
 
-def _plan_locked_missions(
-    store: TaskStore,
-    conf: DispatcherConfig,
-    client_factory: Callable,
-    efficiency: Optional[dict],
-) -> Optional[tuple]:
+def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, client_factory: Callable, efficiency: Optional[dict]) -> Optional[tuple]:
     mpath = store.root / DEFAULT_MISSIONS_FILE
     lock_ctx = nullcontext() if conf.dry_run else _FileLock(store.root / ".missions.lock")
     with lock_ctx:
@@ -604,15 +601,11 @@ def _plan_locked_missions(
             return None
         transitions = reconcile_running_missions(store, doc, conf, client_factory=client_factory)
         mem_changed = _reconcile_terminal_memory_outcomes(doc, store.root, conf.dry_run)
-        lease_gc = reconcile_live_leases(store, client_factory=client_factory, missions_doc=doc) if not conf.dry_run else {"reaped": [], "reaped_count": 0, "reaped_task_ids": [], "reaped_lease_ids": [], "grace_skipped": []}
+        empty_gc = {"reaped": [], "reaped_count": 0, "reaped_task_ids": [], "reaped_lease_ids": [], "grace_skipped": []}
+        lease_gc = empty_gc if conf.dry_run else reconcile_live_leases(store, client_factory=client_factory, missions_doc=doc)
         now_ts = time.time()
         nodes, repo_blocked = _index_missions_with_repo_guard(doc)
-        snaps = list_account_snapshots(root=store.root, client_factory=client_factory)
-        if not conf.dry_run:
-            clear_recovered_captcha_cooldowns(QuotaStore(root=store.root), snaps)
-        in_flight, latest_ext = collect_in_flight_leases(store.root), latest_ext_version(snaps)
-        accounts = [build_account_budget(s, latest_ext=latest_ext, now_ts=now_ts, in_flight_meta=in_flight.get(s["name"])) for s in snaps]
-        policy = build_budget_policy(store.root, target_concurrency=conf.target_concurrency, max_concurrency=conf.max_concurrency, now_ts=now_ts)
+        snaps, accounts, policy = _collect_live_accounts(store, conf, client_factory, now_ts)
         eff = _load_efficiency(store.root) if efficiency is None else efficiency
         plan = plan_dispatch(nodes, accounts, policy=policy, efficiency=eff, now_ts=now_ts)
         dispatched, post_blocked = _apply_plan_dispatches(store, doc, plan, conf, client_factory)
@@ -621,7 +614,6 @@ def _plan_locked_missions(
             write_missions_compacted(mpath, doc)
         human_actions = collect_needs_human_action({"sandboxes": snaps, "repo_blocked": repo_blocked, "missions": doc.get("missions") or ()})
     return transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc, human_actions), policy
-
 
 class _NonBlockingFileLock:
     def __init__(self, lock_path: pathlib.Path):
@@ -648,7 +640,6 @@ class _NonBlockingFileLock:
             finally:
                 os.close(self._fd)
                 self._fd = None
-
 
 def detect_dispatcher_stale_anomaly(
     root: pathlib.Path,
@@ -682,7 +673,6 @@ def detect_dispatcher_stale_anomaly(
         "count": len(ready),
         "window_sec": threshold,
     }
-
 
 def _dispatch_once_unlocked(
     store: TaskStore,
@@ -721,7 +711,6 @@ def _dispatch_once_unlocked(
         _save_dispatcher_state(store.root, summary)
     return summary
 
-
 def dispatch_once(
     store: TaskStore,
     cfg: Optional[DispatcherConfig] = None,
@@ -736,10 +725,8 @@ def dispatch_once(
             return {"ok": True, "configured": True, "skipped": True, "reason": "dispatcher_busy", "dispatched": [], "wakes_dispatched": [], "scheduling_llm_turns": 0}
         return _dispatch_once_unlocked(store, conf, client_factory, efficiency)
 
-
 def build_default_watch_dirs(root: pathlib.Path) -> list:
     return [pathlib.Path(root), ensure_spool_dirs(root)["inbox"]] + [ctx.state_dir for ctx in list_accounts(root)]
-
 
 def run_event_loop(
     store: TaskStore,
@@ -770,7 +757,6 @@ def run_event_loop(
             active_watcher.close()
     return {"ok": True, "has_inotify": active_watcher.has_inotify, **stats, "last_cycle": last_result}
 
-
 def _build_dispatcher_config(act: str, opts: dict) -> DispatcherConfig:
     target = max(1, int(opts.get("target_concurrency") or DEFAULT_TARGET_CONCURRENCY))
     max_conc = max(1, int(opts.get("max_concurrency") or target))
@@ -783,7 +769,6 @@ def _build_dispatcher_config(act: str, opts: dict) -> DispatcherConfig:
         dry_run=dry_run,
         force=bool(opts.get("force", False)),
     )
-
 
 def cmd_dispatch(
     store: TaskStore,

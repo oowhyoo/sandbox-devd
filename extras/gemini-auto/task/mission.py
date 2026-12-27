@@ -515,6 +515,20 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     return int_res
 
 
+def _finalize_done_side_effects(
+    store: TaskStore,
+    root: pathlib.Path,
+    last_task_id: str,
+    report_ctx: tuple,
+    client_factory: Callable,
+) -> tuple:
+    from task.lease_gc import release_task_lease_quietly
+
+    report_snapshot, notes, int_res = report_ctx
+    lease_released = release_task_lease_quietly(store, last_task_id, client_factory) if last_task_id else False
+    report_path = append_mission_report(root, report_snapshot, notes=notes, extra={"integration": int_res} if int_res else None)
+    return lease_released, report_path
+
 def _cmd_mission_done(
     store: TaskStore,
     mpath: pathlib.Path,
@@ -542,33 +556,28 @@ def _cmd_mission_done(
         archived = write_missions_compacted(mpath, fresh)
         done_count = len(read_done_ids(fresh))
         rearmed = _find_mission_by_id(fresh.get("missions") or [], mid)
-    from task.lease_gc import release_task_lease_quietly
-
-    lease_released = release_task_lease_quietly(store, last_task_id, client_factory) if last_task_id else False
-    report_path = append_mission_report(
-        mpath.parent,
-        report_snapshot,
-        notes=notes,
-        extra={"integration": int_res} if int_res else None,
+    lease_released, report_path = _finalize_done_side_effects(
+        store, mpath.parent, last_task_id, (report_snapshot, notes, int_res), client_factory,
     )
+    return _build_mission_done_payload(mid, final_status, verified, {
+        "archived_count": archived, "done_ids_count": done_count, "lease_released": lease_released,
+        "report_path": str(report_path), "rearmed": rearmed, "last_task_id": last_task_id, "integration": int_res,
+    })
+
+
+def _build_mission_done_payload(mid: str, final_status: str, verified: bool, meta: dict) -> dict:
     out = {
-        "ok": True,
-        "action": "done",
-        "id": mid,
-        "status": final_status,
-        "verified": verified,
-        "archived_count": archived,
-        "done_ids_count": done_count,
-        "lease_released": lease_released,
-        "report_path": str(report_path),
+        "ok": True, "action": "done", "id": mid, "status": final_status, "verified": verified,
+        "archived_count": meta["archived_count"], "done_ids_count": meta["done_ids_count"],
+        "lease_released": meta["lease_released"], "report_path": meta["report_path"],
     }
-    if rearmed is not None:
+    if meta.get("rearmed") is not None:
         out["rearmed"] = True
-        out["next_run_at"] = str(rearmed.get("run_at") or "")
-    if lease_released:
-        out["released_task_id"] = last_task_id
-    if int_res is not None:
-        out["integration"] = int_res
+        out["next_run_at"] = str(meta["rearmed"].get("run_at") or "")
+    if meta.get("lease_released"):
+        out["released_task_id"] = meta["last_task_id"]
+    if meta.get("integration") is not None:
+        out["integration"] = meta["integration"]
     return out
 
 

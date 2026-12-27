@@ -34,7 +34,6 @@ _FAILED_UPSTREAM_STATES = frozenset({"FAILED", "BLOCKED", "HALTED", "DEADLOCKED"
 _EXCEPTION_STATES = frozenset({"HALTED", "DEADLOCKED", "FAILED"})
 _DEMAND_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING"})
 
-
 class WakeTrigger(str, Enum):
     """Exact 4 semantic-brain wake triggers authorized by ADR-009."""
 
@@ -42,7 +41,6 @@ class WakeTrigger(str, Enum):
     ANTI_LAZINESS_VERIFICATION = "anti_laziness_verification"
     DEADLOCK_EXCEPTION = "deadlock_exception"
     PARADIGM_RFC_REFLECTION = "paradigm_rfc_reflection"
-
 
 @dataclass(frozen=True)
 class MissionNode:
@@ -63,7 +61,6 @@ class MissionNode:
     run_at: str = ""
     recur: str = ""
     halt_reason: str = ""
-
 
 @dataclass(frozen=True)
 class AccountBudget:
@@ -98,7 +95,6 @@ class AccountBudget:
             return max(0, self.active_worker_leases)
         return max(0, self.active_leases - self.active_control_leases)
 
-
 @dataclass(frozen=True)
 class BudgetPolicy:
     target_concurrency: int = DEFAULT_TARGET_CONCURRENCY
@@ -114,14 +110,12 @@ class BudgetPolicy:
     model_5h_costs: tuple = DEFAULT_MODEL_5H_COSTS
     max_turns_5h_per_account: int = DEFAULT_MAX_TURNS_5H
 
-
 @dataclass(frozen=True)
 class PacingSummary:
     state: str
     effective_concurrency: int
     target_concurrency: int
     reason: str
-
 
 @dataclass(frozen=True)
 class DispatchDecision:
@@ -134,14 +128,12 @@ class DispatchDecision:
     projected_5h_pct: Optional[float] = None
     mins_to_5h_reset: Optional[float] = None
 
-
 @dataclass(frozen=True)
 class SkippedMission:
     mission_id: str
     reason: str
     detail: str = ""
     next_refresh_at: str = ""
-
 
 @dataclass(frozen=True)
 class WakeEvent:
@@ -150,7 +142,6 @@ class WakeEvent:
     recommended_model: str
     reason: str
     state_fingerprint: str = ""
-
 
 @dataclass(frozen=True)
 class SchedulePlan:
@@ -679,7 +670,8 @@ def _verify_ids(nodes: Sequence[MissionNode]) -> tuple:
     return tuple(sorted(n.id for n in nodes if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)))
 
 
-def evaluate_wake_triggers(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, efficiency: Optional[Mapping] = None, stalled_queue: bool = False, now_ts: Optional[float] = None) -> list:
+def _evaluate_wake_triggers(nodes: Sequence[MissionNode], dag_issues: tuple, efficiency: Optional[Mapping], stalled_queue: bool, now_ts: Optional[float]) -> list:
+    cycles, missing_deps = dag_issues
     events = []
     decomp = tuple(sorted(n.id for n in nodes if n.status == "PENDING" and n.needs_decomposition))
     if decomp:
@@ -697,10 +689,8 @@ def evaluate_wake_triggers(nodes: Sequence[MissionNode], cycles: Sequence[tuple]
         events.append(WakeEvent(WakeTrigger.PARADIGM_RFC_REFLECTION, (), "helium", "sustained efficiency alert warrants RFC reflection", fp))
     return events
 
-
 def evaluate_wake_triggers(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, efficiency: Optional[Mapping] = None, stalled_queue: bool = False) -> list:
     return _evaluate_wake_triggers(nodes, (cycles, missing_deps), efficiency, stalled_queue, None)
-
 
 def _is_quota_deferral_escalated(sig: Mapping, pending: int, active: int) -> bool:
     if int(sig.get("quota_alerts") or 0) > 0:
@@ -708,7 +698,6 @@ def _is_quota_deferral_escalated(sig: Mapping, pending: int, active: int) -> boo
     pacing = str(sig.get("pacing_state") or "normal").strip().lower()
     deferred = int(sig.get("deferred_count") or 0)
     return (pacing == "deferred" and (pending > 0 or deferred > 0)) or (deferred > 0 and active == 0)
-
 
 def _has_unhandled_halt_or_deadlock(missions: Sequence[MissionNode], sig: Mapping, active: int, pending: int) -> bool:
     if int(sig.get("orphaned_halted_leases") or 0) > 0:
@@ -720,7 +709,6 @@ def _has_unhandled_halt_or_deadlock(missions: Sequence[MissionNode], sig: Mappin
     runnable_pending = sum(1 for m in missions if m.status == "PENDING" and m.id not in sched_ids)
     stalled = active == 0 and runnable_pending > 0 and (not ready or bool(sig.get("repo_blocked_all")))
     return bool(_deadlock_mission_ids(missions, cycles, missing, stalled, now_ts=now_ts))
-
 
 def evaluate_commander_wake_gate(missions: Sequence[MissionNode], signals: Optional[Mapping] = None) -> tuple:
     sig = signals if isinstance(signals, Mapping) else {}
@@ -738,10 +726,8 @@ def evaluate_commander_wake_gate(missions: Sequence[MissionNode], signals: Optio
         triggers.append("dispatcher_stale")
     return tuple(triggers)
 
-
 def _has_lock_conflict(candidate_lock: str, held_locks: Sequence[str]) -> bool:
     return any(locks_conflict(candidate_lock, held) for held in held_locks)
-
 
 def _try_admit_mission(node: MissionNode, held_locks: Sequence[str], sim_accounts: Sequence[AccountBudget], policy: BudgetPolicy, now_ts: Optional[float] = None) -> tuple:
     lock_key = derive_lock_key(node)
@@ -756,7 +742,6 @@ def _try_admit_mission(node: MissionNode, held_locks: Sequence[str], sim_account
     reason = routing_reason_for_account(chosen_acct, policy)
     proj = compute_projected_5h_pct(chosen_acct, policy)
     return DispatchDecision(node.id, acct_name, eff_model, downshifted, lock_key, reason, proj, chosen_acct.mins_to_5h_reset), None
-
 
 def _select_ready_batch(ready: Sequence[MissionNode], held_locks: list, sim_accounts: list, policy: BudgetPolicy, cap_slots: tuple) -> tuple:
     cap, slots_left, now_ts = cap_slots
@@ -777,17 +762,21 @@ def _select_ready_batch(ready: Sequence[MissionNode], held_locks: list, sim_acco
         slots_left -= 1
     return dispatches, skipped
 
+def _has_actionable_pending(missions: Sequence[MissionNode], sched_ids: set, human_ids: set) -> bool:
+    for m in missions:
+        if m.status == "PENDING" and m.id not in sched_ids and not any(d in human_ids for d in m.depends_on):
+            return True
+    return False
 
 def _is_queue_stalled(missions: Sequence[MissionNode], ready: Sequence[MissionNode], skipped: Sequence[SkippedMission], active_count: int) -> bool:
-    sched_ids = {s.mission_id for s in skipped if s.reason == "scheduled_wait"}
-    if active_count > 0 or not any(m.status == "PENDING" and m.id not in sched_ids for m in missions):
+    if active_count > 0:
         return False
+    sched_ids = {s.mission_id for s in skipped if s.reason == "scheduled_wait"}
     human_ids = {m.id for m in missions if _is_human_blocked_node(m)}
-    if not any(m.status == "PENDING" and not any(d in human_ids for d in m.depends_on) for m in missions):
+    if not _has_actionable_pending(missions, sched_ids, human_ids):
         return False
     deferred_ids = {s.mission_id for s in skipped if s.reason == "DEFERRED_QUOTA_WAIT"}
     return not (bool(ready) and all(n.id in deferred_ids for n in ready))
-
 
 def plan_dispatch(missions: Sequence[MissionNode], accounts: Sequence[AccountBudget], policy: Optional[BudgetPolicy] = None, efficiency: Optional[Mapping] = None, now_ts: Optional[float] = None) -> SchedulePlan:
     pol = policy or BudgetPolicy()
@@ -802,5 +791,5 @@ def plan_dispatch(missions: Sequence[MissionNode], accounts: Sequence[AccountBud
     dispatches, batch_skipped = _select_ready_batch(ready, held_locks, sim_accounts, pol, (cap, slots_left, now_ts))
     skipped.extend(batch_skipped)
     stalled = _is_queue_stalled(missions, ready, skipped, len(running_nodes) + len(dispatches))
-    wakes = evaluate_wake_triggers(missions, cycles, missing_deps, efficiency=efficiency, stalled_queue=stalled, now_ts=now_ts)
+    wakes = _evaluate_wake_triggers(missions, (cycles, missing_deps), efficiency, stalled, now_ts)
     return SchedulePlan(tuple(dispatches), tuple(skipped), tuple(wakes), tuple(cycles), missing_deps, tuple(sorted(set(held_locks))), len(running_nodes) + len(dispatches), pacing)
