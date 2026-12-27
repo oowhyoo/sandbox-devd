@@ -637,15 +637,15 @@ def detect_dispatcher_stale_anomaly(
     raw = doc.get("missions") if doc else None
     if not isinstance(raw, list):
         return None
+    ref_now = time.time() if now_ts is None else float(now_ts)
     all_nodes = [mission_from_dict(m) for m in raw if isinstance(m, dict)]
     all_nodes.extend(mission_from_dict(s) for s in build_done_id_stubs(doc))
-    ready, _ = resolve_ready_missions(all_nodes)
+    ready, _ = resolve_ready_missions(all_nodes, now_ts=ref_now)
     if not ready:
         return None
     state = _read_json_dict(pathlib.Path(root) / DISPATCHER_STATE_FILE) or {}
     updated_raw = str(state.get("updated_at") or "")
     updated_ts = parse_iso_ts(updated_raw)
-    ref_now = time.time() if now_ts is None else float(now_ts)
     threshold = max(1, int(max_age_sec))
     if updated_ts is not None and (ref_now - updated_ts) <= threshold:
         return None

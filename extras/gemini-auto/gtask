@@ -390,6 +390,23 @@ def _handle_patrol(args) -> int:
     return 0
 
 
+def _fmt_mission_sched(m: dict, sep: str) -> str:
+    parts = [f"{k}={m[k]}" for k in ("run_at", "recur") if m.get(k)]
+    return (sep + sep.join(parts)) if parts else ""
+
+
+def _format_mission_ls(res: dict) -> str:
+    cfg = res.get('config') or {}
+    done_n = int(res.get('done_ids_count') or len(res.get('done_ids') or []))
+    lines = [f"[gtask] Missions (enabled={cfg.get('enabled')} ticks={cfg.get('ticks_completed', 0)}/{cfg.get('max_total_ticks', 48)} done_archived={done_n}):"]
+    for m in res.get('missions') or []:
+        lines.append(
+            f"  - {m.get('id')} | P{m.get('priority', 50)} | {m.get('status')} | "
+            f"{m.get('model', 'helium')} | att={m.get('attempts', 0)}{_fmt_mission_sched(m, ' | ')} | {m.get('repo', '')} | {m.get('title', '')}"
+        )
+    return '\n'.join(lines)
+
+
 def _format_mission(res: dict) -> str:
     if not res.get('configured', True):
         return '[gtask] No missions.json configured.'
@@ -400,23 +417,14 @@ def _format_mission(res: dict) -> str:
         return f"[gtask] Mission tick: {res.get('outcome')}"
     if act == 'done':
         suffix = ' (already archived)' if res.get('already_done') else f" (archived={res.get('archived_count', 0)}, done_ids={res.get('done_ids_count', 0)})"
-        return f"[gtask] Mission {res.get('id')} marked DONE{suffix}."
+        rearm = f" -> re-armed run_at={res['next_run_at']}" if res.get('rearmed') else ""
+        return f"[gtask] Mission {res.get('id')} marked DONE{suffix}{rearm}."
     if act == 'add':
         m = res.get('mission') or {}
-        return f"[gtask] Mission {res.get('id')} added (P{m.get('priority', 50)}, {m.get('model', 'helium')}, {m.get('repo', '')})."
+        return f"[gtask] Mission {res.get('id')} added (P{m.get('priority', 50)}, {m.get('model', 'helium')}, {m.get('repo', '')}{_fmt_mission_sched(m, ', ')})."
     if act == 'compact':
         return f"[gtask] Compacted missions.json (archived={res.get('archived_count', 0)}, active={res.get('active_count', 0)}, done_ids={res.get('done_ids_count', 0)})."
-    cfg = res.get('config') or {}
-    done_n = int(res.get('done_ids_count') or len(res.get('done_ids') or []))
-    lines = [
-        f"[gtask] Missions (enabled={cfg.get('enabled')} ticks={cfg.get('ticks_completed', 0)}/{cfg.get('max_total_ticks', 48)} done_archived={done_n}):"
-    ]
-    for m in res.get('missions') or []:
-        lines.append(
-            f"  - {m.get('id')} | P{m.get('priority', 50)} | {m.get('status')} | "
-            f"{m.get('model', 'helium')} | att={m.get('attempts', 0)} | {m.get('repo', '')} | {m.get('title', '')}"
-        )
-    return '\n'.join(lines)
+    return _format_mission_ls(res)
 
 
 def _handle_mission(args) -> int:
@@ -444,6 +452,8 @@ def _handle_mission(args) -> int:
         'severity': args.severity,
         'worktree': args.worktree,
         'read_only': args.read_only,
+        'run_at': args.run_at,
+        'recur': args.recur,
     }
     res = cmd_mission(store, action=args.action, opts=opts)
     _emit(res, args.json, _format_mission(res))
@@ -609,6 +619,8 @@ def _add_control_parsers(sub) -> None:
     p_miss.add_argument("--severity", default="", help="Optional severity (P0 exempts self-infra cap)")
     p_miss.add_argument("--worktree", default="", help="Optional explicit worktree path")
     p_miss.add_argument("--read-only", action="store_true", help="Mark mission as read-only")
+    p_miss.add_argument("--run-at", default="", help="Optional ISO-8601 scheduled start time (UTC or offset)")
+    p_miss.add_argument("--recur", default="", help="Optional recurrence (daily@HH:MM, weekly@MON,FRI@HH:MM, every:Nh/Nd)")
     p_miss.add_argument("--notes", default="", help="Completion notes for done")
     p_miss.add_argument("--verified", action="store_true", help="Mark mission as Critic-verified for done")
     p_miss.add_argument("--all", dest="show_all", action="store_true", help="Include archived DONE missions in ls")

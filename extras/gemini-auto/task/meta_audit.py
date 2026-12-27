@@ -6,6 +6,7 @@ from typing import Callable, Optional
 from swarm.lease_client import UnixLeaseClient
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.mission import _is_self_infra_card, read_missions_with_archive
+from task.schedule import is_time_deferred
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.store import (
     TaskError,
@@ -120,7 +121,7 @@ def _mission_lock_key(mission: dict, idx: int) -> str:
     return f"mission:{mid}"
 
 
-def _inspect_mission_demand(root: pathlib.Path) -> tuple:
+def _inspect_mission_demand(root: pathlib.Path, now_ts: Optional[float] = None) -> tuple:
     p = root / "missions.json"
     if not p.is_file():
         return 0, 0, 0, 0
@@ -131,23 +132,21 @@ def _inspect_mission_demand(root: pathlib.Path) -> tuple:
     items = doc.get("missions") if isinstance(doc, dict) else []
     if not isinstance(items, list):
         return 0, 0, 0, 0
-    done = 0
-    demand = 0
-    repo_keys = set()
+    done, demand, repo_keys = 0, 0, set()
     for idx, m in enumerate(items):
         if not isinstance(m, dict):
             continue
         st = str(m.get("status") or "").upper()
         if st == "DONE":
             done += 1
-        elif st in _DEMAND_STATES:
+        elif st in _DEMAND_STATES and not (st == "PENDING" and is_time_deferred(m.get("run_at"), now_ts)):
             demand += 1
             repo_keys.add(_mission_lock_key(m, idx))
     return done, len(items), demand, len(repo_keys)
 
 
-def _count_mission_demand(root: pathlib.Path) -> tuple:
-    done, total, demand, _ = _inspect_mission_demand(root)
+def _count_mission_demand(root: pathlib.Path, now_ts: Optional[float] = None) -> tuple:
+    done, total, demand, _ = _inspect_mission_demand(root, now_ts=now_ts)
     return done, total, demand
 
 
@@ -218,7 +217,7 @@ def compute_system_efficiency_metrics(
 ) -> dict:
     ts_now = time.time() if now_ts is None else float(now_ts)
     rows = _load_recent_patrol_rows(root, ts_now, window_sec)
-    done_cnt, total_cnt, demand_cnt, distinct_repos = _inspect_mission_demand(root)
+    done_cnt, total_cnt, demand_cnt, distinct_repos = _inspect_mission_demand(root, now_ts=ts_now)
     quiescent = demand_cnt == 0
     eff_min_conc = _effective_min_concurrency(distinct_repos)
     if not rows:

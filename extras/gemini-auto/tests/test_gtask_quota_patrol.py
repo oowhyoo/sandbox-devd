@@ -618,7 +618,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             self.assertIn("efficiency_alert=True", prompt)
             self.assertNotIn("PARADIGM-QUESTIONING MANDATE", prompt)
             self.assertIn("gtask snapshot --json", prompt)
-            self.assertIn("NEVER auto-inject P5-P15", prompt)
+            self.assertIn("never P5-P15", prompt)
 
     def test_meta_audit_drained_queue_suppresses_false_positive_alert(self):
         from task.meta_audit import _build_meta_prompt, compute_system_efficiency_metrics
