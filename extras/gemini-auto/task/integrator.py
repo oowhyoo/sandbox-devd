@@ -240,7 +240,45 @@ def _integrate_into_epic_branch(
     return _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
 
 
-def integrate_verified_mission(mission: dict) -> dict:
+def _retry_after_primary_commit(
+    git_root: pathlib.Path,
+    repo_raw: str,
+    mission: dict,
+    commit_opts: Optional[dict],
+) -> dict:
+    from task.primary_commit import commit_primary_checkout
+
+    branch = str(mission.get("worktree_branch", "")).strip()
+    commit_res = commit_primary_checkout(repo_raw, opts=commit_opts)
+    primary_state = inspect_repo_state(repo_raw)
+    primary_branch = str(primary_state.get("branch", ""))
+    if commit_res.get("status") not in ("COMMITTED", "CLEAN"):
+        reason = f"primary_commit_{commit_res.get('reason') or 'halted'}"
+        return _needs_merge_result(mission, primary_branch, reason, {"primary_commit": commit_res})
+    primary_head, branch_head, merge_base, summary, changed = _resolve_branch_diff(git_root, branch)
+    if primary_head is None:
+        return _needs_merge_result(mission, primary_branch, "branch_not_found", {"primary_commit": commit_res})
+    commit_count = _count_ahead(git_root, merge_base, branch_head)
+    base_meta = {
+        "commit_count": commit_count,
+        "diff_summary": summary,
+        "changed_files": changed[:_MAX_REPORTED_FILES],
+        "primary_commit": commit_res,
+    }
+    blocked = _preflight_integration(mission, primary_state, base_meta, changed)
+    if blocked is not None:
+        return blocked
+    ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base)
+    if not ok:
+        return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
+    return _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
+
+
+def integrate_verified_mission(
+    mission: dict,
+    auto_commit_primary: bool = False,
+    commit_opts: Optional[dict] = None,
+) -> dict:
     """Safely integrate a verified worktree mission into epic/<id> or primary branch, else NEEDS_MERGE."""
     branch = str(mission.get("worktree_branch", "")).strip()
     repo_raw = str(mission.get("repo", "")).strip()
@@ -264,6 +302,8 @@ def integrate_verified_mission(mission: dict) -> dict:
         return _finalize_no_changes(repo_raw, mission, primary_branch, {"integrated_sha": primary_head[:7], **base_meta})
     blocked = _preflight_integration(mission, primary_state, base_meta, changed)
     if blocked is not None:
+        if auto_commit_primary and blocked.get("reason") == "primary_checkout_dirty":
+            return _retry_after_primary_commit(git_root, repo_raw, mission, commit_opts)
         return blocked
     ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base)
     if not ok:
