@@ -190,6 +190,7 @@ class ExtensionBridge:
     def __init__(self, cfg: Optional[BridgeConfig] = None):
         self.cfg, now = cfg or BridgeConfig(), time.time()
         self.mode, self.max_tabs = os.environ.get("GAUTO_MODE", "guard"), max(2, int(os.environ.get("GAUTO_MAX_TABS", "8")))
+        self.passive_guard = os.environ.get("GAUTO_PASSIVE_GUARD", "").strip().lower() in ("1", "true", "yes")
         self.ttl_sec, self.idle_sec = int(os.environ.get("GAUTO_TTL_SEC", "0")), int(os.environ.get("GAUTO_IDLE_SEC", "0"))
         self.mode_started_ts, self.standby_reason, self.control_sig = now, None, None
         self.auth_required_since, self.dirty, self.stopping = 0.0, True, False
@@ -210,7 +211,7 @@ class ExtensionBridge:
                 approved, refreshes = int(prev.get("total_approved") or 0), int(prev.get("total_dead_stream_refreshes") or 0)
             except Exception:
                 pass
-        return {"auth_state": "CHECKING", "captcha_halt": False, "signed_in_account": None, "active_leases": 0, "last_activity_ts": now, "total_approved": approved, "total_refreshes": refreshes, "ext_version": None, "usage": None, "warm_pool": None, "tabs": []}
+        return {"auth_state": "CHECKING", "captcha_halt": False, "passive_guard": self.passive_guard, "signed_in_account": None, "sidebar_hot": [], "active_leases": 0, "last_activity_ts": now, "total_approved": approved, "total_refreshes": refreshes, "ext_version": None, "usage": None, "warm_pool": None, "tabs": []}
 
     def _recent_refreshes_24h(self, now: float) -> int:
         cutoff = now - _REFRESH_WINDOW_SEC
@@ -248,7 +249,7 @@ class ExtensionBridge:
             "running": bool(running and not self.stopping), "stop_reason": self.standby_reason,
             "needs_human_action": bool(self.summary["captcha_halt"] or self.summary["auth_state"] == "AUTH_REQUIRED" or self.standby_reason in ("captcha_challenge", "auth_required")),
             "ws_connected": bool(self.ws_ready.is_set()),
-            "auth_state": self.summary["auth_state"], "signed_in_account": self.summary["signed_in_account"], "active_leases": int(self.summary["active_leases"]),
+            "auth_state": self.summary["auth_state"], "passive_guard": bool(self.passive_guard), "signed_in_account": self.summary["signed_in_account"], "sidebar_hot": list(self.summary.get("sidebar_hot") or []), "active_leases": int(self.summary["active_leases"]),
             "total_approved": int(self.summary["total_approved"]), "total_dead_stream_refreshes": int(self.summary["total_refreshes"]),
             "dead_stream_refreshes_24h": self._recent_refreshes_24h(now),
             "ext_version": self.summary.get("ext_version"),
@@ -262,7 +263,7 @@ class ExtensionBridge:
             self.dirty = True
 
     def _mode_frame(self) -> dict:
-        return {"id": "mode", "type": "SET_MODE", "mode": self.mode, "stop_reason": self.standby_reason, "max_tabs": self.max_tabs, "app_origin": self.cfg.app_origin, "tab_stagger_sec": self.cfg.tab_stagger_sec, "total_approved": self.summary["total_approved"], "total_refreshes": self.summary["total_refreshes"]}
+        return {"id": "mode", "type": "SET_MODE", "mode": self.mode, "stop_reason": self.standby_reason, "max_tabs": self.max_tabs, "passive_guard": bool(self.passive_guard), "app_origin": self.cfg.app_origin, "tab_stagger_sec": self.cfg.tab_stagger_sec, "total_approved": self.summary["total_approved"], "total_refreshes": self.summary["total_refreshes"]}
 
     async def _send_ws_json(self, doc: dict) -> bool:
         if not self.ws_writer or self.ws_writer.is_closing():
@@ -289,6 +290,8 @@ class ExtensionBridge:
         self.control_sig, self.mode = sig, str(cfg.get("mode") or self.mode)
         self.ttl_sec, self.idle_sec = int(cfg.get("ttl_sec", self.ttl_sec)), int(cfg.get("idle_sec", self.idle_sec))
         self.max_tabs = max(2, int(cfg.get("max_tabs", self.max_tabs)))
+        if "passive_guard" in cfg:
+            self.passive_guard = bool(cfg.get("passive_guard"))
         self.mode_started_ts = float(cfg.get("started_at") or now) if push else now
         self.standby_reason, self.dirty = None, True
         if self.mode == "guard":
@@ -360,7 +363,7 @@ class ExtensionBridge:
         warm_val = snap.get("warm_pool") if isinstance(snap.get("warm_pool"), dict) else self.summary.get("warm_pool")
         ext_ver = str(snap.get("ext_version") or self.summary.get("ext_version") or "").strip() or None
         self.summary.update({
-            "auth_state": new_auth, "captcha_halt": bool(snap.get("captcha_halt")), "signed_in_account": signed_in, "active_leases": int(snap.get("active_leases", 0)),
+            "auth_state": new_auth, "captcha_halt": bool(snap.get("captcha_halt")), "passive_guard": bool(snap.get("passive_guard", self.passive_guard)), "signed_in_account": signed_in, "sidebar_hot": list(snap.get("sidebar_hot") or []), "active_leases": int(snap.get("active_leases", 0)),
             "last_activity_ts": max(float(self.summary["last_activity_ts"]), float(snap.get("last_activity_ts") or 0.0)),
             "total_approved": int(snap.get("total_approved", self.summary["total_approved"])),
             "total_refreshes": int(snap.get("total_refreshes", self.summary["total_refreshes"])), "ext_version": ext_ver, "usage": usage_val, "warm_pool": warm_val, "tabs": list(snap.get("tabs") or []),

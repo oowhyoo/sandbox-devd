@@ -101,7 +101,11 @@
       }
       const hubNorm = `${ctx.getAppOrigin()}/app`;
       const allTabs = await chrome.tabs.query({});
-      return allTabs.find((t) => t.id && t.pinned && (t.url || '').startsWith(hubNorm)) || allTabs.find((t) => t.id && t.pinned) || null;
+      return allTabs.find((t) => {
+        if (!t?.id || !(t.url || '').startsWith(hubNorm)) return false;
+        const rec = ctx.getPoolRec ? ctx.getPoolRec(t.id) : null;
+        return !rec?.captchaChallenge && !rec?.authRequired;
+      }) || null;
     }
 
     async function readHubBaselineMode() {

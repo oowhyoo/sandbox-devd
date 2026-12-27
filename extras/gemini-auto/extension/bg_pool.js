@@ -8,10 +8,6 @@
   const FLAG_ESCALATE_MS = 15000;
   const MAX_STALE_SOFT_SYNCS = 3;
   const STALE_SOFT_SYNC_BACKOFF_MS = 300000;
-  const HUB_NET_ERR_COOLDOWN_MS = 45000;
-  const HUB_IDLE_RELOAD_MS = 180000;
-  const HUB_HEALTHY_IDLE_RELOAD_MS = 1800000;
-  const HUB_SAMPLE_STALE_MS = 60000;
   const HOT_PIN_MS = 600000;
   const REMOTE_STALL_MS = 120000;
   const DEAD_STREAM_MS = 15000;
@@ -58,20 +54,22 @@
     let captchaRecoverTimes = [];
     let lastTabOpenTs = 0;
     let totalRefreshes = 0;
-    let lastHubTabId = 0;
-    let lastHubNudgeTs = 0;
-    let lastHubReloadTs = Date.now();
+    let sidebarCarrierTabId = 0;
     let lastSidebarChangeTs = Date.now();
-    let hubNetErrorTs = 0;
     let reconciling = false;
     let signedInAccount = null;
+    let signedInAccountTabId = 0;
     let lastFocusedChallengeTabId = 0;
 
-    function resolveTabRole(tabId, isPinned) {
+    function passiveGuardEnabled() {
+      return ctx.isPassiveGuard ? Boolean(ctx.isPassiveGuard()) : false;
+    }
+
+    function resolveTabRole(tabId) {
       if (ctx.getLeaseIdForTab(tabId)) return 'LEASED';
       if (ctx.isWarmTab && ctx.isWarmTab(tabId)) return 'WARM';
       if (ctx.isHistoryTab && ctx.isHistoryTab(tabId)) return 'HISTORY';
-      return isPinned ? 'HUB' : 'PASSIVE';
+      return 'PASSIVE';
     }
 
     function isStaleFlag(r) {
@@ -88,19 +86,34 @@
       ctx.emitDiag(kind, severity, fields);
     }
 
+    function pickSidebarCarrierRec(managed = null) {
+      if (!passiveGuardEnabled()) return null;
+      const poolRecs = managed
+        ? managed.map((t) => byTabId.get(t.id)).filter(Boolean)
+        : Array.from(byTabId.values());
+      const healthy = poolRecs.filter((r) => r.hasAppShell && !r.authRequired && !r.captchaChallenge && !r.awaitingNewDocFrom);
+      if (healthy.length === 0) return null;
+      const withLinks = healthy.filter((r) => Array.isArray(r.sidebarLinks) && r.sidebarLinks.length > 0);
+      const list = withLinks.length > 0 ? withLinks : healthy;
+      list.sort((a, b) => (b.sampleTs - a.sampleTs));
+      const chosen = list[0];
+      sidebarCarrierTabId = chosen.tabId;
+      return chosen;
+    }
+
     function buildIncidentSnapshot(now = Date.now()) {
-      const hubRec = lastHubTabId ? byTabId.get(lastHubTabId) : null;
-      const hot = (hubRec?.sidebarLinks || []).filter((l) => (Number(l.priority) || 0) > 0).slice(0, 10).map((l) => ({
+      const carrierRec = pickSidebarCarrierRec();
+      const hot = (carrierRec?.sidebarLinks || []).filter((l) => (Number(l.priority) || 0) > 0).slice(0, 10).map((l) => ({
         chat_id: chatIdOf(l.url), title: String(l.label || '').slice(0, 60),
         rank: Number(l.rank) || 0, icons: Array.isArray(l.icons) ? l.icons.slice(0, 8) : [], priority: Number(l.priority) || 0
       }));
       const tabs = [];
       for (const r of byTabId.values()) {
-        const role = resolveTabRole(r.tabId, r.tabId === lastHubTabId);
+        const role = resolveTabRole(r.tabId);
         tabs.push({ chat_id: chatIdOf(r.url), role, state: r.stateLabel || 'INIT', dom_state: r.domState || 'IDLE', is_generating: Boolean(r.isGenerating), any_pending_card: Boolean(r.anyPendingCard), is_task_chat: Boolean(r.isTaskChat), active_streams: r.activeStreams.size });
         if (tabs.length >= 12) break;
       }
-      return { hub_sample_age_s: hubRec?.sampleTs ? Math.round((now - hubRec.sampleTs) / 1000) : null, sidebar_hot: hot, tabs };
+      return { hub_sample_age_s: carrierRec?.sampleTs ? Math.round((now - carrierRec.sampleTs) / 1000) : null, sidebar_hot: hot, tabs };
     }
 
     function diffSidebarSignals(links) {
@@ -193,10 +206,8 @@
     function onNetworkError(tabId, errorText = '') {
       const err = String(errorText || '');
       if (!err || err === 'net::ERR_ABORTED' || err === 'net::ERR_BLOCKED_BY_CLIENT') return;
-      const now = Date.now();
-      if (tabId === lastHubTabId) hubNetErrorTs = now;
       const r = byTabId.get(tabId);
-      if (r) r.netErrorTs = now;
+      if (r) r.netErrorTs = Date.now();
     }
 
     function onContentReport(tab, docId, report) {
@@ -239,20 +250,30 @@
         if (r.isGenerating || r.anyPendingCard) r.lastHotTs = now;
         ctx.noteActivity();
       }
-      if (Array.isArray(report.sidebarLinks) && (r.hasAppShell || report.sidebarLinks.length === 0)) {
+      if (passiveGuardEnabled() && !r.captchaChallenge && Array.isArray(report.sidebarLinks) && (r.hasAppShell || report.sidebarLinks.length === 0)) {
         r.sidebarLinks = report.sidebarLinks;
-        if (tab.pinned && r.hasAppShell && report.sidebarLinks.length > 0) {
+        if (r.hasAppShell && !r.authRequired && report.sidebarLinks.length > 0) {
+          sidebarCarrierTabId = tab.id;
           diffSidebarSignals(report.sidebarLinks);
         }
+      } else if (!passiveGuardEnabled() || r.authRequired || r.captchaChallenge) {
+        r.sidebarLinks = [];
       }
-      if (r.authRequired) r.sidebarLinks = [];
-      if (tab.pinned) {
-        if (r.authRequired) signedInAccount = null;
-        else if (report.signedInAccount !== undefined) {
-          const clean = typeof report.signedInAccount === 'string'
-            ? report.signedInAccount.replace(/\s+/g, ' ').trim().slice(0, 60)
-            : '';
-          signedInAccount = clean || null;
+      if (r.authRequired) {
+        if (signedInAccountTabId === 0 || signedInAccountTabId === tab.id) {
+          signedInAccount = null;
+          signedInAccountTabId = 0;
+        }
+      } else if (r.hasAppShell && !r.captchaChallenge && report.signedInAccount !== undefined) {
+        const clean = typeof report.signedInAccount === 'string'
+          ? report.signedInAccount.replace(/\s+/g, ' ').trim().slice(0, 60)
+          : '';
+        if (clean) {
+          signedInAccount = clean;
+          signedInAccountTabId = tab.id;
+        } else if (report.signedInAccount === null && (signedInAccountTabId === 0 || signedInAccountTabId === tab.id)) {
+          signedInAccount = null;
+          signedInAccountTabId = 0;
         }
       }
 
@@ -261,7 +282,7 @@
       const curNorm = normUrl(r.url);
       if (curNorm !== hubNorm) {
         r.hubLandedTs = 0;
-      } else if (!tab.pinned && !ctx.isLeased(tab.id) && r.hasAppShell && intNorm.startsWith(`${hubNorm}/`)) {
+      } else if (!ctx.isLeased(tab.id) && r.hasAppShell && intNorm.startsWith(`${hubNorm}/`)) {
         const awaitingHardEscalation = r.softSyncCount === 1 && (now - r.lastSyncTs) < (FLAG_ESCALATE_MS + REDIRECT_BOUNCE_DWELL_MS);
         if ((now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS || awaitingHardEscalation) {
           r.hubLandedTs = 0;
@@ -333,63 +354,20 @@
       }
     }
 
-    async function ensurePinnedHub(nonLeased, hubUrl, hubNorm, passiveBudget, staggerMs, now) {
-      const atHub = nonLeased.filter((t) => normUrl(t.url) === hubNorm && !ensureRec(t.id, t.url).authRequired);
-      const healthyAtHub = atHub.filter((t) => ensureRec(t.id, t.url).hasAppShell);
-      const chosen = healthyAtHub.find((t) => t.pinned) || healthyAtHub[0] || atHub.find((t) => t.pinned) || atHub[0];
-      if (chosen) {
-        lastHubTabId = chosen.id;
-        if (!chosen.pinned) {
-          await chrome.tabs.update(chosen.id, { pinned: true, autoDiscardable: false }).catch(() => {});
-          chosen.pinned = true;
-        }
-        for (const t of nonLeased) {
-          if (t.id !== chosen.id && t.pinned) {
-            await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
-            t.pinned = false;
-          }
-        }
-        return chosen;
-      }
-      if (authState === 'AUTH_REQUIRED' || (nonLeased.length > 0 && nonLeased.every((t) => ensureRec(t.id, t.url).authRequired))) {
-        return nonLeased[0] || null;
-      }
+    async function ensureStaticFallbackTab(managed, hubUrl, staggerMs, now) {
+      if (managed.length > 0 || authState === 'AUTH_REQUIRED') return null;
       if ((now - lastTabOpenTs) < staggerMs) return null;
-      if (nonLeased.length < passiveBudget) {
-        const created = await chrome.tabs.create({ url: hubUrl, pinned: true, active: false }).catch(() => null);
-        if (created?.id) {
-          lastHubTabId = created.id;
-          for (const t of nonLeased) {
-            if (t.id !== created.id && t.pinned) await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
-          }
-          lastTabOpenTs = now;
-          ensureRec(created.id, hubUrl);
-          ctx.emitEvent('hub_tab_opened', { url: hubUrl, target_id: String(created.id) });
-        }
-        return created;
-      }
-      const victim = nonLeased.find((t) => {
-        const r = ensureRec(t.id, t.url);
-        return !t.pinned && !r.isGenerating && !r.anyPendingCard && r.activeStreams.size === 0 && !r.captchaChallenge;
-      });
-      if (victim) {
-        lastHubTabId = victim.id;
-        markNavigating(victim.id, hubUrl);
-        await chrome.tabs.update(victim.id, { url: hubUrl, pinned: true }).catch(() => {});
-        victim.pinned = true;
-        for (const t of nonLeased) {
-          if (t.id !== victim.id && t.pinned) {
-            await chrome.tabs.update(t.id, { pinned: false }).catch(() => {});
-            t.pinned = false;
-          }
-        }
+      const created = await chrome.tabs.create({ url: hubUrl, pinned: false, active: false }).catch(() => null);
+      if (created?.id) {
         lastTabOpenTs = now;
-        ctx.emitEvent('hub_tab_opened', { url: hubUrl, target_id: String(victim.id) });
+        ensureRec(created.id, hubUrl);
+        ctx.emitEvent('fallback_tab_opened', { url: hubUrl, target_id: String(created.id) });
       }
-      return victim || null;
+      return created;
     }
 
     async function checkStallAndReload(tab, r, now) {
+      if (r.captchaChallenge || isCaptchaUrl(tab.url || r.url)) return;
       r.reloadTimes = r.reloadTimes.filter((ts) => (now - ts) < 3600000);
       if (r.reloadTimes.length < MAX_RELOADS_PER_HOUR) r.reloadBudgetExhausted = false;
       if (!r.isGenerating || r.anyPendingCard || (now - r.lastClickTs) < 25000) {
@@ -450,22 +428,21 @@
       return closedIds;
     }
 
-    async function syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now, leasedWorkers = []) {
+    async function syncPassiveWorkers(nonLeased, managed, passiveBudget, staggerMs, now, leasedWorkers = []) {
       const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
-      const hubId = hubTab?.id ?? null;
-      const isHubTab = (t) => Boolean(t.pinned || (hubId !== null && t.id === hubId));
-      const hubRec = hubTab ? ensureRec(hubTab.id, hubTab.url) : null;
-      const hubReady = Boolean(hubRec && hubRec.hasAppShell && !hubRec.awaitingNewDocFrom);
-      const links = hubReady ? hubRec.sidebarLinks : [];
-      const closedDupIds = await dedupePassiveTabs(nonLeased.filter((t) => !isHubTab(t)), hubNorm);
+      const carrierRec = pickSidebarCarrierRec(managed);
+      const sidebarReady = Boolean(carrierRec && carrierRec.hasAppShell && !carrierRec.awaitingNewDocFrom);
+      const links = sidebarReady ? carrierRec.sidebarLinks : [];
+      const closedDupIds = await dedupePassiveTabs(nonLeased, hubNorm);
       const activeNonLeased = closedDupIds.size ? nonLeased.filter((t) => !closedDupIds.has(t.id)) : nonLeased;
-      const passive = activeNonLeased.filter((t) => !isHubTab(t));
+      const passive = activeNonLeased;
       const prioByUrl = new Map(links.map((l) => [normUrl(l.url), Number(l.priority) || 0]));
 
       for (const t of [...passive, ...leasedWorkers]) {
         const r = ensureRec(t.id, t.url);
+        if (r.captchaChallenge || isCaptchaUrl(t.url || r.url)) continue;
         const effUrl = (r.intendedUrl && normUrl(r.intendedUrl) !== hubNorm) ? r.intendedUrl : r.url;
-        if (hubReady) {
+        if (sidebarReady) {
           const raw = prioByUrl.get(normUrl(effUrl)) || 0;
           r.sidebarPrio = raw;
           const inSyncGrace = (now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS;
@@ -516,7 +493,7 @@
         }
         if (normUrl(effUrl) !== hubNorm || !ctx.getLeaseIdForTab(t.id)) await checkStallAndReload(t, r, now);
       }
-      if (!hubReady) return;
+      if (!sidebarReady) return;
 
       for (const [bu, exp] of bouncedUrls.entries()) { if (exp <= now) bouncedUrls.delete(bu); }
       for (const l of links) {
@@ -534,8 +511,8 @@
       }
       const desired = links
         .filter((l) => (Number(l.priority) || 0) > 0 && normUrl(l.url) && !skip.has(normUrl(l.url)))
-        .sort((a, b) => (staleFlagUrls.has(normUrl(a.url)) ? 1 : 0) - (staleFlagUrls.has(normUrl(b.url)) ? 1 : 0))
-        .slice(0, Math.max(1, passiveBudget - 1));
+        .sort((a, b) => (staleFlagUrls.has(normUrl(a.url)) ? 1 : 0) - (staleFlagUrls.has(normUrl(b.url)) ? 1 : 0) || ((Number(b.priority) || 0) - (Number(a.priority) || 0)))
+        .slice(0, Math.max(1, passiveBudget));
       const desiredSet = new Set(desired.map((l) => normUrl(l.url)));
       const mounted = new Set();
       for (const t of activeNonLeased) {
@@ -582,12 +559,37 @@
             const hb = (rb.lastHotTs > 0 && (now - rb.lastHotTs) < HOT_PIN_MS) ? 1 : 0;
             return (sa - sb) || (ha - hb) || (ra.lastHotTs - rb.lastHotTs) || (ra.lastActiveTs - rb.lastActiveTs);
           });
-          if (candidates[0]) {
-            const vic = candidates[0], vr = ensureRec(vic.id, vic.url), oldUrl = vr.url;
-            markNavigating(vic.id, item.url);
-            await chrome.tabs.update(vic.id, { url: item.url }).catch(() => {});
+          let victim = candidates[0] || null;
+          let preemptedThinking = false;
+          if (!victim && (Number(item.priority) || 0) >= 2) {
+            const preemptCandidates = passive.filter((t) => {
+              if (ctx.isLeased(t.id)) return false;
+              const r = ensureRec(t.id, t.url);
+              if (!r.isGenerating || r.anyPendingCard || r.captchaChallenge || r.sidebarPrio >= 2) return false;
+              return (now - r.lastClickTs) >= 3000;
+            });
+            preemptCandidates.sort((a, b) => {
+              const ra = ensureRec(a.id), rb = ensureRec(b.id);
+              const da = (desiredSet.has(normUrl(ra.url)) || desiredSet.has(normUrl(ra.intendedUrl))) ? 1 : 0;
+              const db = (desiredSet.has(normUrl(rb.url)) || desiredSet.has(normUrl(rb.intendedUrl))) ? 1 : 0;
+              const sa = ra.activeStreams.size > 0 ? 1 : 0;
+              const sb = rb.activeStreams.size > 0 ? 1 : 0;
+              return (da - db) || (sa - sb) || (ra.lastMutTs - rb.lastMutTs) || (ra.lastActiveTs - rb.lastActiveTs);
+            });
+            if (preemptCandidates[0]) {
+              victim = preemptCandidates[0];
+              preemptedThinking = true;
+            }
+          }
+          if (victim) {
+            const vr = ensureRec(victim.id, victim.url), oldUrl = vr.url;
+            markNavigating(victim.id, item.url);
+            await chrome.tabs.update(victim.id, { url: item.url }).catch(() => {});
             lastTabOpenTs = now;
-            ctx.emitEvent('tab_rotated', { old_url: oldUrl, new_url: item.url, label: item.label || '' });
+            ctx.emitEvent('tab_rotated', {
+              old_url: oldUrl, new_url: item.url, label: item.label || '',
+              ...(preemptedThinking ? { preempted_thinking: true } : {})
+            });
             return;
           }
           const cid = chatIdOf(item.url);
@@ -607,13 +609,17 @@
           return;
         }
         const tabAgeMs = now - Math.max(r.attachedTs, r.navTs || 0);
-        if (hubId !== null && normUrl(r.url) === hubNorm && (!r.intendedUrl || normUrl(r.intendedUrl) === hubNorm) && !r.isGenerating && !r.anyPendingCard && r.activeStreams.size === 0 && tabAgeMs >= NON_TASK_GRACE_MS) {
+        const nonWarmLive = managed.filter((mt) => !(ctx.isWarmTab && ctx.isWarmTab(mt.id)) && !closedDupIds.has(mt.id));
+        const hasChatTab = nonWarmLive.some((mt) => normUrl(mt.url) !== hubNorm);
+        const oldestAppTabId = nonWarmLive.find((mt) => normUrl(mt.url) === hubNorm)?.id ?? null;
+        const canCloseOrphanApp = nonWarmLive.length > 1 && (hasChatTab || t.id !== oldestAppTabId);
+        if (canCloseOrphanApp && normUrl(r.url) === hubNorm && (!r.intendedUrl || normUrl(r.intendedUrl) === hubNorm) && !r.isGenerating && !r.anyPendingCard && r.activeStreams.size === 0 && tabAgeMs >= NON_TASK_GRACE_MS) {
           await chrome.tabs.remove(t.id).catch(() => {});
           byTabId.delete(t.id);
           ctx.emitEvent('orphan_hub_tab_closed', { url: r.url, title: r.title });
           return;
         }
-        if (r.isTaskChat === false && !r.wasTaskChat && r.hasAppShell && !r.isGenerating && !r.anyPendingCard && r.sidebarPrio === 0 && normUrl(r.url) !== hubNorm && !desiredSet.has(normUrl(r.url)) && tabAgeMs >= NON_TASK_GRACE_MS) {
+        if (nonWarmLive.length > 1 && r.isTaskChat === false && !r.wasTaskChat && r.hasAppShell && !r.isGenerating && !r.anyPendingCard && r.sidebarPrio === 0 && normUrl(r.url) !== hubNorm && !desiredSet.has(normUrl(r.url)) && tabAgeMs >= NON_TASK_GRACE_MS) {
           await chrome.tabs.remove(t.id).catch(() => {});
           byTabId.delete(t.id);
           ctx.emitEvent('non_task_tab_closed', { url: r.url, title: r.title });
@@ -639,11 +645,10 @@
       const hubUrl = `${origin}/app`;
       let reopenedAny = false;
       for (const t of capTabs) {
-        const r = ensureRec(t.id, t.url, t.title), role = resolveTabRole(t.id, t.pinned), rawInt = r.intendedUrl || '';
+        const r = ensureRec(t.id, t.url, t.title), role = resolveTabRole(t.id), rawInt = r.intendedUrl || '';
         const reopenUrl = (role === 'PASSIVE' && rawInt.startsWith(origin) && !isCaptchaUrl(rawInt) && !isAuthUrl(rawInt)) ? rawInt : hubUrl;
-        const created = await chrome.tabs.create({ url: reopenUrl, pinned: Boolean(t.pinned), active: false }).catch(() => null);
+        const created = await chrome.tabs.create({ url: reopenUrl, pinned: false, active: false }).catch(() => null);
         if (!created?.id) continue;
-        if (t.pinned) lastHubTabId = created.id;
         ensureRec(created.id, reopenUrl);
         await chrome.tabs.remove(t.id).catch(() => {});
         byTabId.delete(t.id);
@@ -705,36 +710,30 @@
         }
         if (ctx.getMode() === 'guard' && !captchaHalt) {
           const nonLeased = managed.filter((t) => !ctx.isLeased(t.id) && !(ctx.isWarmTab && ctx.isWarmTab(t.id)));
-          const passiveBudget = Math.max(4, ctx.getMaxTabs());
+          const leasedWorkers = managed.filter((t) => Boolean(ctx.getLeaseIdForTab(t.id)));
+          const passiveBudget = Math.max(1, ctx.getMaxTabs() - leasedWorkers.length);
           const staggerMs = Math.max(200, ctx.getTabStaggerSec() * 1000);
-          const hubUrl = `${origin}/app`, hubNorm = normUrl(hubUrl);
-          const hubTab = await ensurePinnedHub(nonLeased, hubUrl, hubNorm, passiveBudget, staggerMs, now);
-          if (hubTab?.id && authState === 'OK') {
-            const hubRec = ensureRec(hubTab.id, hubTab.url);
-            const wsOk = ctx.isWsConnected ? Boolean(ctx.isWsConnected()) : true;
-            const hubHealthy = wsOk && hubRec.hasAppShell && hubRec.sampleTs > 0 && (now - hubRec.sampleTs) < HUB_SAMPLE_STALE_MS;
-            const idleLimitMs = hubHealthy ? HUB_HEALTHY_IDLE_RELOAD_MS : HUB_IDLE_RELOAD_MS;
-            const netErrDue = hubNetErrorTs > lastHubReloadTs && (now - lastHubReloadTs) >= HUB_NET_ERR_COOLDOWN_MS;
-            const idleDue = (now - lastSidebarChangeTs) >= idleLimitMs && (now - lastHubReloadTs) >= idleLimitMs;
-            if (netErrDue || idleDue) {
-              lastHubReloadTs = now;
-              lastSidebarChangeTs = now;
-              hubNetErrorTs = 0;
-              markNavigating(hubTab.id, hubUrl);
-              await chrome.tabs.reload(hubTab.id).catch(() => {});
-              const reason = netErrDue ? 'network_error' : (hubHealthy ? 'idle_heartbeat' : 'unhealthy_idle_heartbeat');
-              ctx.emitEvent('hub_heartbeat_refreshed', { url: hubUrl, reason });
+          const hubUrl = `${origin}/app`;
+          if (managed.length === 0) {
+            await ensureStaticFallbackTab(managed, hubUrl, staggerMs, now);
+          } else if (authState === 'OK') {
+            if (passiveGuardEnabled()) {
+              await syncPassiveWorkers(nonLeased, managed, passiveBudget, staggerMs, now, leasedWorkers);
+            } else {
+              for (const t of leasedWorkers) {
+                const r = ensureRec(t.id, t.url);
+                if (!r.captchaChallenge) await checkStallAndReload(t, r, now);
+              }
+              for (const t of nonLeased) {
+                const r = ensureRec(t.id, t.url);
+                if ((r.authRequired || isAuthUrl(t.url)) && authOkSince > 0 && (now - authOkSince) >= NON_TASK_GRACE_MS && managed.length > 1) {
+                  await chrome.tabs.remove(t.id).catch(() => {});
+                  byTabId.delete(t.id);
+                  ctx.emitEvent('stale_auth_tab_closed', { url: r.url, title: r.title });
+                  break;
+                }
+              }
             }
-          }
-          if (hubTab?.id && (now - Math.max(ensureRec(hubTab.id, hubTab.url).sampleTs, lastHubNudgeTs)) >= 8000) {
-            lastHubNudgeTs = now;
-            chrome.tabs.sendMessage(hubTab.id, { type: 'GAUTO_PUSH_NOW' })
-              .then((res) => { if (res?.report) onContentReport(hubTab, '', res.report); })
-              .catch(() => ctx.ensureTabInjected(hubTab.id));
-          }
-          if (authState === 'OK') {
-            const leasedWorkers = managed.filter((t) => Boolean(ctx.getLeaseIdForTab(t.id)));
-            await syncPassiveWorkers(nonLeased, hubTab, passiveBudget, staggerMs, now, leasedWorkers);
           }
         }
       } finally {
@@ -746,29 +745,29 @@
       const now = Date.now(), origin = ctx.getAppOrigin();
       const allTabs = await chrome.tabs.query({});
       const managed = allTabs.filter((t) => t.id && isWatchableUrl(t.url || '', origin));
+      const carrierRec = pickSidebarCarrierRec(managed);
+      const sidebarHot = carrierRec
+        ? carrierRec.sidebarLinks.filter((l) => (Number(l.priority) || 0) > 0).slice(0, 10)
+        : [];
       const tabsDto = managed.map((t) => {
         const r = ensureRec(t.id, t.url, t.title);
         const leaseId = ctx.getLeaseIdForTab(t.id);
-        const role = resolveTabRole(t.id, t.pinned);
+        const role = resolveTabRole(t.id);
         r.stateLabel = computeStateLabel(t, r, now);
         return {
           url: t.url || r.url, intended_url: r.intendedUrl || t.url || r.url,
-          title: t.title || r.title || '', is_hub: role === 'HUB', role,
+          title: t.title || r.title || '', is_hub: false, role,
           lease_id: leaseId || null, state: r.stateLabel, dom_state: r.domState,
+          captcha_challenge: Boolean(r.captchaChallenge || isCaptchaUrl(t.url || r.url)),
           is_task_chat: Boolean(r.isTaskChat), active_streams: r.activeStreams.size,
-          bytes_rx: 0, quiet_sec: null,
-          ...(role === 'HUB' ? {
-            sample_age_s: r.sampleTs ? Math.round((now - r.sampleTs) / 1000) : null,
-            last_delta_s: Math.max(0, Math.round((now - lastSidebarChangeTs) / 1000)),
-            hub_refresh_s: Math.max(0, Math.round((now - lastHubReloadTs) / 1000)),
-            sidebar_total: r.sidebarLinks.length,
-            sidebar_hot: r.sidebarLinks.filter((l) => l.priority > 0).slice(0, 5)
-          } : {})
+          bytes_rx: 0, quiet_sec: null
         };
       });
       return {
         auth_state: authState, captcha_halt: captchaHalt,
+        passive_guard: passiveGuardEnabled(),
         signed_in_account: authState === 'AUTH_REQUIRED' ? null : signedInAccount,
+        sidebar_hot: sidebarHot,
         active_leases: ctx.getActiveLeaseCount(),
         last_activity_ts: ctx.getLastActivitySec(),
         total_approved: ctx.getTotalApproved(),
@@ -784,7 +783,7 @@
       markNavigating, onStreamStart, onStreamEnd, onNetworkError, onContentReport,
       noteClick: (id) => { const r = byTabId.get(id); if (r) r.lastClickTs = r.lastActiveTs = r.lastHotTs = Date.now(); },
       setSeedRefreshes: (n) => { if (n > totalRefreshes) totalRefreshes = n; },
-      getAuthState: () => authState, isCaptchaHalt: () => captchaHalt, getHubTabId: () => lastHubTabId,
+      getAuthState: () => authState, isCaptchaHalt: () => captchaHalt, getHubTabId: () => 0,
       buildIncidentSnapshot, reconcile, buildSummary
     };
   }

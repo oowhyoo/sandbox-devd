@@ -279,14 +279,13 @@
         const mode = ctx.getMode();
         const auth = ctx.getAuthState();
         const captcha = ctx.isCaptchaHalt();
-        const hubId = ctx.getHubTabId ? ctx.getHubTabId() : 0;
-        const eligible = mode === 'guard' && auth === 'OK' && !captcha && Boolean(hubId);
+        const eligible = mode === 'guard' && auth === 'OK' && !captcha;
         if (!eligible) {
           clearReplenishTimer();
           if (slot) {
             const reason = mode !== 'guard'
               ? 'standby'
-              : (captcha ? 'captcha_halt' : (auth === 'AUTH_REQUIRED' ? 'auth_required' : 'hub_missing'));
+              : (captcha ? 'captcha_halt' : 'auth_required');
             await recycleSlot(reason);
           }
           return;

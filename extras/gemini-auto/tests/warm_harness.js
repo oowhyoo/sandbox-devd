@@ -185,14 +185,8 @@ async function testRecyclesOnAuthBrokenCaptchaDriftStaleAndStandby() {
 }
 
 async function testHydrateTimeoutAndCapacityAndHubSafety() {
-  const h = createWarmHarness({ composerReady: false });
-  // Must NOT spawn before HUB exists
-  h.setHubTabId(0);
-  await h.warm.reconcile();
-  assert.strictEqual(h.warm.getStatus().tab_id, null, 'Must not spawn warm tab when HUB is missing');
-
-  // Restore HUB -> spawns warm tab, never hydrates -> recycled at 45s
-  h.setHubTabId(1);
+  const h = createWarmHarness({ composerReady: false, hubTabId: 0, initialTabs: [] });
+  // NORN-08: Dedicated HUB tab is retired; warm tab spawns cleanly even when hubTabId === 0
   await h.warm.reconcile();
   const tid1 = h.warm.getStatus().tab_id;
   assert(tid1);

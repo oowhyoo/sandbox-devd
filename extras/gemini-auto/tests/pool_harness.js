@@ -8,7 +8,7 @@ const {
   runHarnessTests
 } = require('./sw_vm_common');
 
-function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true, mode = 'guard', stopReason = null } = {}) {
+function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true, mode = 'guard', stopReason = null, passiveGuard = true } = {}) {
   const clock = createVirtualClock(1_000_000);
   const tabFake = createFakeChromeTabs({ initialTabs, startId: 100, clock });
   const { tabs, sentMessages, closedTabIds, reloadedTabIds } = tabFake;
@@ -22,12 +22,14 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
   let wsUp = wsConnected;
   let curMode = mode;
   let curStopReason = stopReason;
+  let curPassiveGuard = Boolean(passiveGuard);
 
   const sandbox = loadSwModule('bg_pool.js', { clock, chrome: { tabs: tabFake.api } });
 
   const ctx = {
     getMode: () => curMode,
     getStopReason: () => curStopReason,
+    isPassiveGuard: () => curPassiveGuard,
     requestAutoResume: async (prevReason) => {
       autoResumes.push(prevReason);
       curMode = 'guard';
@@ -72,16 +74,17 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
     getMode: () => curMode,
     getStopReason: () => curStopReason,
     setMode: (m, reason = null) => { curMode = m; curStopReason = reason; },
+    setPassiveGuard: (v) => { curPassiveGuard = Boolean(v); },
     setWarmPoolStatus: (v) => { warmPoolStatus = v; },
     setWsConnected: (v) => { wsUp = Boolean(v); },
     now: clock.now,
     advance: clock.advance,
     reportHub(sidebarLinks, extra = {}) {
-      const hub = tabs.find((t) => t.pinned);
-      assert(hub, 'Expected a pinned hub tab');
-      pool.onContentReport(hub, 'hub-doc', {
-        url: 'https://gemini.google.com/app',
-        title: 'Google Gemini',
+      const carrier = tabs.find((t) => t.id === 1) || tabs.find((t) => (t.url || '').includes('/app')) || tabs[0];
+      assert(carrier, 'Expected an active carrier tab');
+      pool.onContentReport(carrier, `carrier-${carrier.id}`, {
+        url: carrier.url || 'https://gemini.google.com/app',
+        title: carrier.title || 'Google Gemini',
         hasAppShell: true,
         authRequired: false,
         sidebarLinks,
@@ -211,10 +214,9 @@ async function testStaleFlagChatBecomesEvictableAndDoesNotStarve() {
   const u3 = 'https://gemini.google.com/app/stale00000000003';
   const ipv6Url = 'https://gemini.google.com/app/49b51741159d1f73';
   const h = createPoolHarness({
-    maxTabs: 4,
+    maxTabs: 3,
     tabStaggerSec: 1,
     initialTabs: [
-      { id: 1, url: 'https://gemini.google.com/app', pinned: true },
       { id: 2, url: u1, pinned: false },
       { id: 3, url: u2, pinned: false },
       { id: 4, url: u3, pinned: false }
@@ -354,49 +356,27 @@ async function testSoftSyncBounceToHubDoesNotResetSoftSyncCount() {
 }
 
 async function testDeadHubPushChannelReloadsOnNetErrorAndIdleHeartbeat() {
-  const chatUrl = 'https://gemini.google.com/app/7f1906e98b0ac0af';
-  const h = createPoolHarness({
-    maxTabs: 4,
-    tabStaggerSec: 1,
-    initialTabs: [
-      { id: 1, url: 'https://gemini.google.com/app', pinned: true }
-    ]
-  });
-  const idleLinks = [{ url: chatUrl, label: 'Active Chat', rank: 1, icons: ['more_vert'], priority: 0 }];
-  h.reportHub(idleLinks);
+  // NORN-08: Dedicated pinned HUB is retired; static unpinned /app fallback opens ONLY at 0 tabs and NEVER periodically reloads
+  const h = createPoolHarness({ maxTabs: 4, tabStaggerSec: 1, initialTabs: [] });
   await h.pool.reconcile();
+  assert.strictEqual(h.tabs.length, 1, 'Static fallback tab must open when 0 tabs exist');
+  assert.strictEqual(h.tabs[0].pinned, false, 'Static fallback tab must be unpinned');
+  assert.strictEqual(h.tabs[0].url, 'https://gemini.google.com/app');
+  assert(h.events.some((e) => e.kind === 'fallback_tab_opened'), 'Expected fallback_tab_opened event');
 
-  // 1) Network disconnect on Hub tab triggers Hub reload on next reconcile (after min cooldown)
+  const fbId = h.tabs[0].id;
+  h.reportTab(fbId, { url: 'https://gemini.google.com/app', isTaskChat: false, hasAppShell: true });
   h.advance(50000);
-  assert.strictEqual(typeof h.pool.onNetworkError, 'function', 'Expected pool.onNetworkError seam');
-  h.pool.onNetworkError(1, 'net::ERR_CONNECTION_CLOSED');
+  h.pool.onNetworkError(fbId, 'net::ERR_CONNECTION_CLOSED');
   await h.pool.reconcile();
-  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 1, 'Expected Hub reload on ERR_CONNECTION_CLOSED');
-
-  // 2) Healthy idle Hub (ws_connected=true, fresh snapshot) must NOT hard-reload at 185s
-  h.advance(1000);
-  h.reportHub(idleLinks);
   h.advance(185000);
-  h.reportHub(idleLinks);
   await h.pool.reconcile();
-  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 1, 'Healthy idle Hub must NOT hard-reload at 185s');
-
-  // 3) Widened 30min safety-net idle heartbeat reload fires when motionless for >= 1800s
-  h.advance(1620000); // total 1805s since last reload
-  h.reportHub(idleLinks);
-  await h.pool.reconcile();
-  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 2, 'Expected widened 30min healthy idle Hub heartbeat reload');
-  assert(h.events.some((e) => e.kind === 'hub_heartbeat_refreshed' && e.fields.reason === 'idle_heartbeat'), 'Expected idle_heartbeat event');
-
-  // 4) Unhealthy Hub (ws_connected=false) still falls back to 180s recovery reload
-  h.advance(1000);
-  h.reportHub(idleLinks);
   h.setWsConnected(false);
-  h.advance(185000);
-  h.reportHub(idleLinks);
+  h.advance(1850000);
   await h.pool.reconcile();
-  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 3, 'Expected 180s recovery reload when ws_connected=false');
-  assert(h.events.some((e) => e.kind === 'hub_heartbeat_refreshed' && e.fields.reason === 'unhealthy_idle_heartbeat'), 'Expected unhealthy_idle_heartbeat event');
+  assert.strictEqual(h.reloadedTabIds.length, 0, 'Static fallback tab must NEVER periodically reload');
+  assert.strictEqual(h.events.filter((e) => e.kind === 'hub_heartbeat_refreshed').length, 0);
+  assert.strictEqual(h.pool.getHubTabId(), 0, 'getHubTabId() must return 0 after HUB retirement');
 }
 
 async function testFlagSyncEscalatesFromSoftSyncToHardReloadToStaleFlagDiag() {
@@ -455,9 +435,8 @@ async function testFlagSyncEscalatesFromSoftSyncToHardReloadToStaleFlagDiag() {
   await h.pool.reconcile();
 
   const summary = await h.pool.buildSummary();
-  const hubDto = summary.tabs.find((t) => t.role === 'HUB');
-  assert.strictEqual(typeof hubDto.last_delta_s, 'number', 'Hub summary must expose last_delta_s');
-  assert.strictEqual(typeof hubDto.hub_refresh_s, 'number', 'Hub summary must expose hub_refresh_s');
+  assert.strictEqual(summary.tabs.some((t) => t.role === 'HUB'), false, 'HUB role must be retired');
+  assert(Array.isArray(summary.sidebar_hot) && summary.sidebar_hot.length >= 1, 'Summary must expose piggybacked sidebar_hot items');
   const tab2 = summary.tabs.find((t) => t.url === chatUrl);
   assert.strictEqual(tab2.state, 'STALE_FLAG');
   assert(
@@ -517,9 +496,9 @@ async function testSignedInAccountPropagatesAndClearsOnAuthRequired() {
   h.reportHub([], { signedInAccount: '  Alice   Example  ' });
   assert.strictEqual((await h.pool.buildSummary()).signed_in_account, 'Alice Example');
 
-  // Non-pinned tab cannot overwrite Hub signed_in_account
+  // NORN-08: Any active /app/* tab can piggyback signed_in_account
   h.reportTab(2, { url: 'https://gemini.google.com/app/chat0000000001', signedInAccount: 'Other Person' });
-  assert.strictEqual((await h.pool.buildSummary()).signed_in_account, 'Alice Example');
+  assert.strictEqual((await h.pool.buildSummary()).signed_in_account, 'Other Person');
 
   // Labels longer than 60 chars are truncated to 60 chars
   const longName = 'A'.repeat(75);
@@ -554,7 +533,7 @@ async function testUnpinnedSingleHubSurvivesLoginToGuardTransition() {
   h.advance(30000);
   await h.pool.reconcile();
   assert.strictEqual(h.tabs.length, 1, 'Sole unpinned /app tab must survive transition to guard mode');
-  assert.strictEqual(h.tabs[0].pinned, true, 'Sole /app tab must be pinned as Hub');
+  assert.strictEqual(h.tabs[0].pinned, false, 'Sole /app tab must remain unpinned static fallback (no HUB pinning)');
   assert.strictEqual(
     h.events.filter((e) => e.kind === 'non_task_tab_closed').length,
     0,
@@ -575,11 +554,11 @@ async function testStaleCaptchaHubAutoReopensOnceAndRecovers() {
   await h.pool.reconcile();
   assert.strictEqual(h.pool.isCaptchaHalt(), false, 'First stale /sorry hub tab should auto-reopen and clear captchaHalt');
   assert(h.closedTabIds.includes(1), 'Stale /sorry hub tab should be closed');
-  const newHub = h.tabs.find((t) => t.pinned && t.url === 'https://gemini.google.com/app');
-  assert(newHub, 'Replacement pinned /app hub tab should be created');
+  const reopened = h.tabs.find((t) => !t.pinned && t.url === 'https://gemini.google.com/app');
+  assert(reopened, 'Replacement unpinned /app tab should be created');
   assert(
-    h.events.some((e) => e.kind === 'captcha_tab_reopened' && e.fields.role === 'HUB' && e.fields.attempt === 1),
-    'Expected captcha_tab_reopened event for HUB'
+    h.events.some((e) => e.kind === 'captcha_tab_reopened' && e.fields.attempt === 1),
+    'Expected captcha_tab_reopened event'
   );
 }
 
@@ -594,7 +573,7 @@ async function testPersistentCaptchaHaltsAfterBoundedRetry() {
   // Attempt 1 closes and reopens
   await h.pool.reconcile();
   assert.strictEqual(h.pool.isCaptchaHalt(), false);
-  const reopenTab = h.tabs.find((t) => t.pinned);
+  const reopenTab = h.tabs.find((t) => t.url === 'https://gemini.google.com/app');
   assert(reopenTab);
   // Immediately lands on /sorry again -> within cooldown, must halt without infinite reopen loop
   h.advance(3000);
@@ -695,19 +674,17 @@ async function testStaleFlagNotifiedOnceWithoutPeriodicSoftSyncRetry() {
   const h = createPoolHarness({
     maxTabs: 4,
     initialTabs: [
-      { id: 1, url: 'https://gemini.google.com/app', pinned: true },
       { id: 2, url: chatUrl, pinned: false }
     ]
   });
   const links = [{ url: chatUrl, label: 'Orphan Flag', rank: 1, icons: ['flag'], priority: 2 }];
-  h.reportHub(links);
-  h.reportTab(2, { url: chatUrl, isTaskChat: true, isGenerating: false, anyPendingCard: false });
+  h.reportTab(2, { url: chatUrl, isTaskChat: true, isGenerating: false, anyPendingCard: false, sidebarLinks: links });
   // Attempt 1 (soft sync), Attempt 2 (hard reload), Attempt 3 (stale_flag_orphaned_card)
   await h.pool.reconcile();
   h.advance(16000);
   await h.pool.reconcile();
   h.advance(16000);
-  h.reportTab(2, { url: chatUrl, isTaskChat: true, isGenerating: false, anyPendingCard: false });
+  h.reportTab(2, { url: chatUrl, isTaskChat: true, isGenerating: false, anyPendingCard: false, sidebarLinks: links });
   await h.pool.reconcile();
 
   const softSyncsAtLatch = h.sentMessages.filter((m) => m.msg.type === 'GAA_SOFT_SYNC_IF_NEEDED').length;
@@ -760,39 +737,34 @@ runHarnessTests([
     assert.strictEqual(h.events.some((e) => e.kind === 'orphan_hub_tab_closed'), false);
     const summary = await h.pool.buildSummary();
     const warmDto = summary.tabs.find((t) => t.role === 'WARM');
-    const hubDto = summary.tabs.find((t) => t.role === 'HUB');
     assert(warmDto, 'Expected WARM role in buildSummary().tabs');
-    assert(hubDto && hubDto.is_hub, 'Expected HUB role preserved');
+    assert.strictEqual(summary.tabs.some((t) => t.role === 'HUB' || t.is_hub), false, 'HUB role must remain retired');
     assert.strictEqual(summary.warm_pool.tab_id, 2);
     assert.strictEqual(summary.warm_pool.hits, 3);
   }],
-  ['hub_heartbeat_not_starved_by_active_leases_or_cold_chats', async function testHubHeartbeatNotStarvedByActiveLeasesOrColdChats() {
+  ['sidebar_and_account_piggyback_on_active_chat_tab_without_hub', async function testSidebarAndAccountPiggybackOnActiveChatTab() {
+    const activeUrl = 'https://gemini.google.com/app/leased00000001';
+    const hotUrl = 'https://gemini.google.com/app/hotflag00000002';
     const h = createPoolHarness({
       maxTabs: 4,
+      passiveGuard: true,
       initialTabs: [
-        { id: 1, url: 'https://gemini.google.com/app', pinned: true },
-        { id: 2, url: 'https://gemini.google.com/app/leased00000001', pinned: false }
+        { id: 2, url: activeUrl, pinned: false }
       ]
     });
     h.leaseByTabId.set(2, 'ls_active_commander');
-    h.reportHub([{ url: 'https://gemini.google.com/app/cold0000000001', label: 'Cold 1', rank: 1, icons: ['more_vert'], priority: 0 }]);
+    h.reportTab(2, {
+      url: activeUrl,
+      signedInAccount: 'Piggyback User',
+      sidebarLinks: [{ url: hotUrl, label: 'Hot Flag', rank: 1, icons: ['flag'], priority: 2 }]
+    });
     await h.pool.reconcile();
-    // New cold (priority 0) chats mid-window must NOT reset lastSidebarChangeTs
-    h.advance(900000);
-    h.reportHub([
-      { url: 'https://gemini.google.com/app/cold0000000002', label: 'Cold 2', rank: 1, icons: ['more_vert'], priority: 0 },
-      { url: 'https://gemini.google.com/app/cold0000000001', label: 'Cold 1', rank: 2, icons: ['more_vert'], priority: 0 }
-    ]);
-    await h.pool.reconcile();
-    assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 0, 'Hub must not reload early at 15min');
-    // At 30min+ total, Hub MUST reload even while a leased tab is active
-    h.advance(910000);
-    h.reportHub([
-      { url: 'https://gemini.google.com/app/cold0000000003', label: 'Cold 3', rank: 1, icons: ['more_vert'], priority: 0 }
-    ]);
-    await h.pool.reconcile();
-    assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 1, 'Hub must reload at 30min despite active lease and cold chats');
-    assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 2).length, 0, 'Leased tab must remain untouched by Hub heartbeat reload');
+    const summary = await h.pool.buildSummary();
+    assert.strictEqual(summary.signed_in_account, 'Piggyback User');
+    assert.strictEqual(summary.sidebar_hot.length, 1);
+    assert.strictEqual(summary.passive_guard, true);
+    assert.strictEqual(h.tabs.some((t) => t.pinned), false, 'No pinned HUB tab should ever be created');
+    assert(h.tabs.some((t) => t.url === hotUrl), 'Piggybacked sidebar flag must open passive worker tab');
   }],
   ['leased_tab_recovers_from_remote_stall_and_sidebar_flag', async function testLeasedTabRecoversFromRemoteStallAndSidebarFlag() {
     const chatUrl = 'https://gemini.google.com/app/3c172f793b2e706c';
@@ -912,5 +884,111 @@ runHarnessTests([
     await h.pool.reconcile();
     assert.strictEqual(h.getMode(), 'standby', 'Non-challenge standby must not auto-resume');
     assert.strictEqual(h.autoResumes.length, 1);
+  }],
+  ['worker_only_default_disables_passive_sidebar_scanning', async function testWorkerOnlyDefaultDisablesPassiveSidebarScanning() {
+    const leasedUrl = 'https://gemini.google.com/app/worker00000001';
+    const flaggedUrl = 'https://gemini.google.com/app/flagged0000002';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      passiveGuard: false,
+      initialTabs: [
+        { id: 1, url: leasedUrl, pinned: false }
+      ]
+    });
+    h.leaseByTabId.set(1, 'ls_worker_1');
+    h.reportTab(1, {
+      url: leasedUrl,
+      signedInAccount: 'Worker Account',
+      sidebarLinks: [{ url: flaggedUrl, label: 'Flagged Chat', rank: 1, icons: ['flag'], priority: 2 }]
+    });
+    await h.pool.reconcile();
+    assert.strictEqual(h.tabs.length, 1, 'Worker-only mode must NOT open passive tabs from sidebar');
+    const sum = await h.pool.buildSummary();
+    assert.strictEqual(sum.passive_guard, false);
+    assert.strictEqual(sum.sidebar_hot.length, 0);
+    assert.strictEqual(sum.signed_in_account, 'Worker Account', 'signed_in_account must still piggyback in worker-only mode');
+
+    // Close all tabs -> static fallback opens ONLY at 0 tabs
+    h.tabs.length = 0;
+    h.leaseByTabId.clear();
+    await h.pool.reconcile();
+    assert.strictEqual(h.tabs.length, 1, 'Static fallback tab must open at 0 tabs');
+    assert.strictEqual(h.tabs[0].pinned, false);
+    assert.strictEqual(h.tabs[0].url, 'https://gemini.google.com/app');
+  }],
+  ['pool_full_preempts_pure_thinking_passive_tab_never_leased_or_pending', async function testPoolFullPreemptsPureThinkingPassiveTab() {
+    const leasedUrl = 'https://gemini.google.com/app/leased00000001';
+    const pendingUrl = 'https://gemini.google.com/app/pending0000002';
+    const thinkingUrl = 'https://gemini.google.com/app/thinking000003';
+    const urgentUrl = 'https://gemini.google.com/app/urgentflag0004';
+    const h = createPoolHarness({
+      maxTabs: 3,
+      tabStaggerSec: 1,
+      passiveGuard: true,
+      initialTabs: [
+        { id: 1, url: leasedUrl, pinned: false },
+        { id: 2, url: pendingUrl, pinned: false },
+        { id: 3, url: thinkingUrl, pinned: false }
+      ]
+    });
+    h.leaseByTabId.set(1, 'ls_leased_1');
+    const links = [
+      { url: urgentUrl, label: 'Urgent Flag', rank: 1, icons: ['flag'], priority: 2 },
+      { url: thinkingUrl, label: 'Cloud Thinking', rank: 2, icons: ['progress_activity'], priority: 1 }
+    ];
+    h.reportTab(1, { url: leasedUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', sidebarLinks: links });
+    h.reportTab(2, { url: pendingUrl, isGenerating: false, anyPendingCard: true, domState: 'WAITING_APPROVAL' });
+    h.reportTab(3, { url: thinkingUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING' });
+
+    // Recent click (<3s ago) protects Tab 3 from immediate preemption
+    h.pool.getRec(3).lastClickTs = h.now();
+    await h.pool.reconcile();
+    assert.strictEqual(h.tabs.find((t) => t.id === 3).url, thinkingUrl, 'Recent click <3s ago must protect pure THINKING tab');
+
+    // After 4s (>=3s), priority>=2 flag preempts pure cloud-THINKING PASSIVE Tab 3, never touching LEASED Tab 1 or pending Tab 2
+    h.advance(4000);
+    h.reportTab(1, { url: leasedUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', sidebarLinks: links });
+    h.reportTab(2, { url: pendingUrl, isGenerating: false, anyPendingCard: true, domState: 'WAITING_APPROVAL' });
+    h.reportTab(3, { url: thinkingUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING' });
+    await h.pool.reconcile();
+    assert.strictEqual(h.tabs.find((t) => t.id === 3).url, urgentUrl, 'Priority>=2 flag must preempt pure THINKING PASSIVE tab');
+    assert.strictEqual(h.tabs.find((t) => t.id === 1).url, leasedUrl, 'LEASED tab must NEVER be preempted');
+    assert.strictEqual(h.tabs.find((t) => t.id === 2).url, pendingUrl, 'PASSIVE tab with anyPendingCard must NEVER be preempted');
+    assert(
+      h.events.some((e) => e.kind === 'tab_rotated' && e.fields.new_url === urgentUrl && e.fields.preempted_thinking === true),
+      'Expected tab_rotated event with preempted_thinking=true'
+    );
+  }],
+  ['strict_per_tab_captcha_isolation_preserves_healthy_tabs', async function testStrictPerTabCaptchaIsolation() {
+    const leasedUrl = 'https://gemini.google.com/app/leased00000001';
+    const passiveUrl = 'https://gemini.google.com/app/passive0000002';
+    const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app/bad0003';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      mode: 'standby',
+      stopReason: 'captcha_challenge',
+      passiveGuard: true,
+      initialTabs: [
+        { id: 1, url: leasedUrl, pinned: false },
+        { id: 2, url: passiveUrl, pinned: false },
+        { id: 3, url: sorryUrl, pinned: false }
+      ]
+    });
+    h.leaseByTabId.set(1, 'ls_healthy_1');
+    h.reportTab(1, { url: leasedUrl, anyPendingCard: true, captchaChallenge: false, hasAppShell: true });
+    h.reportTab(2, { url: passiveUrl, anyPendingCard: false, captchaChallenge: false, hasAppShell: true });
+    h.reportTab(3, { url: sorryUrl, anyPendingCard: false, captchaChallenge: true, hasAppShell: false });
+    await h.pool.reconcile();
+
+    const summary = await h.pool.buildSummary();
+    const dto1 = summary.tabs.find((t) => t.url === leasedUrl);
+    const dto2 = summary.tabs.find((t) => t.url === passiveUrl);
+    const dto3 = summary.tabs.find((t) => t.url === sorryUrl);
+    assert.strictEqual(dto1.state, 'WAITING_APPROVAL', 'Healthy LEASED tab must stay WAITING_APPROVAL during per-tab CAPTCHA');
+    assert.strictEqual(dto1.captcha_challenge, false);
+    assert.strictEqual(dto2.state, 'WATCHING', 'Healthy PASSIVE tab must stay WATCHING during per-tab CAPTCHA');
+    assert.strictEqual(dto2.captcha_challenge, false);
+    assert.strictEqual(dto3.state, 'CAPTCHA_HALT', 'Challenged /sorry tab must be isolated as CAPTCHA_HALT');
+    assert.strictEqual(dto3.captcha_challenge, true);
   }]
 ]);

@@ -62,14 +62,15 @@ async function testSidenavBackoffPersistsAcrossSwRestartAndResetsOnSuccess() {
   assert.strictEqual(Object.keys(session.store.gautoSidenavBackoffV1 || {}).length, 0);
 }
 
-function loadContentMainHarness({ clock, persistedBackoff = null, sidenavOpen = false, hasMenuBtn = false }) {
+function loadContentMainHarness({ clock, persistedBackoff = null, sidenavOpen = false, hasMenuBtn = false, pathname = '/app', href = 'https://gemini.google.com/app', passiveGuard = true, mode = 'guard', stopReason = null } = {}) {
   const sent = [];
+  const reflexConfigs = [];
   const scheduledTimers = [];
   let nextTimerId = 1;
   let storageCb = null;
 
   const win = {
-    location: { pathname: '/app', href: 'https://gemini.google.com/app', origin: 'https://gemini.google.com' },
+    location: { pathname, href, origin: 'https://gemini.google.com' },
     dispatchEvent() {},
     addEventListener() {},
     removeEventListener() {},
@@ -85,7 +86,7 @@ function loadContentMainHarness({ clock, persistedBackoff = null, sidenavOpen = 
       classifyDomActivity: () => ({ domState: 'IDLE', hasStopButton: false, hasThinking: false, hasPendingCard: false }),
       isElementVisible: () => false,
       createPhaseTracker: () => ({ onDomSample() {}, onStreamStart() {}, onStreamEnd() {}, tick: () => ({ phase: 'IDLE' }), getPhase: () => 'IDLE', reset() {} }),
-      mount: () => ({ setConfig() {}, getState: () => ({ enabled: true, loopPaused: false }), scanNow: () => ({ anyPending: false, triggered: 0 }), destroy() {} })
+      mount: () => ({ setConfig(c) { reflexConfigs.push(c); }, getState: () => ({ enabled: true, loopPaused: false }), scanNow: () => ({ anyPending: false, triggered: 0 }), destroy() {} })
     }
   };
   win.top = win;
@@ -161,8 +162,9 @@ function loadContentMainHarness({ clock, persistedBackoff = null, sidenavOpen = 
 
   return {
     sent,
+    reflexConfigs,
     triggerInit() {
-      storageCb({ settings: { enabled: true }, gaaServerState: { active: true, mode: 'guard' } });
+      storageCb({ settings: { enabled: true }, gaaServerState: { active: true, mode, stopReason, passiveGuard } });
     },
     flushDueTimers,
     setSidenavOpen(v) { sidenavOpen = v; }
@@ -216,8 +218,63 @@ async function testContentMainRespectsPersistedBackoffSyncedFromSwAfterReload() 
   );
 }
 
+async function testContentMainWorkerOnlySuppressesSidenavExpand() {
+  const clock = createVirtualClock(4_000_000);
+  const h = loadContentMainHarness({ clock, sidenavOpen: false, hasMenuBtn: false, passiveGuard: false });
+  h.triggerInit();
+  await Promise.resolve();
+  clock.advance(20000);
+  await h.flushDueTimers();
+  assert.strictEqual(
+    h.sent.filter((m) => m.msg.type === 'GAUTO_TRUSTED_EXPAND_SIDENAV').length,
+    0,
+    'Worker-only mode (passiveGuard=false) must never trigger sidenav expansion'
+  );
+  const reports = h.sent.filter((m) => m.msg.type === 'GAUTO_STATE_REPORT');
+  assert(reports.length > 0 && reports.every((r) => Array.isArray(r.msg.report?.sidebarLinks) && r.msg.report.sidebarLinks.length === 0));
+}
+
+async function testContentMainCaptchaStandbyKeepsHealthyTabGuardEnabled() {
+  const clock = createVirtualClock(5_000_000);
+  const healthy = loadContentMainHarness({
+    clock,
+    pathname: '/app/healthy00000001',
+    href: 'https://gemini.google.com/app/healthy00000001',
+    passiveGuard: false,
+    mode: 'standby',
+    stopReason: 'captcha_challenge'
+  });
+  healthy.triggerInit();
+  await Promise.resolve();
+  assert(healthy.reflexConfigs.length > 0);
+  assert.strictEqual(
+    healthy.reflexConfigs[healthy.reflexConfigs.length - 1].enabled,
+    true,
+    'Healthy tab must keep reflex guard ENABLED during standby(captcha_challenge)'
+  );
+
+  const sorry = loadContentMainHarness({
+    clock,
+    pathname: '/sorry/index',
+    href: 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app',
+    passiveGuard: false,
+    mode: 'standby',
+    stopReason: 'captcha_challenge'
+  });
+  sorry.triggerInit();
+  await Promise.resolve();
+  assert(sorry.reflexConfigs.length > 0);
+  assert.strictEqual(
+    sorry.reflexConfigs[sorry.reflexConfigs.length - 1].enabled,
+    false,
+    'CAPTCHA-challenged /sorry tab must keep reflex guard DISABLED'
+  );
+}
+
 runHarnessTests([
   ['sidenav_backoff_persists_across_sw_restart_and_resets_on_success', testSidenavBackoffPersistsAcrossSwRestartAndResetsOnSuccess],
   ['content_main_post_reload_grace_window_suppresses_early_no_menu_button', testContentMainPostReloadGraceWindowSuppressesEarlyNoMenuButton],
-  ['content_main_respects_persisted_backoff_synced_from_sw_after_reload', testContentMainRespectsPersistedBackoffSyncedFromSwAfterReload]
+  ['content_main_respects_persisted_backoff_synced_from_sw_after_reload', testContentMainRespectsPersistedBackoffSyncedFromSwAfterReload],
+  ['content_main_worker_only_suppresses_sidenav_expand', testContentMainWorkerOnlySuppressesSidenavExpand],
+  ['content_main_captcha_standby_keeps_healthy_tab_guard_enabled', testContentMainCaptchaStandbyKeepsHealthyTabGuardEnabled]
 ]);
