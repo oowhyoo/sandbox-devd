@@ -187,6 +187,7 @@
       } else {
         r.softSyncCount = 0; r.staleFlagNotified = false;
         r.wasTaskChat = false; r.isTaskChat = null; r.reloadBudgetExhausted = false;
+        r.reloadTimes = [];
       }
       r.authRequired = isAuthUrl(newUrl);
       r.captchaChallenge = isCaptchaUrl(newUrl);

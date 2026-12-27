@@ -1196,6 +1196,36 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             saved = json.loads((root / "patrol_status.json").read_text(encoding="utf-8"))
             self.assertEqual(len(saved["stuck_worker_tabs"]), 2)
 
+    def test_dead_stream_stall_excludes_critic_and_control_roles_from_stuck_worker_wake(self):
+        from task.anomalies import detect_dead_stream_stall_anomalies
+        from task.exception_wake import collect_exception_triggers
+
+        idx = {
+            "by_lease": {
+                ("ultra", "ls_critic"): {"task_id": "t_critic", "role": "critic"},
+                ("ultra", "ls_epic_critic"): {"task_id": "t_epic_critic", "role": "epic:critic"},
+                ("ultra", "ls_worker"): {"task_id": "t_worker", "role": "worker"},
+            },
+            "by_url": {},
+        }
+        anoms = detect_dead_stream_stall_anomalies(
+            "ultra",
+            {
+                "tabs": [
+                    {"role": "LEASED", "lease_id": "ls_critic", "state": "REMOTE_THINKING (idle 714s/120s)", "active_streams": 0},
+                    {"role": "LEASED", "lease_id": "ls_epic_critic", "state": "REMOTE_THINKING (idle 720s/120s)", "active_streams": 0},
+                    {"role": "LEASED", "lease_id": "ls_worker", "state": "REMOTE_THINKING (idle 714s/120s)", "active_streams": 0},
+                ]
+            },
+            task_index=idx,
+        )
+        by_lid = {a["lease_id"]: a for a in anoms}
+        self.assertFalse(by_lid["ls_critic"]["stuck_worker"])
+        self.assertFalse(by_lid["ls_epic_critic"]["stuck_worker"])
+        self.assertTrue(by_lid["ls_worker"]["stuck_worker"])
+        self.assertEqual(collect_exception_triggers([by_lid["ls_critic"], by_lid["ls_epic_critic"]]), [])
+        self.assertEqual(collect_exception_triggers([by_lid["ls_worker"]]), ["stuck_worker_dead_stream_stall"])
+
     def test_patrol_reclaims_terminal_missions_stuck_in_dead_stream_stall(self):
         from task.patrol import _safe_reclaim_terminal_mission_task
 

@@ -6,6 +6,7 @@ from typing import Optional
 
 from account_ctx import read_account_status, resolve_account
 from app.diag_store import DIAG_FILENAME, extract_chat_id
+from task.quota import CONTROL_PLANE_ROLES
 from task.store import parse_iso_ts
 
 _SANDBOX_HALT_KINDS = {
@@ -25,7 +26,7 @@ _HALT_STOP_REASONS = frozenset({
 _APPROVAL_TAIL_LINES = 400
 DEAD_STREAM_STALL_IDLE_SEC = 300
 _REMOTE_THINKING_IDLE_RE = re.compile(r"REMOTE_THINKING\s*\(\s*idle\s+(\d+)s(?:\s*/\s*\d+s)?\s*\)", re.IGNORECASE)
-_CONTROL_NON_WORKER_ROLES = ("meta_audit", "mini_observer", "exception_wake")
+_CONTROL_NON_WORKER_ROLES = CONTROL_PLANE_ROLES | frozenset({"observer"})
 _ZERO_POLICY_DENY_RE = re.compile(r"\b(?:0|zero|no|without)\s+`?POLICY_DECISION_DENY`?\b", re.IGNORECASE)
 _POLICY_DENY_TOKEN_RE = re.compile(r"\bPOLICY_DECISION_DENY\b", re.IGNORECASE)
 _POLICY_BLOCK_CUE_RE = re.compile(
@@ -311,7 +312,7 @@ def _classify_stalled_tab(acct_name: str, tab: dict, task_index: Optional[dict])
     if rec is not None:
         tid = str(rec.get("task_id") or "")
         role = str(rec.get("role") or "").strip().lower()
-        if role in _CONTROL_NON_WORKER_ROLES or role.startswith("brain:"):
+        if role in _CONTROL_NON_WORKER_ROLES or role.startswith(("brain:", "epic:")):
             return tid, role, False
         return tid, (role or "worker"), True
     tab_role = str(tab.get("role") or "").strip().upper()

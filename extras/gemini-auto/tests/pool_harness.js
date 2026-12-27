@@ -618,6 +618,52 @@ async function testReloadBudgetExhaustedLatchesAcrossBuildSummary() {
   assert.strictEqual(exhausted.length, 1, `Expected exactly 1 reload_budget_exhausted diag, got ${exhausted.length}`);
 }
 
+async function testReloadBudgetResetsOnTabRotationToNewChat() {
+  const oldUrl = 'https://gemini.google.com/app/oldchat0000001';
+  const newUrl = 'https://gemini.google.com/app/newchat0000002';
+  const h = createPoolHarness({
+    maxTabs: 1,
+    passiveGuard: true,
+    initialTabs: [
+      { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+      { id: 2, url: oldUrl, pinned: false }
+    ]
+  });
+  // Exhaust reload budget (6 reloads) on oldUrl in tab 2.
+  for (let i = 0; i < 6; i++) {
+    h.advance(5000);
+    h.reportHub([{ url: oldUrl, label: 'Old Chat', rank: 1, icons: ['progress_activity'], priority: 1 }]);
+    h.reportTab(2, { url: oldUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+    h.advance(125000);
+    await h.pool.reconcile();
+  }
+  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 2).length, 6, 'Expected 6 reloads on oldUrl');
+
+  // Rotate tab 2 to a completely different chat (newUrl) after HOT_PIN_MS expires while reloads remain in 1h window.
+  h.advance(605000);
+  h.reportTab(2, { url: oldUrl, isGenerating: false, anyPendingCard: false, domState: 'IDLE', lastMutTs: h.now() });
+  h.reportHub([{ url: newUrl, label: 'New Chat', rank: 1, icons: ['progress_activity'], priority: 1 }]);
+  await h.pool.reconcile();
+  assert.ok(h.events.some((e) => e.kind === 'tab_rotated' && e.fields.new_url === newUrl), 'Expected tab_rotated to newUrl');
+
+  // A stall on newUrl must get its own reload budget instead of inheriting oldUrl's exhausted count.
+  const reloadsBefore = h.reloadedTabIds.filter((r) => r.tabId === 2).length;
+  h.advance(5000);
+  h.reportTab(2, { url: newUrl, isGenerating: true, anyPendingCard: false, domState: 'THINKING', lastMutTs: h.now() });
+  h.advance(125000);
+  await h.pool.reconcile();
+  assert.strictEqual(
+    h.reloadedTabIds.filter((r) => r.tabId === 2).length,
+    reloadsBefore + 1,
+    'Rotated tab must reset reloadTimes and reload newUrl on first stall'
+  );
+  assert.strictEqual(
+    h.diags.filter((d) => d.kind === 'reload_budget_exhausted' && d.url === newUrl).length,
+    0,
+    'Must not emit reload_budget_exhausted for newUrl after only 1 stall'
+  );
+}
+
 async function testRemoteStallRefreshSurvivesUnhydratedNonTaskReport() {
   const chatUrl = 'https://gemini.google.com/app/stallrace00001';
   const h = createPoolHarness({
@@ -714,6 +760,7 @@ runHarnessTests([
   ['stale_captcha_hub_auto_reopens_once_and_recovers', testStaleCaptchaHubAutoReopensOnceAndRecovers],
   ['persistent_captcha_halts_after_bounded_retry', testPersistentCaptchaHaltsAfterBoundedRetry],
   ['reload_budget_exhausted_latches_across_build_summary', testReloadBudgetExhaustedLatchesAcrossBuildSummary],
+  ['reload_budget_resets_on_tab_rotation_to_new_chat', testReloadBudgetResetsOnTabRotationToNewChat],
   ['remote_stall_refresh_survives_unhydrated_non_task_report', testRemoteStallRefreshSurvivesUnhydratedNonTaskReport],
   ['orphan_passive_app_tab_closed_after_grace', testOrphanPassiveAppTabClosedAfterGrace],
   ['stale_flag_notified_once_without_periodic_soft_sync_retry', testStaleFlagNotifiedOnceWithoutPeriodicSoftSyncRetry],
