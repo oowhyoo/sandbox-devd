@@ -33,6 +33,7 @@ class AccountContext:
     vnc_port: int
     created_at: str = ""
     note: str = ""
+    passive_guard: bool = False
 
     @property
     def container_name(self) -> str:
@@ -167,6 +168,7 @@ def _ctx_from_meta(root_path: pathlib.Path, meta: dict) -> AccountContext:
         vnc_port=int(meta["vnc_port"]),
         created_at=str(meta.get("created_at") or ""),
         note=str(meta.get("note") or ""),
+        passive_guard=bool(meta.get("passive_guard", False)),
     )
 
 
@@ -248,7 +250,7 @@ def ensure_account_dirs(ctx: AccountContext) -> None:
         (ctx.account_dir / sub).mkdir(parents=True, exist_ok=True)
 
 
-def add_account(name: str, root=None, port=None, note: str = "") -> AccountContext:
+def add_account(name: str, root=None, port=None, note: str = "", passive_guard: bool = False) -> AccountContext:
     norm = validate_account_name(name)
     root_path = resolve_root(root)
     acct_dir = root_path / "accounts" / norm
@@ -261,6 +263,7 @@ def add_account(name: str, root=None, port=None, note: str = "") -> AccountConte
         "vnc_port": vnc_port,
         "created_at": _utc_now_iso(),
         "note": str(note or ""),
+        "passive_guard": bool(passive_guard),
     }
     ctx = _ctx_from_meta(root_path, meta)
     ensure_account_dirs(ctx)

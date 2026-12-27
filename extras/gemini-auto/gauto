@@ -179,6 +179,7 @@ def _start_account(ctx: account_ctx.AccountContext, args) -> None:
         "ttl_sec": args.ttl,
         "idle_sec": args.idle,
         "max_tabs": args.max_tabs,
+        "passive_guard": ctx.passive_guard if getattr(args, "passive_guard", None) is None else bool(args.passive_guard),
         "started_at": launch_ts,
     })
     cold_started = gauto_ops.ensure_container_running(ctx, port=port, runner=run_cmd, build_fn=cmd_build)
@@ -436,7 +437,7 @@ def cmd_shot(args) -> None:
 
 
 def _cmd_account_add(args) -> None:
-    ctx = account_ctx.add_account(args.name, port=args.port, note=args.note)
+    ctx = account_ctx.add_account(args.name, port=args.port, note=args.note, passive_guard=bool(getattr(args, "passive_guard", False)))
     is_def = account_ctx.load_config().get("default_account") == ctx.name
     mark = " (default)" if is_def else ""
     print(f"[gauto] Added account '{ctx.name}'{mark} | container={ctx.container_name} | port={ctx.vnc_port}")
@@ -523,6 +524,7 @@ def build_parser():
     p_start.add_argument("--ttl", type=parse_duration, default=0, help="Max runtime before auto-stop (default: 0=unlimited)")
     p_start.add_argument("--idle", type=parse_duration, default=0, help="Auto-stop after inactivity (default: 0=unlimited)")
     p_start.add_argument("--max-tabs", type=int, default=6, help="Max concurrent Gemini tabs (default: 6)")
+    p_start.add_argument("--passive-guard", action="store_true", default=None, help="Enable passive sidebar scanning on this sandbox")
     p_start.add_argument("--vnc", action="store_true", help="Keep noVNC enabled for live visual observation")
     p_start.add_argument("--port", type=int, default=None, help="Host port for noVNC web UI (default: account vnc_port)")
 
@@ -575,6 +577,7 @@ def build_parser():
     p_a_add.add_argument("name", help="Account name (^[a-z0-9][a-z0-9_-]{0,31}$)")
     p_a_add.add_argument("--port", type=int, default=None, help="Explicit noVNC host port")
     p_a_add.add_argument("--note", default="", help="Optional human note")
+    p_a_add.add_argument("--passive-guard", action="store_true", help="Enable passive sidebar scanning for this account")
     p_a_add.add_argument("--no-login", action="store_true", help="Do not launch noVNC login after creating")
     p_a_ls = asub.add_parser("ls", help="List registered Account Sandboxes")
     p_a_ls.add_argument("--json", action="store_true", help="Output raw JSON array")

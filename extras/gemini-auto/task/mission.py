@@ -6,7 +6,10 @@ from typing import Callable, Optional
 from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
+from task.critic import SUBAGENT_FANOUT_INSTRUCTION, build_critic_prompt
+from task.epic_progress import build_epic_prompt_notes as _build_epic_prompt_notes, record_epic_child_progress, requeue_epic_conflict
 from task.integrator import integrate_verified_mission, worktree_is_dirty
+from task.protocols import build_worker_protocol_block
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
 from task.reports import append_mission_report, format_report_path_hint
 from task.schedule import compute_next_run_at, normalize_recur, normalize_run_at, parse_run_at
@@ -24,10 +27,6 @@ _TRANSIENT_RUN_KEYS = frozenset({
     "quota_start", "memory_playbook_ids", "memory_outcome_recorded", "worktree_path", "worktree_branch",
     "stall_rotations", "last_stall_rotated_at", "archived_at",
 })
-SUBAGENT_FANOUT_INSTRUCTION = (
-    "In-slot parallelism: whenever this task spans >=2 independent modules, file groups, or review axes, "
-    "natively fan out parallel read-only exploration/analysis via `invoke_subagent` in the same turn before synthesizing."
-)
 
 
 def read_missions(path: pathlib.Path) -> Optional[dict]:
@@ -342,6 +341,8 @@ def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Op
     return notes
 
 
+
+
 def _build_worker_prompt(
     mission: dict,
     root: pathlib.Path,
@@ -353,18 +354,19 @@ def _build_worker_prompt(
     target = worktree["target_path"] if worktree else mission.get("repo", "")
     wt_note = f" [isolated worktree branch: {worktree['branch']}; edit only inside this worktree]" if worktree else ""
     report_hint = format_report_path_hint(root)
-    obj = mission.get("objective", "")
-    criteria = mission.get("done_criteria", "")
-    notes = _repo_advisory_notes(mission, worktree, repo_state)
+    notes = _repo_advisory_notes(mission, worktree, repo_state) + _build_epic_prompt_notes(mission, root)
     if memory_block:
         notes.append(str(memory_block).strip())
     if mission.get("ephemeral_avoid_hint"):
         notes.append(str(mission["ephemeral_avoid_hint"]).strip())
+    proto = build_worker_protocol_block(mission)
+    if proto["text"]:
+        notes.append(proto["text"])
     parts = [
         f"Execute Mission {mid}: {mission.get('title', '')} (target: {target}{wt_note}).",
         *notes,
-        f"Objective: {obj}",
-        f"Done Criteria (mandatory primary verification): {criteria}",
+        f"Objective: {mission.get('objective', '')}",
+        f"Done Criteria (mandatory primary verification): {mission.get('done_criteria', '')}",
         "Engineering bar: optimize the whole chain structurally—NO minimal band-aid patches; fix root causes and clean architectural seams within repo harness gates; read target functions once and batch cohesive multi-hunk edits per file before running one combined verification pass; if you uncover a deeper systemic issue outside this card, add a prioritized structural follow-up card via `devctl -- gtask mission add`.",
         f"Rules: {SUBAGENT_FANOUT_INSTRUCTION} Avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
         f"when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (which automatically appends to the out-of-tree runtime report ledger at {report_hint} without dirtying Git; do not append mission reports to Git-tracked docs).",
@@ -373,30 +375,6 @@ def _build_worker_prompt(
     return " ".join(parts)
 
 
-def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
-    """Build fresh-context read-only helium L2 Critic prompt with native subagent fan-out."""
-    _ = root
-    mid = str(mission.get("id") or "M?").strip()
-    repo = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
-    task_id = str(mission.get("last_task_id") or "").strip()
-    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
-    criteria = str(mission.get("done_criteria") or "").strip()
-    read_cmd = f"`~/.local/bin/devctl -- gtask read {task_id}`" if task_id else "`~/.local/bin/devctl -- gtask ls`"
-    parts = [
-        f"[GTask L2 Critic] Fresh-context read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
-        f"STAGE 1 (Primary Evidence): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`), inspect `git status`/`git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}. If the mission worktree has 0 commits and no diff, REJECT immediately.",
-        f"STAGE 2 (Two-Axis Check): Verify (a) Standards Axis (repo REVIEW.md/AGENTS.md invariants, test integrity, and writing-for-agents conciseness if SKILL.md/AGENTS.md changed) and (b) Spec Axis (full faithfulness to objective and Done Criteria). {SUBAGENT_FANOUT_INSTRUCTION}",
-    ]
-    if criteria:
-        parts.append(f"Done Criteria: {criteria}")
-    parts.extend([
-        f"STAGE 3 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
-        f"(a) PASS (both axes pass): run `~/.local/bin/devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
-        f"(b) REJECT: state failing axis + 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
-        f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION.",
-        "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
-    ])
-    return " ".join(parts)
 
 
 def build_harvester_prompt(signal: dict, trigger_kind: str, protected_paths: str) -> str:
@@ -487,7 +465,8 @@ def guard_worker_repo(doc: dict, mission: dict, root: pathlib.Path) -> tuple:
     mid = str(mission.get("id") or "M00")
     if should_use_worktree(state, cfg, mission):
         try:
-            wt = prepare_mission_worktree(str(mission.get("repo") or ""), mid, root / "worktrees")
+            base_branch = str(mission.get("integration_branch") or "").strip()
+            wt = prepare_mission_worktree(str(mission.get("repo") or ""), mid, root / "worktrees", base_branch=base_branch)
             return None, wt, state
         except SwarmGitError as exc:
             return _skip_repo_outcome(mid, "repo_worktree_failed", state, {"error": exc.message}), None, state
@@ -539,14 +518,11 @@ def _find_mission_by_id(missions: list, mid: str) -> Optional[dict]:
 
 
 def _apply_mission_done_fields(target: dict, notes: str, verified: bool, now: str) -> None:
-    target["status"] = "DONE"
-    target["completed_at"] = now
-    target["needs_verification"] = False
+    target.update({"status": "DONE", "completed_at": now, "needs_verification": False})
     if notes:
         target["notes"] = notes
     if verified:
-        target["verified"] = True
-        target["verified_at"] = now
+        target.update({"verified": True, "verified_at": now})
 
 
 def _enforce_clean_worktree_for_worker_done(target: dict, mid: str, verified: bool) -> None:
@@ -563,50 +539,73 @@ def _enforce_clean_worktree_for_worker_done(target: dict, mid: str, verified: bo
             2,
         )
 
-def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str) -> Optional[dict]:
-    if not verified or not str(target.get("worktree_branch") or "").strip():
+def _record_verified_done_memory(target: dict, root: pathlib.Path, verified: bool) -> None:
+    if not verified or str(target.get("status") or "").upper() != "DONE":
+        return
+    if target.get("memory_outcome_recorded") is not False:
+        return
+    pb_ids = [str(pid) for pid in (target.get("memory_playbook_ids") or []) if str(pid)]
+    if not pb_ids:
+        return
+    from task.memory import record_mission_outcome
+
+    record_mission_outcome(pb_ids, helped=True, root=root)
+    target["memory_outcome_recorded"] = True
+
+
+def _record_merge_efficacy_baseline(root: Optional[pathlib.Path], target: dict, int_res: dict, pre_merge: Optional[dict]) -> None:
+    if int_res.get("status") != "INTEGRATED" or root is None:
+        return
+    from task.meta_efficacy import record_pre_merge_baseline
+
+    record_pre_merge_baseline(root, str(target.get("id") or ""), integrated_sha=str(int_res.get("integrated_sha") or ""), opts={"pre_merge": pre_merge})
+
+
+def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str, root: Optional[pathlib.Path] = None) -> Optional[dict]:
+    has_worktree = bool(str(target.get("worktree_branch") or "").strip())
+    if not verified and has_worktree and not bool(target.get("read_only")):
+        target.update({"status": "VERIFY_PENDING", "completed_at": now, "needs_verification": True})
+        if notes:
+            target["notes"] = notes
+        return None
+    if not verified or not has_worktree:
         _apply_mission_done_fields(target, notes, verified, now)
         return None
+    from task.meta_efficacy import capture_friction_snapshot
+
+    pre_merge = capture_friction_snapshot(root) if root is not None else None
     int_res = integrate_verified_mission(target)
     if int_res.get("status") != "SKIPPED":
         target["integration"] = int_res
+    _record_merge_efficacy_baseline(root, target, int_res, pre_merge)
     if int_res.get("status") == "NEEDS_MERGE":
-        target["status"] = "NEEDS_MERGE"
-        target["verified"] = True
-        target["verified_at"] = now
-        target["needs_verification"] = False
+        if requeue_epic_conflict(target, int_res, notes, now):
+            return int_res
+        target.update({"status": "NEEDS_MERGE", "verified": True, "verified_at": now, "needs_verification": False})
         if notes:
             target["notes"] = notes
         return int_res
+    target.pop("conflict_context", None)
     _apply_mission_done_fields(target, notes, verified, now)
     return int_res
 
 
-def _finalize_done_side_effects(
-    store: TaskStore,
-    root: pathlib.Path,
-    last_task_id: str,
-    report_ctx: tuple,
-    client_factory: Callable,
-) -> tuple:
+def _finalize_done_side_effects(store: TaskStore, root: pathlib.Path, last_task_id: str, report_ctx: tuple, client_factory: Callable) -> tuple:
     from task.lease_gc import release_task_lease_quietly
 
     report_snapshot, notes, int_res = report_ctx
     lease_released = release_task_lease_quietly(store, last_task_id, client_factory) if last_task_id else False
     report_path = append_mission_report(root, report_snapshot, notes=notes, extra={"integration": int_res} if int_res else None)
+    if report_snapshot.get("epic_id") or report_snapshot.get("progress_file"):
+        record_epic_child_progress(root, report_snapshot, notes=notes, integration=int_res)
     return lease_released, report_path
 
-def _cmd_mission_done(
-    store: TaskStore,
-    mpath: pathlib.Path,
-    cfg_opts: dict,
-    client_factory: Callable = UnixLeaseClient,
-) -> dict:
+
+def _cmd_mission_done(store: TaskStore, mpath: pathlib.Path, cfg_opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
     mid = str(cfg_opts.get("id") or "").strip()
     if not mid:
         raise TaskError("ERR_INVALID_ARGS", "gtask mission done requires <ID>", 2)
-    notes = str(cfg_opts.get("notes") or "").strip()
-    verified = bool(cfg_opts.get("verified"))
+    notes, verified = str(cfg_opts.get("notes") or "").strip(), bool(cfg_opts.get("verified"))
     with _FileLock(mpath.with_name(".missions.lock")):
         fresh = read_missions(mpath)
         if not fresh:
@@ -618,7 +617,8 @@ def _cmd_mission_done(
             raise TaskError("ERR_UNKNOWN_MISSION", f"Unknown mission {mid!r}", 2)
         _enforce_clean_worktree_for_worker_done(target, mid, verified)
         last_task_id = str(target.get("last_task_id") or "").strip()
-        int_res = _apply_integration_outcome(target, notes, verified, utc_now_iso())
+        int_res = _apply_integration_outcome(target, notes, verified, utc_now_iso(), root=mpath.parent)
+        _record_verified_done_memory(target, mpath.parent, verified)
         final_status = str(target.get("status") or "DONE")
         report_snapshot = dict(target)
         archived = write_missions_compacted(mpath, fresh)
@@ -629,7 +629,8 @@ def _cmd_mission_done(
     )
     return _build_mission_done_payload(mid, final_status, verified, {
         "archived_count": archived, "done_ids_count": done_count, "lease_released": lease_released,
-        "report_path": str(report_path), "rearmed": rearmed, "last_task_id": last_task_id, "integration": int_res,
+        "report_path": str(report_path), "rearmed": rearmed, "last_task_id": last_task_id,
+        "integration": int_res, "needs_verification": bool(report_snapshot.get("needs_verification")),
     })
 
 
@@ -639,7 +640,9 @@ def _build_mission_done_payload(mid: str, final_status: str, verified: bool, met
         "archived_count": meta["archived_count"], "done_ids_count": meta["done_ids_count"],
         "lease_released": meta["lease_released"], "report_path": meta["report_path"],
     }
-    if meta.get("rearmed") is not None:
+    if meta.get("needs_verification"):
+        out["needs_verification"] = True
+    if final_status == "DONE" and meta.get("rearmed") is not None:
         out["rearmed"] = True
         out["next_run_at"] = str(meta["rearmed"].get("run_at") or "")
     if meta.get("lease_released"):
@@ -649,12 +652,7 @@ def _build_mission_done_payload(mid: str, final_status: str, verified: bool, met
     return out
 
 
-def _cmd_mission_integrate(
-    store: TaskStore,
-    mpath: pathlib.Path,
-    cfg_opts: dict,
-    client_factory: Callable = UnixLeaseClient,
-) -> dict:
+def _cmd_mission_integrate(store: TaskStore, mpath: pathlib.Path, cfg_opts: dict, client_factory: Callable = UnixLeaseClient) -> dict:
     opts = dict(cfg_opts)
     opts["verified"] = True
     res = _cmd_mission_done(store, mpath, opts, client_factory=client_factory)
@@ -692,6 +690,10 @@ def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
         card["run_at"] = run_at
     if recur:
         card["recur"] = recur
+    for epic_key in ("epic_id", "integration_branch", "progress_file"):
+        val = _norm_str(cfg_opts, epic_key)
+        if val:
+            card[epic_key] = val
 
 
 def _build_new_mission_card(cfg_opts: dict) -> tuple:

@@ -7,10 +7,13 @@ import shutil
 import tarfile
 from typing import Callable, Optional
 
+import time
+
 from swarm.lease_client import UnixLeaseClient
 from task.router import list_account_snapshots
 from task.service import cmd_new, cmd_read, cmd_rm, cmd_wait
-from task.store import TaskError, TaskStore
+from task.store import TaskError, TaskStore, _FileLock, parse_iso_ts, utc_now_iso, write_json_atomic
+from task.vnc_ux import is_account_challenged
 
 DEFAULT_SYNC_MODEL = "helium"
 DEFAULT_SYNC_TIMEOUT = "10m"
@@ -18,6 +21,8 @@ DEFAULT_SYNC_IDLE = "10m"
 MIRROR_SUBDIR = "skills-mirror"
 MANIFEST_NAME = "manifest.json"
 DEFAULT_BUNDLE_NAME = "skills-bundle.tar.gz"
+SKILLS_SYNC_STATE_FILE = "skills_sync_state.json"
+AUTO_SYNC_RETRY_COOLDOWN_SEC = 1800
 _VALID_ACTIONS = ("status", "pack", "push")
 _SKIP_NAMES = frozenset({".DS_Store", "__pycache__", ".git"})
 
@@ -192,6 +197,7 @@ def pack_skills_bundle(mirror_dir: pathlib.Path, opts: Optional[dict] = None) ->
         "manifest_path": str(manifest_path),
         "bundle_path": str(bundle_path),
         "bundle_bytes": bundle_path.stat().st_size,
+        "bundle_sha256": _sha256_file(bundle_path),
         "skill_count": len(selected),
         "skills": selected,
         "file_count": file_count,
@@ -349,7 +355,9 @@ def _cmd_push(store: TaskStore, cfg: dict, client_factory: Callable) -> dict:
             client_factory=client_factory,
         )
         spawned.append({"account": acct, "task_id": rec["task_id"], "chat_url": rec.get("chat_url") or ""})
+    bundle_sha = str(packed.get("bundle_sha256") or "")
     if cfg.get("async_mode"):
+        _record_sync_pending(store.root, bundle_sha, spawned)
         return {
             "ok": True,
             "action": "push",
@@ -358,9 +366,11 @@ def _cmd_push(store: TaskStore, cfg: dict, client_factory: Callable) -> dict:
             "targets": targets,
             "skill_count": packed["skill_count"],
             "bundle_path": packed["bundle_path"],
+            "bundle_sha256": bundle_sha,
             "tasks": spawned,
         }
     all_ok, outcome, results = _collect_push_results(store, spawned, cfg, client_factory)
+    _record_sync_completed(store.root, bundle_sha, results)
     return {
         "ok": all_ok,
         "action": "push",
@@ -370,8 +380,229 @@ def _cmd_push(store: TaskStore, cfg: dict, client_factory: Callable) -> dict:
         "targets": targets,
         "skill_count": packed["skill_count"],
         "bundle_path": packed["bundle_path"],
+        "bundle_sha256": bundle_sha,
         "results": results,
     }
+
+
+def _read_sync_state(root: pathlib.Path) -> dict:
+    path = root / SKILLS_SYNC_STATE_FILE
+    if not path.is_file():
+        return {"bundle_sha256": "", "accounts": {}}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"bundle_sha256": "", "accounts": {}}
+    if not isinstance(doc, dict):
+        return {"bundle_sha256": "", "accounts": {}}
+    accts = doc.get("accounts")
+    return {"bundle_sha256": str(doc.get("bundle_sha256") or ""), "accounts": dict(accts) if isinstance(accts, dict) else {}}
+
+
+def _update_sync_state(root: pathlib.Path, updater: Callable[[dict], None]) -> dict:
+    path = root / SKILLS_SYNC_STATE_FILE
+    with _FileLock(root / ".skills_sync.lock"):
+        state = _read_sync_state(root)
+        updater(state)
+        write_json_atomic(path, state)
+        return state
+
+
+def _record_sync_pending(root: pathlib.Path, bundle_sha: str, spawned: list) -> None:
+    if not bundle_sha or not spawned:
+        return
+    now_iso = utc_now_iso()
+
+    def _upd(st: dict) -> None:
+        st["bundle_sha256"] = bundle_sha
+        accts = st.setdefault("accounts", {})
+        for item in spawned:
+            name = str(item.get("account") or "")
+            if not name:
+                continue
+            rec = dict(accts.get(name) or {})
+            rec.update({"pending_sha256": bundle_sha, "pending_task_id": str(item.get("task_id") or ""), "pending_at": now_iso})
+            accts[name] = rec
+
+    _update_sync_state(root, _upd)
+
+
+def _record_sync_completed(root: pathlib.Path, bundle_sha: str, results: list) -> None:
+    if not bundle_sha or not results:
+        return
+    now_iso = utc_now_iso()
+
+    def _upd(st: dict) -> None:
+        st["bundle_sha256"] = bundle_sha
+        accts = st.setdefault("accounts", {})
+        for item in results:
+            name = str(item.get("account") or "")
+            if not name:
+                continue
+            rec = dict(accts.get(name) or {})
+            status = str(item.get("status") or "")
+            rec["last_status"] = status
+            rec["pending_sha256"] = ""
+            rec["pending_task_id"] = ""
+            if status == "TURN_COMPLETED":
+                rec["synced_sha256"] = bundle_sha
+                rec["synced_at"] = now_iso
+            accts[name] = rec
+
+    _update_sync_state(root, _upd)
+
+
+def _bundle_skill_names(mirror_dir: pathlib.Path, bundle_path: pathlib.Path) -> list:
+    scan = scan_mirror(mirror_dir)
+    if scan["skills"]:
+        return sorted(scan["skills"].keys())
+    try:
+        with tarfile.open(bundle_path, "r:gz") as tar:
+            names = {m.name.split("/", 1)[0] for m in tar.getmembers() if m.name and "/" in m.name}
+    except (OSError, tarfile.TarError):
+        return []
+    return sorted(n for n in names if n and not n.startswith("."))
+
+
+def _reconcile_pending_sync_tasks(store: TaskStore, state: dict, client_factory: Callable, now_iso: str) -> list:
+    completed = []
+    accts = state.setdefault("accounts", {})
+    for name, raw in list(accts.items()):
+        rec = dict(raw) if isinstance(raw, dict) else {}
+        tid = str(rec.get("pending_task_id") or "").strip()
+        if not tid:
+            continue
+        try:
+            snap = cmd_read(store, tid, full=False, client_factory=client_factory)
+            status = str(snap.get("lease_status") or snap.get("status") or "").upper()
+        except TaskError:
+            status = "RELEASED"
+        if status == "TURN_COMPLETED":
+            rec["synced_sha256"] = str(rec.get("pending_sha256") or "")
+            rec["synced_at"] = now_iso
+            rec["pending_sha256"] = ""
+            rec["pending_task_id"] = ""
+            rec["last_status"] = status
+            accts[name] = rec
+            completed.append({"account": name, "task_id": tid, "synced_sha256": rec["synced_sha256"]})
+        elif status in ("HALTED", "FAILED", "RELEASED", "ERROR"):
+            rec["last_failed_sha256"] = str(rec.get("pending_sha256") or "")
+            rec["last_failed_at"] = now_iso
+            rec["pending_sha256"] = ""
+            rec["pending_task_id"] = ""
+            rec["last_status"] = status
+            accts[name] = rec
+    return completed
+
+
+def _is_eligible_for_idle_sync(snap: dict, acct_state: dict, bundle_sha: str, now_ts: float) -> tuple:
+    if not _is_online_ok(snap):
+        return False, "offline_or_unauth"
+    if is_account_challenged(snap)[0]:
+        return False, "challenged"
+    if int(snap.get("active_leases") or 0) > 0:
+        return False, "busy"
+    if str(acct_state.get("synced_sha256") or "") == bundle_sha:
+        return False, "up_to_date"
+    if str(acct_state.get("pending_task_id") or "").strip():
+        return False, "sync_in_flight"
+    if str(acct_state.get("last_failed_sha256") or "") == bundle_sha:
+        failed_ts = parse_iso_ts(acct_state.get("last_failed_at"))
+        if failed_ts is not None and (now_ts - failed_ts) < AUTO_SYNC_RETRY_COOLDOWN_SEC:
+            return False, "retry_cooldown"
+    return True, "stale_digest"
+
+
+def _dispatch_idle_sync_account(
+    store: TaskStore,
+    snap: dict,
+    accts: dict,
+    ctx: dict,
+    client_factory: Callable,
+) -> tuple:
+    name = str(snap.get("name") or "").strip()
+    if not name:
+        return None, None
+    ok, reason = _is_eligible_for_idle_sync(snap, accts.get(name) or {}, ctx["bundle_sha"], ctx["now_ts"])
+    if not ok:
+        return None, {"account": name, "reason": reason}
+    if ctx["dry_run"]:
+        return {"account": name, "dry_run": True, "bundle_sha256": ctx["bundle_sha"]}, None
+    try:
+        rec = cmd_new(
+            store,
+            {
+                "account": name,
+                "model": ctx["model"],
+                "title": f"sync-skills ({ctx['skill_count']})",
+                "role": "sync_skills",
+                "prompt": ctx["prompt"],
+                "files": [ctx["bundle_path"]],
+                "idle": DEFAULT_SYNC_IDLE,
+                "fallback": False,
+            },
+            client_factory=client_factory,
+        )
+    except TaskError as exc:
+        return None, {"account": name, "reason": exc.code}
+    entry = dict(accts.get(name) or {})
+    entry.update({"pending_sha256": ctx["bundle_sha"], "pending_task_id": str(rec.get("task_id") or ""), "pending_at": ctx["now_iso"]})
+    accts[name] = entry
+    return {"account": name, "task_id": str(rec.get("task_id") or ""), "bundle_sha256": ctx["bundle_sha"]}, None
+
+
+def _resolve_idle_sync_bundle(store: TaskStore, cfg: dict) -> tuple:
+    if cfg.get("enabled") is False:
+        return None, None, "disabled"
+    mirror_dir = resolve_mirror_dir(store, cfg.get("mirror_dir") or "")
+    raw_bundle = cfg.get("bundle_path")
+    bundle_path = pathlib.Path(raw_bundle).expanduser().resolve() if raw_bundle else (mirror_dir / DEFAULT_BUNDLE_NAME)
+    if not bundle_path.is_file():
+        return None, None, "no_bundle"
+    skills = _bundle_skill_names(mirror_dir, bundle_path)
+    if not skills:
+        return None, None, "empty_bundle"
+    return bundle_path, skills, ""
+
+
+def auto_sync_idle_sandboxes(
+    store: TaskStore,
+    snaps: list,
+    opts: Optional[dict] = None,
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
+    """Auto-push skills-bundle.tar.gz to healthy idle sandboxes when bundle digest is newer."""
+    cfg = opts if isinstance(opts, dict) else {}
+    bundle_path, skills, skip_reason = _resolve_idle_sync_bundle(store, cfg)
+    if skip_reason:
+        return {"ok": True, "skipped": True, "reason": skip_reason, "triggered": [], "completed": []}
+    bundle_sha = _sha256_file(bundle_path)
+    now_ts = time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"])
+    now_iso = utc_now_iso()
+    state = _read_sync_state(store.root)
+    completed = _reconcile_pending_sync_tasks(store, state, client_factory, now_iso)
+    ctx = {
+        "bundle_sha": bundle_sha,
+        "bundle_path": str(bundle_path),
+        "skill_count": len(skills),
+        "prompt": build_sync_prompt(skills, bundle_path.name, update_existing=True),
+        "model": str(cfg.get("model") or DEFAULT_SYNC_MODEL).strip().lower(),
+        "now_ts": now_ts,
+        "now_iso": now_iso,
+        "dry_run": bool(cfg.get("dry_run")),
+    }
+    triggered, skipped = [], []
+    accts = state.setdefault("accounts", {})
+    for snap in snaps or []:
+        trig, skip = _dispatch_idle_sync_account(store, snap, accts, ctx, client_factory)
+        if trig:
+            triggered.append(trig)
+        elif skip:
+            skipped.append(skip)
+    if not ctx["dry_run"] and (completed or triggered or state.get("bundle_sha256") != bundle_sha):
+        state["bundle_sha256"] = bundle_sha
+        _update_sync_state(store.root, lambda st: st.update(state))
+    return {"ok": True, "bundle_sha256": bundle_sha, "triggered": triggered, "completed": completed, "skipped_accounts": skipped}
 
 
 def cmd_sync_skills(store: TaskStore, opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:

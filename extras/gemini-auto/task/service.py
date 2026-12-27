@@ -388,40 +388,49 @@ def _raise_read_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
     raise TaskError(code, msg, 1, extra={"vnc_port": ctx.vnc_port, "chat_url": record.get("chat_url", "")})
 
 
-def _resolve_halt_state(raw_status: str, anomaly: dict) -> tuple:
+def _resolve_halt_state(raw_status: str, anomaly: dict, lease_halt_reason: str = "") -> tuple:
     halt_reason = ""
     if raw_status in _HALT_LEASE_STATUSES:
         halt_reason = raw_status
     elif anomaly:
         halt_reason = anomaly["reason"]
+    elif raw_status == "HALTED" and lease_halt_reason:
+        halt_reason = lease_halt_reason
     return ("HALTED" if halt_reason else raw_status), halt_reason
 
 
+def _str_val(d: dict, key: str, default: str = "") -> str:
+    return str(d.get(key) or default)
+
+
+def _int_val(d: dict, key: str, default: int = 0) -> int:
+    return int(d.get(key) or default)
+
+
 def _build_read_payload(updated: dict, lease: dict, ctx, read_opts: dict, anomaly: dict) -> dict:
-    eff_status, halt_reason = _resolve_halt_state(
-        str(lease.get("status") or updated.get("status") or "ACTIVE"),
-        anomaly,
-    )
+    raw_status = _str_val(lease, "status", _str_val(updated, "status", "ACTIVE"))
+    raw_halt = _str_val(lease, "halt_reason", _str_val(updated, "halt_reason")).strip()
+    eff_status, halt_reason = _resolve_halt_state(raw_status, anomaly, raw_halt)
     preview, truncated = _truncate_response(
-        str(lease.get("latest_response") or ""),
+        _str_val(lease, "latest_response"),
         bool(read_opts.get("full")),
-        int(read_opts.get("max_chars") or LATEST_RESPONSE_PREVIEW_CHARS),
+        _int_val(read_opts, "max_chars", LATEST_RESPONSE_PREVIEW_CHARS),
     )
     return {
         "ok": True,
-        "task_id": str(updated.get("task_id") or ""),
+        "task_id": _str_val(updated, "task_id"),
         "account": ctx.name,
-        "lease_id": str(updated.get("lease_id") or ""),
-        "chat_url": str(updated.get("chat_url") or ""),
-        "title": str(updated.get("title") or ""),
-        "model": str(updated.get("model") or ""),
+        "lease_id": _str_val(updated, "lease_id"),
+        "chat_url": _str_val(updated, "chat_url"),
+        "title": _str_val(updated, "title"),
+        "model": _str_val(updated, "model"),
         "status": eff_status,
-        "turn_seq": int(lease.get("turn_seq") or 0),
-        "approvals": int(lease.get("approvals") or 0),
+        "turn_seq": _int_val(lease, "turn_seq"),
+        "approvals": _int_val(lease, "approvals"),
         "is_generating": bool(lease.get("is_generating")),
         "has_pending_card": bool(lease.get("has_pending_card")),
-        "active_streams": int(lease.get("active_streams") or 0),
-        "turn_completed_at": str(updated.get("turn_completed_at") or ""),
+        "active_streams": _int_val(lease, "active_streams"),
+        "turn_completed_at": _str_val(updated, "turn_completed_at"),
         "latest_response": preview,
         "truncated": truncated,
         "vnc_port": ctx.vnc_port,
@@ -453,6 +462,7 @@ def cmd_read(
     eff_status, halt_reason = _resolve_halt_state(
         str(lease.get("status") or record.get("status") or "ACTIVE"),
         anomaly,
+        str(lease.get("halt_reason") or record.get("halt_reason") or "").strip(),
     )
     updated = store.update_task(tid, lambda item: _apply_lease_update(item, lease, eff_status, halt_reason)) or record
     return _build_read_payload(updated, lease, ctx, {"full": full, "max_chars": max_chars}, anomaly)

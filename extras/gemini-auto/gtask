@@ -16,6 +16,7 @@ from task.cli_ux import (
     format_capabilities_text,
 )
 from task.dispatcher import DEFAULT_FALLBACK_TIMEOUT_SEC, DEFAULT_TARGET_CONCURRENCY, cmd_dispatch
+from task.epic import add_epic_parser, cmd_epic, extract_epic_cli_opts, format_epic_text
 from task.meta_audit import cmd_meta_audit
 from task.mission import cmd_mission
 from task.patrol import DEFAULT_PATROL_IDLE, cmd_patrol, cmd_quota
@@ -446,27 +447,21 @@ def _handle_mission(args) -> int:
             raise TaskError('ERR_INVALID_ARGS', f'Objective file not found: {args.objective_file}', 2)
         objective = p.read_text(encoding='utf-8').strip()
     opts = {
-        'force': args.force,
-        'show_all': args.show_all,
-        'id': args.target_id or args.mission_id,
-        'notes': args.notes,
-        'verified': args.verified,
-        'priority': args.priority,
-        'repo': args.repo,
-        'model': args.model,
-        'lock_scope': args.lock_scope,
-        'title': args.title,
-        'objective': objective,
-        'done_criteria': args.done_criteria,
-        'depends_on': args.depends_on,
-        'severity': args.severity,
-        'worktree': args.worktree,
-        'read_only': args.read_only,
-        'run_at': args.run_at,
-        'recur': args.recur,
+        'force': args.force, 'show_all': args.show_all, 'id': args.target_id or args.mission_id,
+        'notes': args.notes, 'verified': args.verified, 'priority': args.priority, 'repo': args.repo,
+        'model': args.model, 'lock_scope': args.lock_scope, 'title': args.title, 'objective': objective,
+        'done_criteria': args.done_criteria, 'depends_on': args.depends_on, 'severity': args.severity,
+        'worktree': args.worktree, 'read_only': args.read_only, 'run_at': args.run_at, 'recur': args.recur,
+        'epic_id': args.epic_id, 'integration_branch': args.integration_branch, 'progress_file': args.progress_file,
     }
     res = cmd_mission(store, action=args.action, opts=opts)
     _emit(res, args.json, _format_mission(res))
+    return 0
+
+
+def _handle_epic(args) -> int:
+    res = cmd_epic(TaskStore(), action=args.action, opts=extract_epic_cli_opts(args))
+    _emit(res, args.json, format_epic_text(res))
     return 0
 
 
@@ -633,6 +628,9 @@ def _add_control_parsers(sub) -> None:
     p_miss.add_argument("--read-only", action="store_true", help="Mark mission as read-only")
     p_miss.add_argument("--run-at", default="", help="Optional ISO-8601 scheduled start time (UTC or offset)")
     p_miss.add_argument("--recur", default="", help="Optional recurrence (daily@HH:MM, weekly@MON,FRI@HH:MM, every:Nh/Nd)")
+    p_miss.add_argument("--epic-id", default="", help="Optional parent Epic ID")
+    p_miss.add_argument("--integration-branch", default="", help="Optional Epic integration branch (e.g. epic/<id>)")
+    p_miss.add_argument("--progress-file", default="", help="Optional Epic progress.md handoff ledger path")
     p_miss.add_argument("--notes", default="", help="Completion notes for done")
     p_miss.add_argument("--verified", action="store_true", help="Mark mission as Critic-verified for done")
     p_miss.add_argument("--all", dest="show_all", action="store_true", help="Include archived DONE missions in ls")
@@ -694,27 +692,19 @@ def _add_control_parsers(sub) -> None:
     p_sync.add_argument("--dry-run", action="store_true", help="Pack and preview push plan without spawning tasks")
     p_sync.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
+    add_epic_parser(sub)
+
     p_caps = sub.add_parser("capabilities", help="Emit concise machine-readable CLI capabilities manifest")
     p_caps.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
 
 def _handle_sync_skills(args) -> int:
     opts = {
-        "action": args.action,
-        "mirror_dir": args.mirror_dir,
-        "sync_local": args.sync_local,
-        "repo_root": args.repo_root,
-        "skills": args.skills,
-        "out": args.out,
-        "to": args.to,
-        "all_online": args.all_online,
-        "exclude": args.exclude,
-        "model": args.model,
-        "timeout": args.timeout,
-        "async_mode": args.async_mode,
-        "no_update": args.no_update,
-        "keep_lease": args.keep_lease,
-        "dry_run": args.dry_run,
+        "action": args.action, "mirror_dir": args.mirror_dir, "sync_local": args.sync_local,
+        "repo_root": args.repo_root, "skills": args.skills, "out": args.out, "to": args.to,
+        "all_online": args.all_online, "exclude": args.exclude, "model": args.model,
+        "timeout": args.timeout, "async_mode": args.async_mode, "no_update": args.no_update,
+        "keep_lease": args.keep_lease, "dry_run": args.dry_run,
     }
     res = cmd_sync_skills(TaskStore(), opts)
     _emit(res, args.json, format_skills_sync_text(res))
@@ -774,6 +764,7 @@ def main(argv=None) -> int:
         "quota": _handle_quota,
         "patrol": _handle_patrol,
         "mission": _handle_mission,
+        "epic": _handle_epic,
         "export": _handle_export,
         "meta-audit": _handle_meta_audit,
         "dispatch": _handle_dispatch,

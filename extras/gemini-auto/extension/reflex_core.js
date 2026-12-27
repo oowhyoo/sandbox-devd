@@ -15,6 +15,8 @@
   const PENDING_REVEAL_CSS = 'response-element.pending:has(remy-confirmation-card-v2), .attachment-container.pending:has(remy-confirmation-card-v2) { display: block !important; }';
   const SIDENAV_MENU_BTN_SEL = 'button[data-test-id="side-nav-menu-button"]';
   const MAX_TAIL_SKIP_SCAN = 4;
+  const POST_EXPAND_RESCAN_DELAYS = [150, 600];
+  const POST_EXPAND_COOLDOWN_MS = 5000;
 
   function checkVisible(el, mode) {
     if (!el || !el.isConnected) return false;
@@ -362,7 +364,8 @@
       delayMs: Math.max(0, Number(config.delayMs ?? 0)), verifyDelayMs: Math.max(50, Number(config.verifyDelayMs ?? 200)),
       cooldownMs: Math.max(500, Number(config.cooldownMs ?? 5000)), scanDebounceMs: Math.max(10, Number(config.scanDebounceMs ?? 12)),
       loopPaused: false, fuseUntilTs: 0, lastHref: location.href,
-      localClicks: [], observer: null, cardTimer: null, timers: new Set(), destroyed: false
+      localClicks: [], observer: null, cardTimer: null, timers: new Set(),
+      postExpandTimers: new Map(), destroyed: false
     };
 
     const isStale = () => state.destroyed || (typeof config.isHostStale === 'function' && config.isHostStale()) || !!(document.documentElement && document.documentElement.dataset[genKey] !== myGen);
@@ -373,9 +376,31 @@
       state.timers.add(id); return id;
     }
 
+    function clearPostExpandTimers() {
+      for (const id of state.postExpandTimers.values()) {
+        clearTimeout(id);
+        state.timers.delete(id);
+      }
+      state.postExpandTimers.clear();
+    }
+
+    function schedulePostExpandRescans() {
+      if (!state.enabled || state.loopPaused || document.readyState === 'loading' || isStale()) return;
+      for (const delay of POST_EXPAND_RESCAN_DELAYS) {
+        if (state.postExpandTimers.has(delay)) continue;
+        const id = addTimer(() => {
+          state.postExpandTimers.delete(delay);
+          if (!state.enabled || state.loopPaused || isStale()) return;
+          scanNow();
+        }, delay);
+        state.postExpandTimers.set(delay, id);
+      }
+    }
+
     function checkRouteChange() {
       if (location.href === state.lastHref) return false;
       state.lastHref = location.href; state.localClicks = []; state.loopPaused = false; state.fuseUntilTs = 0;
+      clearPostExpandTimers();
       if (typeof config.onRouteChange === 'function') config.onRouteChange({ href: location.href });
       return true;
     }
@@ -433,10 +458,27 @@
       } else if (targets.length && !state.enabled && typeof config.onCardSkipped === 'function') {
         config.onCardSkipped({ ...targets[0], reason: 'guard_disabled' });
       }
-      if (skips.length && typeof config.onCardSkipped === 'function') {
-        for (let i = 0; i < skips.length; i++) config.onCardSkipped(skips[i]);
+      let scheduledPostExpand = false;
+      if (skips.length && state.enabled && !state.loopPaused) {
+        for (let i = 0; i < skips.length; i++) {
+          const sk = skips[i];
+          if (sk.reason !== 'button_not_visible' || !sk.card) continue;
+          const prevTs = Number(sk.card.getAttribute(`data-${ns}-expand-ts`) || '0');
+          if ((now - prevTs) >= POST_EXPAND_COOLDOWN_MS) {
+            sk.card.setAttribute(`data-${ns}-expand-ts`, String(now));
+            scheduledPostExpand = true;
+          }
+        }
+        if (scheduledPostExpand) schedulePostExpandRescans();
       }
-      return { anyPending, triggered };
+      const rescanPending = state.postExpandTimers.size > 0;
+      if (skips.length && typeof config.onCardSkipped === 'function') {
+        for (let i = 0; i < skips.length; i++) {
+          const sk = skips[i];
+          config.onCardSkipped(sk.reason === 'button_not_visible' ? { ...sk, rescanPending } : sk);
+        }
+      }
+      return { anyPending, triggered, rescanPending };
     }
 
     function scheduleCardScan() {
@@ -489,6 +531,7 @@
       window.removeEventListener('popstate', onPopstate);
       if (state.observer) { state.observer.disconnect(); state.observer = null; }
       if (state.cardTimer) { clearTimeout(state.cardTimer); state.cardTimer = null; }
+      clearPostExpandTimers();
       state.timers.forEach((id) => clearTimeout(id)); state.timers.clear();
     }
 

@@ -7,6 +7,7 @@ from task.dag_kernel import (
     AccountBudget,
     BudgetPolicy,
     MissionNode,
+    compute_account_slot_limit,
     compute_in_flight_burn,
     compute_pacing_state,
     compute_projected_5h_pct,
@@ -134,20 +135,68 @@ class TestTierWeightedQuotaAndRouting(unittest.TestCase):
         # Lightweight helium still prefers expiring pro to save ultra for heavy work
         self.assertEqual(select_account_and_model(MissionNode(id="E2", model="helium"), [pro_exp, ultra_exp]), ("pro", "helium", False))
 
-        # Fleet concurrency cap scales cleanly with weighted headroom when ultra is online
-        pol = BudgetPolicy(target_concurrency=3, max_concurrency=3)
-        pro_only_pacing = compute_pacing_state([pro, pro01], pol)
+        # Explicit concurrency cap is strictly honored (no silent override above max_concurrency)
+        capped_pol = BudgetPolicy(target_concurrency=3, max_concurrency=3)
+        pro_only_pacing = compute_pacing_state([pro, pro01], capped_pol)
         self.assertEqual(pro_only_pacing.effective_concurrency, 3)
+        capped_het = compute_pacing_state(fleet, capped_pol)
+        self.assertEqual(capped_het.state, "normal")
+        self.assertEqual(capped_het.effective_concurrency, 3)
+        self.assertEqual(capped_het.weighted_remaining_units, 515.0)
 
-        # ultra (350 units) + pro (90 units) + pro01 (75 units) = 515 units -> scales concurrency to 5
-        het_pacing = compute_pacing_state(fleet, pol)
-        self.assertEqual(het_pacing.state, "normal")
-        self.assertEqual(het_pacing.effective_concurrency, 5)
-        self.assertEqual(het_pacing.weighted_remaining_units, 515.0)
+        # Dynamic default policy scales directly from tier-weighted per-account slot limits
+        dyn_pacing = compute_pacing_state(fleet, BudgetPolicy())
+        self.assertEqual(dyn_pacing.state, "normal")
+        self.assertEqual(dyn_pacing.effective_concurrency, 15)
+        self.assertEqual(dyn_pacing.weighted_remaining_units, 515.0)
 
         missions = [MissionNode(id=f"M{i}", priority=10 * i, repo=f"~/r{i}", model="neon") for i in range(1, 7)]
-        plan = plan_dispatch(missions, fleet, policy=pol)
-        self.assertEqual(len(plan.dispatches), 5)
+        plan = plan_dispatch(missions, fleet, policy=BudgetPolicy())
+        self.assertEqual(len(plan.dispatches), 6)
+
+    def test_tier_weighted_slot_sizing_parity_guardrails_and_pacing(self):
+        pol = BudgetPolicy()
+        ultra_77 = AccountBudget(name="ultra", current_pct=77.0)
+        pro_77 = AccountBudget(name="pro", current_pct=77.0)
+
+        # ultra (5x, neon cost 2.4%) at 77% has floor((95-77)/2.4)=7 -> clamped to 5 slots; pro (1x, 12%) yields 1 slot
+        self.assertEqual(compute_account_slot_limit(ultra_77, pol), 5)
+        self.assertEqual(compute_account_slot_limit(pro_77, pol), 1)
+
+        # Higher neon cost (20% pro-equivalent -> 4% on ultra): ultra at 77% yields floor(18/4)=4 slots; pro yields 1
+        heavy_pol = BudgetPolicy(model_5h_costs=(("neon", 20.0), ("helium", 6.0), ("carbon", 25.0)))
+        self.assertEqual(compute_account_slot_limit(ultra_77, heavy_pol), 4)
+        self.assertEqual(compute_account_slot_limit(pro_77, heavy_pol), 1)
+
+        # Safety guardrails remain enforced on ultra
+        self.assertEqual(compute_account_slot_limit(AccountBudget(name="ultra", current_pct=96.0), pol), 0)
+        self.assertEqual(compute_account_slot_limit(AccountBudget(name="ultra", current_pct=50.0, weekly_pct=98.0), pol), 0)
+        self.assertEqual(compute_account_slot_limit(AccountBudget(name="ultra", current_pct=50.0, running=False), pol), 0)
+        self.assertEqual(compute_account_slot_limit(AccountBudget(name="ultra", current_pct=50.0, auth_state="AUTH_REQUIRED"), pol), 0)
+        self.assertEqual(compute_account_slot_limit(AccountBudget(name="ultra", current_pct=20.0, recently_challenged=True), pol), 1)
+        self.assertEqual(compute_account_slot_limit(AccountBudget(name="ultra", current_pct=20.0, weekly_pct=92.0), pol), 1)
+        self.assertEqual(
+            compute_account_slot_limit(AccountBudget(name="ultra", current_pct=77.0, weekly_pct=92.0, weekly_reset_imminent=True), pol),
+            5,
+        )
+        self.assertEqual(compute_account_slot_limit(AccountBudget(name="ultra", current_pct=77.0, max_leases=3), pol), 3)
+        self.assertEqual(compute_account_slot_limit(AccountBudget(name="ultra", current_pct=None), pol), 5)
+
+        # Pacing summary uses tier-weighted per-account limits as the single source of truth
+        het_77 = compute_pacing_state([ultra_77, pro_77], pol)
+        self.assertEqual(het_77.state, "normal")
+        self.assertEqual(het_77.effective_concurrency, 6)
+        self.assertEqual(dict(het_77.account_limits), {"ultra": 5, "pro": 1})
+
+        pro_only_77 = compute_pacing_state([pro_77, AccountBudget(name="pro01", current_pct=77.0)], pol)
+        self.assertEqual(pro_only_77.state, "tight")
+        self.assertEqual(pro_only_77.effective_concurrency, 2)
+        pro_only_capped = compute_pacing_state(
+            [pro_77, AccountBudget(name="pro01", current_pct=77.0)],
+            BudgetPolicy(target_concurrency=3, max_concurrency=3),
+        )
+        self.assertEqual(pro_only_capped.state, "tight")
+        self.assertEqual(pro_only_capped.effective_concurrency, 1)
 
 
 class TestThreeTierEscalationLadder(unittest.TestCase):

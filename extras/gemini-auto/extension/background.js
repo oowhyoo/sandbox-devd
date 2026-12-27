@@ -22,6 +22,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
   let bridgeUrl = '';
   let serverMode = 'standby';
   let serverStopReason = null;
+  let passiveGuard = false;
   let maxTabs = 8;
   let appOrigin = 'https://gemini.google.com';
   let tabStaggerSec = 10.0;
@@ -51,12 +52,13 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
       if (prevReason !== 'captcha_challenge' && prevReason !== 'auth_required') return false;
       serverMode = 'guard';
       serverStopReason = null;
-      await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, appOrigin } }).catch(() => {});
+      await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, stopReason: null, appOrigin, passiveGuard } }).catch(() => {});
       sendBridgeFrame({ type: 'AUTO_RESUME_GUARD', prev_reason: prevReason });
       updateBadge().catch(() => {});
       ctx.markDirty();
       return true;
     },
+    isPassiveGuard: () => Boolean(passiveGuard),
     getMaxTabs: () => maxTabs,
     getAppOrigin: () => appOrigin,
     getTabStaggerSec: () => tabStaggerSec,
@@ -144,10 +146,11 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
       appOrigin = String(msg.app_origin).replace(/\/+$/, '');
       await ensureOriginScripts(appOrigin);
     }
+    if (msg.passive_guard !== undefined) passiveGuard = Boolean(msg.passive_guard);
     if (msg.tab_stagger_sec !== undefined) tabStaggerSec = Number(msg.tab_stagger_sec) || tabStaggerSec;
     if (Number(msg.total_approved) > totalApproved) totalApproved = Number(msg.total_approved);
     if (Number(msg.total_refreshes) > 0) pool.setSeedRefreshes(Number(msg.total_refreshes));
-    await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, appOrigin } });
+    await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, stopReason: serverStopReason, appOrigin, passiveGuard } });
     updateBadge().catch(() => {});
     const tabs = await chrome.tabs.query({}).catch(() => []);
     for (const t of tabs) {
@@ -633,10 +636,12 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
         const t0 = Number(msg.detectedEpochMs) || Date.now();
         const reqDocId = sender?.documentId || '';
         const canExec = () => {
-          if (serverRole && serverMode !== 'guard') return false;
-          if (reqDocId && tab?.id) {
-            const rec = pool.getRec(tab.id);
-            if (rec && rec.docId && rec.docId !== reqDocId) return false;
+          if (serverRole) {
+            const rec = tab?.id ? pool.getRec(tab.id) : null;
+            if (rec?.captchaChallenge || pool.isCaptchaUrl(tab?.url || rec?.url || '')) return false;
+            const guardOk = serverMode === 'guard' || (serverMode === 'standby' && serverStopReason === 'captcha_challenge');
+            if (!guardOk) return false;
+            if (reqDocId && rec && rec.docId && rec.docId !== reqDocId) return false;
           }
           return true;
         };
@@ -691,9 +696,9 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
           sendResponse({ ok: false, reason: 'backoff_active', ...prevBackoff });
           return;
         }
-        const allowed = Boolean(tid && (tab?.pinned || tid === pool.getHubTabId() || historyCtl.isHistoryTab(tid)));
+        const allowed = Boolean(tid && (historyCtl.isHistoryTab(tid) || (passiveGuard && Boolean(pool.getRec(tid)?.hasAppShell))));
         const res = allowed
-          ? await ui.performTrustedSidenavExpand(tid, () => serverRole && serverMode === 'guard')
+          ? await ui.performTrustedSidenavExpand(tid, () => serverRole && (serverMode === 'guard' || (serverMode === 'standby' && serverStopReason === 'captcha_challenge')))
           : { ok: false, reason: 'not_hub_or_history_tab' };
         const nextBackoff = sidenavBackoff.recordResult(sKey, res);
         if (!res?.ok && res?.reason !== 'not_hub_or_history_tab') {
@@ -737,7 +742,7 @@ importScripts('bg_ui.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history
     if (changed && ws) { try { ws.close(); } catch (_) {} ws = null; }
     if (!serverLoopStarted) {
       serverLoopStarted = true;
-      await chrome.storage.local.set({ gaaServerState: { active: true, mode: 'standby', appOrigin } });
+      await chrome.storage.local.set({ gaaServerState: { active: true, mode: 'standby', stopReason: serverStopReason, appOrigin, passiveGuard } });
       await leaseCtl.rehydrate();
       if (warmCtl) await warmCtl.rehydrate();
       await sidenavBackoff.rehydrate();

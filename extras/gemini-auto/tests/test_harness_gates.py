@@ -51,6 +51,29 @@ class HarnessGatesTest(unittest.TestCase):
         err_bad = harnesscheck.verify_ext_version_bump("bad", "4.0.1", ["extension/background.js"])
         self.assertIn("invalid semver", err_bad)
 
+    def test_skill_md_gates(self):
+        sys.path.insert(0, str(ROOT / "ops"))
+        import harnesscheck
+
+        clean = "# My Skill\n\n## Workflow\n\n- Run the tool directly.\n"
+        self.assertEqual(harnesscheck.verify_skill_md_content("skill/SKILL.md", clean), [])
+
+        fenced = "# My Skill\n\n```markdown\n## Changelog\n- example inside fence\n```\n"
+        self.assertEqual(harnesscheck.verify_skill_md_content("skill/SKILL.md", fenced), [])
+
+        for heading in ("## Changelog", "## History", "### Version History"):
+            bad_doc = f"# My Skill\n\n{heading}\n\n- v1.0 initial\n"
+            errs = harnesscheck.verify_skill_md_content("skill/SKILL.md", bad_doc)
+            self.assertTrue(any("forbidden changelog/history heading" in e for e in errs), msg=f"Failed for {heading}: {errs}")
+
+        too_many_lines = "\n".join(f"line {i}" for i in range(harnesscheck.MAX_SKILL_MD_LINES + 1))
+        errs_lines = harnesscheck.verify_skill_md_content("skill/SKILL.md", too_many_lines)
+        self.assertTrue(any(f"> {harnesscheck.MAX_SKILL_MD_LINES}" in e for e in errs_lines))
+
+        too_many_bytes = "# Skill\n\n" + ("a" * (harnesscheck.MAX_SKILL_MD_BYTES + 10))
+        errs_bytes = harnesscheck.verify_skill_md_content("skill/SKILL.md", too_many_bytes)
+        self.assertTrue(any(f"> {harnesscheck.MAX_SKILL_MD_BYTES}" in e for e in errs_bytes))
+
     def test_harnesscheck_gates(self):
         proc = subprocess.run(
             [sys.executable, str(ROOT / "ops" / "harnesscheck.py")],

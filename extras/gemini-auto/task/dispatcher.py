@@ -30,20 +30,9 @@ from task.blocker_routing import (
 )
 from task.critic_fanout import dispatch_critic_fanout, filter_wakes_for_critics
 from task.dag_kernel import (
-    AccountBudget,
-    BudgetPolicy,
-    DispatchDecision,
-    MissionNode,
-    SchedulePlan,
-    WakeEvent,
-    WakeTrigger,
-    _consume_account_slot,
-    account_from_dict,
-    mission_from_dict,
-    normalize_repo_key,
-    plan_dispatch,
-    resolve_ready_missions,
-    select_account_and_model,
+    AccountBudget, BudgetPolicy, DispatchDecision, MissionNode, SchedulePlan, WakeEvent, WakeTrigger,
+    _consume_account_slot, account_from_dict, mission_from_dict, normalize_repo_key,
+    plan_dispatch, resolve_ready_missions, select_account_and_model,
 )
 from task.anomalies import detect_policy_tainted
 from task.memory import build_prompt_memory_block, record_mission_outcome
@@ -61,6 +50,7 @@ from task.mission import (
 from task.repo_guard import should_use_worktree
 from task.parity import enrich_dispatch_accounts
 from task.portfolio_patrol import maybe_wake_quota_harvester
+from task.protocols import build_worker_protocol_block
 from task.quota import QuotaStore
 from task.reclamation import (
     reclaim_completed_mission_leases,
@@ -231,6 +221,7 @@ def _build_failure_event(mission: dict, kind: str, summary: str) -> dict:
         "mission_id": str(mission.get("id") or ""),
         "task_id": str(mission.get("last_task_id") or ""),
         "repo": str(mission.get("repo") or ""),
+        "halt_reason": str(mission.get("last_halt_reason") or summary),
         "summary": summary,
         "tags": list(mission.get("tags") or []) if isinstance(mission.get("tags"), list) else [],
     }
@@ -252,13 +243,11 @@ def _transition_completed_mission(
     client_factory: Callable,
 ) -> dict:
     mission.update({"status": "VERIFY_PENDING", "needs_verification": True, "completed_at": utc_now_iso()})
-    if not cfg.dry_run:
-        _record_outcome_once(mission, True, store.root)
-        if cfg.auto_release_completed:
-            release_task_lease_quietly(store, task_id, client_factory)
-            for prev_tid in mission.get("attempt_task_ids") or []:
-                if prev_tid and prev_tid != task_id:
-                    release_superseded_task_quietly(store, str(prev_tid), client_factory)
+    if not cfg.dry_run and cfg.auto_release_completed:
+        release_task_lease_quietly(store, task_id, client_factory)
+        for prev_tid in mission.get("attempt_task_ids") or []:
+            if prev_tid and prev_tid != task_id:
+                release_superseded_task_quietly(store, str(prev_tid), client_factory)
     return {"mission_id": str(mission.get("id") or ""), "task_id": task_id, "from": "IN_PROGRESS", "to": "VERIFY_PENDING", "lease_status": "TURN_COMPLETED"}
 
 
@@ -308,7 +297,7 @@ def _reconcile_terminal_memory_outcomes(doc: dict, root: pathlib.Path, dry_run: 
         if not isinstance(mission, dict) or mission.get("memory_outcome_recorded") is not False:
             continue
         st = str(mission.get("status") or "").upper()
-        if st == "DONE":
+        if st == "DONE" and mission.get("verified") is not False:
             changed = _record_outcome_once(mission, True, root) or changed
         elif st in ("FAILED", "PARKED_NEEDS_DECISION"):
             note = str(mission.get("last_halt_reason") or mission.get("notes") or f"mission {mission.get('id', '')} {st.lower()}")
@@ -445,11 +434,14 @@ def _execute_worker_dispatch(
     wt_info = repo_ctx.get("worktree")
     repo_state = repo_ctx.get("repo_state")
     mem = build_prompt_memory_block(mission, root=store.root)
+    next_attempt = int(mission.get("attempts") or 0) + 1
+    proto = build_worker_protocol_block(mission, attempt=next_attempt)
+    prompt_mission = {**mission, "attempts": next_attempt}
     opts = {
         "account": decision.account, "auto": False, "model": decision.model, "fallback": False, "reuse": False,
         "title": f"Mission {decision.mission_id}: {mission.get('title', '')}".strip(),
         "role": "worker", "idle": "10m", "auto_release": True, "max_steers": 6,
-        "prompt": _build_worker_prompt(mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"]),
+        "prompt": _build_worker_prompt(prompt_mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"]),
     }
     res = cmd_new(store, opts, client_factory=client_factory)
     mission.pop("ephemeral_avoid_hint", None)
@@ -471,6 +463,7 @@ def _execute_worker_dispatch(
         "mission_id": decision.mission_id, "account": decision.account, "model": decision.model,
         "downshifted": decision.downshifted, "lock_key": decision.lock_key, "task_id": mission["last_task_id"],
         "reason": decision.reason, "quota_start": qstart, "memory_playbook_ids": mem["playbook_ids"],
+        "injected_protocols": proto["protocols"],
     }
     if repo_state and repo_state.get("commit_deferred"):
         out["commit_deferred"] = True
@@ -481,6 +474,8 @@ def _execute_worker_dispatch(
         mission["worktree_branch"] = wt_info["branch"]
         out["worktree_path"] = wt_info["worktree_path"]
         out["worktree_branch"] = wt_info["branch"]
+        if wt_info.get("base_branch"):
+            out["base_branch"] = wt_info["base_branch"]
     return out
 
 
@@ -791,9 +786,7 @@ def cmd_dispatch(store: TaskStore, action: str = "status", opts: Optional[dict] 
     cfg = _build_dispatcher_config(act, o)
     if act in ("status", "once"):
         res = dispatch_once(store, cfg=cfg, client_factory=client_factory)
-        if act == "status":
-            res["state"] = _read_json_dict(store.root / DISPATCHER_STATE_FILE) or {}
-        return {**res, "action": act}
+        return {**res, "action": act, **({"state": _read_json_dict(store.root / DISPATCHER_STATE_FILE) or {}} if act == "status" else {})}
     if act == "run":
         return {**run_event_loop(store, cfg=cfg, client_factory=client_factory, max_cycles=max(0, int(o.get("max_cycles") or 0))), "action": "run"}
     raise TaskError("ERR_INVALID_ARGS", f"Unknown dispatch action {act!r} (use status | once | run)", 2)

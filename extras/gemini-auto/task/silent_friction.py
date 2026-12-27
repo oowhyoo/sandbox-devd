@@ -1,0 +1,471 @@
+"""Silent-friction cold-start audit & sandbox-vs-host telemetry gap detection."""
+
+import json
+import pathlib
+import re
+from typing import Optional
+
+from history.client import extract_chat_id_from_url
+from task.mission import _is_self_infra_card, read_missions_with_archive
+from task.store import TaskStore, parse_iso_ts
+
+DEFAULT_DEVD_AUDIT_PATH = pathlib.Path.home() / ".local" / "share" / "devd" / "audit.jsonl"
+DONE_SAMPLE_COUNT = 2
+DONE_SAMPLE_MAX_TURNS = 3
+SILENT_FRICTION_MIN_NONZERO_EXITS = 2
+SILENT_FRICTION_MIN_RETRIES = 2
+SILENT_FRICTION_MIN_RETRY_GAP = 2
+SILENT_FRICTION_MIN_GAP = 3
+SILENT_FRICTION_MIN_GAP_RATIO = 2.0
+SESSION_WINDOW_SLACK_SEC = 120
+
+_SID_RE = re.compile(r"/working_dir/c_([0-9a-f]{8,32})\b", re.IGNORECASE)
+_NONZERO_EXIT_RE = re.compile(
+    r"(?:exited with code\s+[1-9]\d*|exit[_\s]?code[\s:=]+[1-9]\d*|rc=[1-9]\d*"
+    r"|command not found|no such file or directory|permission denied)",
+    re.IGNORECASE,
+)
+_TOOL_TRACE_RE = re.compile(
+    r"(?:execute_bash|run_command|~/.local/bin/devctl|\bdevctl\b|\bwhich\s+\w+|\bcommand\s+-v\b)",
+    re.IGNORECASE,
+)
+_CONFIRM_PROMPT_RE = re.compile(r"are you sure you want to proceed with this action", re.IGNORECASE)
+
+_WARMUP_RULES = (
+    (
+        "missing_path_devctl",
+        re.compile(
+            r"(?:devctl:\s*(?:command )?not found|which\s+devctl|command\s+-v\s+devctl"
+            r"|export\s+PATH=[^\n]*\.local/bin|ls\s+[^\n]*\.local/bin)",
+            re.IGNORECASE,
+        ),
+        "Invoke ~/.local/bin/devctl directly or add ~/.local/bin to sandbox PATH in bootstrap.",
+    ),
+    (
+        "help_or_version_probe",
+        re.compile(r"(?:devctl\s+--(?:help|version)\b|gtask\s+--help\b)", re.IGNORECASE),
+        "Keep core devctl/gtask flags in concise SKILL.md pointer; drop cold-start --help probes.",
+    ),
+    (
+        "redundant_env_probe",
+        re.compile(r"(?:\b(?:printenv|echo\s+\$PATH|uname\s+-a)\b|\bwhich\s+(?:python3|git|node)\b)", re.IGNORECASE),
+        "Drop redundant cold-start PATH/env discovery probes in opening turns.",
+    ),
+    (
+        "sandbox_retry_loop",
+        re.compile(r"(?:policy_decision_deny|retrying|attempt\s+[2-9]|fallback\s+to\s+spool)", re.IGNORECASE),
+        "Route atomic devctl/spool commands on turn 1 to eliminate early retry loops.",
+    ),
+)
+
+_FIX_BY_PATTERN = {name: fix for name, _, fix in _WARMUP_RULES}
+
+
+def _is_policy_deny_record(rec: dict) -> bool:
+    for key in ("decision", "policy_decision", "outcome", "kind"):
+        if "DENY" in str(rec.get(key) or "").upper():
+            return True
+    return False
+
+
+def _is_nonzero_exit(rec: dict) -> bool:
+    code = rec.get("exit_code")
+    return isinstance(code, int) and not isinstance(code, bool) and code != 0
+
+
+def _parse_audit_line(line: str) -> Optional[dict]:
+    try:
+        rec = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _accumulate_audit_record(summary: dict, rec: dict) -> None:
+    if str(rec.get("record_kind") or "").strip() == "client_timing":
+        summary["excluded_client_timing"] += 1
+        return
+    summary["records_analyzed"] += 1
+    if _is_policy_deny_record(rec):
+        summary["policy_denies"] += 1
+    if not _is_nonzero_exit(rec):
+        return
+    summary["nonzero_exits"] += 1
+    tool_name = str(rec.get("tool") or rec.get("cmd") or "").strip()
+    if tool_name == "edit_file":
+        summary["edit_failures"] += 1
+
+
+def summarize_devd_audit(audit_path: pathlib.Path = DEFAULT_DEVD_AUDIT_PATH, max_lines: int = 500) -> dict:
+    """Summarize devd audit.jsonl excluding noisy client_timing records."""
+    summary = {
+        "path": str(audit_path),
+        "records_analyzed": 0,
+        "excluded_client_timing": 0,
+        "policy_denies": 0,
+        "nonzero_exits": 0,
+        "edit_failures": 0,
+    }
+    if not audit_path.is_file() or max_lines <= 0:
+        return summary
+    try:
+        lines = audit_path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+    except OSError:
+        return summary
+    for line in lines:
+        rec = _parse_audit_line(line)
+        if rec is not None:
+            _accumulate_audit_record(summary, rec)
+    return summary
+
+
+def load_devd_audit_records(audit_path: pathlib.Path = DEFAULT_DEVD_AUDIT_PATH, max_lines: int = 2000) -> list:
+    """Load non-client_timing records from devd audit.jsonl."""
+    if not audit_path.is_file() or max_lines <= 0:
+        return []
+    try:
+        lines = audit_path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+    except OSError:
+        return []
+    records = []
+    for line in lines:
+        rec = _parse_audit_line(line)
+        if rec is None:
+            continue
+        if str(rec.get("record_kind") or "").strip() == "client_timing":
+            continue
+        records.append(rec)
+    return records
+
+
+def _scan_warmup_patterns(text: str, found: set) -> None:
+    if not text:
+        return
+    for name, regex, _ in _WARMUP_RULES:
+        if regex.search(text):
+            found.add(name)
+
+
+def _normalize_cmd_head(raw: str) -> str:
+    tokens = str(raw or "").strip().split()
+    return " ".join(tokens[:2]).lower() if tokens else ""
+
+
+def _extract_structured_tool_signals(calls: list, state: dict) -> None:
+    prev_failed = False
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        state["sandbox_tool_calls"] += 1
+        cmd = str(call.get("command") or call.get("cmd") or call.get("tool") or call.get("name") or "")
+        detail = f"{cmd}\n{call.get('stderr') or ''}\n{call.get('output') or ''}"
+        _scan_warmup_patterns(detail, state["warmup_patterns"])
+        head = _normalize_cmd_head(cmd)
+        is_fail = _is_nonzero_exit(call) or bool(_NONZERO_EXIT_RE.search(detail))
+        if is_fail:
+            state["early_nonzero_exits"] += 1
+        if prev_failed or (head and head in state["seen_heads"]):
+            state["early_retries"] += 1
+        if head:
+            state["seen_heads"].add(head)
+        prev_failed = is_fail
+
+
+def _extract_text_turn_signals(turn: dict, state: dict) -> None:
+    role = str(turn.get("role") or "").strip().lower()
+    text = f"{turn.get('markdown') or ''}\n{turn.get('thoughts') or ''}".strip()
+    if not text:
+        return
+    if not state["detected_sid"]:
+        match = _SID_RE.search(text)
+        if match:
+            state["detected_sid"] = match.group(1).lower()
+    if role == "user":
+        return
+    _scan_warmup_patterns(text, state["warmup_patterns"])
+    if turn.get("tool_calls"):
+        return
+    hits = len(_TOOL_TRACE_RE.findall(text))
+    if _CONFIRM_PROMPT_RE.search(text):
+        hits = max(hits, 1)
+    state["sandbox_tool_calls"] += hits
+    err_hits = len(_NONZERO_EXIT_RE.findall(text))
+    state["early_nonzero_exits"] += err_hits
+    if err_hits >= 2 or (err_hits >= 1 and len(state["warmup_patterns"]) >= 1):
+        state["early_retries"] += max(1, err_hits - 1)
+
+
+def extract_opening_turn_signals(chat: dict, max_turns: int = DONE_SAMPLE_MAX_TURNS) -> dict:
+    """Extract sandbox-side opening-turn tool calls, retries, exits, and warmup cues."""
+    limit = max(1, int(max_turns))
+    turns = [t for t in (chat.get("turns") or []) if isinstance(t, dict)][:limit]
+    state = {
+        "sandbox_tool_calls": 0,
+        "early_nonzero_exits": 0,
+        "early_retries": 0,
+        "warmup_patterns": set(),
+        "seen_heads": set(),
+        "detected_sid": str(chat.get("sid") or "").strip().lower(),
+    }
+    top_calls = chat.get("tool_calls")
+    if isinstance(top_calls, list):
+        opening_calls = [
+            c for c in top_calls
+            if isinstance(c, dict) and int(c.get("turn_index", c.get("turn", 0)) or 0) < limit
+        ]
+        _extract_structured_tool_signals(opening_calls, state)
+    for turn in turns:
+        t_calls = turn.get("tool_calls")
+        if isinstance(t_calls, list) and t_calls:
+            _extract_structured_tool_signals(t_calls, state)
+        _extract_text_turn_signals(turn, state)
+    return {
+        "turns_inspected": len(turns),
+        "sandbox_tool_calls": state["sandbox_tool_calls"],
+        "early_nonzero_exits": state["early_nonzero_exits"],
+        "early_retries": state["early_retries"],
+        "warmup_patterns": sorted(state["warmup_patterns"]),
+        "detected_sid": state["detected_sid"],
+    }
+
+
+def _record_in_window(rec: dict, start_ts: Optional[float], end_ts: Optional[float], slack: int) -> bool:
+    if start_ts is None and end_ts is None:
+        return True
+    ts = parse_iso_ts(rec.get("ts"))
+    if ts is None:
+        return False
+    if start_ts is not None and ts < (start_ts - slack):
+        return False
+    if end_ts is not None and ts > (end_ts + slack):
+        return False
+    return True
+
+
+def _clean_audit_records(audit_records: list) -> list:
+    out = []
+    for rec in audit_records or []:
+        if isinstance(rec, dict) and str(rec.get("record_kind") or "").strip() != "client_timing":
+            out.append(rec)
+    return out
+
+
+def _match_session_audit_records(audit_records: list, sid: str, worktree_path: str, window: tuple) -> list:
+    start_ts, end_ts, slack = window
+    clean = _clean_audit_records(audit_records)
+    if sid:
+        return [r for r in clean if str(r.get("sid") or "").strip().lower() == sid]
+    if worktree_path:
+        norm = worktree_path.rstrip("/")
+        scoped = [r for r in clean if str(r.get("cwd") or "").rstrip("/").startswith(norm)]
+        return [r for r in scoped if _record_in_window(r, start_ts, end_ts, slack)]
+    if start_ts is not None or end_ts is not None:
+        return [r for r in clean if _record_in_window(r, start_ts, end_ts, slack)]
+    return clean
+
+
+def _evaluate_gap_reasons(signals: dict, devd_hits: int, devd_nonzero: int, cfg: dict) -> list:
+    reasons = []
+    sandbox_calls = signals["sandbox_tool_calls"]
+    gap = max(0, sandbox_calls - devd_hits)
+    ratio = round(sandbox_calls / max(1, devd_hits), 2) if sandbox_calls > 0 else 0.0
+    min_exits = int(cfg.get("min_nonzero_exits") or SILENT_FRICTION_MIN_NONZERO_EXITS)
+    min_retries = int(cfg.get("min_retries") or SILENT_FRICTION_MIN_RETRIES)
+    min_retry_gap = int(cfg.get("min_retry_gap") or SILENT_FRICTION_MIN_RETRY_GAP)
+    min_gap = int(cfg.get("min_gap") or SILENT_FRICTION_MIN_GAP)
+    min_ratio = float(cfg.get("min_gap_ratio") or SILENT_FRICTION_MIN_GAP_RATIO)
+    if signals["early_nonzero_exits"] >= min_exits and signals["early_nonzero_exits"] > devd_nonzero:
+        reasons.append("early_nonzero_exits_hidden_from_devd")
+    if signals["early_retries"] >= min_retries and gap >= min_retry_gap:
+        reasons.append("early_sandbox_retries_exceed_devd")
+    if gap >= min_gap and ratio >= min_ratio:
+        reasons.append("tool_calls_exceed_devd_hits")
+    return reasons
+
+
+def detect_sandbox_devd_gap(chat: dict, audit_records: list, opts: Optional[dict] = None) -> dict:
+    """Compare exported session opening-turn traces against host devd audit.jsonl hits."""
+    cfg = opts if isinstance(opts, dict) else {}
+    max_turns = int(cfg.get("max_turns") or DONE_SAMPLE_MAX_TURNS)
+    signals = extract_opening_turn_signals(chat if isinstance(chat, dict) else {}, max_turns=max_turns)
+    sid = str(cfg.get("sid") or signals["detected_sid"] or "").strip().lower()
+    worktree_path = str(cfg.get("worktree_path") or "").strip()
+    start_ts = cfg.get("start_ts") if isinstance(cfg.get("start_ts"), (int, float)) else parse_iso_ts(cfg.get("created_at"))
+    end_ts = cfg.get("end_ts") if isinstance(cfg.get("end_ts"), (int, float)) else parse_iso_ts(cfg.get("updated_at"))
+    slack = int(cfg.get("window_slack_sec") if cfg.get("window_slack_sec") is not None else SESSION_WINDOW_SLACK_SEC)
+    matched = _match_session_audit_records(audit_records, sid, worktree_path, (start_ts, end_ts, slack))
+    devd_hits = len(matched)
+    devd_nonzero = sum(1 for r in matched if _is_nonzero_exit(r))
+    sandbox_calls = signals["sandbox_tool_calls"]
+    telemetry_gap = max(0, sandbox_calls - devd_hits)
+    gap_ratio = round(sandbox_calls / max(1, devd_hits), 2) if sandbox_calls > 0 else 0.0
+    reasons = _evaluate_gap_reasons(signals, devd_hits, devd_nonzero, cfg)
+    return {
+        "turns_inspected": signals["turns_inspected"],
+        "sandbox_tool_calls": sandbox_calls,
+        "devd_hits": devd_hits,
+        "devd_nonzero_exits": devd_nonzero,
+        "telemetry_gap": telemetry_gap,
+        "gap_ratio": gap_ratio,
+        "early_nonzero_exits": signals["early_nonzero_exits"],
+        "early_retries": signals["early_retries"],
+        "warmup_patterns": signals["warmup_patterns"],
+        "detected_sid": sid,
+        "flagged": bool(reasons),
+        "reasons": reasons,
+    }
+
+
+def _load_exported_chat_json(root: pathlib.Path, account: str, chat_id: str) -> Optional[dict]:
+    if not chat_id:
+        return None
+    candidates = []
+    if account:
+        candidates.append(root / "accounts" / account / "history" / "chats" / f"{chat_id}.json")
+    accounts_dir = root / "accounts"
+    if not candidates and accounts_dir.is_dir():
+        candidates.extend(sorted(accounts_dir.glob(f"*/history/chats/{chat_id}.json")))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(doc, dict):
+            return doc
+    return None
+
+
+def _is_eligible_done_mission(mission: object, exclude_ids: set) -> bool:
+    if not isinstance(mission, dict):
+        return False
+    mid = str(mission.get("id") or "").strip()
+    if _is_self_infra_card(mid) or str(mission.get("status") or "").strip().upper() != "DONE":
+        return False
+    tid = str(mission.get("last_task_id") or "").strip()
+    return bool(tid and tid not in exclude_ids)
+
+
+def _dedup_ordered_candidates(ordered: list, limit: int) -> list:
+    seen = set()
+    selected = []
+    for _, _, mission in ordered:
+        tid = str(mission.get("last_task_id") or "").strip()
+        if tid in seen:
+            continue
+        seen.add(tid)
+        selected.append(mission)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def _collect_done_candidates(root: pathlib.Path, exclude_ids: set, limit: int) -> list:
+    ordered = []
+    for idx, m in enumerate(read_missions_with_archive(root)):
+        if not _is_eligible_done_mission(m, exclude_ids):
+            continue
+        ts = parse_iso_ts(m.get("completed_at")) or parse_iso_ts(m.get("last_run_at")) or float(idx)
+        ordered.append((ts, idx, m))
+    ordered.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return _dedup_ordered_candidates(ordered, limit)
+
+
+def _sample_single_done_task(root: pathlib.Path, cand: dict, audit_records: list, cfg: dict) -> dict:
+    store = cfg["store"]
+    tid = str(cand.get("last_task_id") or "").strip()
+    trec = store.get_task(tid) or {}
+    account = str(trec.get("account") or cand.get("last_account") or "").strip()
+    chat_url = str(trec.get("chat_url") or "").strip()
+    chat_id = extract_chat_id_from_url(chat_url) or ""
+    loader = cfg.get("export_loader")
+    chat = loader(account, chat_id, trec) if callable(loader) else _load_exported_chat_json(root, account, chat_id)
+    base = {
+        "mission_id": str(cand.get("id") or "").strip(),
+        "task_id": tid,
+        "account": account,
+        "chat_id": chat_id,
+        "exported": chat is not None,
+    }
+    if chat is None:
+        base.update({"flagged": False, "needs_export": True, "reasons": [], "warmup_patterns": []})
+        return base
+    gap_opts = {
+        "max_turns": cfg.get("max_turns") or DONE_SAMPLE_MAX_TURNS,
+        "worktree_path": str(cand.get("worktree_path") or "").strip(),
+        "created_at": trec.get("created_at") or cand.get("last_run_at"),
+        "updated_at": trec.get("updated_at") or cand.get("completed_at"),
+        "sid": trec.get("sid") or "",
+    }
+    base.update(detect_sandbox_devd_gap(chat, audit_records, opts=gap_opts))
+    base["needs_export"] = False
+    return base
+
+
+def _aggregate_warmup_fixes(samples: list) -> tuple:
+    counts = {}
+    flagged_patterns = set()
+    for sample in samples:
+        if not sample.get("exported"):
+            continue
+        for pat in sample.get("warmup_patterns") or []:
+            counts[pat] = counts.get(pat, 0) + 1
+            if sample.get("flagged"):
+                flagged_patterns.add(pat)
+    recurring = sorted(pat for pat, cnt in counts.items() if cnt >= 2)
+    fix_keys = recurring or sorted(flagged_patterns)
+    fixes = [_FIX_BY_PATTERN[k] for k in fix_keys if k in _FIX_BY_PATTERN][:3]
+    return counts, recurring, fixes
+
+
+def _resolve_sample_config(root: pathlib.Path, opts: Optional[dict]) -> tuple:
+    cfg = dict(opts) if isinstance(opts, dict) else {}
+    sample_size = max(1, min(5, int(cfg.get("sample_size") or DONE_SAMPLE_COUNT)))
+    max_turns = max(1, int(cfg.get("max_turns") or DONE_SAMPLE_MAX_TURNS))
+    raw_excl = [] if cfg.get("include_already_sampled") else (cfg.get("exclude_task_ids") or [])
+    exclude_ids = {str(t).strip() for t in raw_excl if str(t).strip()}
+    audit_path = pathlib.Path(cfg["devd_audit_path"]) if cfg.get("devd_audit_path") else DEFAULT_DEVD_AUDIT_PATH
+    audit_records = cfg.get("audit_records")
+    if audit_records is None:
+        audit_records = load_devd_audit_records(audit_path)
+    cfg["store"] = TaskStore(root=root)
+    cfg["max_turns"] = max_turns
+    return cfg, sample_size, max_turns, exclude_ids, audit_records
+
+
+def sample_recent_done_tasks(root: pathlib.Path, opts: Optional[dict] = None) -> dict:
+    """Sample 1-2 recent DONE tasks (first 3 turns) for silent friction and warmup waste."""
+    cfg, sample_size, max_turns, exclude_ids, audit_records = _resolve_sample_config(root, opts)
+    candidates = _collect_done_candidates(root, exclude_ids, sample_size)
+    samples = [_sample_single_done_task(root, c, audit_records, cfg) for c in candidates]
+    flagged_ids = [s["task_id"] for s in samples if s.get("flagged")]
+    counts, recurring, fixes = _aggregate_warmup_fixes(samples)
+    return {
+        "sampled_count": len(samples),
+        "exported_count": sum(1 for s in samples if s.get("exported")),
+        "max_turns": max_turns,
+        "flagged_count": len(flagged_ids),
+        "flagged_task_ids": flagged_ids,
+        "samples": samples,
+        "warmup_pattern_counts": counts,
+        "recurring_warmup_patterns": recurring,
+        "proposed_fixes": fixes,
+        "silent_friction_alert": bool(flagged_ids or recurring),
+    }
+
+
+def format_silent_friction_summary(report: dict) -> str:
+    """Render a compact one-line silent-friction telemetry summary for L3 prompts."""
+    if not isinstance(report, dict):
+        return "SILENT_FRICTION_DONE_SAMPLE: sampled=0 flagged=0 recurring=none."
+    tids = [s.get("task_id") for s in (report.get("samples") or []) if s.get("task_id")]
+    rec = ",".join(report.get("recurring_warmup_patterns") or []) or "none"
+    flagged = ",".join(report.get("flagged_task_ids") or []) or "none"
+    return (
+        f"SILENT_FRICTION_DONE_SAMPLE: sampled={report.get('sampled_count', 0)} "
+        f"exported={report.get('exported_count', 0)} max_turns={report.get('max_turns', DONE_SAMPLE_MAX_TURNS)} "
+        f"flagged={report.get('flagged_count', 0)} ({flagged}) "
+        f"sample_task_ids={','.join(tids) or 'none'} recurring_warmup={rec} "
+        f"alert={bool(report.get('silent_friction_alert'))}."
+    )
