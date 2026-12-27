@@ -6,6 +6,8 @@ import unittest
 
 from account_ctx import add_account
 from task.blocker_routing import (
+    HUMAN_AUTHORITY_BLOCKERS,
+    _ACTION_HINTS,
     classify_human_authority_blocker,
     collect_needs_human_action,
     compute_blocker_fingerprint,
@@ -13,6 +15,7 @@ from task.blocker_routing import (
     is_human_authority_blocker,
 )
 from task.dag_kernel import AccountBudget, MissionNode, WakeTrigger, plan_dispatch
+from task.meta_audit import _build_meta_prompt, _detect_reactive_trigger, _sentinel_reactive_trigger
 from task.dispatcher import DISPATCHER_STATE_FILE, DispatcherConfig, dispatch_once
 from task.exception_wake import collect_exception_triggers, wake_exception_handler
 from task.patrol import cmd_patrol
@@ -99,21 +102,26 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
         self.assertEqual(classify_human_authority_blocker("repo_dirty_working_tree"), "repo_dirty")
         self.assertEqual(classify_human_authority_blocker("AUTH_REQUIRED"), "AUTH_REQUIRED")
         self.assertEqual(classify_human_authority_blocker("auth_required_detected"), "AUTH_REQUIRED")
-        self.assertEqual(classify_human_authority_blocker("CAPTCHA_HALT"), "CAPTCHA_HALT")
-        self.assertEqual(classify_human_authority_blocker("captcha_challenge"), "CAPTCHA_HALT")
         self.assertEqual(classify_human_authority_blocker("", status="NEEDS_MERGE"), "NEEDS_MERGE")
         self.assertEqual(classify_human_authority_blocker("NEEDS_MERGE"), "NEEDS_MERGE")
+        # NORN-32: CAPTCHA must NOT be classified as a human-authority blocker
+        self.assertNotIn("CAPTCHA_HALT", HUMAN_AUTHORITY_BLOCKERS)
+        self.assertNotIn("CAPTCHA_HALT", _ACTION_HINTS)
+        self.assertEqual(classify_human_authority_blocker("CAPTCHA_HALT"), "")
+        self.assertEqual(classify_human_authority_blocker("captcha_challenge"), "")
+        self.assertEqual(classify_human_authority_blocker("", status="CAPTCHA_HALT"), "")
+        self.assertFalse(is_human_authority_blocker("CAPTCHA_HALT"))
+        self.assertFalse(is_human_authority_blocker("captcha_challenge"))
         self.assertFalse(is_human_authority_blocker("bridge_ws_disconnected"))
         self.assertFalse(is_human_authority_blocker("reload_budget_exhausted"))
         self.assertFalse(is_human_authority_blocker("deadlock_exception"))
 
-    def test_repeated_repo_dirty_captcha_auth_and_needs_merge_emit_zero_llm_wakes(self):
+    def test_repeated_repo_dirty_auth_and_needs_merge_emit_zero_llm_wakes(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td) / "state"
             dirty_repo = pathlib.Path(td) / "dirty_repo"
             _init_dirty_repo(dirty_repo)
             store, state, factory = _setup_root(root, {
-                "pro": {"running": True, "auth_state": "CAPTCHA_HALT"},
                 "pro01": {"running": True, "auth_state": "OK"},
                 "pro02": {"running": True, "auth_state": "AUTH_REQUIRED"},
             })
@@ -124,8 +132,8 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
                     {"id": "M-DIRTY", "priority": 10, "repo": str(dirty_repo), "status": "PENDING", "worktree": "off", "title": "Dirty primary checkout"},
                     {"id": "M-DOWNSTREAM", "priority": 20, "repo": str(dirty_repo), "status": "PENDING", "depends_on": ["M-DIRTY"], "title": "Depends on dirty"},
                     {"id": "M-MERGE", "priority": 15, "repo": "~/r2", "status": "NEEDS_MERGE", "worktree_branch": "mission/m-merge", "title": "Ready for human merge"},
-                    {"id": "M-CAP", "priority": 25, "repo": "~/r3", "status": "HALTED", "last_halt_reason": "CAPTCHA_HALT", "title": "Halted on captcha"},
                     {"id": "M-AUTH", "priority": 30, "repo": "~/r4", "status": "HALTED", "last_halt_reason": "AUTH_REQUIRED", "title": "Halted on auth"},
+                    {"id": "M-PARKED", "priority": 35, "repo": "~/r5", "status": "PARKED_NEEDS_DECISION", "title": "Product direction decision gate"},
                 ],
             })
 
@@ -138,7 +146,6 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
                 self.assertIsNone(pat["reactive_meta"])
                 self.assertEqual(pat["supervised"]["wakes_dispatched"], [])
                 types = {(item["blocker_type"], item["target"]) for item in pat["needs_human_action"]}
-                self.assertIn(("CAPTCHA_HALT", "pro"), types)
                 self.assertIn(("AUTH_REQUIRED", "pro02"), types)
                 self.assertIn(("NEEDS_MERGE", "M-MERGE"), types)
                 self.assertIn(("repo_dirty", str(dirty_repo.resolve())), types)
@@ -147,12 +154,34 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
 
             # Snapshot surfaces needs_human_action cleanly in both JSON and text
             snap = cmd_snapshot(store, client_factory=factory)
-            self.assertGreaterEqual(snap["summary"]["needs_human_action_count"], 4)
+            self.assertGreaterEqual(snap["summary"]["needs_human_action_count"], 3)
             snap_types = {(item["blocker_type"], item["target"]) for item in snap["needs_human_action"]}
-            self.assertIn(("CAPTCHA_HALT", "pro"), snap_types)
+            self.assertIn(("AUTH_REQUIRED", "pro02"), snap_types)
             self.assertIn(("NEEDS_MERGE", "M-MERGE"), snap_types)
             self.assertIn(("repo_dirty", str(dirty_repo.resolve())), snap_types)
             self.assertIn("Needs Human Action", format_snapshot_text(snap))
+
+    def test_captcha_does_not_suppress_l05_l3_and_decision_gates_stay_intact(self):
+        # L0.5 sentinel concurrency_starvation must NOT be suppressed when reason is CAPTCHA_HALT
+        sentinel = {"triggered": True, "reasons": ["concurrency_starvation"], "trigger_reason": "l05_sentinel"}
+        trig = _sentinel_reactive_trigger({"dispatched": [], "reason": "CAPTCHA_HALT"}, sentinel)
+        self.assertEqual(trig, "l05_sentinel:concurrency_starvation")
+
+        # True human-authority blockers (e.g., AUTH_REQUIRED) still suppress concurrency_starvation
+        suppressed = _sentinel_reactive_trigger({"dispatched": [], "reason": "AUTH_REQUIRED"}, sentinel)
+        self.assertEqual(suppressed, "")
+
+        # Reactive anomaly detector still fires on agent-actionable anomalies alongside captcha_challenge
+        self.assertEqual(
+            _detect_reactive_trigger({}, [{"kind": "captcha_challenge"}, {"kind": "bridge_ws_disconnected"}]),
+            "anomaly_bridge_ws_disconnected",
+        )
+
+        # Feature/requirement/product change RFC escalation gate in L3 prompt remains intact
+        with tempfile.TemporaryDirectory() as td:
+            prompt = _build_meta_prompt(pathlib.Path(td), run_no=1, reason="l05_sentinel")
+            self.assertIn("Escalate via RFC", prompt)
+            self.assertIn("product direction", prompt)
 
     def test_dispatcher_deadlock_wake_deduplicates_by_state_fingerprint_and_rearms_on_change(self):
         with tempfile.TemporaryDirectory() as td:
@@ -202,8 +231,8 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
             root = pathlib.Path(td) / "state"
             store, state, factory = _setup_root(root, {"pro": {"running": True, "auth_state": "OK"}})
 
-            # Human-authority triggers emit 0 wakes
-            for trig in (["auth_required_detected"], ["CAPTCHA_HALT"], ["repo_dirty"], ["NEEDS_MERGE"]):
+            # Human-authority triggers emit 0 wakes (CAPTCHA_HALT is no longer human_authority_only)
+            for trig in (["auth_required_detected"], ["repo_dirty"], ["NEEDS_MERGE"]):
                 res = wake_exception_handler(store, trig, opts={"now_ts": 1000, "cooldown_sec": 0}, client_factory=factory)
                 self.assertTrue(res["skipped"])
                 self.assertEqual(res["reason"], "human_authority_only")
@@ -211,7 +240,7 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
 
             # collect_exception_triggers ignores human-authority anomalies and skipped wakes
             trigs = collect_exception_triggers(
-                [{"kind": "auth_required_detected"}, {"kind": "repo_dirty_working_tree"}, {"kind": "captcha_challenge"}],
+                [{"kind": "auth_required_detected"}, {"kind": "repo_dirty_working_tree"}],
                 supervised={"reason": "repo_dirty", "wakes_dispatched": [{"trigger": "deadlock_exception", "skipped": True}]},
             )
             self.assertEqual(trigs, [])
@@ -240,11 +269,17 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
         missions = [
             MissionNode(id="M1", status="NEEDS_MERGE"),
             MissionNode(id="M2", status="PENDING", depends_on=("M1",)),
-            MissionNode(id="M3", status="HALTED", halt_reason="CAPTCHA_HALT"),
+            MissionNode(id="M3", status="HALTED", halt_reason="AUTH_REQUIRED"),
+            MissionNode(id="M4", status="PARKED_NEEDS_DECISION"),
         ]
         accounts = [AccountBudget(name="pro", running=True, auth_state="OK")]
         plan = plan_dispatch(missions, accounts)
         self.assertEqual(plan.wake_events, ())
+
+        # Unrecovered CAPTCHA_HALT mission is visible to DEADLOCK_EXCEPTION (not blinded)
+        cap_plan = plan_dispatch([MissionNode(id="M-CAP", status="HALTED", halt_reason="CAPTCHA_HALT")], accounts)
+        self.assertEqual([e.trigger for e in cap_plan.wake_events], [WakeTrigger.DEADLOCK_EXCEPTION])
+        self.assertEqual(cap_plan.wake_events[0].mission_ids, ("M-CAP",))
 
         # Determinism check on fingerprints
         _, fp_a = compute_exception_fingerprint(["b", "a"], {"x": 1, "ts": "t1"})

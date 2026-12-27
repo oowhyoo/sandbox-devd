@@ -10,7 +10,6 @@ from typing import Mapping, Optional, Sequence
 HUMAN_AUTHORITY_BLOCKERS = frozenset({
     "repo_dirty",
     "AUTH_REQUIRED",
-    "CAPTCHA_HALT",
     "NEEDS_MERGE",
     "CI_FAILURE_ESCALATED",
 })
@@ -18,7 +17,6 @@ HUMAN_AUTHORITY_BLOCKERS = frozenset({
 _ACTION_HINTS = {
     "repo_dirty": "Commit, stash, or clean primary-checkout changes in target repo.",
     "AUTH_REQUIRED": "Sign in to the sandbox via VNC; never automate login.",
-    "CAPTCHA_HALT": "Solve CAPTCHA challenge via VNC; never bypass CAPTCHA.",
     "NEEDS_MERGE": "Review and merge the mission branch into the primary checkout.",
     "CI_FAILURE_ESCALATED": "Investigate repeated post-push GitHub Actions CI failures in target repo.",
 }
@@ -48,8 +46,6 @@ def classify_human_authority_blocker(reason_or_kind: object, status: object = ""
         return "NEEDS_MERGE"
     if st == "AUTH_REQUIRED" or "auth_required" in raw or raw == "stale_auth_tab_closed":
         return "AUTH_REQUIRED"
-    if st == "CAPTCHA_HALT" or "captcha" in raw:
-        return "CAPTCHA_HALT"
     if raw in ("repo_dirty", "repo_dirty_working_tree"):
         return "repo_dirty"
     if st == "CI_FAILURE_ESCALATED" or raw == "ci_failure_escalated":
@@ -240,8 +236,21 @@ def _needs_merge_context(item: Mapping, status: str) -> tuple:
     return False, str(integ.get("primary_commit_halt_reason") or integ.get("reason") or "").strip()
 
 
+_ACTIVE_MISSION_BLOCKER_STATES = frozenset({"HALTED", "BLOCKED", "NEEDS_MERGE"})
+
+
+def _mission_blocker_detail(item: Mapping, btype: str, status: str, reason: str) -> tuple:
+    mid = str(item.get("id") or "").strip()
+    repo = str(item.get("repo") or "").strip()
+    target = (repo or mid) if btype == "repo_dirty" else (mid or repo or "host")
+    branch = item.get("worktree_branch") or item.get("branch")
+    return target, {"mission_id": mid, "repo": repo, "branch": branch, "status": status, "reason": reason or status}
+
+
 def _mission_human_action(item: Mapping) -> Optional[tuple]:
     status = str(item.get("status") or "").strip().upper()
+    if status and status not in _ACTIVE_MISSION_BLOCKER_STATES:
+        return None
     in_split, merge_reason = _needs_merge_context(item, status)
     if in_split:
         return None
@@ -249,10 +258,7 @@ def _mission_human_action(item: Mapping) -> Optional[tuple]:
     btype = classify_human_authority_blocker(reason, status=status)
     if not btype:
         return None
-    mid = str(item.get("id") or "").strip()
-    repo = str(item.get("repo") or "").strip()
-    target = (repo or mid) if btype == "repo_dirty" else (mid or repo or "host")
-    detail = {"mission_id": mid, "repo": repo, "branch": item.get("worktree_branch") or item.get("branch"), "status": status, "reason": reason or status}
+    target, detail = _mission_blocker_detail(item, btype, status, reason)
     return btype, target, detail
 
 

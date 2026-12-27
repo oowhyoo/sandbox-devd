@@ -6,11 +6,13 @@ import time
 from typing import Callable, Optional
 
 import gauto_ops
-from task.store import _FileLock, write_json_atomic
+from task.store import _FileLock, utc_now_iso, write_json_atomic
 
 VNC_UX_STATE_FILE = "vnc_ux_state.json"
 VNC_AUTO_STOP_GRACE_SEC = 30.0
+DEFAULT_MAX_CAPTCHA_RECOVERY_ATTEMPTS = 3
 _CHALLENGE_REASONS = ("captcha_challenge", "auth_required", "captcha_halt")
+_RELEASED_TASK_STATES = frozenset({"RELEASED", "COMPLETED", "DONE", "CLOSED", "PRUNED"})
 
 
 def has_active_sorry_tab(doc: Optional[dict]) -> bool:
@@ -76,6 +78,172 @@ def clear_recovered_captcha_cooldowns(qstore, snaps: list) -> list:
         cleared.extend(qstore.clear_captcha_cooldowns(name))
         _strip_snapshot_captcha_cooldowns(snap)
     return cleared
+
+
+def is_challenge_halt_reason(reason: object) -> bool:
+    """Return True when a mission/task halt reason stems from a CAPTCHA challenge."""
+    return "captcha" in str(reason or "").strip().lower()
+
+
+def _is_snap_clear_healthy(snap: Optional[dict]) -> bool:
+    if not is_account_live_healthy(snap):
+        return False
+    if snap.get("needs_human_action") is True:
+        return False
+    return not str(snap.get("vnc_url") or "").strip()
+
+
+def _snap_has_model_cooldown(snap: dict, model: str) -> bool:
+    quota = snap.get("quota")
+    if not isinstance(quota, dict):
+        return False
+    want = model.strip().lower()
+    for cd in quota.get("cooldowns") or []:
+        if not isinstance(cd, dict):
+            continue
+        cd_model = str(cd.get("model") or "*").strip().lower()
+        if cd_model == "*" or (want and cd_model == want):
+            return True
+    return False
+
+
+def _snap_has_capacity_after_cooldown(snap: dict, model: str = "") -> bool:
+    if not _is_snap_clear_healthy(snap):
+        return False
+    free = int(snap.get("free_slots")) if snap.get("free_slots") is not None else (
+        int(snap.get("max_leases") or 5) - int(snap.get("active_leases") or 0)
+    )
+    if free <= 0:
+        return False
+    return not _snap_has_model_cooldown(snap, model)
+
+
+def _task_lease_is_cleared(tasks_by_id: dict, mission: dict) -> bool:
+    tid = str(mission.get("last_task_id") or mission.get("task_id") or "").strip()
+    if not tid:
+        return True
+    rec = tasks_by_id.get(tid)
+    if not isinstance(rec, dict):
+        return True
+    return str(rec.get("status") or "").strip().upper() in _RELEASED_TASK_STATES
+
+
+def _first_failover_account(snaps: list, pinned: str, model: str) -> str:
+    for snap in snaps or []:
+        if not isinstance(snap, dict):
+            continue
+        name = str(snap.get("name") or "").strip()
+        if name and (not pinned or name == pinned) and _snap_has_capacity_after_cooldown(snap, model=model):
+            return name
+    return ""
+
+
+def _find_recovery_account(mission: dict, snaps_by_name: dict, snaps: list) -> tuple:
+    pinned = str(mission.get("account") or "").strip()
+    last_acct = str(mission.get("last_account") or "").strip()
+    if last_acct and (not pinned or pinned == last_acct) and _is_snap_clear_healthy(snaps_by_name.get(last_acct)):
+        return last_acct, "last_account_healthy"
+    model = str(mission.get("model") or mission.get("last_model") or "").strip().lower()
+    failover = _first_failover_account(snaps, pinned, model)
+    return (failover, "healthy_failover_available") if failover else ("", "")
+
+
+def _recover_one_challenge_mission(
+    mission: dict,
+    tasks_by_id: dict,
+    snaps_by_name: dict,
+    snaps: list,
+    max_attempts: int,
+) -> Optional[dict]:
+    if not isinstance(mission, dict) or str(mission.get("status") or "").strip().upper() != "HALTED":
+        return None
+    halt_reason = str(mission.get("last_halt_reason") or mission.get("halt_reason") or "").strip()
+    if not is_challenge_halt_reason(halt_reason):
+        return None
+    rec_attempts = int(mission.get("captcha_recovery_attempts") or 0)
+    if rec_attempts >= max_attempts or not _task_lease_is_cleared(tasks_by_id, mission):
+        return None
+    target_acct, via = _find_recovery_account(mission, snaps_by_name, snaps)
+    if not target_acct:
+        return None
+    now_iso = utc_now_iso()
+    next_attempts = rec_attempts + 1
+    mission["status"] = "PENDING"
+    mission.pop("last_halt_reason", None)
+    mission.pop("halt_reason", None)
+    mission["captcha_recovery_attempts"] = next_attempts
+    mission["last_captcha_recovered_at"] = now_iso
+    max_exec = max(1, int(mission.get("max_attempts") or 3))
+    if int(mission.get("attempts") or 0) >= max_exec:
+        mission["attempts"] = max(0, max_exec - 1)
+    mission["notes"] = (
+        f"Auto-recovered from stale {halt_reason} ({via}:{target_acct}, "
+        f"attempt {next_attempts}/{max_attempts}) at {now_iso}"
+    )
+    return {
+        "mission_id": str(mission.get("id") or ""),
+        "prev_halt_reason": halt_reason,
+        "account": target_acct,
+        "via": via,
+        "captcha_recovery_attempts": next_attempts,
+    }
+
+
+def _normalize_skip_ids(skip_ids: object) -> set:
+    out = set()
+    for item in skip_ids or ():
+        if isinstance(item, dict):
+            if str(item.get("to") or "").strip().upper() == "HALTED" and item.get("mission_id"):
+                out.add(str(item["mission_id"]).strip())
+        elif item:
+            out.add(str(item).strip())
+    return out
+
+
+def _recover_missions_in_doc(doc: dict, tasks_by_id: dict, snaps: list, max_attempts: int, skip_set: Optional[set] = None) -> list:
+    snaps_by_name = {
+        str(s.get("name") or "").strip(): s
+        for s in (snaps or [])
+        if isinstance(s, dict) and s.get("name")
+    }
+    excluded = skip_set or set()
+    recovered = []
+    for mission in doc.get("missions") or []:
+        if isinstance(mission, dict) and str(mission.get("id") or "").strip() in excluded:
+            continue
+        hit = _recover_one_challenge_mission(mission, tasks_by_id, snaps_by_name, snaps, max_attempts)
+        if hit is not None:
+            recovered.append(hit)
+    return recovered
+
+
+def recover_cleared_challenge_missions(
+    store,
+    snaps: list,
+    missions_doc: Optional[dict] = None,
+    max_attempts: int = DEFAULT_MAX_CAPTCHA_RECOVERY_ATTEMPTS,
+    skip_ids: Optional[object] = None,
+) -> list:
+    """Auto-recover stale CAPTCHA HALTED missions to PENDING once account/failover is healthy."""
+    cap = max(1, int(max_attempts or DEFAULT_MAX_CAPTCHA_RECOVERY_ATTEMPTS))
+    excluded = _normalize_skip_ids(skip_ids)
+    tasks_by_id = store.load().get("tasks") if store is not None else {}
+    tasks_by_id = tasks_by_id if isinstance(tasks_by_id, dict) else {}
+    if isinstance(missions_doc, dict):
+        return _recover_missions_in_doc(missions_doc, tasks_by_id, snaps, cap, excluded)
+    from task.mission import DEFAULT_MISSIONS_FILE, read_missions, write_missions_compacted
+
+    mpath = pathlib.Path(store.root) / DEFAULT_MISSIONS_FILE
+    if not mpath.is_file():
+        return []
+    with _FileLock(pathlib.Path(store.root) / ".missions.lock"):
+        doc = read_missions(mpath)
+        if doc is None:
+            return []
+        recovered = _recover_missions_in_doc(doc, tasks_by_id, snaps, cap, excluded)
+        if recovered:
+            write_missions_compacted(mpath, doc)
+        return recovered
 
 
 def resolve_lan_ip(lan_ip_fn: Optional[Callable] = None) -> str:

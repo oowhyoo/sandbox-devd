@@ -67,7 +67,7 @@ from task.lease_gc import reconcile_live_leases, reconcile_terminal_mission_leas
 from task.service import cmd_new, cmd_read
 from task.spool import ensure_spool_dirs, process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, parse_iso_ts, utc_now_iso, write_json_atomic
-from task.vnc_ux import clear_recovered_captcha_cooldowns
+from task.vnc_ux import clear_recovered_captcha_cooldowns, recover_cleared_challenge_missions
 
 DISPATCHER_STATE_FILE = "dispatcher_state.json"
 DISPATCHER_LOCK_FILE = ".dispatcher.lock"
@@ -615,14 +615,15 @@ def _index_missions_with_repo_guard(doc: dict) -> tuple:
     nodes.extend(mission_from_dict(stub) for stub in build_done_id_stubs(doc))
     return nodes, repo_blocked
 
-def _collect_live_accounts(store: TaskStore, conf: DispatcherConfig, client_factory: Callable, now_ts: float) -> tuple:
+def _collect_live_accounts(store: TaskStore, conf: DispatcherConfig, client_factory: Callable, now_ts: float, recovery_ctx: Optional[tuple] = None) -> tuple:
     snaps = list_account_snapshots(root=store.root, client_factory=client_factory)
     if not conf.dry_run:
         clear_recovered_captcha_cooldowns(QuotaStore(root=store.root), snaps)
+    recovered = [] if (conf.dry_run or recovery_ctx is None) else recover_cleared_challenge_missions(store, snaps, missions_doc=recovery_ctx[0], skip_ids=recovery_ctx[1])
     in_flight, latest_ext = collect_in_flight_leases(store.root), latest_ext_version(snaps)
     accounts = [build_account_budget(s, latest_ext=latest_ext, now_ts=now_ts, in_flight_meta=in_flight.get(s["name"])) for s in snaps]
     policy = build_budget_policy(store.root, target_concurrency=conf.target_concurrency, max_concurrency=conf.max_concurrency, now_ts=now_ts)
-    return snaps, accounts, policy
+    return snaps, accounts, policy, recovered
 
 def _run_lease_gc(store: TaskStore, doc: dict, dry_run: bool, client_factory: Callable) -> dict:
     if dry_run:
@@ -649,13 +650,13 @@ def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, runtime: dic
         mem_changed = _reconcile_terminal_memory_outcomes(doc, store.root, conf.dry_run)
         lease_gc = _run_lease_gc(store, doc, conf.dry_run, client_factory)
         now_ts = time.time()
+        snaps, accounts, policy, recovered = _collect_live_accounts(store, conf, client_factory, now_ts, (doc, transitions))
         nodes, repo_blocked = _index_missions_with_repo_guard(doc)
-        snaps, accounts, policy = _collect_live_accounts(store, conf, client_factory, now_ts)
         eff = _load_efficiency(store.root) if efficiency is None else efficiency
         plan = plan_dispatch(nodes, accounts, policy=policy, efficiency=eff, now_ts=now_ts)
         dispatched, post_blocked = _apply_plan_dispatches(store, doc, plan, conf, runtime)
         repo_blocked.extend(post_blocked)
-        if not conf.dry_run and (transitions or dispatched or mem_changed):
+        if not conf.dry_run and (transitions or dispatched or mem_changed or recovered):
             write_missions_compacted(mpath, doc)
         human_actions = collect_needs_human_action({"sandboxes": snaps, "repo_blocked": repo_blocked, "missions": doc.get("missions") or ()})
         raw_missions = [dict(m) for m in (doc.get("missions") or []) if isinstance(m, dict)]

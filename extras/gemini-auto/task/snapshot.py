@@ -358,12 +358,24 @@ def _compact_task_row(rec: dict) -> dict:
 
 def _collect_snapshot_human_actions(root: pathlib.Path, sandboxes: list, patrol: dict) -> list:
     mdoc = read_missions(root / DEFAULT_MISSIONS_FILE) or {}
-    return collect_needs_human_action({
+    actions = collect_needs_human_action({
         "existing": patrol.get("needs_human_action") or [],
         "sandboxes": sandboxes,
         "health_anomalies": patrol.get("health_anomalies") or [],
         "missions": mdoc.get("missions") or [],
     })
+    seen = {str(a.get("account") or a.get("target") or "") for a in actions}
+    for sb in sandboxes or []:
+        if sb.get("needs_human_action") and sb.get("vnc_url") and sb.get("name") not in seen:
+            actions.append({
+                "account": sb["name"],
+                "target": sb["name"],
+                "reason": "captcha_challenge",
+                "vnc_port": sb.get("vnc_port"),
+                "vnc_url": sb["vnc_url"],
+                "action_hint": "Solve active CAPTCHA challenge via VNC; never bypass CAPTCHA.",
+            })
+    return actions
 
 
 def _build_snapshot_summary(sandboxes: list, flat_tabs: list, active_tasks: list, missions: dict, needs_human: list) -> dict:
