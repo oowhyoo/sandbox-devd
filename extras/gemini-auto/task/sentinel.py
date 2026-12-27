@@ -211,22 +211,6 @@ def _has_healthy_online_account(snaps: list) -> bool:
     return any(isinstance(s, dict) and s.get("running") and str(s.get("auth_state") or "").upper() == "OK" for s in snaps)
 
 
-def _has_unsatisfied_dep(m: dict, done_ids: set) -> bool:
-    for dep in m.get("depends_on") or ():
-        did = str(dep or "").strip()
-        if did and did not in done_ids:
-            return True
-    return False
-
-
-def _is_dirty_repo_blocked(m: dict, dirty_repos: Optional[set]) -> bool:
-    if not dirty_repos:
-        return False
-    repo = str(m.get("repo") or "").strip().rstrip("/")
-    wt = str(m.get("worktree") or "").strip().lower()
-    return bool(repo and repo in dirty_repos and wt in ("off", "false", "0", "none"))
-
-
 def is_mission_runnable_now(
     m: dict,
     done_ids: set,
@@ -234,26 +218,29 @@ def is_mission_runnable_now(
     now_ts: Optional[float] = None,
 ) -> bool:
     """Return True iff mission is active or PENDING with satisfied deps, not time-deferred, and not dirty-blocked."""
-    st = str(m.get("status") or "").upper()
-    if st == "IN_PROGRESS":
-        return True
+    from task.invariants import classify_pipeline_progress
+
+    st = str(m.get("status") or "").strip().upper()
     if st == "VERIFY_PENDING":
         reason = str(m.get("halt_reason") or m.get("last_halt_reason") or "").strip().lower()
         return not m.get("critic_exhausted") and reason != "critic_exhausted"
-    if st != "PENDING" or is_time_deferred(m.get("run_at"), now_ts):
-        return False
-    return not _has_unsatisfied_dep(m, done_ids) and not _is_dirty_repo_blocked(m, dirty_repos)
+    mid = str(m.get("id") or "__probe__").strip() or "__probe__"
+    probe = {**m, "id": mid}
+    synthetic = [{"id": did, "status": "DONE"} for did in (done_ids or ()) if did and did != mid]
+    synthetic.append(probe)
+    progress = classify_pipeline_progress(synthetic, now_ts=now_ts, dirty_repos=dirty_repos)
+    return mid in progress["active_workers"] or mid in progress["ready_pending"]
 
 
 _is_mission_runnable_now = is_mission_runnable_now
 
 
 def _dirty_repo_set(anomalies: list) -> set:
-    out = set()
-    for a in anomalies or []:
-        if isinstance(a, dict) and a.get("kind") == "repo_dirty" and a.get("repo"):
-            out.add(str(a["repo"]).strip().rstrip("/"))
-    return out
+    return {
+        str(a["repo"]).strip().rstrip("/")
+        for a in (anomalies or [])
+        if isinstance(a, dict) and a.get("kind") == "repo_dirty" and a.get("repo")
+    }
 
 
 def _effective_runnable_demand(
@@ -262,19 +249,14 @@ def _effective_runnable_demand(
     raw_demand: int,
     now_ts: Optional[float] = None,
 ) -> int:
-    """Compute worker concurrency_starvation demand, excluding VERIFY_PENDING (owned by detect_stalled_verify_pending)."""
+    """Compute worker concurrency_starvation demand via classify_pipeline_progress (excluding VERIFY_PENDING)."""
+    from task.invariants import classify_pipeline_progress
+
     dict_missions = [m for m in (missions or []) if isinstance(m, dict)]
     if not dict_missions:
         return raw_demand
-    done_ids = {str(m.get("id") or "").strip() for m in dict_missions if str(m.get("status") or "").upper() == "DONE"}
-    dirty_repos = _dirty_repo_set(anomalies)
-    eff = sum(
-        1
-        for m in dict_missions
-        if str(m.get("status") or "").strip().upper() != "VERIFY_PENDING"
-        and is_mission_runnable_now(m, done_ids, dirty_repos, now_ts=now_ts)
-    )
-    return min(raw_demand, eff)
+    progress = classify_pipeline_progress(dict_missions, now_ts=now_ts, dirty_repos=_dirty_repo_set(anomalies))
+    return min(raw_demand, progress["worker_demand_count"])
 
 
 def _read_critic_history(root: pathlib.Path) -> dict:

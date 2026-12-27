@@ -7,9 +7,13 @@ from typing import Callable, Optional
 
 from task.anomalies import detect_task_dead_stream_stall
 from task.lease_gc import reclaim_halted_terminal_tasks
-from task.lifecycle import (
+from task.invariants import (
     CONTROL_RECLAIM_GRACE_SEC,
     RECLAIMABLE_COMPLETED_STATUSES,
+    can_reclaim_lease,
+    load_recent_devd_sid_ts,
+)
+from task.lifecycle import (
     is_control_reclaim_in_grace,
     is_lease_protected,
     is_lease_safe_to_reclaim,
@@ -240,6 +244,7 @@ def safe_reclaim_completed_task(
     tid: str,
     client_factory: Callable,
     now_ts: Optional[float] = None,
+    recent_devd_sid_ts: Optional[dict] = None,
 ) -> bool:
     rec = store.get_task(tid)
     if is_lease_protected(rec):
@@ -248,12 +253,10 @@ def safe_reclaim_completed_task(
         fresh = cmd_read(store, tid, full=False, client_factory=client_factory)
     except TaskError:
         return False
-    if str(fresh.get("status") or "").strip().upper() not in RECLAIMABLE_COMPLETED_STATUSES:
-        return False
-    if not is_lease_safe_to_reclaim(fresh, rec):
-        return False
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    devd_ts = load_recent_devd_sid_ts(now_ts=ref_now) if recent_devd_sid_ts is None else recent_devd_sid_ts
     role = str(rec.get("role") or "") if isinstance(rec, dict) else ""
-    if is_control_reclaim_in_grace(role, fresh, rec, now_ts=now_ts):
+    if not can_reclaim_lease(role, fresh, rec or {}, now_ts=ref_now, recent_devd_sid_ts=devd_ts)[0]:
         return False
     try:
         cmd_rm(store, tid, client_factory=client_factory)

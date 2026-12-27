@@ -35,8 +35,9 @@ from task.parity import build_parity_readiness_map, format_patrol_account_row, i
 from task.policy_recovery import handle_patrol_policy_taint
 from task.portfolio_patrol import run_portfolio_patrol
 from task.quota import QuotaStore, detect_quota_signal
+from task.invariants import can_reclaim_lease, load_recent_devd_sid_ts
 from task.reclamation import (
-    RECLAIMABLE_COMPLETED_STATUSES, collect_in_progress_worker_ids, is_control_reclaim_in_grace,
+    collect_in_progress_worker_ids,
     reclaim_mission_leases, reclaim_saturated_sandbox_leases,
     safe_reclaim_completed_task, safe_reclaim_terminal_mission_task,
 )
@@ -385,13 +386,8 @@ def _live_lease_ids_by_account(root: pathlib.Path, client_factory: Callable) -> 
             st, doc = client_factory(acct.sock_path).list_leases()
         except Exception:
             continue
-        if st != 200 or not isinstance(doc, dict) or not doc.get("ok"):
-            continue
-        live[acct.name] = {
-            str(item.get("lease_id"))
-            for item in (doc.get("leases") or [])
-            if isinstance(item, dict) and item.get("lease_id")
-        }
+        if st == 200 and isinstance(doc, dict) and doc.get("ok"):
+            live[acct.name] = {str(i.get("lease_id")) for i in (doc.get("leases") or []) if isinstance(i, dict) and i.get("lease_id")}
     return live
 
 
@@ -422,13 +418,8 @@ def _resolve_role_current_id(role: str, tracked_id: str, all_tasks: list, tracke
 
 
 def _current_control_ids(root: pathlib.Path, all_tasks: list) -> tuple:
-    tracked_ids = {
-        "meta_audit": str(_read_json_dict(root / META_STATE_FILE).get("last_task_id") or ""),
-    }
-    current_ids = {
-        "meta_audit": _resolve_role_current_id("meta_audit", tracked_ids["meta_audit"], all_tasks, tracked_ids),
-    }
-    return tracked_ids, current_ids
+    tracked_ids = {"meta_audit": str(_read_json_dict(root / META_STATE_FILE).get("last_task_id") or "")}
+    return tracked_ids, {"meta_audit": _resolve_role_current_id("meta_audit", tracked_ids["meta_audit"], all_tasks, tracked_ids)}
 
 
 def _release_halted_task(store: TaskStore, tid: str, client_factory: Callable) -> bool:
@@ -459,15 +450,17 @@ def _should_reclaim_completed_control(role: str, rec: dict, ctx: dict) -> bool:
 
 def _reclaim_completed_control_leases(store: TaskStore, all_tasks: list, ctx: dict, client_factory: Callable) -> list:
     reclaimed = []
+    now_ts = time.time() if ctx.get("now_ts") is None else float(ctx["now_ts"])
+    devd_ts = load_recent_devd_sid_ts(now_ts=now_ts) if ctx.get("recent_devd_sid_ts") is None else ctx["recent_devd_sid_ts"]
     for rec in all_tasks:
         tid = str(rec.get("task_id") or "")
-        live_st = str(ctx["live_status"].get(tid) or "").strip().upper()
-        if not tid or tid in ctx["done"] or rec.get("status") != "ACTIVE" or live_st not in RECLAIMABLE_COMPLETED_STATUSES:
+        if not tid or tid in ctx["done"] or rec.get("status") != "ACTIVE":
             continue
         role = _control_role_of_task(rec, ctx["tracked"])
-        if is_control_reclaim_in_grace(role, {"status": live_st}, rec, now_ts=ctx.get("now_ts")):
+        live_st = str(ctx["live_status"].get(tid) or "").strip().upper()
+        if not can_reclaim_lease(role, {"status": live_st}, rec, now_ts=now_ts, recent_devd_sid_ts=devd_ts)[0]:
             continue
-        if _should_reclaim_completed_control(role, rec, ctx) and _safe_reclaim_completed_task(store, tid, client_factory):
+        if _should_reclaim_completed_control(role, rec, ctx) and _safe_reclaim_completed_task(store, tid, client_factory, now_ts=now_ts, recent_devd_sid_ts=devd_ts):
             reclaimed.append(tid)
             ctx["done"].add(tid)
     return reclaimed
@@ -499,11 +492,14 @@ def _audit_halted_leases(store: TaskStore, all_tasks: list, ctx: dict, client_fa
 def _reclaim_control_and_audit_halted_leases(store: TaskStore, tasks: list, already_reclaimed: set, client_factory: Callable, cfg: Optional[dict] = None) -> tuple:
     all_tasks = store.list_tasks()
     tracked_ids, current_ids = _current_control_ids(store.root, all_tasks)
+    now_ts = time.time()
     ctx = {
         "tracked": tracked_ids, "current": current_ids, "done": set(already_reclaimed),
         "live_status": {str(t.get("task_id") or ""): str(t.get("status") or "") for t in tasks},
         "live_leases": _live_lease_ids_by_account(store.root, client_factory),
         "in_progress_workers": collect_in_progress_worker_ids(store.root),
+        "now_ts": now_ts,
+        "recent_devd_sid_ts": load_recent_devd_sid_ts(now_ts=now_ts),
     }
     completed_reclaimed = _reclaim_completed_control_leases(store, all_tasks, ctx, client_factory)
     halted_reclaimed, halted_anomalies = _audit_halted_leases(store, all_tasks, ctx, client_factory)

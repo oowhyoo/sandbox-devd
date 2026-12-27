@@ -4,6 +4,12 @@ from typing import Callable, Optional
 
 from account_ctx import AccountError, list_accounts, load_account
 from swarm.lease_client import UnixLeaseClient
+from task.invariants import (
+    CONTROL_RECLAIM_GRACE_SEC,
+    RECLAIMABLE_COMPLETED_STATUSES,
+    can_reclaim_lease,
+    load_recent_devd_sid_ts,
+)
 from task.quota import is_captcha_cooldown_reason
 from task.store import TaskError, TaskStore, parse_duration, parse_iso_ts
 from task.tier_quota import BudgetPolicy, DEFAULT_HARD_5H_PCT
@@ -11,9 +17,6 @@ from task.tier_quota import BudgetPolicy, DEFAULT_HARD_5H_PCT
 DEFAULT_IDLE_SPEC = "10m"
 SATURATED_5H_PCT = DEFAULT_HARD_5H_PCT
 _TERMINAL_WAIT_STATUSES = {"TURN_COMPLETED", "HALTED"}
-RECLAIMABLE_COMPLETED_STATUSES = frozenset({"TURN_COMPLETED", "POLICY_TAINTED"})
-CONTROL_RECLAIM_GRACE_SEC = 180
-_GRACE_PROTECTED_CONTROL_ROLES = frozenset({"critic", "meta_audit", "brain"})
 DEFAULT_WAIT_TIMEOUT = "10m"
 DEFAULT_WAIT_POLL_SEC = 0.25
 
@@ -198,40 +201,31 @@ def is_control_reclaim_in_grace(
     grace_sec: int = CONTROL_RECLAIM_GRACE_SEC,
 ) -> bool:
     """Return True when a TURN_COMPLETED critic/meta_audit/brain lease is inside its inter-tool grace window."""
-    norm_role = str(role or "").strip().lower()
-    base_role = "brain" if norm_role.startswith("brain:") else norm_role
-    if base_role not in _GRACE_PROTECTED_CONTROL_ROLES:
-        return False
-    if str(snap.get("status") or "").strip().upper() == "POLICY_TAINTED":
-        return False
-    task_rec = rec if isinstance(rec, dict) else {}
-    anchor_ts = (
-        parse_iso_ts(snap.get("turn_completed_at"))
-        or parse_iso_ts(task_rec.get("turn_completed_at"))
-        or parse_iso_ts(snap.get("last_activity_at"))
-        or parse_iso_ts(task_rec.get("last_activity_at"))
-    )
-    if not anchor_ts:
-        return False
     ref_now = time.time() if now_ts is None else float(now_ts)
-    return (ref_now - anchor_ts) < grace_sec
+    probe = dict(snap) if isinstance(snap, dict) else {}
+    probe.setdefault("status", "TURN_COMPLETED")
+    _, reason = can_reclaim_lease(role, probe, rec or {}, now_ts=ref_now, grace_sec=grace_sec)
+    return reason == "control_reclaim_grace"
 
 
-def _is_idle_completed(lease: dict, task: dict, override_sec: int, now_ts: float) -> bool:
-    if str(lease.get("status") or "").strip().upper() not in RECLAIMABLE_COMPLETED_STATUSES:
-        return False
-    if not is_lease_safe_to_reclaim(lease, task):
-        return False
+def _is_idle_completed(
+    lease: dict,
+    task: dict,
+    override_sec: int,
+    now_ts: float,
+    recent_devd_sid_ts: Optional[dict] = None,
+) -> bool:
     role = str(task.get("role") or "").strip().lower()
+    allowed, _ = can_reclaim_lease(role, lease, task, now_ts=now_ts, recent_devd_sid_ts=recent_devd_sid_ts)
+    if not allowed:
+        return False
     if task.get("auto_release") and role != "worker":
-        return not is_control_reclaim_in_grace(role, lease, task, now_ts=now_ts)
+        return True
     threshold = override_sec or int(
         task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or parse_duration(DEFAULT_IDLE_SPEC)
     )
     anchor_ts = resolve_idle_anchor_ts(lease, task)
-    if anchor_ts <= 0.0:
-        return False
-    return (now_ts - anchor_ts) >= threshold
+    return anchor_ts > 0.0 and (now_ts - anchor_ts) >= threshold
 
 
 def _active_tasks_by_lease(store: TaskStore, acct_name: str) -> dict:
@@ -258,19 +252,26 @@ def _release_one_idle(store: TaskStore, acct_name: str, client, lease: dict, tas
     }
 
 
-def _prune_account(store: TaskStore, acct, override_sec: int, client_factory: Callable) -> list:
+def _prune_account(
+    store: TaskStore,
+    acct,
+    override_sec: int,
+    client_factory: Callable,
+    *,
+    now_ts: float,
+    recent_devd_sid_ts: Optional[dict] = None,
+) -> list:
     client = client_factory(acct.sock_path)
     st, doc = client.list_leases()
     if st != 200 or not doc.get("ok"):
         return []
     tasks_by_lease = _active_tasks_by_lease(store, acct.name)
-    now_ts = time.time()
     reclaimed = []
     for lease in (doc.get("leases") or []):
         if not isinstance(lease, dict) or not lease.get("lease_id"):
             continue
         task = tasks_by_lease.get(str(lease["lease_id"])) or {}
-        if not _is_idle_completed(lease, task, override_sec, now_ts):
+        if not _is_idle_completed(lease, task, override_sec, now_ts, recent_devd_sid_ts=recent_devd_sid_ts):
             continue
         entry = _release_one_idle(store, acct.name, client, lease, task)
         if entry:
@@ -282,11 +283,16 @@ def cmd_prune(
     store: TaskStore,
     idle_spec: str = "",
     client_factory: Callable = UnixLeaseClient,
+    *,
+    now_ts: Optional[float] = None,
+    recent_devd_sid_ts: Optional[dict] = None,
 ) -> dict:
     override_sec = parse_duration(idle_spec) if str(idle_spec or "").strip() else 0
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    devd_ts = load_recent_devd_sid_ts(now_ts=ref_now) if recent_devd_sid_ts is None else recent_devd_sid_ts
     reclaimed = []
     for acct in list_accounts(root=store.root):
-        reclaimed.extend(_prune_account(store, acct, override_sec, client_factory))
+        reclaimed.extend(_prune_account(store, acct, override_sec, client_factory, now_ts=ref_now, recent_devd_sid_ts=devd_ts))
     return {
         "ok": True,
         "reclaimed_count": len(reclaimed),

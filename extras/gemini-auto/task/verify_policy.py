@@ -105,60 +105,12 @@ def _release_completed_leases(store, mission: dict, task_id: str, client_factory
             release_superseded_task_quietly(store, str(prev_tid), client_factory)
 
 
-def _worktree_ahead_count(wt_path: pathlib.Path, mission: dict) -> tuple:
-    from swarm.git_ops import run_git
-
-    candidates = [
-        str(mission.get("base_branch") or "").strip(),
-        str(mission.get("integration_branch") or "").strip(),
-        str(mission.get("base_sha") or "").strip(),
-        "main",
-        "master",
-        "origin/main",
-        "origin/master",
-    ]
-    for cand in candidates:
-        if not cand:
-            continue
-        chk = run_git(wt_path, ["rev-parse", "--verify", "--quiet", cand], check=False)
-        if chk.returncode != 0 or not chk.stdout.strip():
-            continue
-        mb = run_git(wt_path, ["merge-base", "HEAD", cand], check=False)
-        base_sha = mb.stdout.strip() if (mb.returncode == 0 and mb.stdout.strip()) else cand
-        cnt = run_git(wt_path, ["rev-list", "--count", f"{base_sha}..HEAD"], check=False)
-        if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
-            return int(cnt.stdout.strip()), cand
-    return None, ""
-
-
-def _build_pre_critic_gate_note(branch: str, base_ref: str, dirty: bool, zero_commits: bool) -> tuple:
-    if dirty and zero_commits:
-        return (
-            "worktree_dirty_and_zero_commits",
-            f"Commit required on {branch}: worktree has uncommitted changes and 0 commits ahead; stage and commit verified changes (no --no-verify).",
-        )
-    if dirty:
-        return (
-            "worktree_dirty",
-            f"Commit required on {branch}: worktree has uncommitted changes; stage and commit verified changes (no --no-verify).",
-        )
-    base_label = base_ref or "base"
-    return (
-        "zero_commits_ahead",
-        f"Commit required on {branch}: 0 commits ahead of {base_label}; commit verified changes on {branch} (no --no-verify).",
-    )
-
-
-def _resolve_gate_worktree_path(mission: dict) -> Optional[pathlib.Path]:
-    if bool(mission.get("read_only")):
-        return None
-    wt_raw = str(mission.get("worktree_path") or "").strip()
-    if not wt_raw:
-        return None
-    wt_path = pathlib.Path(wt_raw).expanduser()
-    if not wt_path.is_dir() or not (wt_path / ".git").exists():
-        return None
-    return wt_path
+def _build_pre_critic_gate_note(branch: str, base_ref: str, reason: str) -> str:
+    if reason == "worktree_dirty_and_zero_commits":
+        return f"Commit required on {branch}: worktree has uncommitted changes and 0 commits ahead; stage and commit verified changes (no --no-verify)."
+    if reason == "worktree_dirty":
+        return f"Commit required on {branch}: worktree has uncommitted changes; stage and commit verified changes (no --no-verify)."
+    return f"Commit required on {branch}: 0 commits ahead of {base_ref or 'base'}; commit verified changes on {branch} (no --no-verify)."
 
 
 def _apply_pre_critic_requeue(mission: dict, reason: str, gate_note: str, zero_commits: bool) -> None:
@@ -176,19 +128,15 @@ def _apply_pre_critic_requeue(mission: dict, reason: str, gate_note: str, zero_c
 
 def gate_zero_commit_worktree_turn(store, mission: dict, task_id: str, cfg, client_factory: Callable) -> Optional[dict]:
     """Requeue non-read-only worktree missions to PENDING if dirty or 0 commits ahead before L2 Critic."""
-    from task.integrator import worktree_is_dirty
+    from task.invariants import can_enter_verify, probe_worktree_verify_state
 
-    wt_path = _resolve_gate_worktree_path(mission)
-    if wt_path is None:
-        return None
-    dirty = worktree_is_dirty(str(wt_path))
-    ahead_count, base_ref = _worktree_ahead_count(wt_path, mission)
-    zero_commits = ahead_count is not None and ahead_count < 1
-    if not dirty and not zero_commits:
+    wt_state = probe_worktree_verify_state(mission)
+    allowed, reason = can_enter_verify(mission, wt_state)
+    if allowed:
         return None
     branch = str(mission.get("worktree_branch") or "mission branch").strip()
-    reason, gate_note = _build_pre_critic_gate_note(branch, base_ref, dirty, zero_commits)
-    _apply_pre_critic_requeue(mission, reason, gate_note, zero_commits)
+    gate_note = _build_pre_critic_gate_note(branch, str(wt_state.get("base_ref") or ""), reason)
+    _apply_pre_critic_requeue(mission, reason, gate_note, "zero_commits" in reason)
     if not cfg.dry_run and cfg.auto_release_completed:
         _release_completed_leases(store, mission, task_id, client_factory)
     return {

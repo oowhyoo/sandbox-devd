@@ -58,16 +58,8 @@ def read_done_ids(doc: Optional[dict]) -> list:
 def build_done_id_stubs(doc: Optional[dict]) -> list:
     if not isinstance(doc, dict):
         return []
-    existing = {
-        str(m.get("id") or "").strip()
-        for m in (doc.get("missions") or [])
-        if isinstance(m, dict)
-    }
-    return [
-        {"id": did, "status": "DONE"}
-        for did in read_done_ids(doc)
-        if did not in existing
-    ]
+    existing = {str(m.get("id") or "").strip() for m in (doc.get("missions") or []) if isinstance(m, dict)}
+    return [{"id": did, "status": "DONE"} for did in read_done_ids(doc) if did not in existing]
 
 
 def _archive_run_key(rec: dict, fallback_ts: str = "") -> tuple:
@@ -460,16 +452,17 @@ def _apply_mission_done_fields(target: dict, notes: str, verified: bool, now: st
 def _enforce_clean_worktree_for_worker_done(target: dict, mid: str, verified: bool) -> None:
     if verified:
         return
-    wt_path = str(target.get("worktree_path") or "").strip()
-    if not wt_path or not pathlib.Path(wt_path).exists():
+    from task.invariants import can_enter_verify, probe_worktree_verify_state
+
+    wt_state = probe_worktree_verify_state(target, dirty_probe=worktree_is_dirty)
+    allowed, reason = can_enter_verify(target, wt_state)
+    if allowed:
         return
-    if worktree_is_dirty(wt_path):
-        branch = str(target.get("worktree_branch") or "mission branch").strip()
-        raise TaskError(
-            "ERR_WORKTREE_DIRTY",
-            f"Mission {mid} worktree has uncommitted changes at {wt_path}; stage and git commit verified changes on {branch} before running `gtask mission done` (never use --no-verify).",
-            2,
-        )
+    branch = str(target.get("worktree_branch") or "mission branch").strip()
+    wt_path = str(wt_state.get("worktree_path") or target.get("worktree_path") or "").strip()
+    code = "ERR_WORKTREE_DIRTY" if "dirty" in reason else "ERR_ZERO_COMMITS"
+    detail = "has uncommitted changes" if "dirty" in reason else "has 0 commits ahead"
+    raise TaskError(code, f"Mission {mid} worktree at {wt_path} {detail}; stage and git commit verified changes on {branch} before running `gtask mission done` (never use --no-verify).", 2)
 
 def _record_verified_done_memory(target: dict, root: pathlib.Path, verified: bool) -> None:
     if str(target.get("status") or "").upper() != "DONE" or (not verified and not bool(target.get("read_only"))):
