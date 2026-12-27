@@ -349,10 +349,16 @@ class TestNorn19LockScopePostAccountsAndDualGates(unittest.TestCase):
 class TestNorn19DriftClean01Seams(unittest.TestCase):
     def test_is_usage_fresh_rejects_missing_none_bool_non_numeric_and_non_positive(self):
         now_ts = 1_700_000_000.0
-        for bad_fetched in (None, False, True, "1700000000", 0, -5):
+        for bad_fetched in (None, False, True, "1700000000", 0, -5, float("inf"), float("-inf"), float("nan")):
             self.assertFalse(
                 is_usage_fresh({"current_pct": 10.0, "fetched_at": bad_fetched}, now_ts=now_ts),
                 msg=f"fetched_at={bad_fetched!r} must not be treated as fresh",
+            )
+        for bad_cur in (float("inf"), float("-inf"), float("nan")):
+            self.assertFalse(is_usage_fresh({"current_pct": bad_cur, "fetched_at": now_ts - 10}, now_ts=now_ts))
+            self.assertEqual(
+                saturated_account_reason({"running": True, "auth_state": "OK", "usage": {"current_pct": bad_cur}}),
+                "",
             )
         self.assertFalse(is_usage_fresh({"current_pct": 10.0}, now_ts=now_ts))
         self.assertTrue(is_usage_fresh({"current_pct": 10.0, "fetched_at": now_ts - 60}, now_ts=now_ts))
@@ -409,6 +415,8 @@ class TestNorn19DriftClean01Seams(unittest.TestCase):
         self.assertEqual(stale["active_leases"], 0)
         self.assertEqual(stale["active_worker_leases"], 0)
         self.assertEqual(stale["active_control_leases"], 0)
+        self.assertEqual(stale["in_flight_models"], ())
+        self.assertEqual(stale["control_in_flight_models"], ())
 
         # Mixed live worker + control leases preserved cleanly
         mixed = _resolve_lease_breakdown(
@@ -432,7 +440,7 @@ class TestNorn19DriftClean01Seams(unittest.TestCase):
             run_idle_parity_gate(
                 root,
                 [{"name": "pro", "running": True, "auth_state": "OK", "ext_version": "1.0.0", "active_leases": 0, "warm_pool": {"ready": True}}],
-                opts={"disk_version": (2, 0, 0), "auto_reload": True, "reload_fn": lambda _a: {"ok": True}, "now_ts": 5000.0},
+                opts={"disk_version": (2, 0, 0), "auto_reload": True, "restart_fn": lambda _a: (True, "restarted"), "now_ts": 5000.0},
             )
             self.assertTrue((root / ".parity_state.lock").exists())
             self.assertTrue((root / PARITY_STATE_FILE).exists())
@@ -455,6 +463,40 @@ class TestNorn19DriftClean01Seams(unittest.TestCase):
             # 4. snapshot.json lock
             write_snapshot_file(store, client_factory=factory)
             self.assertTrue((root / ".snapshot.lock").exists())
+
+            # 5. parity_state re-read/merge preserves concurrent updates to untouched accounts
+            (root / PARITY_STATE_FILE).write_text(
+                json.dumps({"auto_reload": True, "last_attempts": {"other": {"ts": 100.0, "ok": True}}}),
+                encoding="utf-8",
+            )
+
+            def _reload_with_concurrent_write(_acct):
+                (root / PARITY_STATE_FILE).write_text(
+                    json.dumps({"auto_reload": True, "last_attempts": {"other": {"ts": 9999.0, "ok": True}}}),
+                    encoding="utf-8",
+                )
+                return True, "restarted"
+
+            run_idle_parity_gate(
+                root,
+                [{"name": "pro", "running": True, "auth_state": "OK", "ext_version": "1.0.0", "active_leases": 0, "warm_pool": {"ready": True}}],
+                opts={"disk_version": (2, 0, 0), "auto_reload": True, "restart_fn": _reload_with_concurrent_write, "now_ts": 6000.0},
+            )
+            merged_parity = json.loads((root / PARITY_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(merged_parity["last_attempts"]["other"]["ts"], 9999.0)
+            self.assertEqual(merged_parity["last_attempts"]["pro"]["ts"], 6000.0)
+
+            # 6. exception_wake._record_wake_state uses the same .dispatcher_state.lock
+            from task.exception_wake import _record_wake_state
+
+            ew_dir = root / "ew_sub"
+            ew_dir.mkdir()
+            ew_state = ew_dir / "dispatcher_state.json"
+            _record_wake_state(
+                ew_state,
+                {"now_ts": 7000.0, "triggers": ["test"], "model": "helium", "task_id": "t-1", "blocker_type": "x", "fingerprint": "fp1"},
+            )
+            self.assertTrue((ew_dir / ".dispatcher_state.lock").exists())
 
 
 if __name__ == "__main__":

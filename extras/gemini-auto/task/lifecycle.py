@@ -1,3 +1,4 @@
+import math
 import time
 from typing import Callable, Optional
 
@@ -161,7 +162,7 @@ def _usage_saturation_reason(usage: object, hard_5h_pct: float = DEFAULT_HARD_5H
     if not isinstance(usage, dict):
         return ""
     cur = usage.get("current_pct")
-    if isinstance(cur, bool) or not isinstance(cur, (int, float)):
+    if isinstance(cur, bool) or not isinstance(cur, (int, float)) or not math.isfinite(cur):
         return ""
     return f"quota_5h_pct:{int(cur)}" if float(cur) >= float(hard_5h_pct) else ""
 

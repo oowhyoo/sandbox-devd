@@ -26,9 +26,6 @@ from task.meta_audit import (
 from task.router import build_budget_policy
 from task.store import TaskStore
 
-DEFAULT_CRITIC_MODEL = "helium"
-
-
 def mission_worktree_path(mission: Mapping) -> str:
     raw = mission.get("worktree_path") or mission.get("worktree")
     if isinstance(raw, bool) or raw is None:

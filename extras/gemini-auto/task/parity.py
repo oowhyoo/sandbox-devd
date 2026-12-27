@@ -258,6 +258,21 @@ def _eval_parity_snaps(snaps: list, readiness: dict, eff_opts: dict, ctx: dict) 
     return candidates, deferred, triggered
 
 
+def _persist_parity_attempts(root: pathlib.Path, last_attempts: dict, triggered: list) -> None:
+    touched = {str(h.get("account") or "") for h in triggered if h.get("account")}
+    if not touched:
+        return
+    with _FileLock(pathlib.Path(root) / ".parity_state.lock"):
+        fresh = _read_parity_state(root)
+        raw_fresh = fresh.get("last_attempts")
+        merged = dict(raw_fresh) if isinstance(raw_fresh, dict) else {}
+        for acct in touched:
+            if acct in last_attempts:
+                merged[acct] = last_attempts[acct]
+        fresh["last_attempts"] = merged
+        write_json_atomic(pathlib.Path(root) / PARITY_STATE_FILE, fresh)
+
+
 def run_idle_parity_gate(root: pathlib.Path, snaps: list, opts: Optional[dict] = None) -> dict:
     cfg = opts if isinstance(opts, dict) else {}
     state = _read_parity_state(root)
@@ -273,13 +288,7 @@ def run_idle_parity_gate(root: pathlib.Path, snaps: list, opts: Optional[dict] =
     readiness = build_parity_readiness_map(snaps, disk_version=disk_version)
     candidates, deferred, triggered = _eval_parity_snaps(snaps, readiness, {**cfg, "auto_reload": auto_reload}, ctx)
     if triggered:
-        lock_path = pathlib.Path(root) / ".parity_state.lock"
-        with _FileLock(lock_path):
-            fresh = _read_parity_state(root)
-            merged_last = dict(fresh.get("last_attempts") or {}) if isinstance(fresh.get("last_attempts"), dict) else {}
-            merged_last.update(ctx["last_attempts"])
-            fresh["last_attempts"] = merged_last
-            write_json_atomic(pathlib.Path(root) / PARITY_STATE_FILE, fresh)
+        _persist_parity_attempts(root, ctx["last_attempts"], triggered)
     return {
         "latest_ext_version": _latest_ext_label(snaps, disk_version=disk_version),
         "self_sandbox": ctx["self_sandbox"],

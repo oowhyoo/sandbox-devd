@@ -185,26 +185,27 @@ def _build_prompt(triggers: Sequence[str], context: Optional[dict] = None) -> st
 
 
 def _record_wake_state(state_path: pathlib.Path, wake_info: dict) -> None:
-    state = _read_state(state_path)
-    prev = state.get("exception_wake")
-    total = int(prev.get("total_wakes") or 0) if isinstance(prev, dict) else 0
-    now_iso = utc_now_iso()
-    state["exception_wake"] = {
-        "last_wake_ts": int(wake_info["now_ts"]),
-        "last_wake_at": now_iso,
-        "last_triggers": wake_info["triggers"],
-        "last_model": wake_info["model"],
-        "last_task_id": wake_info["task_id"],
-        "last_blocker_type": wake_info["blocker_type"],
-        "last_fingerprint": wake_info["fingerprint"],
-        "total_wakes": total + 1,
-    }
-    record_blocker_fingerprint(state, wake_info["blocker_type"], wake_info["fingerprint"], {
-        "last_wake_ts": int(wake_info["now_ts"]),
-        "last_wake_at": now_iso,
-        "last_task_id": wake_info["task_id"],
-    })
-    write_json_atomic(state_path, state)
+    with _FileLock(state_path.with_name(".dispatcher_state.lock")):
+        state = _read_state(state_path)
+        prev = state.get("exception_wake")
+        total = int(prev.get("total_wakes") or 0) if isinstance(prev, dict) else 0
+        now_iso = utc_now_iso()
+        state["exception_wake"] = {
+            "last_wake_ts": int(wake_info["now_ts"]),
+            "last_wake_at": now_iso,
+            "last_triggers": wake_info["triggers"],
+            "last_model": wake_info["model"],
+            "last_task_id": wake_info["task_id"],
+            "last_blocker_type": wake_info["blocker_type"],
+            "last_fingerprint": wake_info["fingerprint"],
+            "total_wakes": total + 1,
+        }
+        record_blocker_fingerprint(state, wake_info["blocker_type"], wake_info["fingerprint"], {
+            "last_wake_ts": int(wake_info["now_ts"]),
+            "last_wake_at": now_iso,
+            "last_task_id": wake_info["task_id"],
+        })
+        write_json_atomic(state_path, state)
 
 
 def _filter_agent_triggers(triggers: Sequence[str]) -> tuple:

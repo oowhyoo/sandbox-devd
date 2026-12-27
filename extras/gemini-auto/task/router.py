@@ -1,4 +1,5 @@
 import json
+import math
 import pathlib
 import time
 from typing import Callable, Optional
@@ -190,10 +191,10 @@ def is_usage_fresh(
     if not isinstance(usage, dict):
         return False
     cur = usage.get("current_pct")
-    if isinstance(cur, bool) or not isinstance(cur, (int, float)):
+    if isinstance(cur, bool) or not isinstance(cur, (int, float)) or not math.isfinite(cur):
         return False
     fetched_at = usage.get("fetched_at")
-    if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)) or fetched_at <= 0:
+    if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)) or not math.isfinite(fetched_at) or fetched_at <= 0:
         return False
     ref = time.time() if now_ts is None else float(now_ts)
     return (ref - float(fetched_at)) <= max_age_sec
@@ -241,6 +242,14 @@ def _extract_cooldowns(quota: dict) -> tuple:
     return cds, cd_until
 
 
+def _reconcile_live_models(active: int, ctrl_leases: int, raw_all: tuple, ctrl_models: tuple) -> tuple:
+    if active <= 0:
+        return (), ()
+    ctrl_t = tuple(ctrl_models or ())[:ctrl_leases]
+    all_t = tuple(raw_all or ())
+    return (all_t[:active] if len(all_t) > active else all_t), ctrl_t
+
+
 def _resolve_lease_breakdown(snap: dict, quota: dict, in_flight_models: tuple, in_flight_meta: Optional[dict]) -> dict:
     meta = in_flight_meta if isinstance(in_flight_meta, dict) else {}
     has_live_active = "active_leases" in snap and snap.get("active_leases") is not None
@@ -249,18 +258,21 @@ def _resolve_lease_breakdown(snap: dict, quota: dict, in_flight_models: tuple, i
     raw_ctrl = meta.get("active_control_leases", quota.get("active_control_leases"))
     ctrl_leases = len(ctrl_models) if raw_ctrl is None else max(0, int(raw_ctrl))
     raw_worker = meta.get("active_worker_leases", quota.get("active_worker_leases"))
+    raw_all = meta.get("all_models", in_flight_models)
     if has_live_active:
         ctrl_leases = min(ctrl_leases, active)
         worker_leases = max(0, active - ctrl_leases)
+        eff_all, eff_ctrl = _reconcile_live_models(active, ctrl_leases, raw_all, ctrl_models)
     else:
         worker_leases = max(0, int(raw_worker or 0))
         active = ctrl_leases + worker_leases
+        eff_all, eff_ctrl = raw_all, ctrl_models
     return {
         "active_leases": active,
         "active_worker_leases": worker_leases,
         "active_control_leases": ctrl_leases,
-        "in_flight_models": meta.get("all_models", in_flight_models),
-        "control_in_flight_models": ctrl_models,
+        "in_flight_models": eff_all,
+        "control_in_flight_models": eff_ctrl,
     }
 
 
