@@ -476,6 +476,7 @@ def _serialize_pacing(plan: SchedulePlan, policy: BudgetPolicy) -> dict:
         "effective_concurrency": p.effective_concurrency if p else policy.target_concurrency,
         "target_concurrency": p.target_concurrency if p else policy.target_concurrency,
         "reason": p.reason if p else "healthy_headroom",
+        "weighted_remaining_units": p.weighted_remaining_units if p else 0.0,
         "model_5h_costs": dict(policy.model_5h_costs),
     }
 

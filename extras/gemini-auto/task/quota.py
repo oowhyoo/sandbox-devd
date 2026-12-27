@@ -7,9 +7,64 @@ from typing import Optional
 
 from account_ctx import resolve_root
 from task.store import TaskStore, _FileLock, write_json_atomic
+from task.tier_quota import (
+    DEFAULT_TIER_WEIGHT,
+    DEFAULT_TIER_WEIGHTS,
+    positive_tier_weight as _positive_weight,
+    resolve_tier_weight,
+)
 
 QUOTA_VERSION = 1
-CONTROL_PLANE_ROLES = frozenset({"meta_audit", "critic", "exception_wake", "commander"})
+CONTROL_PLANE_ROLES = frozenset({"meta_audit", "mini_observer", "critic", "exception_wake", "commander"})
+
+
+def _read_json_optional(path: pathlib.Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _account_meta_weight(meta: dict) -> Optional[float]:
+    w = _positive_weight(meta.get("tier_weight"))
+    if w is not None:
+        return w
+    tier = str(meta.get("tier") or "").strip().lower()
+    return DEFAULT_TIER_WEIGHTS.get(tier)
+
+
+def load_account_tier_weights(root: Optional[pathlib.Path] = None) -> dict:
+    """Load configurable per-account tier_weight from config.json and account.json."""
+    root_path = resolve_root(root)
+    weights = dict(DEFAULT_TIER_WEIGHTS)
+    raw_map = _read_json_optional(root_path / "config.json").get("tier_weights")
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            w = _positive_weight(v)
+            if w is not None:
+                weights[str(k).strip().lower()] = w
+    accts_dir = root_path / "accounts"
+    if not accts_dir.is_dir():
+        return weights
+    for entry in sorted(accts_dir.iterdir()):
+        meta = _read_json_optional(entry / "account.json")
+        name = str(meta.get("name") or entry.name).strip().lower()
+        w = _account_meta_weight(meta)
+        if name and w is not None:
+            weights[name] = w
+    return weights
+
+
+def resolve_account_tier_weight(
+    root: Optional[pathlib.Path],
+    account: str,
+    snap: Optional[dict] = None,
+) -> float:
+    configured = snap.get("tier_weight") if isinstance(snap, dict) else None
+    return resolve_tier_weight(account, configured=configured, tier_weights=load_account_tier_weights(root))
 
 
 def is_control_plane_role(role: object) -> bool:
@@ -252,7 +307,7 @@ def should_downshift_model(
     return str(model or "").strip().lower(), ""
 
 
-def _extract_cost_delta(row: object) -> Optional[tuple]:
+def _extract_cost_delta(row: object, tier_weights: Optional[dict] = None) -> Optional[tuple]:
     if not isinstance(row, dict) or row.get("reset_crossed_5h"):
         return None
     if row.get("saturated_100pct") or row.get("cache_stale"):
@@ -263,14 +318,22 @@ def _extract_cost_delta(row: object) -> Optional[tuple]:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
         return None
     model = str(row.get("model") or "").strip().lower()
-    return (model, float(raw)) if model else None
+    if not model:
+        return None
+    weight = resolve_tier_weight(
+        str(row.get("account") or ""),
+        configured=row.get("tier_weight"),
+        tier_weights=tier_weights,
+    )
+    return (model, float(raw) * weight)
 
 
-def estimate_model_5h_costs(mission_roi_rows: list) -> dict:
+def estimate_model_5h_costs(mission_roi_rows: list, tier_weights: Optional[dict] = None) -> dict:
+    """Estimate per-model 5h burn in pro-equivalent % units across heterogeneous account tiers."""
     costs = dict(DEFAULT_MODEL_5H_COST)
     buckets: dict = {}
     for row in mission_roi_rows or []:
-        item = _extract_cost_delta(row)
+        item = _extract_cost_delta(row, tier_weights=tier_weights)
         if item is not None:
             buckets.setdefault(item[0], []).append(item[1])
     for model, vals in buckets.items():
@@ -373,10 +436,12 @@ def _build_mission_roi_record(
     dwk, rwk = _calc_pct_delta(start_wk, end_wk)
     ts = float(meta["ts"])
     sat, cache_stale = _classify_roi_flags(start_5h, end_5h, d5, r5, end_usage)
+    eff_acct = str(account or started.get("account") or "")
     return {
         "mission_id": mission_id,
         "attempt": int(meta["attempt"]),
-        "account": str(account or started.get("account") or ""),
+        "account": eff_acct,
+        "tier_weight": resolve_tier_weight(eff_acct, configured=meta.get("tier_weight")),
         "model": str(meta.get("model") or started.get("model") or ""),
         "start_ts": int(started.get("start_ts") or ts),
         "completed_at": _iso_from_ts(ts),
@@ -570,6 +635,7 @@ class QuotaStore:
             meta = {
                 "attempt": attempt,
                 "model": cfg.get("model"),
+                "tier_weight": resolve_account_tier_weight(self.root, eff_acct),
                 "ts": ts,
                 "overlap_ids": _collect_active_overlap_ids(doc["mission_starts"], eff_acct),
             }
@@ -591,7 +657,7 @@ class QuotaStore:
 
     def estimate_model_5h_costs(self, now_ts: Optional[float] = None) -> dict:
         doc = self.load(now_ts)
-        return estimate_model_5h_costs(doc["mission_roi"])
+        return estimate_model_5h_costs(doc["mission_roi"], tier_weights=load_account_tier_weights(self.root))
 
     def summarize_mission_roi(self, account: str = "", now_ts: Optional[float] = None) -> dict:
         doc = self.load(now_ts)
@@ -679,6 +745,7 @@ class QuotaStore:
             "turns_5h": counts,
             "cooldowns": active_cds,
             "mission_roi": roi,
+            "tier_weight": resolve_account_tier_weight(self.root, account),
             "active_worker_leases": int(lm.get("active_worker_leases", 0)),
             "active_control_leases": int(lm.get("active_control_leases", 0)),
         }

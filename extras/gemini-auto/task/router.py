@@ -18,6 +18,7 @@ from task.dag_kernel import (
     compute_in_flight_burn,
     compute_next_refresh_at,
     compute_projected_5h_pct,
+    compute_remaining_pro_units,
     compute_worker_in_flight_burn,
     compute_worker_projected_5h_pct,
     has_projected_headroom,
@@ -29,6 +30,8 @@ from task.quota import (
     is_weekly_reset_imminent,
     minutes_until_5h_reset,
     next_5h_reset_ts,
+    resolve_account_tier_weight,
+    resolve_tier_weight,
 )
 from task.store import TaskError, TaskStore
 
@@ -135,6 +138,7 @@ def inspect_account(ctx: AccountContext, client_factory: Callable = _default_cli
     snap["free_slots"] = max(0, MAX_WORKER_LEASES - snap["active_leases"])
     qstore = QuotaStore(root=ctx.root)
     snap["quota"] = qstore.summarize_account(ctx.name)
+    snap["tier_weight"] = resolve_account_tier_weight(ctx.root, ctx.name, snap=status)
     return snap
 
 
@@ -234,8 +238,11 @@ def build_account_budget(
     halt = str(snap.get("recent_halt_reason") or "").strip().upper()
     auth = halt if halt in _HALT_STATES else str(snap.get("auth_state") or "UNKNOWN").strip().upper()
     ext_lag = 1 if (latest_ext and parse_ext_version(snap.get("ext_version")) < latest_ext) else 0
+    name = str(snap.get("name") or "")
+    tier_weight = resolve_tier_weight(name, configured=snap.get("tier_weight", quota.get("tier_weight")))
     return account_from_dict({
-        "name": snap.get("name", ""),
+        "name": name,
+        "tier_weight": tier_weight,
         "running": bool(snap.get("running", False)),
         "auth_state": auth,
         "max_leases": (leases["active_leases"] + free) or MAX_WORKER_LEASES,
@@ -262,6 +269,8 @@ def summarize_account_quota(acct: AccountBudget, policy: BudgetPolicy) -> dict:
         "active_worker_leases": acct.worker_leases,
         "active_control_leases": acct.active_control_leases,
         "free_slots": acct.free_slots,
+        "tier_weight": acct.tier_weight,
+        "remaining_pro_units": compute_remaining_pro_units(acct, policy),
         "current_pct": acct.current_pct,
         "projected_5h_pct": compute_projected_5h_pct(acct, policy),
         "worker_projected_5h_pct": compute_worker_projected_5h_pct(acct, policy),

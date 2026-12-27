@@ -16,7 +16,7 @@ _SANDBOX_HALT_KINDS = {
 _APPROVAL_TAIL_LINES = 400
 DEAD_STREAM_STALL_IDLE_SEC = 300
 _REMOTE_THINKING_IDLE_RE = re.compile(r"REMOTE_THINKING\s*\(\s*idle\s+(\d+)s(?:\s*/\s*\d+s)?\s*\)", re.IGNORECASE)
-_CONTROL_NON_WORKER_ROLES = ("meta_audit", "exception_wake")
+_CONTROL_NON_WORKER_ROLES = ("meta_audit", "mini_observer", "exception_wake")
 
 
 def _read_jsonl_tail(path: pathlib.Path, max_lines: int = 200) -> list:
