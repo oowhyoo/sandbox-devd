@@ -8,6 +8,7 @@ from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
 from task.epic_progress import build_epic_progress_tail, record_epic_child_progress, requeue_epic_conflict
 from task.integrator import integrate_verified_mission, worktree_is_dirty
+from task.protocols import build_worker_protocol_block
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
 from task.reports import append_mission_report, format_report_path_hint
 from task.schedule import compute_next_run_at, normalize_recur, normalize_run_at, parse_run_at
@@ -380,6 +381,9 @@ def _build_worker_prompt(
         notes.append(str(memory_block).strip())
     if mission.get("ephemeral_avoid_hint"):
         notes.append(str(mission["ephemeral_avoid_hint"]).strip())
+    proto = build_worker_protocol_block(mission)
+    if proto["text"]:
+        notes.append(proto["text"])
     parts = [
         f"Execute Mission {mid}: {mission.get('title', '')} (target: {target}{wt_note}).",
         *notes,

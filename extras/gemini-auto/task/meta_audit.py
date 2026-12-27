@@ -6,7 +6,8 @@ from typing import Callable, Optional
 from swarm.lease_client import UnixLeaseClient
 from task.blocker_routing import all_repo_blocks_human_authority, is_human_authority_blocker
 from task.memory import get_memory_summary, run_memory_maintenance
-from task.mission import _is_self_infra_card, build_critic_prompt as _mission_build_critic_prompt, read_missions_with_archive
+from task.mission import _is_self_infra_card, read_missions_with_archive
+from task.protocols import CRITIC_AXES, build_critic_two_axis_rubric, evaluate_critic_verdict
 from task.schedule import is_time_deferred
 from task.sentinel import (
     MINI_OBSERVER_INTERVAL_SEC, MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, MINI_OBSERVER_VERDICTS,
@@ -313,8 +314,30 @@ def select_critic_model(mission: dict) -> str:
 
 
 def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
-    """Delegate fresh-context read-only helium L2 Critic prompt to task.mission."""
-    return _mission_build_critic_prompt(mission, root, reason=reason)
+    """Build fresh-context read-only helium two-axis L2 Critic prompt."""
+    _ = root
+    mid = str(mission.get("id") or "M?").strip()
+    target = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
+    branch = str(mission.get("worktree_branch") or "").strip()
+    branch_note = f", branch={branch}" if branch else ""
+    task_id = str(mission.get("last_task_id") or "").strip()
+    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
+    objective = str(mission.get("objective") or "").strip()
+    criteria = str(mission.get("done_criteria") or "").strip()
+    read_cmd = f"`devctl -- gtask read {task_id}`" if task_id else "`devctl -- gtask ls`"
+    parts = [
+        f"[GTask L2 Critic] Read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={target}{branch_note}).",
+        f"STAGE 1 (Primary Evidence): Run `devctl -- gtask snapshot --json`, inspect `git diff` and test output in {target}, and check worker trajectory tail via {read_cmd}.",
+    ]
+    if objective:
+        parts.append(f"Objective: {objective}")
+    if criteria:
+        parts.append(f"Done Criteria: {criteria}")
+    parts.extend([
+        build_critic_two_axis_rubric(mid),
+        "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
+    ])
+    return " ".join(parts)
 
 
 def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: Optional[float] = None, cooldown_sec: int = 0) -> Optional[dict]:
@@ -381,7 +404,7 @@ def trigger_critic(
     except TaskError as exc:
         return {"ok": False, "triggered": False, "error": exc.code, "message": exc.message, "mission_id": mid}
     _record_critic_dispatch(spath, dedup_key, {"task_id": res.get("task_id", ""), "ts": now_ts, "reason": reason, "model": eff_model})
-    return {"ok": True, "triggered": True, "skipped": False, "reason": reason, "mission_id": mid, "attempt": attempt, "task_id": res.get("task_id", ""), "account": res.get("account", acct), "model": eff_model, "role": CRITIC_ROLE, "verdicts": list(CRITIC_VERDICTS)}
+    return {"ok": True, "triggered": True, "skipped": False, "reason": reason, "mission_id": mid, "attempt": attempt, "task_id": res.get("task_id", ""), "account": res.get("account", acct), "model": eff_model, "role": CRITIC_ROLE, "verdicts": list(CRITIC_VERDICTS), "axes": list(CRITIC_AXES)}
 
 
 def _is_policy_deny_record(rec: dict) -> bool:
