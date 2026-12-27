@@ -7,6 +7,17 @@ from swarm.lease_client import UnixLeaseClient
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.mission import _is_self_infra_card, read_missions_with_archive
 from task.service import cmd_new, cmd_read, cmd_rm
+from task.silent_friction import (
+    DEFAULT_DEVD_AUDIT_PATH,
+    DONE_SAMPLE_COUNT,
+    DONE_SAMPLE_MAX_TURNS,
+    detect_sandbox_devd_gap,
+    extract_opening_turn_signals,
+    format_silent_friction_summary,
+    load_devd_audit_records,
+    sample_recent_done_tasks,
+    summarize_devd_audit,
+)
 from task.store import (
     TaskError,
     TaskStore,
@@ -34,7 +45,6 @@ MAX_HEALTHY_IDLE_RATIO = 0.25
 L3_BATCH_USER_MISSIONS = 10
 L3_FIRST_PASS_RATE_THRESHOLD = 0.70
 L3_MIN_EVALUATED_MISSIONS = 2
-DEFAULT_DEVD_AUDIT_PATH = pathlib.Path.home() / ".local" / "share" / "devd" / "audit.jsonl"
 _RUNNING_STATES = ("RUNNING", "ACTIVE", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL")
 _DEMAND_STATES = ("PENDING", "IN_PROGRESS", "VERIFY_PENDING")
 _CRITIC_FAILURE_STATES = ("FAILED", "HALTED", "PENDING", "RETRY_PENDING")
@@ -59,6 +69,8 @@ def _default_state() -> dict:
         "last_l3_user_done_count": 0,
         "critic_runs": 0,
         "critic_history": {},
+        "sampled_done_task_ids": [],
+        "last_silent_friction": {},
     }
 
 
@@ -391,62 +403,7 @@ def trigger_critic(
     }
 
 
-def _is_policy_deny_record(rec: dict) -> bool:
-    for key in ("decision", "policy_decision", "outcome", "kind"):
-        if "DENY" in str(rec.get(key) or "").upper():
-            return True
-    return False
-
-
-def _is_nonzero_exit(rec: dict) -> bool:
-    code = rec.get("exit_code")
-    return isinstance(code, int) and not isinstance(code, bool) and code != 0
-
-
-def _parse_audit_line(line: str) -> Optional[dict]:
-    try:
-        rec = json.loads(line)
-    except json.JSONDecodeError:
-        return None
-    return rec if isinstance(rec, dict) else None
-
-
-def _accumulate_audit_record(summary: dict, rec: dict) -> None:
-    if str(rec.get("record_kind") or "").strip() == "client_timing":
-        summary["excluded_client_timing"] += 1
-        return
-    summary["records_analyzed"] += 1
-    if _is_policy_deny_record(rec):
-        summary["policy_denies"] += 1
-    if not _is_nonzero_exit(rec):
-        return
-    summary["nonzero_exits"] += 1
-    tool_name = str(rec.get("tool") or rec.get("cmd") or "").strip()
-    if tool_name == "edit_file":
-        summary["edit_failures"] += 1
-
-
-def summarize_devd_audit(audit_path: pathlib.Path = DEFAULT_DEVD_AUDIT_PATH, max_lines: int = 500) -> dict:
-    """Summarize devd audit.jsonl excluding noisy client_timing records."""
-    summary = {
-        "path": str(audit_path),
-        "records_analyzed": 0,
-        "excluded_client_timing": 0,
-        "policy_denies": 0,
-        "nonzero_exits": 0,
-        "edit_failures": 0,
-    }
-    if not audit_path.is_file() or max_lines <= 0:
-        return summary
-    try:
-        lines = audit_path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
-    except OSError:
-        return summary
-    for line in lines:
-        rec = _parse_audit_line(line)
-        if rec is not None:
-            _accumulate_audit_record(summary, rec)
-    return summary
+# devd audit summarization & silent-friction gap detection live in task.silent_friction (re-exported above).
 
 
 def _classify_l3_mission(m: object) -> tuple:
@@ -550,17 +507,12 @@ def _prepare_sentinel(store: TaskStore, client_factory: Callable) -> tuple:
     return None, True
 
 
-def _build_meta_prompt(
-    root: pathlib.Path,
-    run_no: int,
-    reason: str = "batch_l3",
-    metrics: Optional[dict] = None,
-    memory_summary: Optional[dict] = None,
-) -> str:
+def _build_meta_prompt_bundle(root: pathlib.Path, run_no: int, reason: str, bundle: dict) -> str:
     """Build Anti-Goodhart L3 Batch Trajectory Miner prompt (no P5-P15 auto-injection)."""
-    m = metrics or compute_system_efficiency_metrics(root)
-    mem = memory_summary or get_memory_summary(root=root)
-    l3 = compute_l3_batch_metrics(root)
+    m = bundle.get("metrics") or compute_system_efficiency_metrics(root)
+    mem = bundle.get("memory_summary") or get_memory_summary(root=root)
+    l3 = bundle.get("l3_metrics") or compute_l3_batch_metrics(root)
+    sf = bundle.get("silent_friction") or sample_recent_done_tasks(root)
     d_idle = m.get("demand_idle_ratio", m["idle_ratio"])
     q_idle = m.get("drained_idle_ratio", 0.0)
     r_demand = m.get("runnable_demand", 0)
@@ -580,16 +532,32 @@ def _build_meta_prompt(
         f"L3_BATCH: user_done={l3['user_done_count']} delta={l3['user_done_delta']}/{l3['batch_size']} "
         f"first_pass_rate={l3['first_pass_rate']}. "
         f"MEMORY_3TIER: active={mem['playbooks_active']}/{mem['playbooks_total']} "
-        f"inactive={mem['playbooks_inactive']} episodes={mem['episodes_total']}."
+        f"inactive={mem['playbooks_inactive']} episodes={mem['episodes_total']}. "
+        f"{format_silent_friction_summary(sf)}"
     )
     return " ".join([
         f"You are the L3 Batch Trajectory Miner (Run #{run_no}, trigger={reason}) auditing primary worker trajectories.",
         metric_line,
         "STAGE 1 (Single-Shot Observation): Run `devctl -- gtask snapshot --json` to inspect sandboxes, active missions, patrol anomalies, and dispatcher state.",
-        "STAGE 2 (Primary Trajectory Mining): Mine ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\"), run policy-safe `devctl -- gtask export <task_id>` on recent completed/retried missions, inspect `git log`, and review normalized quota ROI in quota_state.json.",
-        f"STAGE 3 (Anti-Goodhart Output): Append concise trajectory findings to {META_REPORT_REL} and write any structural architectural RFC proposals to docs/specs/ for human approval. NEVER auto-inject P5-P15 META-*/ARCH-* cards; any non-P0 self-infra card must respect priority >= 20 and the hard <=20% self-infra queue cap via `devctl -- gtask mission add`.",
+        "STAGE 2 (Primary Trajectory Mining & DONE-Task Opening-Turn Sampling): Mine ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\"), sample 1-2 recent DONE tasks (first 3 turns) via policy-safe `devctl -- gtask export <task_id>` to detect sandbox-vs-host telemetry gaps and recurring cross-session warmup redundancy, inspect `git log`, and review normalized quota ROI in quota_state.json.",
+        f"STAGE 3 (Anti-Goodhart Output): Append concise trajectory findings to {META_REPORT_REL}, propose minimal concise SKILL.md / bootstrap fixes for recurring warmup waste (no verbose instruction bloat), and write structural architectural RFC proposals to docs/specs/ for human approval. NEVER auto-inject P5-P15 META-*/ARCH-* cards; any non-P0 self-infra card must respect priority >= 20 and the hard <=20% self-infra queue cap via `devctl -- gtask mission add`.",
         "Guardrails: never touch live devd; never restart containers; never bypass hooks or CAPTCHA/login; never delete user data.",
     ])
+
+
+def _build_meta_prompt(
+    root: pathlib.Path,
+    run_no: int,
+    reason: str = "batch_l3",
+    metrics: Optional[dict] = None,
+    memory_summary: Optional[dict] = None,
+) -> str:
+    return _build_meta_prompt_bundle(
+        root,
+        run_no,
+        reason,
+        {"metrics": metrics, "memory_summary": memory_summary},
+    )
 
 
 def _detect_reactive_trigger(supervised: Optional[dict], health_anomalies: Optional[list]) -> str:
@@ -663,7 +631,20 @@ def _l3_gate_skip(state: dict, l3_metrics: dict, force: bool) -> Optional[dict]:
     return None
 
 
+def _merge_sampled_done_ids(existing: object, silent_friction: dict) -> list:
+    out = [str(t).strip() for t in (existing or []) if str(t).strip()] if isinstance(existing, list) else []
+    seen = set(out)
+    for sample in silent_friction.get("samples") or []:
+        tid = str(sample.get("task_id") or "").strip()
+        if tid and sample.get("exported") and tid not in seen:
+            seen.add(tid)
+            out.append(tid)
+    return out[-50:]
+
+
 def _record_l3_run(spath: pathlib.Path, now_ts: float, res: dict, meta: dict) -> dict:
+    sf = meta.get("silent_friction") if isinstance(meta.get("silent_friction"), dict) else {}
+
     def _updater(fresh: dict) -> None:
         fresh["runs_completed"] = int(fresh.get("runs_completed") or 0) + 1
         fresh["last_run_ts"] = int(now_ts)
@@ -674,6 +655,15 @@ def _record_l3_run(spath: pathlib.Path, now_ts: float, res: dict, meta: dict) ->
         fresh["last_first_pass_rate"] = meta["l3_metrics"]["first_pass_rate"]
         fresh["last_metrics"] = meta["metrics"]
         fresh["last_memory"] = meta["mem_summary"]
+        fresh["sampled_done_task_ids"] = _merge_sampled_done_ids(fresh.get("sampled_done_task_ids"), sf)
+        fresh["last_silent_friction"] = {
+            "sampled_count": int(sf.get("sampled_count") or 0),
+            "exported_count": int(sf.get("exported_count") or 0),
+            "flagged_count": int(sf.get("flagged_count") or 0),
+            "flagged_task_ids": list(sf.get("flagged_task_ids") or []),
+            "recurring_warmup_patterns": list(sf.get("recurring_warmup_patterns") or []),
+            "silent_friction_alert": bool(sf.get("silent_friction_alert")),
+        }
         if fresh["runs_completed"] >= int(fresh.get("max_runs") or DEFAULT_MAX_RUNS):
             fresh["enabled"] = False
 
@@ -687,6 +677,29 @@ def _resolve_l3_reason(cfg: dict, force: bool, l3_metrics: dict) -> str:
     return "manual_force" if force else l3_metrics["trigger_reason"]
 
 
+def _evaluate_l3_inputs(root: pathlib.Path, state: dict, cfg: dict) -> tuple:
+    audit_path = pathlib.Path(cfg["devd_audit_path"]) if cfg.get("devd_audit_path") else DEFAULT_DEVD_AUDIT_PATH
+    sample_opts = {
+        "devd_audit_path": str(audit_path),
+        "sample_size": int(cfg.get("done_sample_size") or DONE_SAMPLE_COUNT),
+        "max_turns": int(cfg.get("done_sample_max_turns") or DONE_SAMPLE_MAX_TURNS),
+        "exclude_task_ids": state.get("sampled_done_task_ids") or [],
+        "include_already_sampled": bool(cfg.get("include_already_sampled")),
+        "export_loader": cfg.get("export_loader"),
+    }
+    silent_friction = sample_recent_done_tasks(root, opts=sample_opts)
+    l3_metrics = compute_l3_batch_metrics(
+        root,
+        state=state,
+        batch_size=int(cfg.get("batch_size") or L3_BATCH_USER_MISSIONS),
+        first_pass_threshold=float(cfg.get("first_pass_threshold") or L3_FIRST_PASS_RATE_THRESHOLD),
+    )
+    if not l3_metrics.get("due") and silent_friction.get("silent_friction_alert"):
+        l3_metrics["due"] = True
+        l3_metrics["trigger_reason"] = "silent_friction_detected"
+    return audit_path, silent_friction, l3_metrics
+
+
 def run_trajectory_audit(
     store: TaskStore,
     opts: Optional[dict] = None,
@@ -698,12 +711,7 @@ def run_trajectory_audit(
     spath = store.root / META_STATE_FILE
     state = _read_state(spath)
     now_ts = time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"])
-    l3_metrics = compute_l3_batch_metrics(
-        store.root,
-        state=state,
-        batch_size=int(cfg.get("batch_size") or L3_BATCH_USER_MISSIONS),
-        first_pass_threshold=float(cfg.get("first_pass_threshold") or L3_FIRST_PASS_RATE_THRESHOLD),
-    )
+    audit_path, silent_friction, l3_metrics = _evaluate_l3_inputs(store.root, state, cfg)
     skip = _l3_gate_skip(state, l3_metrics, force)
     if skip is not None:
         return skip
@@ -714,8 +722,13 @@ def run_trajectory_audit(
     metrics = compute_system_efficiency_metrics(store.root, now_ts=now_ts)
     mem_maint = run_memory_maintenance(root=store.root, now_ts=now_ts)
     mem_summary = get_memory_summary(root=store.root)
-    audit_path = pathlib.Path(cfg["devd_audit_path"]) if cfg.get("devd_audit_path") else DEFAULT_DEVD_AUDIT_PATH
     devd_audit = summarize_devd_audit(audit_path)
+    prompt_bundle = {
+        "metrics": metrics,
+        "memory_summary": mem_summary,
+        "l3_metrics": l3_metrics,
+        "silent_friction": silent_friction,
+    }
     task_opts = {
         "auto": True,
         "model": str(cfg.get("model") or "helium").strip().lower(),
@@ -725,19 +738,24 @@ def run_trajectory_audit(
         "role": "meta_audit",
         "idle": "45m",
         "max_steers": 10,
-        "prompt": _build_meta_prompt(
-            store.root,
-            int(state.get("runs_completed") or 0) + 1,
-            reason=reason,
-            metrics=metrics,
-            memory_summary=mem_summary,
-        ),
+        "prompt": _build_meta_prompt_bundle(store.root, int(state.get("runs_completed") or 0) + 1, reason, prompt_bundle),
     }
     try:
         res = cmd_new(store, task_opts, client_factory=client_factory)
     except TaskError as exc:
         return {"ok": False, "triggered": False, "error": exc.code, "message": exc.message}
-    updated = _record_l3_run(spath, now_ts, res, {"reason": reason, "l3_metrics": l3_metrics, "metrics": metrics, "mem_summary": mem_summary})
+    updated = _record_l3_run(
+        spath,
+        now_ts,
+        res,
+        {
+            "reason": reason,
+            "l3_metrics": l3_metrics,
+            "metrics": metrics,
+            "mem_summary": mem_summary,
+            "silent_friction": silent_friction,
+        },
+    )
     return {
         "ok": True,
         "triggered": True,
@@ -752,6 +770,7 @@ def run_trajectory_audit(
         "metrics": metrics,
         "l3_metrics": l3_metrics,
         "devd_audit": devd_audit,
+        "silent_friction": silent_friction,
         "memory": mem_summary,
         "memory_maintenance": mem_maint,
     }
