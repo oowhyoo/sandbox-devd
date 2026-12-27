@@ -349,7 +349,7 @@ def _calc_pct_delta(start_pct: Optional[float], end_pct: Optional[float]) -> tup
 
 
 def _empty_quota_doc() -> dict:
-    return {"version": QUOTA_VERSION, "dispatches": [], "cooldowns": {}, "mission_starts": {}, "mission_roi": []}
+    return {"version": QUOTA_VERSION, "dispatches": [], "cooldowns": {}, "mission_starts": {}, "mission_roi": [], "last_usage": {}}
 
 
 def _read_quota_doc(path: pathlib.Path) -> dict:
@@ -367,6 +367,7 @@ def _read_quota_doc(path: pathlib.Path) -> dict:
         "cooldowns": data.get("cooldowns") if isinstance(data.get("cooldowns"), dict) else {},
         "mission_starts": data.get("mission_starts") if isinstance(data.get("mission_starts"), dict) else {},
         "mission_roi": data.get("mission_roi") if isinstance(data.get("mission_roi"), list) else [],
+        "last_usage": data.get("last_usage") if isinstance(data.get("last_usage"), dict) else {},
     }
 
 
@@ -680,13 +681,7 @@ class QuotaStore:
         eff_model = str(model or "*")
         eff_reason = str(reason or "quota_5h")
         if is_captcha_cooldown_reason(eff_reason):
-            return {
-                "account": str(account),
-                "model": eff_model,
-                "reason": eff_reason,
-                "skipped": True,
-                "live_gated": True,
-            }
+            return {"account": str(account), "model": eff_model, "reason": eff_reason, "skipped": True, "live_gated": True}
         ts = time.time()
         mins = max(1, int(minutes))
         until_ts = ts + mins * 60
@@ -766,13 +761,27 @@ class QuotaStore:
             lease_map = {}
         lm = lease_map.get(account) or {}
         return {
-            "turns_5h": counts,
-            "cooldowns": active_cds,
-            "mission_roi": roi,
+            "turns_5h": counts, "cooldowns": active_cds, "mission_roi": roi,
             "tier_weight": resolve_account_tier_weight(self.root, account),
             "active_worker_leases": int(lm.get("active_worker_leases", 0)),
             "active_control_leases": int(lm.get("active_control_leases", 0)),
         }
+
+    def get_last_usage(self, account: str) -> Optional[dict]:
+        val = _read_quota_doc(self.path)["last_usage"].get(str(account or "").strip())
+        return dict(val) if isinstance(val, dict) else None
+
+    def record_account_usage(self, account: str, usage: dict) -> None:
+        acct = str(account or "").strip()
+        if not acct or not isinstance(usage, dict):
+            return
+        with _FileLock(self.lock_path):
+            doc = _read_quota_doc(self.path)
+            prev = doc["last_usage"].get(acct)
+            if isinstance(prev, dict) and prev.get("fetched_at") == usage.get("fetched_at") and prev.get("current_pct") == usage.get("current_pct"):
+                return
+            doc["last_usage"][acct] = dict(usage)
+            write_json_atomic(self.path, doc)
 
 
 def _resolve_started_entry(popped: object, cfg: dict) -> dict:

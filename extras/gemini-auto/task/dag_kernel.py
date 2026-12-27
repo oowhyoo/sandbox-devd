@@ -205,6 +205,7 @@ def account_from_dict(raw: Mapping) -> AccountBudget:
         control_in_flight_models=ctrl_models,
         recently_challenged=bool(raw.get("recently_challenged", False)),
         tier_weight=_opt_num(raw.get("tier_weight")),
+        usage_unhydrated=bool(raw.get("usage_unhydrated", False)),
     )
 
 

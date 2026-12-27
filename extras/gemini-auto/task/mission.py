@@ -559,10 +559,10 @@ def _record_verified_done_memory(target: dict, root: pathlib.Path, verified: boo
 
 
 def _record_merge_efficacy_baseline(root: Optional[pathlib.Path], target: dict, int_res: dict, pre_merge: Optional[dict]) -> None:
-    if int_res.get("status") != "INTEGRATED" or root is None:
-        return
-    from task.meta_efficacy import record_pre_merge_baseline
+    from task.meta_efficacy import is_self_infra_mission, record_pre_merge_baseline
 
+    if int_res.get("status") != "INTEGRATED" or root is None or not is_self_infra_mission(target):
+        return
     record_pre_merge_baseline(root, str(target.get("id") or ""), integrated_sha=str(int_res.get("integrated_sha") or ""), opts={"pre_merge": pre_merge})
 
 
@@ -576,9 +576,9 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     if not verified or not has_worktree:
         _apply_mission_done_fields(target, notes, verified, now)
         return None
-    from task.meta_efficacy import capture_friction_snapshot
+    from task.meta_efficacy import capture_friction_snapshot, is_self_infra_mission
 
-    pre_merge = capture_friction_snapshot(root) if root is not None else None
+    pre_merge = capture_friction_snapshot(root) if (root is not None and is_self_infra_mission(target)) else None
     int_res = integrate_verified_mission(target)
     if int_res.get("status") != "SKIPPED":
         target["integration"] = int_res

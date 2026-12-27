@@ -44,6 +44,26 @@ _INLINE_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 _DEVCTL_WRAP_RE = re.compile(r"^(?:~?/?\.local/bin/)?devctl\s+(?:-(?:C\s+\S+|w)\s+)*--\s*")
+_CMD_HEAD_RE = re.compile(r"^[~./A-Za-z0-9_=-]+$")
+_LOWER_BIN_RE = re.compile(r"^[a-z][a-z0-9._-]{1,31}$")
+_KNOWN_SHELL_BINS = frozenset({
+    "devctl", "gtask", "gauto", "gswarm", "ghistory", "git", "gh",
+    "python", "python3", "pytest", "make", "go", "npm", "npx", "node",
+    "bash", "sh", "zsh", "rg", "grep", "find", "sed", "awk", "cat", "ls",
+    "rm", "mv", "cp", "chmod", "chown", "tar", "curl", "wget", "ssh", "scp",
+    "rsync", "docker", "systemctl", "journalctl", "env", "timeout", "xargs",
+    "sudo", "uv", "pip", "pip3", "cargo", "rustc",
+})
+_PROSE_STOP_WORDS = frozenset({
+    "a", "an", "the", "this", "that", "these", "those", "it", "we", "i", "you", "they",
+    "to", "for", "of", "in", "on", "at", "by", "with", "from", "as", "is", "are", "was",
+    "were", "be", "been", "has", "have", "had", "do", "does", "did", "will", "would",
+    "should", "could", "can", "may", "might", "please", "if", "when", "while", "after",
+    "before", "because", "since", "no", "not", "all", "some", "any", "prior", "previous",
+    "next", "new", "old", "first", "second", "last", "fixed", "detected", "found", "avoid",
+    "use", "try", "check", "see", "note", "warning", "error", "failed", "blocked", "denied",
+    "hit", "triggered", "occurs", "occurred", "during", "running", "executing", "observed",
+})
 
 
 def _read_jsonl_tail(path: pathlib.Path, max_lines: int = 200) -> list:
@@ -383,11 +403,30 @@ def _normalize_command_signature(raw_cmd: str) -> str:
     return cleaned[:120]
 
 
+def _has_shell_arg_signal(tokens: list) -> bool:
+    return any(
+        tok.startswith("-") or tok in ("&&", "||", "|", ";", ">", "<")
+        or "/" in tok or tok.endswith((".py", ".sh"))
+        for tok in tokens[1:]
+    )
+
+
 def _looks_like_shell_command(candidate: str) -> bool:
-    txt = candidate.strip()
+    txt = _normalize_command_signature(candidate)
     if not txt or _POLICY_DENY_TOKEN_RE.search(txt):
         return False
-    return any(tok in txt for tok in (" ", "/", "./", "--", "&&", "|", ".py", ".sh"))
+    tokens = txt.split()
+    head = tokens[0]
+    if head.lower() in _PROSE_STOP_WORDS or not _CMD_HEAD_RE.match(head):
+        return False
+    if "/" in head or head.endswith((".py", ".sh")) or "=" in head:
+        return True
+    if head.lower() in _KNOWN_SHELL_BINS:
+        return True
+    return bool(_LOWER_BIN_RE.match(head) and len(tokens) >= 2 and _has_shell_arg_signal(tokens))
+
+
+is_valid_command_signature = _looks_like_shell_command
 
 
 def extract_blocked_command_signature(text: object) -> tuple:

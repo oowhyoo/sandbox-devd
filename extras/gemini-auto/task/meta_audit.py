@@ -27,15 +27,16 @@ from task.mission import (
     DEFAULT_MISSIONS_FILE,
     _is_self_infra_card,
     iter_archived_missions,
+    read_done_ids,
     read_missions,
 )
 from task.protocols import CRITIC_AXES, build_critic_two_axis_rubric, evaluate_critic_verdict
-from task.schedule import is_time_deferred
 from task.dag_kernel import derive_lock_key, mission_from_dict
 from task.sentinel import (
     MINI_OBSERVER_INTERVAL_SEC, MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, MINI_OBSERVER_VERDICTS,
     _row_running_count, build_mini_observer_prompt, count_all_done_missions, evaluate_l05_sentinel,
-    parse_mini_observer_verdict, poll_mini_observer_and_escalate, should_trigger_mini_observer, trigger_mini_observer,
+    is_mission_runnable_now, parse_mini_observer_verdict, poll_mini_observer_and_escalate,
+    should_trigger_mini_observer, trigger_mini_observer,
 )
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.silent_friction import (
@@ -170,25 +171,27 @@ def _mission_lock_key(mission: dict, idx: int) -> str:
     return f"mission:{mid}"
 
 
+def _collect_done_ids(doc: dict, items: list) -> set:
+    done_ids = set(read_done_ids(doc))
+    for m in items:
+        if isinstance(m, dict) and str(m.get("status") or "").upper() == "DONE" and m.get("id"):
+            done_ids.add(str(m["id"]).strip())
+    return done_ids
+
+
 def _inspect_mission_demand(root: pathlib.Path, now_ts: Optional[float] = None) -> tuple:
-    p = root / "missions.json"
-    if not p.is_file():
-        return 0, 0, 0, 0
-    try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return 0, 0, 0, 0
-    items = doc.get("missions") if isinstance(doc, dict) else []
+    doc = read_missions(root / "missions.json")
+    items = doc.get("missions") if isinstance(doc, dict) else None
     if not isinstance(items, list):
         return 0, 0, 0, 0
+    done_ids = _collect_done_ids(doc, items)
     done, demand, repo_keys = 0, 0, set()
     for idx, m in enumerate(items):
         if not isinstance(m, dict):
             continue
-        st = str(m.get("status") or "").upper()
-        if st == "DONE":
+        if str(m.get("status") or "").upper() == "DONE":
             done += 1
-        elif st in _DEMAND_STATES and not (st == "PENDING" and is_time_deferred(m.get("run_at"), now_ts)):
+        elif is_mission_runnable_now(m, done_ids, now_ts=now_ts):
             demand += 1
             repo_keys.add(_mission_lock_key(m, idx))
     return done, len(items), demand, len(repo_keys)
@@ -517,7 +520,7 @@ def _build_meta_prompt_bundle(root: pathlib.Path, run_no: int, reason: str, bund
         f"You are the L3 Batch Trajectory Miner & System Auditor (Run #{run_no}, trigger={reason}). Audit systemic friction across workers, scheduling, and quota ROI—not individual PR reviews.",
         metric_line,
         "STAGE 1 (Read-Only Static State): First read `/home/ffmx_debian/.local/share/gemini-auto/snapshot.json` and `/home/ffmx_debian/.local/share/gemini-auto/meta_audit_state.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`) to inspect sandboxes, idle/expiring quota, TURN_COMPLETED lease bloat, VERIFY_PENDING queues, and patrol/dispatcher health; never invent nonexistent CLI status flags or write temporary python helper scripts.",
-        "STAGE 2 (Silent-Friction, DONE-Task Sampling & Drift Audit): (a) Mine ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\") and sample 1-2 recent DONE tasks (first 3 turns) via policy-safe `~/.local/bin/devctl -- gtask export <task_id>` to flag POLICY_DECISION_DENY, sandbox-vs-host telemetry gaps, cold-start path/warmup waste, and high-churn retries; (b) inspect `git log`, normalized quota ROI in quota_state.json, idle account headroom, and systemd vs. control-plane.md drift; (c) flag bloated/drifting SKILL.md or AGENTS.md (changelogs, --help caches, no-ops).",
+        "STAGE 2 (Silent-Friction, DONE-Task Sampling & Drift Audit): (a) Mine ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\") and sample 1-2 recent DONE tasks (first 3 turns) directly via atomic File-Spool for `gtask export` (write `{\"id\":\"l3-exp-<task_id>\",\"cwd\":\"/home/ffmx_debian\",\"argv\":[\"gtask\",\"export\",\"<task_id>\"]}` to `/home/ffmx_debian/.local/share/gemini-auto/spool/inbox/l3-exp-<task_id>.json` via `~/.local/bin/devctl write_file`, then read `/home/ffmx_debian/.local/share/gemini-auto/spool/outbox/l3-exp-<task_id>.json` via `~/.local/bin/devctl read_file`; never invoke `devctl -- gtask export` directly) to flag POLICY_DECISION_DENY, sandbox-vs-host telemetry gaps, cold-start path/warmup waste, and high-churn retries; (b) inspect `git log`, normalized quota ROI in quota_state.json, idle account headroom, and systemd vs. control-plane.md drift; (c) flag bloated/drifting SKILL.md or AGENTS.md (changelogs, --help caches, no-ops).",
         f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, propose minimal concise SKILL.md / bootstrap fixes for recurring warmup waste (no verbose instruction bloat), then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20, respecting the hard <=20% self-infra queue cap; never P5-P15) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic; when the <=20% cap blocks a new card, append concise `l3_evidence` notes onto matching PENDING infra cards instead of dropping findings; (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
         "Zero-Deny Recovery & Guardrails: if POLICY_DECISION_DENY occurs, use atomic File-Spool (`~/.local/bin/devctl write_file /home/ffmx_debian/.local/share/gemini-auto/spool/inbox/<id>.json` + `~/.local/bin/devctl read_file /home/ffmx_debian/.local/share/gemini-auto/spool/outbox/<id>.json`); never touch live devd, restart containers, bypass hooks or CAPTCHA/login, or delete user data.",
     ])

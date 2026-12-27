@@ -148,10 +148,26 @@ def _merge_health(snap: dict, status_code: int, doc: dict) -> None:
         snap["running"] = False
 
 
+def _resolve_account_usage(qstore: QuotaStore, account: str, status: dict, running: bool) -> tuple:
+    raw_usage = status.get("usage") if isinstance(status.get("usage"), dict) else None
+    if is_usage_fresh(raw_usage):
+        qstore.record_account_usage(account, raw_usage)
+        return raw_usage, False
+    cached = qstore.get_last_usage(account)
+    if is_usage_fresh(cached):
+        return cached, False
+    unhydrated = bool(
+        running and raw_usage is None
+        and (cached is not None or "usage" in status or status.get("started_at") is not None)
+    )
+    return raw_usage, unhydrated
+
+
 def inspect_account(ctx: AccountContext, client_factory: Callable = _default_client) -> dict:
     status = read_account_status(ctx)
     active_leases = count_active_leases(status)
     has_sorry = has_active_sorry_tab(status)
+    raw_usage = status.get("usage") if isinstance(status.get("usage"), dict) else None
     snap = {
         "name": ctx.name,
         "vnc_port": ctx.vnc_port,
@@ -164,7 +180,8 @@ def inspect_account(ctx: AccountContext, client_factory: Callable = _default_cli
         "recent_halt_reason": str(status.get("stop_reason") or ""),
         "has_sorry_tab": has_sorry,
         "captcha_halt": bool(status.get("captcha_halt")) or has_sorry,
-        "usage": status.get("usage") if isinstance(status.get("usage"), dict) else None,
+        "usage": raw_usage,
+        "usage_unhydrated": False,
         "warm_pool": status.get("warm_pool") if isinstance(status.get("warm_pool"), dict) else None,
     }
     client = client_factory(ctx.sock_path)
@@ -172,6 +189,7 @@ def inspect_account(ctx: AccountContext, client_factory: Callable = _default_cli
     _merge_health(snap, st_code, doc)
     snap["free_slots"] = max(0, MAX_WORKER_LEASES - snap["active_leases"])
     qstore = QuotaStore(root=ctx.root)
+    snap["usage"], snap["usage_unhydrated"] = _resolve_account_usage(qstore, ctx.name, status, bool(snap["running"]))
     if is_account_live_healthy(snap):
         qstore.clear_captcha_cooldowns(ctx.name)
     snap["quota"] = qstore.summarize_account(ctx.name)
@@ -324,6 +342,7 @@ def build_account_budget(
         "turns_5h": turns_5h,
         "usage": usage,
         "usage_fresh": is_usage_fresh(usage, now_ts=now_ts),
+        "usage_unhydrated": bool(snap.get("usage_unhydrated", False)),
         "weekly_reset_imminent": is_weekly_reset_imminent(usage, now_ts=now_ts),
         "mins_to_5h_reset": minutes_until_5h_reset(usage, now_ts=now_ts),
         "hours_to_weekly_reset": hours_until_weekly_reset(usage, now_ts=now_ts),

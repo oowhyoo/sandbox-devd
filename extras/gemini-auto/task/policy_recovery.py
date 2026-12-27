@@ -6,7 +6,7 @@ import pathlib
 import time
 from typing import Callable, Optional
 
-from task.anomalies import detect_policy_tainted
+from task.anomalies import detect_policy_tainted, is_valid_command_signature
 from task.mission import DEFAULT_MISSIONS_FILE, read_done_ids, read_missions, write_missions_compacted
 from task.service import cmd_rm
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
@@ -85,7 +85,7 @@ def record_policy_deny_hit(
     now_ts: Optional[float] = None,
 ) -> dict:
     sig = str(signature or "").strip()
-    if not sig:
+    if not sig or not is_valid_command_signature(sig):
         return {"signature": "", "hits_24h": 0, "threshold_reached": False, "already_consolidated": False}
     ts = time.time() if now_ts is None else float(now_ts)
     info = meta if isinstance(meta, dict) else {}

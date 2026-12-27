@@ -15,6 +15,7 @@ from task.mission import (
     read_missions,
     read_missions_with_archive,
 )
+from task.schedule import is_time_deferred
 from task.service import cmd_new, cmd_read
 from task.store import TaskError, TaskStore, _FileLock, find_active_task_by_role, write_json_atomic
 
@@ -147,8 +148,12 @@ def detect_repeated_policy_tainted(
     tasks: Optional[list] = None,
     threshold: int = SENTINEL_REPEAT_THRESHOLD,
 ) -> Optional[dict]:
-    """Detect repeated POLICY_TAINTED incidents across missions, anomalies, or active tasks."""
-    hits = _collect_tainted_ids(missions, ("status", "notes", "verification_notes", "halt_reason", "tags"), ("id",), "mission")
+    """Detect repeated POLICY_TAINTED incidents across non-DONE missions, anomalies, or active tasks."""
+    active_missions = [
+        m for m in (missions or [])
+        if isinstance(m, dict) and str(m.get("status") or "").strip().upper() != "DONE"
+    ]
+    hits = _collect_tainted_ids(active_missions, ("status", "notes", "verification_notes", "halt_reason", "last_halt_reason", "tags"), ("id",), "mission")
     hits.extend(_collect_tainted_ids(anomalies, ("kind", "reason", "detail"), ("task_id", "account"), "anomaly"))
     hits.extend(_collect_tainted_ids(tasks, ("status", "halt_reason"), ("task_id",), "task"))
     if len(hits) >= max(1, int(threshold)):
@@ -205,18 +210,38 @@ def _has_healthy_online_account(snaps: list) -> bool:
     return any(isinstance(s, dict) and s.get("running") and str(s.get("auth_state") or "").upper() == "OK" for s in snaps)
 
 
-def _is_mission_runnable_now(m: dict, done_ids: set, dirty_repos: set) -> bool:
-    st = str(m.get("status") or "").upper()
-    if st in ("IN_PROGRESS", "VERIFY_PENDING"):
-        return True
-    if st != "PENDING":
-        return False
-    deps = m.get("depends_on") or []
-    if any(str(d or "") not in done_ids for d in deps if d):
+def _has_unsatisfied_dep(m: dict, done_ids: set) -> bool:
+    for dep in m.get("depends_on") or ():
+        did = str(dep or "").strip()
+        if did and did not in done_ids:
+            return True
+    return False
+
+
+def _is_dirty_repo_blocked(m: dict, dirty_repos: Optional[set]) -> bool:
+    if not dirty_repos:
         return False
     repo = str(m.get("repo") or "").strip().rstrip("/")
     wt = str(m.get("worktree") or "").strip().lower()
-    return not (repo and repo in dirty_repos and wt in ("off", "false", "0", "none"))
+    return bool(repo and repo in dirty_repos and wt in ("off", "false", "0", "none"))
+
+
+def is_mission_runnable_now(
+    m: dict,
+    done_ids: set,
+    dirty_repos: Optional[set] = None,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """Return True iff mission is active or PENDING with satisfied deps, not time-deferred, and not dirty-blocked."""
+    st = str(m.get("status") or "").upper()
+    if st in ("IN_PROGRESS", "VERIFY_PENDING"):
+        return True
+    if st != "PENDING" or is_time_deferred(m.get("run_at"), now_ts):
+        return False
+    return not _has_unsatisfied_dep(m, done_ids) and not _is_dirty_repo_blocked(m, dirty_repos)
+
+
+_is_mission_runnable_now = is_mission_runnable_now
 
 
 def _dirty_repo_set(anomalies: list) -> set:
@@ -227,13 +252,18 @@ def _dirty_repo_set(anomalies: list) -> set:
     return out
 
 
-def _effective_runnable_demand(missions: list, anomalies: list, raw_demand: int) -> int:
+def _effective_runnable_demand(
+    missions: list,
+    anomalies: list,
+    raw_demand: int,
+    now_ts: Optional[float] = None,
+) -> int:
     dict_missions = [m for m in (missions or []) if isinstance(m, dict)]
     if not dict_missions:
         return raw_demand
-    done_ids = {str(m.get("id") or "") for m in dict_missions if str(m.get("status") or "").upper() == "DONE"}
+    done_ids = {str(m.get("id") or "").strip() for m in dict_missions if str(m.get("status") or "").upper() == "DONE"}
     dirty_repos = _dirty_repo_set(anomalies)
-    eff = sum(1 for m in dict_missions if _is_mission_runnable_now(m, done_ids, dirty_repos))
+    eff = sum(1 for m in dict_missions if is_mission_runnable_now(m, done_ids, dirty_repos, now_ts=now_ts))
     return min(raw_demand, eff)
 
 
@@ -244,7 +274,9 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
     snaps = data.get("snaps") or []
     anomalies = data.get("health_anomalies") or []
     findings = list(detect_idle_expiring_quota(data.get("acct_quota") or {}, snaps))
-    eff_demand = _effective_runnable_demand(missions, anomalies, int(data.get("runnable_demand") or 0))
+    eff_demand = _effective_runnable_demand(
+        missions, anomalies, int(data.get("runnable_demand") or 0), now_ts=data.get("now_ts"),
+    )
     starvation = detect_concurrency_starvation(recent_rows, eff_demand, cur_running) if _has_healthy_online_account(snaps) else None
     candidates = (
         starvation,

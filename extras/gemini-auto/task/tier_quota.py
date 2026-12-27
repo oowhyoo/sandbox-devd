@@ -89,6 +89,7 @@ class AccountBudget:
     control_in_flight_models: tuple = ()
     recently_challenged: bool = False
     tier_weight: Optional[float] = None
+    usage_unhydrated: bool = False
 
     def __post_init__(self) -> None:
         eff = positive_tier_weight(self.tier_weight)
@@ -212,7 +213,7 @@ def compute_account_slot_limit(acct: AccountBudget, policy: Optional[BudgetPolic
         return 0
     hw_max = max(1, min(acct.max_leases, MAX_WORKER_LEASES))
     wk_tight = acct.weekly_pct is not None and acct.weekly_pct >= pol.soft_weekly_pct and not acct.weekly_reset_imminent
-    if acct.recently_challenged or wk_tight:
+    if acct.recently_challenged or wk_tight or (acct.usage_unhydrated and acct.current_pct is None):
         return 1
     if acct.current_pct is None:
         return hw_max

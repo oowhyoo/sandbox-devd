@@ -15,7 +15,25 @@ DEFAULT_MAX_REACTIVE_RUNS_24H = 6
 EFFICACY_VERIFY_DELAY_SEC = 7200
 MAX_L3_EVIDENCE_ITEMS = 8
 MAX_EFFICACY_RECORDS = 50
+EFFICACY_IDLE_DEADBAND = 0.02
+EFFICACY_ERR_DEADBAND = 0.005
 _DISPATCHER_STATE_FILE = "dispatcher_state.json"
+_SELF_INFRA_MISSION_PREFIXES = ("META-", "ARCH-", "NORN-", "POL-")
+_SELF_INFRA_REPO_NAMES = frozenset({"gemini-auto", "sandbox-devd"})
+
+
+def is_self_infra_mission(mission: object) -> bool:
+    """Return True iff mission targets Norn/self-infra (by ID prefix or repo path)."""
+    if not isinstance(mission, dict):
+        return False
+    mid = str(mission.get("id") or "").strip().upper()
+    if mid.startswith(_SELF_INFRA_MISSION_PREFIXES):
+        return True
+    repo = normalize_repo_path(mission.get("repo") or "")
+    if not repo:
+        return False
+    parts = {p.lower() for p in pathlib.PurePosixPath(repo).parts if p}
+    return bool(parts & _SELF_INFRA_REPO_NAMES)
 
 
 def prune_window_timestamps(raw: object, now_ts: float, window_sec: int = L3_ROLLING_WINDOW_SEC) -> list:
@@ -277,7 +295,9 @@ def _compute_efficacy_delta(pre: dict, post: dict) -> tuple:
     d_err = round(float(post.get("devd_error_rate") or 0.0) - float(pre.get("devd_error_rate") or 0.0), 4)
     d_wake = int(post.get("wake_count") or 0) - int(pre.get("wake_count") or 0)
     d_idle = round(float(post.get("demand_idle_ratio") or 0.0) - float(pre.get("demand_idle_ratio") or 0.0), 4)
-    deltas = (d_err, d_wake, d_idle)
+    eff_err = 0.0 if abs(d_err) <= EFFICACY_ERR_DEADBAND else d_err
+    eff_idle = 0.0 if abs(d_idle) <= EFFICACY_IDLE_DEADBAND else d_idle
+    deltas = (eff_err, d_wake, eff_idle)
     improved = sum(1 for v in deltas if v < 0)
     regressed = sum(1 for v in deltas if v > 0)
     if improved > regressed:
