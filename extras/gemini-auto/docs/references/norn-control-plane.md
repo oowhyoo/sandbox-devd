@@ -18,7 +18,7 @@
 ## 2. Core Control-Plane Entrypoints
 
 - **Fleet & mission views:** `gtask snapshot --json` (full fleet/tab/task/mission snapshot), `gtask board` (mission board), `gtask digest` (compact status digest).
-- **Dispatch & patrol:** `gtask dispatch {status|once|run}` (event-driven `inotify` DAG dispatcher), `gtask patrol [--idle 90m] [--supervise] [--portfolio] [--projects-root DIR] [--dry-run-portfolio]`.
+- **Dispatch & patrol:** `gtask dispatch {status|once|run}` (event-driven `inotify` DAG dispatcher), `gtask patrol [--idle 10m] [--supervise] [--portfolio] [--projects-root DIR] [--dry-run-portfolio]`.
 - **Quota, audit & skills:** `gtask quota [--refresh]`, `gtask meta-audit [--force] [--json]`, `gtask sync-skills {status|pack|push}`.
 
 ## 3. Host Runtime State vs. Repository Docs
@@ -32,3 +32,9 @@ All mutable Norn runtime files live out-of-tree under `~/.local/share/gemini-aut
 - `audits/meta-system-audit.md` & `meta_audit_state.json` (runtime audit ledger — distinct from the historical repo file `docs/meta-system-audit.md`)
 
 See `skill/norn/references/control-plane.md` and `skill/norn/references/topology-and-safety.md` for live systemd unit bindings and multi-agent topology guardrails.
+
+## 4. Active 60h (12x5h) Dual-Track Evolution Plan
+
+- **Architecture & governance spec:** `docs/specs/norn-60h-dual-track-evolution.md` (Asymmetric Dual-Track: Track A 90% in-band pipeline + Track B `<= 150`L frozen out-of-band watchdog & `lkg/norn-main` rollback; `SOAK` epochs prohibit runtime control-plane edits).
+- **12-epoch schedule & gated tickets (`01`–`05`):** `docs/exec-plans/norn-dual-track-evolution/README.md` (`tickets/01..05-*.md` stay out of `missions.json` until preceding `SOAK` gate records `GO`).
+- **Out-of-tree epoch ledger & evaluator:** `~/.local/share/gemini-auto/evolution/{epoch_ledger.json,soak_checkpoints.jsonl,evaluate_epoch.py,norn-5h-evolution-plan.html}` (`python3 ~/.local/share/gemini-auto/evolution/evaluate_epoch.py --json`).
