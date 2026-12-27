@@ -7,6 +7,7 @@ from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
+from task.schedule import compute_next_run_at, normalize_recur, normalize_run_at, parse_run_at
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
 
 DEFAULT_MISSIONS_FILE = "missions.json"
@@ -15,6 +16,28 @@ SELF_INFRA_PREFIXES = ("META-", "ARCH-")
 SELF_INFRA_CAP_RATIO = 0.20
 SELF_INFRA_MIN_PRIORITY = 20
 VALID_MISSION_MODELS = ("helium", "neon", "carbon")
+_TRANSIENT_RUN_KEYS = frozenset({
+    "completed_at",
+    "verified",
+    "verified_at",
+    "verification_notes",
+    "notes",
+    "needs_verification",
+    "last_task_id",
+    "last_account",
+    "last_model",
+    "last_run_at",
+    "last_halt_reason",
+    "lock_key",
+    "quota_start",
+    "memory_playbook_ids",
+    "memory_outcome_recorded",
+    "worktree_path",
+    "worktree_branch",
+    "stall_rotations",
+    "last_stall_rotated_at",
+    "archived_at",
+})
 
 
 def read_missions(path: pathlib.Path) -> Optional[dict]:
@@ -58,25 +81,38 @@ def build_done_id_stubs(doc: Optional[dict]) -> list:
     ]
 
 
-def _read_archived_ids(archive_path: pathlib.Path) -> set:
-    if not archive_path.is_file():
-        return set()
-    ids = set()
+def _archive_run_key(rec: dict, fallback_ts: str = "") -> tuple:
+    mid = str(rec.get("id") or "").strip()
+    comp = str(rec.get("completed_at") or fallback_ts).strip()
+    return (mid, comp, int(rec.get("recur_runs") or 0), str(rec.get("run_at") or "").strip())
+
+
+def _parse_archive_record(line: str) -> Optional[dict]:
+    text = line.strip()
+    if not text:
+        return None
     try:
-        with open(archive_path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    rec = json.loads(text)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(rec, dict) and rec.get("id"):
-                    ids.add(str(rec["id"]).strip())
+        rec = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return rec if isinstance(rec, dict) and rec.get("id") else None
+
+
+def _read_archived_keys(archive_path: pathlib.Path) -> tuple:
+    if not archive_path.is_file():
+        return set(), set()
+    ids, run_keys = set(), set()
+    try:
+        lines = archive_path.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return set()
-    return ids
+        return set(), set()
+    for line in lines:
+        rec = _parse_archive_record(line)
+        if rec is None:
+            continue
+        ids.add(str(rec["id"]).strip())
+        run_keys.add(_archive_run_key(rec))
+    return ids, run_keys
 
 
 def _append_archive_rows(archive_path: pathlib.Path, rows: list) -> None:
@@ -90,36 +126,85 @@ def _append_archive_rows(archive_path: pathlib.Path, rows: list) -> None:
         os.fsync(fh.fileno())
 
 
-def archive_done_missions(mpath: pathlib.Path, doc: dict) -> int:
-    """Move DONE mission cards into append-only missions_archive.jsonl, keeping done_ids[]."""
-    raw_missions = doc.get("missions")
-    if not isinstance(raw_missions, list):
-        return 0
-    done_cards = []
-    active_cards = []
+def _build_rearmed_card(card: dict, now_iso: str) -> Optional[dict]:
+    recur_raw = str(card.get("recur") or "").strip()
+    if not recur_raw:
+        return None
+    completed_iso = str(card.get("completed_at") or now_iso).strip()
+    now_dt = parse_run_at(completed_iso) or parse_run_at(now_iso)
+    try:
+        next_run_at = compute_next_run_at(recur_raw, now_dt=now_dt, prev_run_at=card.get("run_at"))
+    except ValueError:
+        return None
+    rearmed = {k: v for k, v in card.items() if k not in _TRANSIENT_RUN_KEYS}
+    rearmed["status"] = "PENDING"
+    rearmed["attempts"] = 0
+    rearmed["run_at"] = next_run_at
+    rearmed["recur_runs"] = int(card.get("recur_runs") or 0) + 1
+    rearmed["last_completed_at"] = completed_iso
+    return rearmed
+
+
+def _partition_done_cards(raw_missions: list) -> tuple:
+    done_cards, active_cards = [], []
     for item in raw_missions:
         if isinstance(item, dict) and str(item.get("status") or "").upper() == "DONE":
             done_cards.append(item)
         else:
             active_cards.append(item)
+    return done_cards, active_cards
+
+
+def _maybe_stage_archive_row(card: dict, now: str, seen_keys: tuple, to_append: list) -> None:
+    mid = str(card.get("id") or "").strip()
+    if not mid:
+        return
+    existing_ids, existing_runs = seen_keys
+    is_recur = bool(str(card.get("recur") or "").strip())
+    run_key = _archive_run_key(card, fallback_ts=now)
+    if (run_key in existing_runs) if is_recur else (mid in existing_ids):
+        return
+    entry = dict(card)
+    entry.setdefault("archived_at", now)
+    to_append.append(entry)
+    existing_ids.add(mid)
+    existing_runs.add(run_key)
+
+
+def _apply_done_card_outcome(card: dict, now: str, active_state: tuple, done_state: tuple) -> None:
+    mid = str(card.get("id") or "").strip()
+    if not mid:
+        return
+    active_cards, active_ids = active_state
+    done_ids, done_seen = done_state
+    rearmed = _build_rearmed_card(card, now)
+    if rearmed is not None:
+        if mid not in active_ids:
+            active_cards.append(rearmed)
+            active_ids.add(mid)
+        return
+    if mid not in done_seen:
+        done_ids.append(mid)
+        done_seen.add(mid)
+
+
+def archive_done_missions(mpath: pathlib.Path, doc: dict) -> int:
+    """Move DONE mission cards into append-only missions_archive.jsonl and re-arm recurring cards."""
+    raw_missions = doc.get("missions")
+    if not isinstance(raw_missions, list):
+        return 0
+    done_cards, active_cards = _partition_done_cards(raw_missions)
     if not done_cards:
         return 0
     archive_path = mpath.with_name(DEFAULT_MISSIONS_ARCHIVE_FILE)
-    existing_archived = _read_archived_ids(archive_path)
-    now = utc_now_iso()
-    to_append = []
+    seen_keys = _read_archived_keys(archive_path)
+    active_ids = {str(m.get("id") or "").strip() for m in active_cards if isinstance(m, dict) and m.get("id")}
+    now, to_append = utc_now_iso(), []
     done_ids = read_done_ids(doc)
     done_seen = set(done_ids)
     for card in done_cards:
-        mid = str(card.get("id") or "").strip()
-        if mid and mid not in existing_archived:
-            entry = dict(card)
-            entry.setdefault("archived_at", now)
-            to_append.append(entry)
-            existing_archived.add(mid)
-        if mid and mid not in done_seen:
-            done_ids.append(mid)
-            done_seen.add(mid)
+        _maybe_stage_archive_row(card, now, seen_keys, to_append)
+        _apply_done_card_outcome(card, now, (active_cards, active_ids), (done_ids, done_seen))
     _append_archive_rows(archive_path, to_append)
     doc["missions"] = active_cards
     doc["done_ids"] = done_ids
@@ -426,7 +511,8 @@ def _cmd_mission_done(mpath: pathlib.Path, cfg_opts: dict) -> dict:
         _apply_mission_done_fields(target, notes, verified, utc_now_iso())
         archived = write_missions_compacted(mpath, fresh)
         done_count = len(read_done_ids(fresh))
-    return {
+        rearmed = _find_mission_by_id(fresh.get("missions") or [], mid)
+    out = {
         "ok": True,
         "action": "done",
         "id": mid,
@@ -435,6 +521,10 @@ def _cmd_mission_done(mpath: pathlib.Path, cfg_opts: dict) -> dict:
         "archived_count": archived,
         "done_ids_count": done_count,
     }
+    if rearmed is not None:
+        out["rearmed"] = True
+        out["next_run_at"] = str(rearmed.get("run_at") or "")
+    return out
 
 
 def _parse_depends_on(raw: object) -> list:
@@ -458,6 +548,15 @@ def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
     worktree = _norm_str(cfg_opts, "worktree")
     if worktree:
         card["worktree"] = worktree
+    try:
+        run_at = normalize_run_at(_norm_str(cfg_opts, "run_at"))
+        recur = normalize_recur(_norm_str(cfg_opts, "recur"))
+    except ValueError as exc:
+        raise TaskError("ERR_INVALID_ARGS", str(exc), 2) from exc
+    if run_at:
+        card["run_at"] = run_at
+    if recur:
+        card["recur"] = recur
 
 
 def _build_new_mission_card(cfg_opts: dict) -> tuple:

@@ -8,6 +8,7 @@ import datetime
 from enum import Enum
 import posixpath
 from typing import Mapping, Optional, Sequence
+from task.schedule import is_time_deferred
 
 MAX_WORKER_LEASES = 5
 DEFAULT_TARGET_CONCURRENCY = 3
@@ -58,6 +59,8 @@ class MissionNode:
     pin_model: bool = False
     needs_verification: bool = False
     needs_decomposition: bool = False
+    run_at: str = ""
+    recur: str = ""
 
 
 @dataclass(frozen=True)
@@ -186,20 +189,14 @@ def mission_from_dict(raw: Mapping) -> MissionNode:
     mid = str(raw.get("id") or "").strip()
     deps = tuple(str(d).strip() for d in (raw.get("depends_on") or ()) if str(d).strip())
     return MissionNode(
-        id=mid,
-        priority=int(raw.get("priority", 50)),
-        repo=str(raw.get("repo") or "").strip(),
-        status=str(raw.get("status") or "PENDING").strip().upper(),
-        model=str(raw.get("model") or "neon").strip().lower(),
-        depends_on=deps,
-        worktree=_norm_worktree(raw.get("worktree"), mid),
-        lock_scope=normalize_lock_scope(str(raw.get("lock_scope") or "")),
-        read_only=bool(raw.get("read_only", False)),
-        attempts=max(0, int(raw.get("attempts", 0))),
-        max_attempts=max(1, int(raw.get("max_attempts", 3))),
-        pin_model=bool(raw.get("pin_model", False)),
-        needs_verification=bool(raw.get("needs_verification", False)),
+        id=mid, priority=int(raw.get("priority", 50)), repo=str(raw.get("repo") or "").strip(),
+        status=str(raw.get("status") or "PENDING").strip().upper(), model=str(raw.get("model") or "neon").strip().lower(),
+        depends_on=deps, worktree=_norm_worktree(raw.get("worktree"), mid),
+        lock_scope=normalize_lock_scope(str(raw.get("lock_scope") or "")), read_only=bool(raw.get("read_only", False)),
+        attempts=max(0, int(raw.get("attempts", 0))), max_attempts=max(1, int(raw.get("max_attempts", 3))),
+        pin_model=bool(raw.get("pin_model", False)), needs_verification=bool(raw.get("needs_verification", False)),
         needs_decomposition=bool(raw.get("needs_decomposition", False)),
+        run_at=str(raw.get("run_at") or "").strip(), recur=str(raw.get("recur") or "").strip(),
     )
 
 
@@ -408,13 +405,12 @@ def _dependency_skip_reason(node: MissionNode, by_id: Mapping, cyclic_ids: set, 
     return None
 
 
-def resolve_ready_missions(nodes: Sequence[MissionNode]) -> tuple:
+def resolve_ready_missions(nodes: Sequence[MissionNode], now_ts: Optional[float] = None) -> tuple:
     cycles, missing_deps = validate_dag(nodes)
     cyclic_ids = _collect_cyclic_ids(cycles)
     by_id = {n.id: n for n in nodes if n.id}
     fanout = _downstream_fanout(nodes)
-    ready: list = []
-    skipped: list = []
+    ready, skipped = [], []
     for node in nodes:
         if node.status != "PENDING":
             continue
@@ -427,6 +423,9 @@ def resolve_ready_missions(nodes: Sequence[MissionNode]) -> tuple:
         dep_skip = _dependency_skip_reason(node, by_id, cyclic_ids, missing_deps)
         if dep_skip is not None:
             skipped.append(dep_skip)
+            continue
+        if is_time_deferred(node.run_at, now_ts):
+            skipped.append(SkippedMission(node.id, "scheduled_wait", node.run_at, next_refresh_at=node.run_at))
             continue
         ready.append(node)
     ready.sort(key=lambda n: (n.priority, -fanout.get(n.id, 0), n.id))
@@ -651,36 +650,40 @@ def _efficiency_alert_active(efficiency: Optional[Mapping], has_demand: bool = T
     return avg_c < eff_min or idle_r > MAX_HEALTHY_IDLE_RATIO
 
 
-def _deadlock_mission_ids(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, stalled_queue: bool) -> tuple:
+def _is_demand_node(node: MissionNode, now_ts: Optional[float] = None) -> bool:
+    return node.status in _DEMAND_STATES and not (node.status == "PENDING" and is_time_deferred(node.run_at, now_ts))
+
+
+def _deadlock_mission_ids(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, stalled_queue: bool, now_ts: Optional[float] = None) -> tuple:
     ids = set(_collect_cyclic_ids(cycles)) | set(missing_deps.keys())
     for n in nodes:
-        if n.status in _EXCEPTION_STATES:
+        if n.status in _EXCEPTION_STATES or (n.status == "PENDING" and n.attempts >= n.max_attempts):
             ids.add(n.id)
-        elif n.status == "PENDING" and n.attempts >= n.max_attempts:
-            ids.add(n.id)
-        elif stalled_queue and n.status == "PENDING":
+        elif stalled_queue and n.status == "PENDING" and not is_time_deferred(n.run_at, now_ts):
             ids.add(n.id)
     return tuple(sorted(ids))
 
 
-def evaluate_wake_triggers(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, efficiency: Optional[Mapping] = None, stalled_queue: bool = False) -> list:
+def _evaluate_wake_triggers(nodes: Sequence[MissionNode], dag_issues: tuple, efficiency: Optional[Mapping], stalled_queue: bool, now_ts: Optional[float]) -> list:
+    cycles, missing_deps = dag_issues
     events = []
     decomp = tuple(sorted(n.id for n in nodes if n.status == "PENDING" and n.needs_decomposition))
     if decomp:
         events.append(WakeEvent(WakeTrigger.DAG_DECOMPOSITION, decomp, "neon", "missions require DAG decomposition"))
-    verify = tuple(sorted(
-        n.id for n in nodes
-        if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)
-    ))
+    verify = tuple(sorted(n.id for n in nodes if n.status == "VERIFY_PENDING" or (n.status == "IN_PROGRESS" and n.needs_verification)))
     if verify:
         events.append(WakeEvent(WakeTrigger.ANTI_LAZINESS_VERIFICATION, verify, "neon", "completed work requires structural verification"))
-    deadlocked = _deadlock_mission_ids(nodes, cycles, missing_deps, stalled_queue)
+    deadlocked = _deadlock_mission_ids(nodes, cycles, missing_deps, stalled_queue, now_ts=now_ts)
     if deadlocked:
         events.append(WakeEvent(WakeTrigger.DEADLOCK_EXCEPTION, deadlocked, "neon", "cycle, missing dependency, exception, or stalled queue"))
-    has_demand = any(n.status in _DEMAND_STATES for n in nodes)
+    has_demand = any(_is_demand_node(n, now_ts) for n in nodes)
     if _efficiency_alert_active(efficiency, has_demand=has_demand):
         events.append(WakeEvent(WakeTrigger.PARADIGM_RFC_REFLECTION, (), "helium", "sustained efficiency alert warrants RFC reflection"))
     return events
+
+
+def evaluate_wake_triggers(nodes: Sequence[MissionNode], cycles: Sequence[tuple], missing_deps: Mapping, efficiency: Optional[Mapping] = None, stalled_queue: bool = False) -> list:
+    return _evaluate_wake_triggers(nodes, (cycles, missing_deps), efficiency, stalled_queue, None)
 
 
 def _is_quota_deferral_escalated(sig: Mapping, pending: int, active: int) -> bool:
@@ -694,10 +697,13 @@ def _is_quota_deferral_escalated(sig: Mapping, pending: int, active: int) -> boo
 def _has_unhandled_halt_or_deadlock(missions: Sequence[MissionNode], sig: Mapping, active: int, pending: int) -> bool:
     if int(sig.get("orphaned_halted_leases") or 0) > 0:
         return True
+    now_ts = sig.get("now_ts")
     cycles, missing = validate_dag(missions)
-    ready, _ = resolve_ready_missions(missions)
-    stalled = active == 0 and pending > 0 and (not ready or bool(sig.get("repo_blocked_all")))
-    return bool(_deadlock_mission_ids(missions, cycles, missing, stalled))
+    ready, skipped = resolve_ready_missions(missions, now_ts=now_ts)
+    sched_ids = {s.mission_id for s in skipped if s.reason == "scheduled_wait"}
+    runnable_pending = sum(1 for m in missions if m.status == "PENDING" and m.id not in sched_ids)
+    stalled = active == 0 and runnable_pending > 0 and (not ready or bool(sig.get("repo_blocked_all")))
+    return bool(_deadlock_mission_ids(missions, cycles, missing, stalled, now_ts=now_ts))
 
 
 def evaluate_commander_wake_gate(missions: Sequence[MissionNode], signals: Optional[Mapping] = None) -> tuple:
@@ -757,7 +763,8 @@ def _select_ready_batch(ready: Sequence[MissionNode], held_locks: list, sim_acco
 
 
 def _is_queue_stalled(missions: Sequence[MissionNode], ready: Sequence[MissionNode], skipped: Sequence[SkippedMission], active_count: int) -> bool:
-    if active_count > 0 or not any(m.status == "PENDING" for m in missions):
+    sched_ids = {s.mission_id for s in skipped if s.reason == "scheduled_wait"}
+    if active_count > 0 or not any(m.status == "PENDING" and m.id not in sched_ids for m in missions):
         return False
     deferred_ids = {s.mission_id for s in skipped if s.reason == "DEFERRED_QUOTA_WAIT"}
     return not (bool(ready) and all(n.id in deferred_ids for n in ready))
@@ -766,7 +773,7 @@ def _is_queue_stalled(missions: Sequence[MissionNode], ready: Sequence[MissionNo
 def plan_dispatch(missions: Sequence[MissionNode], accounts: Sequence[AccountBudget], policy: Optional[BudgetPolicy] = None, efficiency: Optional[Mapping] = None, now_ts: Optional[float] = None) -> SchedulePlan:
     pol = policy or BudgetPolicy()
     cycles, missing_deps = validate_dag(missions)
-    ready, skipped = resolve_ready_missions(missions)
+    ready, skipped = resolve_ready_missions(missions, now_ts=now_ts)
     running_nodes = [m for m in missions if m.status == "IN_PROGRESS"]
     held_locks = [lk for lk in (derive_lock_key(m) for m in running_nodes) if lk]
     sim_accounts = list(accounts)
@@ -776,14 +783,8 @@ def plan_dispatch(missions: Sequence[MissionNode], accounts: Sequence[AccountBud
     dispatches, batch_skipped = _select_ready_batch(ready, held_locks, sim_accounts, pol, (cap, slots_left, now_ts))
     skipped.extend(batch_skipped)
     stalled = _is_queue_stalled(missions, ready, skipped, len(running_nodes) + len(dispatches))
-    wakes = evaluate_wake_triggers(missions, cycles, missing_deps, efficiency=efficiency, stalled_queue=stalled)
+    wakes = _evaluate_wake_triggers(missions, (cycles, missing_deps), efficiency, stalled, now_ts)
     return SchedulePlan(
-        dispatches=tuple(dispatches),
-        skipped=tuple(skipped),
-        wake_events=tuple(wakes),
-        cycles=tuple(cycles),
-        missing_deps=missing_deps,
-        active_locks=tuple(sorted(set(held_locks))),
-        projected_concurrency=len(running_nodes) + len(dispatches),
-        pacing=pacing,
+        tuple(dispatches), tuple(skipped), tuple(wakes), tuple(cycles),
+        missing_deps, tuple(sorted(set(held_locks))), len(running_nodes) + len(dispatches), pacing,
     )

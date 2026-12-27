@@ -8,6 +8,7 @@ from swarm.lease_client import UnixLeaseClient
 from task.dispatcher import DISPATCHER_STATE_FILE
 from task.meta_audit import META_STATE_FILE, compute_system_efficiency_metrics
 from task.mission import DEFAULT_MISSIONS_FILE, read_done_ids, read_missions
+from task.schedule import is_time_deferred
 from task.router import inspect_account
 from task.service import cmd_ls
 from task.store import TaskStore, find_active_task_by_role, utc_now_iso
@@ -170,9 +171,24 @@ def _read_json_optional(path: pathlib.Path):
         return None
 
 
+def _pending_snapshot_row(m: dict) -> dict:
+    row = {
+        "id": m.get("id", ""),
+        "title": m.get("title", ""),
+        "priority": m.get("priority", 100),
+        "depends_on": list(m.get("depends_on") or []),
+    }
+    if m.get("run_at"):
+        row["run_at"] = str(m["run_at"])
+        if is_time_deferred(m["run_at"]):
+            row["time_deferred"] = True
+    if m.get("recur"):
+        row["recur"] = str(m["recur"])
+    return row
+
+
 def _bucket_mission_rows(missions: list, counts: dict) -> tuple:
-    in_progress = []
-    pending = []
+    in_progress, pending, scheduled = [], [], []
     for m in missions:
         status = str(m.get("status") or "PENDING").upper()
         counts[status if status in counts else "OTHER"] += 1
@@ -185,14 +201,13 @@ def _bucket_mission_rows(missions: list, counts: dict) -> tuple:
                 "task_id": m.get("last_task_id", ""),
             })
         elif status == "PENDING":
-            pending.append({
-                "id": m.get("id", ""),
-                "title": m.get("title", ""),
-                "priority": m.get("priority", 100),
-                "depends_on": list(m.get("depends_on") or []),
-            })
+            row = _pending_snapshot_row(m)
+            pending.append(row)
+            if row.get("run_at"):
+                scheduled.append(row)
     pending.sort(key=lambda item: (item["priority"], str(item["id"])))
-    return in_progress, pending
+    scheduled.sort(key=lambda item: (str(item.get("run_at") or ""), str(item["id"])))
+    return in_progress, pending, scheduled
 
 
 def _summarize_missions_snapshot(root: pathlib.Path) -> dict:
@@ -200,9 +215,9 @@ def _summarize_missions_snapshot(root: pathlib.Path) -> dict:
     counts = {k: 0 for k in _KNOWN_MISSION_STATUSES}
     counts["OTHER"] = 0
     if not doc:
-        return {"configured": False, "total": 0, "counts": counts, "in_progress": [], "next_pending": []}
+        return {"configured": False, "total": 0, "counts": counts, "in_progress": [], "next_pending": [], "scheduled": [], "scheduled_deferred": 0}
     missions = [m for m in (doc.get("missions") or []) if isinstance(m, dict)]
-    in_progress, pending = _bucket_mission_rows(missions, counts)
+    in_progress, pending, scheduled = _bucket_mission_rows(missions, counts)
     present_ids = {str(m.get("id") or "").strip() for m in missions}
     archived_done = [did for did in read_done_ids(doc) if did not in present_ids]
     counts["DONE"] += len(archived_done)
@@ -213,6 +228,8 @@ def _summarize_missions_snapshot(root: pathlib.Path) -> dict:
         "counts": counts,
         "in_progress": in_progress,
         "next_pending": pending[:5],
+        "scheduled": scheduled[:10],
+        "scheduled_deferred": sum(1 for s in scheduled if s.get("time_deferred")),
     }
 
 
@@ -460,9 +477,10 @@ def _fmt_snapshot_missions(m: dict) -> str:
     mc = m.get("counts") or {}
     active_list = [f"{x['id']}({x.get('task_id') or '?'})" for x in (m.get("in_progress") or [])]
     in_prog = ", ".join(active_list) if active_list else "none"
+    sched = f" SCHEDULED_WAIT={m['scheduled_deferred']}" if m.get("scheduled_deferred") else ""
     return (
         f"Missions: total={m.get('total', 0)} DONE={mc.get('DONE', 0)} "
-        f"IN_PROGRESS={mc.get('IN_PROGRESS', 0)} [{in_prog}] PENDING={mc.get('PENDING', 0)}"
+        f"IN_PROGRESS={mc.get('IN_PROGRESS', 0)} [{in_prog}] PENDING={mc.get('PENDING', 0)}{sched}"
     )
 
 

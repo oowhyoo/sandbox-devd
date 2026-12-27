@@ -5,6 +5,7 @@ from account_ctx import resolve_root
 from swarm.lease_client import UnixLeaseClient
 from task.dag_kernel import normalize_lock_scope
 from task.mission import DEFAULT_MISSIONS_ARCHIVE_FILE, DEFAULT_MISSIONS_FILE, read_archived_missions_tail, read_done_ids, read_missions
+from task.schedule import is_time_deferred
 from task.snapshot import cmd_snapshot
 from task.store import TaskStore
 
@@ -53,6 +54,8 @@ def _wait_reason(mission: dict, done_ids: set, active_locks: dict) -> str:
     unmet = [str(d).strip() for d in (mission.get("depends_on") or []) if str(d).strip() and str(d).strip() not in done_ids]
     if unmet:
         return f"dep:{','.join(unmet)}"
+    if is_time_deferred(mission.get("run_at")):
+        return f"scheduled:{mission['run_at']}"
     scope = normalize_lock_scope(mission.get("lock_scope"))
     holder = active_locks.get((_project_name(mission.get("repo")), scope)) if scope else ""
     if holder:
@@ -91,6 +94,15 @@ def _record_active(projects: dict, active_locks: dict, m: dict, task_by_id: dict
         active_locks[(proj, scope)] = str(m.get("id") or "")
 
 
+def _build_queued_entry(m: dict, prio: int, mid: str, done_ids: set, active_locks: dict) -> dict:
+    entry = {"id": mid, "title": str(m.get("title") or ""), "priority": prio, "wait_reason": _wait_reason(m, done_ids, active_locks)}
+    if m.get("run_at"):
+        entry["run_at"] = str(m["run_at"])
+    if m.get("recur"):
+        entry["recur"] = str(m["recur"])
+    return entry
+
+
 def _group_projects(missions: list, recent_done: list, done_ids: set, task_by_id: dict) -> dict:
     projects: dict = {}
     active_locks: dict = {}
@@ -102,9 +114,7 @@ def _group_projects(missions: list, recent_done: list, done_ids: set, task_by_id
         elif status == "PENDING":
             pending.append((int(m.get("priority") or 100), str(m.get("id") or ""), m))
     for prio, mid, m in sorted(pending, key=lambda x: (x[0], x[1])):
-        _bucket(projects, _project_name(m.get("repo")))["queued"].append(
-            {"id": mid, "title": str(m.get("title") or ""), "priority": prio, "wait_reason": _wait_reason(m, done_ids, active_locks)}
-        )
+        _bucket(projects, _project_name(m.get("repo")))["queued"].append(_build_queued_entry(m, prio, mid, done_ids, active_locks))
     for r in recent_done:
         _bucket(projects, _project_name(r.get("repo")))["recent_done"].append(
             {"id": str(r.get("id") or ""), "title": str(r.get("title") or ""), "outcome": _outcome_snippet(r.get("notes"))}
