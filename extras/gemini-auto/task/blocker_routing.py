@@ -220,9 +220,24 @@ def _collect_from_repo_blocked(bucket: dict, items: Sequence) -> None:
         _merge_human_action(bucket, btype, target, item)
 
 
+def _needs_merge_context(item: Mapping, status: str) -> tuple:
+    if status != "NEEDS_MERGE":
+        return False, ""
+    integ = item.get("integration")
+    if not isinstance(integ, Mapping):
+        return False, ""
+    pc = integ.get("primary_commit")
+    if isinstance(pc, Mapping) and str(pc.get("status") or "").upper() == "DISPATCHED_SPLIT":
+        return True, ""
+    return False, str(integ.get("primary_commit_halt_reason") or integ.get("reason") or "").strip()
+
+
 def _mission_human_action(item: Mapping) -> Optional[tuple]:
     status = str(item.get("status") or "").strip().upper()
-    reason = str(item.get("last_halt_reason") or item.get("halt_reason") or "").strip()
+    in_split, merge_reason = _needs_merge_context(item, status)
+    if in_split:
+        return None
+    reason = str(item.get("last_halt_reason") or item.get("halt_reason") or merge_reason).strip()
     btype = classify_human_authority_blocker(reason, status=status)
     if not btype:
         return None
