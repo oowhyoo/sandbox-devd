@@ -7,6 +7,10 @@ from task.protocols import build_critic_two_axis_rubric
 CRITIC_TITLE = "GTask L2 Critic"
 CRITIC_ROLE = "critic"
 CRITIC_VERDICTS = ("PASS", "REJECT", "PARK")
+SUBAGENT_FANOUT_INSTRUCTION = (
+    "In-slot parallelism: whenever this task spans >=2 independent modules, file groups, or review axes, "
+    "natively fan out parallel read-only exploration/analysis via `invoke_subagent` in the same turn before synthesizing."
+)
 _CRITIC_FAILURE_STATES = ("FAILED", "HALTED", "PENDING", "RETRY_PENDING")
 AGENT_DOC_FILENAMES = frozenset({"SKILL.md", "AGENTS.md"})
 AGENT_DOC_AUDIT_ITEMS = (
@@ -124,6 +128,22 @@ def select_critic_model(mission: dict) -> str:
     return "neon"
 
 
+def _critic_prompt_fields(mission: dict) -> dict:
+    mid = str(mission.get("id") or "M?").strip()
+    repo = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
+    branch = str(mission.get("worktree_branch") or "").strip()
+    task_id = str(mission.get("last_task_id") or "").strip()
+    return {
+        "mid": mid,
+        "repo": repo,
+        "branch_note": f", branch={branch}" if branch else "",
+        "attempts": int(mission.get("attempts") or mission.get("attempt") or 1),
+        "objective": str(mission.get("objective") or "").strip(),
+        "criteria": str(mission.get("done_criteria") or "").strip(),
+        "read_cmd": f"`devctl -- gtask read {task_id}`" if task_id else "`devctl -- gtask ls`",
+    }
+
+
 def build_critic_prompt(
     mission: dict,
     root: pathlib.Path,
@@ -132,23 +152,15 @@ def build_critic_prompt(
 ) -> str:
     """Build fresh-context read-only two-axis L2 Critic prompt with agent-doc audit."""
     _ = root
-    mid = str(mission.get("id") or "M?").strip()
-    repo = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
-    branch = str(mission.get("worktree_branch") or "").strip()
-    branch_note = f", branch={branch}" if branch else ""
-    task_id = str(mission.get("last_task_id") or "").strip()
-    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
-    objective = str(mission.get("objective") or "").strip()
-    criteria = str(mission.get("done_criteria") or "").strip()
-    read_cmd = f"`devctl -- gtask read {task_id}`" if task_id else "`devctl -- gtask ls`"
+    f = _critic_prompt_fields(mission)
     parts = [
-        f"[GTask L2 Critic] Read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}{branch_note}).",
-        f"STAGE 1 (Primary Evidence): Run `devctl -- gtask snapshot --json`, inspect `git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}.",
+        f"[GTask L2 Critic] Read-only two-axis verification for mission {f['mid']} (trigger={reason}, attempt={f['attempts']}, repo={f['repo']}{f['branch_note']}).",
+        f"STAGE 1 (Primary Evidence): Run `devctl -- gtask snapshot --json`, inspect `git diff` and test output in {f['repo']}, and check worker trajectory tail via {f['read_cmd']}. {SUBAGENT_FANOUT_INSTRUCTION}",
     ]
-    if objective:
-        parts.append(f"Objective: {objective}")
-    if criteria:
-        parts.append(f"Done Criteria: {criteria}")
+    if f["objective"]:
+        parts.append(f"Objective: {f['objective']}")
+    if f["criteria"]:
+        parts.append(f"Done Criteria: {f['criteria']}")
     modified_docs = detect_modified_agent_docs(mission, changed_files=changed_files)
     if modified_docs:
         doc_list = ", ".join(modified_docs[:5])
@@ -158,7 +170,7 @@ def build_critic_prompt(
             + "."
         )
     parts.extend([
-        build_critic_two_axis_rubric(mid),
+        build_critic_two_axis_rubric(f["mid"]),
         "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
     ])
     return " ".join(parts)

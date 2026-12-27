@@ -749,38 +749,14 @@ def run_trajectory_audit(
         res = cmd_new(store, task_opts, client_factory=client_factory)
     except TaskError as exc:
         return {"ok": False, "triggered": False, "error": exc.code, "message": exc.message}
-    updated = _record_l3_run(
-        spath,
-        now_ts,
-        res,
-        {
-            "reason": reason,
-            "run_kind": run_kind,
-            "l3_metrics": l3_metrics,
-            "metrics": metrics,
-            "mem_summary": mem_summary,
-            "silent_friction": silent_friction,
-        },
-    )
+    run_meta = {"reason": reason, "run_kind": run_kind, "l3_metrics": l3_metrics, "metrics": metrics, "mem_summary": mem_summary, "silent_friction": silent_friction}
+    updated = _record_l3_run(spath, now_ts, res, run_meta)
     return {
-        "ok": True,
-        "triggered": True,
-        "skipped": False,
-        "run": updated["runs_completed"],
-        "run_kind": run_kind,
-        "trigger": reason,
-        "task_id": res.get("task_id"),
-        "account": res.get("account"),
-        "model": res.get("model"),
-        "reused": bool(res.get("reused")),
-        "rotated": rotated,
-        "metrics": metrics,
-        "l3_metrics": l3_metrics,
-        "devd_audit": devd_audit,
-        "silent_friction": silent_friction,
-        "efficacy": efficacy,
-        "memory": mem_summary,
-        "memory_maintenance": mem_maint,
+        "ok": True, "triggered": True, "skipped": False, "run": updated["runs_completed"], "run_kind": run_kind,
+        "trigger": reason, "task_id": res.get("task_id"), "account": res.get("account"), "model": res.get("model"),
+        "reused": bool(res.get("reused")), "rotated": rotated, "metrics": metrics, "l3_metrics": l3_metrics,
+        "devd_audit": devd_audit, "silent_friction": silent_friction, "efficacy": efficacy,
+        "memory": mem_summary, "memory_maintenance": mem_maint,
     }
 
 
@@ -790,15 +766,5 @@ def trigger_epic_critic(store: TaskStore, epic: dict, regression: dict, opts: Op
     return _trigger(store, epic, regression, opts=opts, client_factory=client_factory)
 
 
-def cmd_meta_audit(
-    store: TaskStore,
-    force: bool = False,
-    model: str = DEFAULT_L3_MODEL,
-    reason: str = "",
-    client_factory: Callable = UnixLeaseClient,
-) -> dict:
-    return run_trajectory_audit(
-        store,
-        opts={"force": force, "model": model, "reason": reason},
-        client_factory=client_factory,
-    )
+def cmd_meta_audit(store: TaskStore, force: bool = False, model: str = DEFAULT_L3_MODEL, reason: str = "", client_factory: Callable = UnixLeaseClient) -> dict:
+    return run_trajectory_audit(store, opts={"force": force, "model": model, "reason": reason}, client_factory=client_factory)

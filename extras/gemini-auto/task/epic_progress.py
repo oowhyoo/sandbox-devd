@@ -310,3 +310,32 @@ def build_epic_progress_tail(
     if len(body) > budget:
         body = body[: max(1, budget - 3)].rstrip() + "..."
     return f"{prefix}{body}{suffix}"
+
+
+def _format_conflict_retry_note(mission: dict) -> str:
+    conflict_ctx = mission.get("conflict_context")
+    if not isinstance(conflict_ctx, dict) or not conflict_ctx:
+        return ""
+    c_branch = str(conflict_ctx.get("integration_branch") or mission.get("integration_branch") or "epic").strip()
+    c_files = ", ".join(str(f) for f in (conflict_ctx.get("conflicts") or [])[:6]) or "see git status"
+    c_retry = int(conflict_ctx.get("retry") or mission.get("merge_conflict_retries") or 1)
+    return f"[Merge Conflict Retry #{c_retry}: wave-merge into {c_branch} conflicted on {c_files}; rebase/reconcile onto {c_branch} and re-verify without touching main]"
+
+
+def build_epic_prompt_notes(mission: dict, root: pathlib.Path) -> list:
+    """Build Epic context, progress tail, and merge-conflict retry prompt notes."""
+    notes = []
+    epic_bits = [
+        f"{label}={val}"
+        for label, key in (("epic", "epic_id"), ("branch", "integration_branch"), ("progress", "progress_file"))
+        if (val := str(mission.get(key) or "").strip())
+    ]
+    if epic_bits:
+        notes.append(f"[Epic Context: {' | '.join(epic_bits)}; read progress ledger before editing and never mutate main/user branch]")
+    progress_tail = build_epic_progress_tail(mission, root)
+    if progress_tail:
+        notes.append(progress_tail)
+    conflict_note = _format_conflict_retry_note(mission)
+    if conflict_note:
+        notes.append(conflict_note)
+    return notes

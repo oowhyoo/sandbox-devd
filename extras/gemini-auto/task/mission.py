@@ -6,7 +6,8 @@ from typing import Callable, Optional
 from swarm.git_ops import SwarmGitError
 from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
-from task.epic_progress import build_epic_progress_tail, record_epic_child_progress, requeue_epic_conflict
+from task.critic import SUBAGENT_FANOUT_INSTRUCTION, build_critic_prompt
+from task.epic_progress import build_epic_prompt_notes as _build_epic_prompt_notes, record_epic_child_progress, requeue_epic_conflict
 from task.integrator import integrate_verified_mission, worktree_is_dirty
 from task.protocols import build_worker_protocol_block
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
@@ -26,10 +27,6 @@ _TRANSIENT_RUN_KEYS = frozenset({
     "quota_start", "memory_playbook_ids", "memory_outcome_recorded", "worktree_path", "worktree_branch",
     "stall_rotations", "last_stall_rotated_at", "archived_at",
 })
-SUBAGENT_FANOUT_INSTRUCTION = (
-    "In-slot parallelism: whenever this task spans >=2 independent modules, file groups, or review axes, "
-    "natively fan out parallel read-only exploration/analysis via `invoke_subagent` in the same turn before synthesizing."
-)
 
 
 def read_missions(path: pathlib.Path) -> Optional[dict]:
@@ -344,25 +341,6 @@ def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Op
     return notes
 
 
-def _build_epic_prompt_notes(mission: dict, root: pathlib.Path) -> list:
-    notes = []
-    epic_bits = [
-        f"{label}={_norm_str(mission, key)}"
-        for label, key in (("epic", "epic_id"), ("branch", "integration_branch"), ("progress", "progress_file"))
-        if _norm_str(mission, key)
-    ]
-    if epic_bits:
-        notes.append(f"[Epic Context: {' | '.join(epic_bits)}; read progress ledger before editing and never mutate main/user branch]")
-    progress_tail = build_epic_progress_tail(mission, root)
-    if progress_tail:
-        notes.append(progress_tail)
-    conflict_ctx = mission.get("conflict_context")
-    if isinstance(conflict_ctx, dict) and conflict_ctx:
-        c_branch = _norm_str(conflict_ctx, "integration_branch") or _norm_str(mission, "integration_branch") or "epic"
-        c_files = ", ".join(str(f) for f in (conflict_ctx.get("conflicts") or [])[:6]) or "see git status"
-        c_retry = int(conflict_ctx.get("retry") or mission.get("merge_conflict_retries") or 1)
-        notes.append(f"[Merge Conflict Retry #{c_retry}: wave-merge into {c_branch} conflicted on {c_files}; rebase/reconcile onto {c_branch} and re-verify without touching main]")
-    return notes
 
 
 def _build_worker_prompt(
@@ -397,30 +375,6 @@ def _build_worker_prompt(
     return " ".join(parts)
 
 
-def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
-    """Build fresh-context read-only helium L2 Critic prompt with native subagent fan-out."""
-    _ = root
-    mid = str(mission.get("id") or "M?").strip()
-    repo = str(mission.get("worktree_path") or mission.get("repo") or "").strip() or "(target repo)"
-    task_id = str(mission.get("last_task_id") or "").strip()
-    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
-    criteria = str(mission.get("done_criteria") or "").strip()
-    read_cmd = f"`~/.local/bin/devctl -- gtask read {task_id}`" if task_id else "`~/.local/bin/devctl -- gtask ls`"
-    parts = [
-        f"[GTask L2 Critic] Fresh-context read-only two-axis verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
-        f"STAGE 1 (Primary Evidence): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`), inspect `git status`/`git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}. If the mission worktree has 0 commits and no diff, REJECT immediately.",
-        f"STAGE 2 (Two-Axis Check): Verify (a) Standards Axis (repo REVIEW.md/AGENTS.md invariants, test integrity, and writing-for-agents conciseness if SKILL.md/AGENTS.md changed) and (b) Spec Axis (full faithfulness to objective and Done Criteria). {SUBAGENT_FANOUT_INSTRUCTION}",
-    ]
-    if criteria:
-        parts.append(f"Done Criteria: {criteria}")
-    parts.extend([
-        f"STAGE 3 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
-        f"(a) PASS (both axes pass): run `~/.local/bin/devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
-        f"(b) REJECT: state failing axis + 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
-        f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION.",
-        "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
-    ])
-    return " ".join(parts)
 
 
 def build_harvester_prompt(signal: dict, trigger_kind: str, protected_paths: str) -> str:
@@ -599,13 +553,15 @@ def _record_verified_done_memory(target: dict, root: pathlib.Path, verified: boo
     target["memory_outcome_recorded"] = True
 
 
-def _apply_integration_outcome(
-    target: dict,
-    notes: str,
-    verified: bool,
-    now: str,
-    root: Optional[pathlib.Path] = None,
-) -> Optional[dict]:
+def _record_merge_efficacy_baseline(root: Optional[pathlib.Path], target: dict, int_res: dict, pre_merge: Optional[dict]) -> None:
+    if int_res.get("status") != "INTEGRATED" or root is None:
+        return
+    from task.meta_efficacy import record_pre_merge_baseline
+
+    record_pre_merge_baseline(root, str(target.get("id") or ""), integrated_sha=str(int_res.get("integrated_sha") or ""), opts={"pre_merge": pre_merge})
+
+
+def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str, root: Optional[pathlib.Path] = None) -> Optional[dict]:
     has_worktree = bool(str(target.get("worktree_branch") or "").strip())
     if not verified and has_worktree and not bool(target.get("read_only")):
         target.update({"status": "VERIFY_PENDING", "completed_at": now, "needs_verification": True})
@@ -615,23 +571,13 @@ def _apply_integration_outcome(
     if not verified or not has_worktree:
         _apply_mission_done_fields(target, notes, verified, now)
         return None
-    pre_merge = None
-    if root is not None:
-        from task.meta_efficacy import capture_friction_snapshot
+    from task.meta_efficacy import capture_friction_snapshot
 
-        pre_merge = capture_friction_snapshot(root)
+    pre_merge = capture_friction_snapshot(root) if root is not None else None
     int_res = integrate_verified_mission(target)
     if int_res.get("status") != "SKIPPED":
         target["integration"] = int_res
-    if int_res.get("status") == "INTEGRATED" and root is not None:
-        from task.meta_efficacy import record_pre_merge_baseline
-
-        record_pre_merge_baseline(
-            root,
-            str(target.get("id") or ""),
-            integrated_sha=str(int_res.get("integrated_sha") or ""),
-            opts={"pre_merge": pre_merge},
-        )
+    _record_merge_efficacy_baseline(root, target, int_res, pre_merge)
     if int_res.get("status") == "NEEDS_MERGE":
         if requeue_epic_conflict(target, int_res, notes, now):
             return int_res

@@ -30,20 +30,9 @@ from task.blocker_routing import (
 )
 from task.critic_fanout import dispatch_critic_fanout, filter_wakes_for_critics
 from task.dag_kernel import (
-    AccountBudget,
-    BudgetPolicy,
-    DispatchDecision,
-    MissionNode,
-    SchedulePlan,
-    WakeEvent,
-    WakeTrigger,
-    _consume_account_slot,
-    account_from_dict,
-    mission_from_dict,
-    normalize_repo_key,
-    plan_dispatch,
-    resolve_ready_missions,
-    select_account_and_model,
+    AccountBudget, BudgetPolicy, DispatchDecision, MissionNode, SchedulePlan, WakeEvent, WakeTrigger,
+    _consume_account_slot, account_from_dict, mission_from_dict, normalize_repo_key,
+    plan_dispatch, resolve_ready_missions, select_account_and_model,
 )
 from task.anomalies import detect_policy_tainted
 from task.memory import build_prompt_memory_block, record_mission_outcome
@@ -797,9 +786,7 @@ def cmd_dispatch(store: TaskStore, action: str = "status", opts: Optional[dict] 
     cfg = _build_dispatcher_config(act, o)
     if act in ("status", "once"):
         res = dispatch_once(store, cfg=cfg, client_factory=client_factory)
-        if act == "status":
-            res["state"] = _read_json_dict(store.root / DISPATCHER_STATE_FILE) or {}
-        return {**res, "action": act}
+        return {**res, "action": act, **({"state": _read_json_dict(store.root / DISPATCHER_STATE_FILE) or {}} if act == "status" else {})}
     if act == "run":
         return {**run_event_loop(store, cfg=cfg, client_factory=client_factory, max_cycles=max(0, int(o.get("max_cycles") or 0))), "action": "run"}
     raise TaskError("ERR_INVALID_ARGS", f"Unknown dispatch action {act!r} (use status | once | run)", 2)
