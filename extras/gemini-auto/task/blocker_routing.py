@@ -12,6 +12,7 @@ HUMAN_AUTHORITY_BLOCKERS = frozenset({
     "AUTH_REQUIRED",
     "CAPTCHA_HALT",
     "NEEDS_MERGE",
+    "CI_FAILURE_ESCALATED",
 })
 
 _ACTION_HINTS = {
@@ -19,6 +20,7 @@ _ACTION_HINTS = {
     "AUTH_REQUIRED": "Sign in to the sandbox via VNC; never automate login.",
     "CAPTCHA_HALT": "Solve CAPTCHA challenge via VNC; never bypass CAPTCHA.",
     "NEEDS_MERGE": "Review and merge the mission branch into the primary checkout.",
+    "CI_FAILURE_ESCALATED": "Investigate repeated post-push GitHub Actions CI failures in target repo.",
 }
 
 _VOLATILE_FP_KEYS = frozenset({
@@ -50,6 +52,8 @@ def classify_human_authority_blocker(reason_or_kind: object, status: object = ""
         return "CAPTCHA_HALT"
     if raw in ("repo_dirty", "repo_dirty_working_tree"):
         return "repo_dirty"
+    if st == "CI_FAILURE_ESCALATED" or raw == "ci_failure_escalated":
+        return "CI_FAILURE_ESCALATED"
     return ""
 
 
@@ -202,7 +206,11 @@ def _collect_from_anomalies(bucket: dict, items: Sequence) -> None:
     for item in items or ():
         if not isinstance(item, Mapping):
             continue
-        btype = classify_human_authority_blocker(item.get("kind") or item.get("reason") or item.get("halt_reason"))
+        kind = str(item.get("kind") or "")
+        if kind == "ci_failure" and bool(item.get("escalated")):
+            btype = "CI_FAILURE_ESCALATED"
+        else:
+            btype = classify_human_authority_blocker(kind or item.get("reason") or item.get("halt_reason"))
         if not btype:
             continue
         target = str(item.get("repo") or item.get("account") or item.get("mission_id") or "host")

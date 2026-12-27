@@ -22,6 +22,7 @@ from task.exception_wake import (
     wake_exception_handler,
 )
 from task.blocker_routing import collect_needs_human_action
+from task.ci_watch import poll_post_push_ci
 from task.dag_kernel import compute_pacing_state
 from task.dispatcher import DISPATCHER_STATE_FILE, detect_dispatcher_stale_anomaly
 from task.lease_gc import TERMINAL_MISSION_STATES, reclaim_halted_terminal_tasks, reconcile_live_leases, release_task_lease_quietly
@@ -703,6 +704,8 @@ def cmd_patrol(
     _reconcile_completed_mission_roi(store.root, snaps, qstore)
     repo_health, repo_anomalies = _check_mission_repos(store.root)
     health_anomalies.extend(repo_anomalies)
+    ci_watch = poll_post_push_ci(store, opts=cfg.get("ci_watch_opts"))
+    health_anomalies.extend(ci_watch.get("anomalies") or [])
     woken = _refresh_guards_and_usage(store.root, snaps, client_factory)
     vnc_stopped = reap_idle_vnc(snaps, runner=cfg["vnc_runner"]) if cfg.get("vnc_runner") else (reap_idle_vnc(snaps) if client_factory is UnixLeaseClient else [])
     tasks, quota_hits = _inspect_active_tasks(store, qstore, client_factory)
@@ -776,6 +779,7 @@ def cmd_patrol(
         "mini_observer": mini_observer,
         "epic_gate": epic_gate,
         "primary_commit": primary_commit,
+        "ci_watch": ci_watch,
         "spool": spool_summary,
     }
     _append_patrol_log(store.root, entry)

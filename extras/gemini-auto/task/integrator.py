@@ -1,15 +1,111 @@
 """Safe post-verification Integrator for isolated worktree missions."""
 
+import json
 import pathlib
 import shutil
 import tempfile
 from typing import Optional
 
 from swarm.git_ops import SwarmGitError, ensure_git_identity_env, ensure_git_repo, prune_worktree, run_git
+from task.ci_watch import record_pending_push, record_push_failure
 from task.repo_guard import GUARDRAIL_CONFIGS, cleanup_clean_worktree, ensure_epic_branch, inspect_repo_state
 from task.store import utc_now_iso
 
 _MAX_REPORTED_FILES = 50
+DEFAULT_AUTO_PUSH_REPOS = ("sandbox-devd", "leigod-auto-pause")
+
+
+def _read_optional_json(path: pathlib.Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def load_auto_push_repos(root: Optional[pathlib.Path] = None, opts: Optional[dict] = None) -> tuple:
+    """Resolve auto_push_repos allowlist: explicit opts > missions.json > config.json > defaults."""
+    cfg = opts if isinstance(opts, dict) else {}
+    if isinstance(cfg.get("auto_push_repos"), (list, tuple)):
+        return tuple(str(x).strip() for x in cfg["auto_push_repos"] if str(x).strip())
+    if root is not None:
+        root_path = pathlib.Path(root)
+        mcfg = _read_optional_json(root_path / "missions.json").get("config")
+        if isinstance(mcfg, dict) and isinstance(mcfg.get("auto_push_repos"), (list, tuple)):
+            return tuple(str(x).strip() for x in mcfg["auto_push_repos"] if str(x).strip())
+        gcfg = _read_optional_json(root_path / "config.json")
+        if isinstance(gcfg.get("auto_push_repos"), (list, tuple)):
+            return tuple(str(x).strip() for x in gcfg["auto_push_repos"] if str(x).strip())
+    return DEFAULT_AUTO_PUSH_REPOS
+
+
+def _repo_in_allowlist(git_root: pathlib.Path, allowlist: tuple) -> bool:
+    if not allowlist:
+        return False
+    resolved = str(git_root.resolve())
+    name = git_root.name
+    for item in allowlist:
+        if item == name or item == resolved:
+            return True
+    return False
+
+
+def _has_origin_and_upstream(git_root: pathlib.Path) -> tuple:
+    orig = run_git(git_root, ["remote", "get-url", "origin"], check=False)
+    if orig.returncode != 0 or not orig.stdout.strip():
+        return False, False
+    up = run_git(git_root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], check=False)
+    return True, (up.returncode == 0 and bool(up.stdout.strip()))
+
+
+def maybe_auto_push(
+    git_root: pathlib.Path,
+    repo_raw: str,
+    mission: dict,
+    primary_branch: str,
+    opts: Optional[dict] = None,
+) -> dict:
+    """Non-force git push origin HEAD for allowlisted repos after clean primary integration."""
+    cfg = opts if isinstance(opts, dict) else {}
+    state_root = pathlib.Path(cfg["root"]) if cfg.get("root") else None
+    allowlist = load_auto_push_repos(root=state_root, opts=cfg)
+    if not _repo_in_allowlist(git_root, allowlist):
+        return {"status": "SKIPPED", "reason": "not_in_allowlist"}
+    if not primary_branch or primary_branch == "DETACHED":
+        return {"status": "SKIPPED", "reason": "detached_head"}
+    if inspect_repo_state(repo_raw).get("dirty"):
+        return {"status": "SKIPPED", "reason": "primary_checkout_dirty"}
+    has_origin, has_upstream = _has_origin_and_upstream(git_root)
+    if not has_origin:
+        return {"status": "SKIPPED", "reason": "no_origin"}
+    sha = run_git(git_root, ["rev-parse", "HEAD"], check=False).stdout.strip()
+    args = ["push", "origin", "HEAD"] if has_upstream else ["push", "-u", "origin", "HEAD"]
+    proc = run_git(git_root, args, check=False)
+    now = utc_now_iso()
+    mid = str(mission.get("id") or "").strip()
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "git push failed").strip()[-400:]
+        if state_root is not None:
+            record_push_failure(state_root, {
+                "repo": str(git_root), "repo_name": git_root.name, "mission_id": mid,
+                "branch": primary_branch, "sha": sha, "error": err, "failed_at": now,
+            })
+        return {"status": "FAILED", "branch": primary_branch, "sha": sha, "error": err, "failed_at": now}
+    if state_root is not None:
+        record_pending_push(state_root, {
+            "repo": str(git_root), "repo_name": git_root.name, "mission_id": mid,
+            "pushed_sha": sha, "branch": primary_branch, "pushed_at": now,
+        })
+    return {
+        "status": "PUSHED",
+        "pushed_sha": sha,
+        "branch": primary_branch,
+        "pushed_at": now,
+        "ci_status": "PENDING",
+        "upstream_set": not has_upstream,
+    }
 
 
 def touches_guarded_harness_files(changed_files: list) -> list:
@@ -245,6 +341,7 @@ def _retry_after_primary_commit(
     repo_raw: str,
     mission: dict,
     commit_opts: Optional[dict],
+    push_ctx: Optional[dict] = None,
 ) -> dict:
     from task.primary_commit import commit_primary_checkout
 
@@ -271,13 +368,24 @@ def _retry_after_primary_commit(
     ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base)
     if not ok:
         return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
-    return _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
+    res = _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
+    res["push"] = maybe_auto_push(git_root, repo_raw, mission, primary_branch, opts=push_ctx)
+    return res
+
+
+def _build_push_ctx(root: Optional[pathlib.Path], push_opts: Optional[dict]) -> dict:
+    ctx = dict(push_opts) if isinstance(push_opts, dict) else {}
+    if root is not None and "root" not in ctx:
+        ctx["root"] = root
+    return ctx
 
 
 def integrate_verified_mission(
     mission: dict,
     auto_commit_primary: bool = False,
     commit_opts: Optional[dict] = None,
+    root: Optional[pathlib.Path] = None,
+    push_opts: Optional[dict] = None,
 ) -> dict:
     """Safely integrate a verified worktree mission into epic/<id> or primary branch, else NEEDS_MERGE."""
     branch = str(mission.get("worktree_branch", "")).strip()
@@ -291,6 +399,7 @@ def integrate_verified_mission(
     integration_branch = str(mission.get("integration_branch") or "").strip()
     if integration_branch:
         return _integrate_into_epic_branch(git_root, repo_raw, mission, integration_branch)
+    push_ctx = _build_push_ctx(root, push_opts)
     primary_state = inspect_repo_state(repo_raw)
     primary_branch = str(primary_state.get("branch", ""))
     primary_head, branch_head, merge_base, summary, changed = _resolve_branch_diff(git_root, branch)
@@ -303,11 +412,13 @@ def integrate_verified_mission(
     blocked = _preflight_integration(mission, primary_state, base_meta, changed)
     if blocked is not None:
         if auto_commit_primary and blocked.get("reason") == "primary_checkout_dirty":
-            return _retry_after_primary_commit(git_root, repo_raw, mission, commit_opts)
+            return _retry_after_primary_commit(git_root, repo_raw, mission, commit_opts, push_ctx=push_ctx)
         return blocked
     ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base)
     if not ok:
         return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
-    return _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
+    res = _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
+    res["push"] = maybe_auto_push(git_root, repo_raw, mission, primary_branch, opts=push_ctx)
+    return res
 
 worktree_is_dirty = _worktree_is_dirty

@@ -519,7 +519,7 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     from task.meta_efficacy import capture_friction_snapshot, is_self_infra_mission
 
     pre_merge = capture_friction_snapshot(root) if (root is not None and is_self_infra_mission(target)) else None
-    int_res = integrate_verified_mission(target)
+    int_res = integrate_verified_mission(target, root=root)
     if int_res.get("status") != "SKIPPED":
         target["integration"] = int_res
     _record_merge_efficacy_baseline(root, target, int_res, pre_merge)
