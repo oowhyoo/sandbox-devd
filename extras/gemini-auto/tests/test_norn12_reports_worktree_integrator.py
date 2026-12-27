@@ -287,12 +287,147 @@ class TestNorn12ReportsWorktreeIntegrator(unittest.TestCase):
                 cmd_mission(store, action="done", opts={"id": "N12-GATE", "notes": "forgot to commit"})
             self.assertEqual(ctx.exception.code, "ERR_WORKTREE_DIRTY")
 
-            # After committing inside worktree, worker mission done succeeds cleanly
+            # After committing inside worktree, worker mission done routes to VERIFY_PENDING (not DONE)
             subprocess.run(["git", "add", "uncommitted.txt"], cwd=wt["target_path"], check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "feat: commit before done"], cwd=wt["target_path"], check=True, capture_output=True)
             res = cmd_mission(store, action="done", opts={"id": "N12-GATE", "notes": "committed cleanly"})
             self.assertTrue(res["ok"])
-            self.assertEqual(res["status"], "DONE")
+            self.assertEqual(res["status"], "VERIFY_PENDING")
+            self.assertTrue(res.get("needs_verification"))
+            self.assertEqual(res["archived_count"], 0)
+            self.assertNotIn("rearmed", res)
+
+    def test_unverified_worktree_done_routes_to_verify_pending_then_critic_auto_integrates(self):
+        from account_ctx import add_account
+        from task.store import write_json_atomic
+
+        released_leases = []
+
+        class _FakeClient:
+            def __init__(self, _sock):
+                pass
+
+            def release_lease(self, lease_id):
+                released_leases.append(lease_id)
+                return 200, {"ok": True, "released": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            root.mkdir(parents=True, exist_ok=True)
+            add_account("pro", root=root)
+            repo = pathlib.Path(td) / "repo"
+            _init_git_repo(repo)
+            store = TaskStore(root=root)
+
+            # Seed an active worker task lease for N16-LIFE
+            t_rec = store.create_task({
+                "account": "pro",
+                "model": "helium",
+                "title": "Mission N16-LIFE",
+                "role": "worker",
+                "lease_id": "lease-n16-1",
+                "status": "RUNNING",
+            })
+
+            wt = prepare_mission_worktree(str(repo), "N16-LIFE", root / "worktrees")
+            wt_dir = pathlib.Path(wt["worktree_path"])
+            (wt_dir / "norn16_feature.py").write_text("value = 16\n", encoding="utf-8")
+            subprocess.run(["git", "add", "norn16_feature.py"], cwd=str(wt_dir), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: norn16"], cwd=str(wt_dir), check=True, capture_output=True)
+
+            # Also seed a read_only mission with worktree_branch and a non-worktree mission
+            write_json_atomic(root / "missions.json", {
+                "config": {"enabled": True},
+                "missions": [
+                    {
+                        "id": "N16-LIFE",
+                        "priority": 10,
+                        "status": "IN_PROGRESS",
+                        "repo": str(repo),
+                        "title": "Worktree lifecycle",
+                        "worktree_path": wt["worktree_path"],
+                        "worktree_branch": wt["branch"],
+                        "last_task_id": t_rec["task_id"],
+                    },
+                    {
+                        "id": "N16-RO",
+                        "priority": 20,
+                        "status": "IN_PROGRESS",
+                        "repo": str(repo),
+                        "title": "Read-only worktree",
+                        "read_only": True,
+                        "worktree_branch": "mission/n16-ro",
+                    },
+                    {
+                        "id": "N16-NOWT",
+                        "priority": 30,
+                        "status": "IN_PROGRESS",
+                        "repo": str(repo),
+                        "title": "Non-worktree mission",
+                    },
+                ],
+                "done_ids": [],
+            })
+
+            # Step 1: Unverified worker done on worktree mission -> VERIFY_PENDING (not archived, lease released)
+            res_w = cmd_mission(
+                store,
+                action="done",
+                opts={"id": "N16-LIFE", "notes": "worker tests pass"},
+                client_factory=_FakeClient,
+            )
+            self.assertTrue(res_w["ok"])
+            self.assertEqual(res_w["status"], "VERIFY_PENDING")
+            self.assertFalse(res_w["verified"])
+            self.assertTrue(res_w.get("needs_verification"))
+            self.assertEqual(res_w["archived_count"], 0)
+            self.assertEqual(res_w["done_ids_count"], 0)
+            self.assertTrue(res_w["lease_released"])
+            self.assertEqual(res_w["released_task_id"], t_rec["task_id"])
+            self.assertNotIn("rearmed", res_w)
+            self.assertNotIn("integration", res_w)
+            self.assertEqual(store.get_task(t_rec["task_id"])["status"], "RELEASED")
+            self.assertEqual(released_leases, ["lease-n16-1"])
+            # Feature NOT merged to primary yet, worktree still exists for Critic inspection
+            self.assertFalse((repo / "norn16_feature.py").exists())
+            self.assertTrue(wt_dir.is_dir())
+
+            saved_mid = read_missions(root / "missions.json")
+            card = next(m for m in saved_mid["missions"] if m["id"] == "N16-LIFE")
+            self.assertEqual(card["status"], "VERIFY_PENDING")
+            self.assertTrue(card["needs_verification"])
+            self.assertEqual(card["notes"], "worker tests pass")
+            self.assertNotIn("N16-LIFE", saved_mid.get("done_ids") or [])
+
+            # Step 2: L2 Critic calls --verified done -> invokes integrator, merges to main, archives to done_ids
+            res_c = cmd_mission(
+                store,
+                action="done",
+                opts={"id": "N16-LIFE", "verified": True, "notes": "L2 Critic PASS"},
+                client_factory=_FakeClient,
+            )
+            self.assertTrue(res_c["ok"])
+            self.assertEqual(res_c["status"], "DONE")
+            self.assertTrue(res_c["verified"])
+            self.assertFalse(res_c.get("needs_verification", False))
+            self.assertEqual(res_c["archived_count"], 1)
+            self.assertEqual(res_c["integration"]["status"], "INTEGRATED")
+            self.assertEqual(res_c["integration"]["method"], "fast_forward")
+            self.assertTrue((repo / "norn16_feature.py").is_file())
+            self.assertFalse(wt_dir.exists())
+
+            saved_after = read_missions(root / "missions.json")
+            self.assertIn("N16-LIFE", saved_after.get("done_ids") or [])
+            self.assertFalse(any(m["id"] == "N16-LIFE" for m in saved_after["missions"]))
+
+            # Step 3: Read-only mission with worktree_branch & non-worktree mission still archive directly on unverified done
+            res_ro = cmd_mission(store, action="done", opts={"id": "N16-RO", "notes": "audit done"})
+            self.assertEqual(res_ro["status"], "DONE")
+            self.assertEqual(res_ro["archived_count"], 1)
+
+            res_nowt = cmd_mission(store, action="done", opts={"id": "N16-NOWT", "notes": "direct done"})
+            self.assertEqual(res_nowt["status"], "DONE")
+            self.assertEqual(res_nowt["archived_count"], 1)
 
 
 if __name__ == "__main__":
