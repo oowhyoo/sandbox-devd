@@ -571,7 +571,8 @@ def _has_unhandled_halt_or_deadlock(missions: Sequence[MissionNode], sig: Mappin
         missions, now_ts=now_ts, seed_ids={s.mission_id for s in skipped if s.reason == "scheduled_wait"}
     )
     runnable_pending = sum(1 for m in missions if m.status == "PENDING" and m.id not in sched_ids)
-    stalled = active == 0 and runnable_pending > 0 and (not ready or bool(sig.get("repo_blocked_all")))
+    verify_pending = sum(1 for m in missions if m.status == "VERIFY_PENDING")
+    stalled = (active + verify_pending) == 0 and runnable_pending > 0 and (not ready or bool(sig.get("repo_blocked_all")))
     return bool(_deadlock_mission_ids(missions, cycles, missing, stalled, now_ts=now_ts))
 
 def evaluate_commander_wake_gate(missions: Sequence[MissionNode], signals: Optional[Mapping] = None) -> tuple:
@@ -713,7 +714,7 @@ def _has_actionable_pending(missions: Sequence[MissionNode], sched_ids: set, hum
     return False
 
 def _is_queue_stalled(missions: Sequence[MissionNode], ready: Sequence[MissionNode], skipped: Sequence[SkippedMission], active_count: int, now_ts: Optional[float] = None) -> bool:
-    if active_count > 0:
+    if active_count + sum(1 for m in missions if m.status == "VERIFY_PENDING") > 0:
         return False
     sched_ids = {s.mission_id for s in skipped if s.reason == "scheduled_wait"}
     human_ids = {m.id for m in missions if _is_human_blocked_node(m)}
