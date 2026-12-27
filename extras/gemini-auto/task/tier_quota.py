@@ -5,6 +5,7 @@ Zero I/O, zero network, zero subprocesses, and zero global mutable state.
 
 from dataclasses import dataclass
 import datetime
+import math
 from typing import Optional, Sequence
 
 MAX_WORKER_LEASES = 5
@@ -26,7 +27,6 @@ DEFAULT_MAX_TURNS_5H = 40
 DEFAULT_TIER_WEIGHT = 1.0
 DEFAULT_ULTRA_TIER_WEIGHT = 5.0
 DEFAULT_TIER_WEIGHTS = {"ultra": DEFAULT_ULTRA_TIER_WEIGHT, "pro": DEFAULT_TIER_WEIGHT}
-DEFAULT_WEIGHTED_MAX_CONCURRENCY = 6
 
 _HALT_STATES = frozenset({"AUTH_REQUIRED", "CAPTCHA_HALT"})
 _HEAVY_MODELS = frozenset({"neon", "carbon"})
@@ -197,15 +197,6 @@ def is_expiring_5h_elastic(acct: AccountBudget, policy: Optional[BudgetPolicy] =
     return proj is None or proj < pol.soft_5h_pct
 
 
-def _slot_tier_for_pct(cur: Optional[float]) -> int:
-    if cur is None or cur < 35.0:
-        return 5
-    for thresh, slots in ((50.0, 4), (65.0, 3), (75.0, 2)):
-        if cur < thresh:
-            return slots
-    return 1
-
-
 def _acct_healthy_quota(acct: AccountBudget, policy: BudgetPolicy) -> bool:
     if not acct.running or acct.auth_state in _HALT_STATES:
         return False
@@ -221,7 +212,13 @@ def compute_account_slot_limit(acct: AccountBudget, policy: Optional[BudgetPolic
         return 0
     hw_max = max(1, min(acct.max_leases, MAX_WORKER_LEASES))
     wk_tight = acct.weekly_pct is not None and acct.weekly_pct >= pol.soft_weekly_pct and not acct.weekly_reset_imminent
-    return 1 if (acct.recently_challenged or wk_tight) else min(_slot_tier_for_pct(acct.current_pct), hw_max)
+    if acct.recently_challenged or wk_tight:
+        return 1
+    if acct.current_pct is None:
+        return hw_max
+    slot_cost = max(1e-6, model_5h_cost("neon", pol, acct.tier_weight))
+    headroom_slots = math.floor((pol.hard_5h_pct - acct.current_pct) / slot_cost)
+    return max(1, min(hw_max, headroom_slots))
 
 
 def has_projected_headroom(acct: AccountBudget, model: str, policy: BudgetPolicy) -> bool:
@@ -290,26 +287,16 @@ def _fleet_target_cap(online: Sequence[AccountBudget], explicit_cap: int) -> int
     return min(fleet_max, explicit_cap) if (explicit_cap and fleet_max) else (explicit_cap or fleet_max or MAX_WORKER_LEASES)
 
 
-def _weighted_normal_cap(admittable: Sequence[AccountBudget], base_cap: int, pol: BudgetPolicy, rem_units: float) -> int:
-    if not any(a.tier_weight > 1.0 for a in admittable):
-        return base_cap
-    lease_cap = sum(a.max_leases for a in admittable)
-    ceiling = max(pol.max_concurrency, DEFAULT_WEIGHTED_MAX_CONCURRENCY)
-    return max(base_cap, min(lease_cap, ceiling, int(rem_units // 100.0)))
-
-
-def _resolve_pacing_tier(admittable: Sequence[AccountBudget], caps: tuple, pol: BudgetPolicy, meta: tuple) -> PacingSummary:
-    dyn_total, max_lim, target, explicit_cap = caps
+def _resolve_pacing_tier(dyn_total: int, max_lim: int, target: int, explicit_cap: int, meta: tuple) -> PacingSummary:
     rem_units, limits = meta
     if max_lim >= 4:
-        base = min(dyn_total, explicit_cap) if explicit_cap else dyn_total
-        eff = _weighted_normal_cap(admittable, base, pol, rem_units) if explicit_cap else dyn_total
-        return PacingSummary("normal", eff, target, "healthy_headroom", rem_units, limits)
-    if max_lim >= 2:
-        eff = min(dyn_total, max(1, explicit_cap - 1)) if explicit_cap else dyn_total
-        return PacingSummary("paced", eff, target, "quota_pacing_5h_moderate", rem_units, limits)
-    eff = min(dyn_total, 1) if explicit_cap else dyn_total
-    return PacingSummary("tight", eff, target, "quota_pacing_tight_single_flight", rem_units, limits)
+        state, reason, cap_limit = "normal", "healthy_headroom", explicit_cap
+    elif max_lim >= 2:
+        state, reason, cap_limit = "paced", "quota_pacing_5h_moderate", max(1, explicit_cap - 1)
+    else:
+        state, reason, cap_limit = "tight", "quota_pacing_tight_single_flight", 1
+    eff = min(dyn_total, cap_limit) if explicit_cap else dyn_total
+    return PacingSummary(state, eff, target, reason, rem_units, limits)
 
 
 def compute_pacing_state(accounts: Sequence[AccountBudget], policy: Optional[BudgetPolicy] = None) -> PacingSummary:
@@ -328,7 +315,7 @@ def compute_pacing_state(accounts: Sequence[AccountBudget], policy: Optional[Bud
     boosted = _elastic_boosted_cap(admittable_accts, target, pol)
     if boosted > 0:
         return PacingSummary("elastic_burn", boosted, target, "expiring_5h_elastic_boost", rem_units, limits)
-    return _resolve_pacing_tier(admittable_accts, (sum(admittable), max(admittable), target, explicit_cap), pol, (rem_units, limits))
+    return _resolve_pacing_tier(sum(admittable), max(admittable), target, explicit_cap, (rem_units, limits))
 
 
 def _cooldown_refresh_times(acct: AccountBudget, model: str) -> tuple:
