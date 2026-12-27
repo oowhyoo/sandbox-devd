@@ -635,7 +635,7 @@ async function runTests() {
     h.appRoot.appendChild(outer);
 
     await h.clock.advance(35000);
-    await h.win.chrome.storage.local.set({ gaaServerState: { active: true, mode: 'guard' } });
+    await h.win.chrome.storage.local.set({ gaaServerState: { active: true, mode: 'guard', passiveGuard: true } });
     await h.clock.advance(500);
     assert.strictEqual(clicks, 1, 'Hidden conversations-list should trigger structural menu button click regardless of outer width');
     assert.strictEqual(list.style.display, 'block', 'conversations-list should now be visible');
@@ -672,7 +672,7 @@ async function runTests() {
     };
 
     await h.clock.advance(35000);
-    await h.win.chrome.storage.local.set({ gaaServerState: { active: true, mode: 'guard' } });
+    await h.win.chrome.storage.local.set({ gaaServerState: { active: true, mode: 'guard', passiveGuard: true } });
     await h.clock.advance(1000);
     assert.strictEqual(trustedExpandCalls, 1, 'Hover-gated collapsed rail should request GAUTO_TRUSTED_EXPAND_SIDENAV');
   });

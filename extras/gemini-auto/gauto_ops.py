@@ -135,7 +135,7 @@ def read_saved_control(ctx: account_ctx.AccountContext) -> dict:
                 return doc
         except Exception:
             pass
-    return {"mode": "guard", "ttl_sec": 0, "idle_sec": 0, "max_tabs": 6}
+    return {"mode": "guard", "ttl_sec": 0, "idle_sec": 0, "max_tabs": 6, "passive_guard": bool(ctx.passive_guard)}
 
 
 def write_control(ctx: account_ctx.AccountContext, doc: dict) -> None:
@@ -145,6 +145,7 @@ def write_control(ctx: account_ctx.AccountContext, doc: dict) -> None:
         "ttl_sec": int(doc.get("ttl_sec") or 0),
         "idle_sec": int(doc.get("idle_sec") or 0),
         "max_tabs": int(doc.get("max_tabs") or 6),
+        "passive_guard": bool(doc.get("passive_guard", ctx.passive_guard)),
         "started_at": doc.get("started_at") or time.time(),
     }
     tmp = ctx.control_file.with_suffix(".tmp")
@@ -258,6 +259,7 @@ def ensure_container_running(ctx: account_ctx.AccountContext, port=None, runner=
         "-p", f"{use_port}:6080",
         "-e", "HOME=/data/home",
         "-e", f"GAUTO_PROXY_URL={resolve_proxy_url()}",
+        "-e", f"GAUTO_PASSIVE_GUARD={'1' if ctx.passive_guard else '0'}",
         "-v", f"{ctx.account_dir}:/data",
         "-v", f"{REPO_DIR / 'app'}:/opt/gauto:ro",
         "-v", f"{REPO_DIR / 'extension'}:/opt/gauto-ext:ro",

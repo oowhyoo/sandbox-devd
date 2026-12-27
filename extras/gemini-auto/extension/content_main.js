@@ -20,7 +20,7 @@
   };
 
   let settings = { ...DEFAULT_SETTINGS };
-  let serverState = { active: false, mode: 'guard' };
+  let serverState = { active: false, mode: 'guard', stopReason: null, passiveGuard: false };
   const scriptInitTs = Date.now();
   let lastApprovedTs = 0, lastSoftSyncTs = 0, lastSidenavFixTs = 0, sidenavFailCount = 0, sidenavBackoffUntilTs = 0;
   let sidenavGraceTimer = null;
@@ -68,8 +68,19 @@
     return id;
   }
 
+  function isTabCaptchaChallenged() {
+    return /\/sorry\b|recaptcha/i.test(location.href || '');
+  }
+
   function isGuardEnabled() {
-    return serverState.active ? serverState.mode === 'guard' : Boolean(settings.enabled);
+    if (isTabCaptchaChallenged()) return false;
+    if (!serverState.active) return Boolean(settings.enabled);
+    if (serverState.mode === 'guard') return true;
+    return serverState.mode === 'standby' && serverState.stopReason === 'captcha_challenge';
+  }
+
+  function isPassiveGuardActive() {
+    return !serverState.active || Boolean(serverState.passiveGuard);
   }
 
   function emitAttention(reason, snippet) {
@@ -140,11 +151,13 @@
   }
 
   function healSidenavIfNeeded() {
+    if (serverState.active && !serverState.passiveGuard) return;
     const now = Date.now();
     if (core.isSidenavOpen()) { sidenavFailCount = 0; sidenavBackoffUntilTs = 0; }
     if (!isGuardEnabled() || now < sidenavBackoffUntilTs || (now - lastSidenavFixTs <= 30000)) return;
-    const isHubRoute = HUB_PATH_RE.test((location.pathname || '').replace(/\/+$/, ''));
-    if (isHubRoute && hasAuthenticatedShell() && !core.isSidenavOpen()) {
+    const normPath = (location.pathname || '').replace(/\/+$/, '');
+    const isAppRoute = HUB_PATH_RE.test(normPath) || CHAT_PATH_RE.test(normPath);
+    if (isAppRoute && hasAuthenticatedShell() && !core.isSidenavOpen()) {
       const graceLeft = SIDENAV_INIT_GRACE_MS - (now - scriptInitTs);
       if (graceLeft > 0) {
         if (!sidenavGraceTimer) {
@@ -270,7 +283,8 @@
       turnSeq: ts.turnSeq, baselineRespCount: ts.baselineRespCount,
       respCount: responses.length, respLen: lastResp ? (lastResp.textContent || '').length : 0,
       latestResponse: leaseCtl ? leaseCtl.extractLatestResponse(8192) : '',
-      lastMutTs: lastChatMutTs, sidenavOpen: core.isSidenavOpen(), sidebarLinks: collectSidebarLinks()
+      lastMutTs: lastChatMutTs, sidenavOpen: core.isSidenavOpen(),
+      sidebarLinks: isPassiveGuardActive() ? collectSidebarLinks() : []
     };
   }
 
@@ -358,6 +372,7 @@
       );
     },
     onCardSkipped(ev) {
+      if (ev.reason === 'button_not_visible' && ev.rescanPending) return;
       const sigKey = cardSigKey(ev.snippet);
       if (ev.reason === 'button_disabled' && sigKey && approvedCardSigs.has(sigKey)) return;
       const cardSig = (ev.snippet || '').slice(0, 48);
@@ -389,23 +404,23 @@
     else pushDesktopActivityNow();
   }
 
-  chrome.storage.local.get({ settings: DEFAULT_SETTINGS, gaaServerState: { active: false, mode: 'guard' } }, (res) => {
+  chrome.storage.local.get({ settings: DEFAULT_SETTINGS, gaaServerState: { active: false, mode: 'guard', stopReason: null, passiveGuard: false } }, (res) => {
     settings = { ...DEFAULT_SETTINGS, ...(res?.settings || {}) };
-    serverState = { active: false, mode: 'guard', ...(res?.gaaServerState || {}) };
+    serverState = { active: false, mode: 'guard', stopReason: null, passiveGuard: false, ...(res?.gaaServerState || {}) };
     syncReflexConfig();
   });
 
   const onStorage = (changes, area) => {
     if (area !== 'local') return;
     if (changes.settings) settings = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue || {}) };
-    if (changes.gaaServerState) serverState = { active: false, mode: 'guard', ...(changes.gaaServerState.newValue || {}) };
+    if (changes.gaaServerState) serverState = { active: false, mode: 'guard', stopReason: null, passiveGuard: false, ...(changes.gaaServerState.newValue || {}) };
     if (changes.settings || changes.gaaServerState) syncReflexConfig();
   };
   chrome.storage.onChanged.addListener(onStorage);
 
   function scanNow() {
     const res = reflex.scanNow();
-    const flaggedPaths = collectSidebarLinks().filter((l) => l.priority >= 2).map((l) => l.path);
+    const flaggedPaths = isPassiveGuardActive() ? collectSidebarLinks().filter((l) => l.priority >= 2).map((l) => l.path) : [];
     if (!res.anyPending && document.hidden && flaggedPaths.includes(location.pathname)) softSyncChat(location.pathname);
     if (serverState.active) pushStateNow();
     return { scannedCards: res.anyPending ? Math.max(1, res.triggered) : 0, triggered: res.triggered, flaggedPaths };
