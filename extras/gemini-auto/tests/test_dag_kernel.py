@@ -207,7 +207,7 @@ class QuotaBudgeterTest(unittest.TestCase):
         self.assertIsNone(select_account_and_model(MissionNode(id="M_NEON2", model="neon"), [pro_busy]))
         self.assertEqual(select_account_and_model(MissionNode(id="M_HE", model="helium"), [pro_busy]), ("pro", "helium", False))
 
-        # Custom ROI-derived per-model cost (neon=25%) prevents double-admitting neon on 60% account in one batch
+        # Custom ROI-derived per-model cost (neon=25%) sizes 60% account to 1 slot (floor((95-60)/25)=1), preventing double-admitting neon
         pol = BudgetPolicy(target_concurrency=3, max_concurrency=3, model_5h_costs=(("helium", 6.0), ("neon", 25.0)))
         acct = AccountBudget(name="pro", current_pct=60.0, mins_to_5h_reset=150.0)
         plan = plan_dispatch(
@@ -218,8 +218,20 @@ class QuotaBudgeterTest(unittest.TestCase):
         )
         self.assertEqual([d.mission_id for d in plan.dispatches], ["M1"])
         self.assertEqual(plan.skipped[0].mission_id, "M2")
-        self.assertEqual(plan.skipped[0].reason, "DEFERRED_QUOTA_WAIT")
-        self.assertTrue(plan.skipped[0].next_refresh_at.endswith("Z"))
+        self.assertEqual(plan.skipped[0].reason, "concurrency_cap_reached")
+
+        # When 1 neon (25%) is already in-flight on 60% account (projected 85%), a second neon (85+25=110>100) defers with DEFERRED_QUOTA_WAIT
+        acct_in_flight = AccountBudget(name="pro", current_pct=60.0, in_flight_models=("neon",), mins_to_5h_reset=150.0)
+        defer_plan = plan_dispatch(
+            [MissionNode(id="M2", priority=20, repo="~/r2", model="neon")],
+            [acct_in_flight],
+            policy=pol,
+            now_ts=1798282000.0,
+        )
+        self.assertEqual(defer_plan.dispatches, ())
+        self.assertEqual(defer_plan.skipped[0].mission_id, "M2")
+        self.assertEqual(defer_plan.skipped[0].reason, "DEFERRED_QUOTA_WAIT")
+        self.assertTrue(defer_plan.skipped[0].next_refresh_at.endswith("Z"))
 
     def test_cooldown_failover_and_deferred_quota_wait_post_refresh(self):
         now_ts = 1798282000.0
