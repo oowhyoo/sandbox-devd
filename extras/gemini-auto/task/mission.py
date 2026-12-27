@@ -8,11 +8,11 @@ from swarm.lease_client import UnixLeaseClient
 from task.cli_ux import nested_action_hint
 from task.critic import SUBAGENT_FANOUT_INSTRUCTION, build_critic_prompt
 from task.dag_kernel import normalize_lock_scope
-from task.epic_progress import build_epic_prompt_notes as _build_epic_prompt_notes, record_epic_child_progress, requeue_epic_conflict
+from task.epic_progress import record_epic_child_progress, requeue_epic_conflict
 from task.integrator import integrate_verified_mission, worktree_is_dirty
-from task.protocols import build_worker_protocol_block
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
-from task.reports import append_mission_report, format_report_path_hint
+from task.reports import append_mission_report
+from task.worker_prompt import _build_worker_prompt, _repo_advisory_notes
 from task.schedule import compute_next_run_at, normalize_recur, normalize_run_at, parse_run_at
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
 
@@ -319,67 +319,7 @@ def _check_anti_goodhart(doc: dict, mid: str, priority: int, severity: str) -> N
         )
 
 
-def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Optional[dict]) -> list:
-    notes = []
-    if repo_state and repo_state.get("commit_deferred"):
-        base_ref = repo_state.get("merge_base_ref") or "origin/main"
-        notes.append(
-            f"[commit_deferred: pre-commit hook blocks commits due to historical harness drift vs {base_ref}; "
-            "do NOT bypass hooks or edit guarded harness files—implement, verify full tests/harness gates, "
-            "and leave verified changes ready for human commit]"
-        )
-    elif worktree:
-        mid = mission.get("id", "M?")
-        notes.append(
-            f"[commit_contract: before running `devctl -- gtask mission done {mid}`, stage and git commit "
-            f"all verified changes on branch {worktree['branch']} so the worktree is clean (never use --no-verify)]"
-        )
-    dirty_main = bool(
-        (worktree and worktree.get("dirty_main_checkout"))
-        or (repo_state and repo_state.get("dirty") and (worktree or mission.get("read_only")))
-    )
-    if dirty_main:
-        notes.append(
-            "[dirty_main_checkout: user main checkout has uncommitted dirty files; "
-            "operate strictly read-only or inside your isolated worktree branched from HEAD and never mutate the main checkout]"
-        )
-    elif repo_state and repo_state.get("dirty") and not worktree:
-        notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
-    return notes
-
-
-
-
-def _build_worker_prompt(
-    mission: dict,
-    root: pathlib.Path,
-    worktree: Optional[dict] = None,
-    repo_state: Optional[dict] = None,
-    memory_block: str = "",
-) -> str:
-    mid = mission.get("id", "M?")
-    target = worktree["target_path"] if worktree else mission.get("repo", "")
-    wt_note = f" [isolated worktree branch: {worktree['branch']}; edit only inside this worktree]" if worktree else ""
-    report_hint = format_report_path_hint(root)
-    notes = _repo_advisory_notes(mission, worktree, repo_state) + _build_epic_prompt_notes(mission, root)
-    if memory_block:
-        notes.append(str(memory_block).strip())
-    if mission.get("ephemeral_avoid_hint"):
-        notes.append(str(mission["ephemeral_avoid_hint"]).strip())
-    proto = build_worker_protocol_block(mission)
-    if proto["text"]:
-        notes.append(proto["text"])
-    parts = [
-        f"Execute Mission {mid}: {mission.get('title', '')} (target: {target}{wt_note}).",
-        *notes,
-        f"Objective: {mission.get('objective', '')}",
-        f"Done Criteria (mandatory primary verification): {mission.get('done_criteria', '')}",
-        "Engineering bar: optimize the whole chain structurally—NO minimal band-aid patches; fix root causes and clean architectural seams within repo harness gates; read target functions once and batch cohesive multi-hunk edits per file before running one combined verification pass; if you uncover a deeper systemic issue outside this card, add a prioritized structural follow-up card via `devctl -- gtask mission add`.",
-        f"Rules: {SUBAGENT_FANOUT_INSTRUCTION} Avoid sidebar pollution; use `devctl -- gtask` to delegate sub-tasks when beneficial; follow repo AGENTS.md/GLOSSARY.md/ADRs; keep devctl commands atomic (no && chains, use `devctl -w -- python3 -m unittest ...`);",
-        f"when finished or blocked, run `devctl -- gtask mission done {mid} --notes \"...\"` (which automatically appends to the out-of-tree runtime report ledger at {report_hint} without dirtying Git; do not append mission reports to Git-tracked docs).",
-        "Guardrails: never touch live devd, never restart your own container, never delete user data/backups, never bypass CAPTCHA/login.",
-    ]
-    return " ".join(parts)
+# _repo_advisory_notes and _build_worker_prompt live in task.worker_prompt (re-exported above).
 
 
 
@@ -554,7 +494,7 @@ def _record_verified_done_memory(target: dict, root: pathlib.Path, verified: boo
     pb_ids = [str(pid) for pid in (target.get("memory_playbook_ids") or []) if str(pid)]
     if pb_ids:
         from task.memory import record_mission_outcome
-        record_mission_outcome(pb_ids, helped=True, root=root)
+        record_mission_outcome(pb_ids, helped=True, root=root, mission=target)
         target["memory_outcome_recorded"] = True
 
 

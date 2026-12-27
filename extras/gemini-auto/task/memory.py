@@ -7,6 +7,13 @@ import uuid
 from typing import Optional
 
 from account_ctx import resolve_root
+from task.prompt_health import (
+    MAX_INJECTABLE_SUMMARY_CHARS,
+    compact_playbook_summary,
+    compact_playbooks_doc,
+    filter_conflicting_playbooks,
+    pack_recall_segments,
+)
 from task.store import _FileLock, parse_iso_ts, utc_now_iso, write_json_atomic, write_text_atomic
 
 MEMORY_DIR_NAME = "memory"
@@ -45,11 +52,11 @@ _STOPWORDS = frozenset({
 
 _KNOWN_DISTILLERS = (
     (
-        ("policy_decision_deny", "&&", "verify-harness.sh", "discover -p", "/tmp/"),
+        ("policy_decision_deny", "&&", "discover -p", "/tmp/"),
         "policy_deny",
         "Zero-Deny Atomic devctl Commands",
-        "Avoid &&-chained devctl calls, ./ops/verify-harness.sh, /tmp/ script execution, and unittest discover -p; run single atomic devctl commands and explicit unittest module paths.",
-        ("devctl", "policy", "unittest", "atomic"),
+        "Avoid &&-chained devctl calls and /tmp/ script execution; use single atomic devctl commands, devctl edit_file/write_file, and explicit test entrypoints.",
+        ("devctl", "policy", "atomic"),
     ),
     (
         ("--no-verify", "harness_drift", "commit_deferred", "guardrail"),
@@ -131,13 +138,13 @@ def extract_tokens(text: object = "", tags: Optional[list] = None) -> set:
 
 def _repo_match_score(playbook_repos: list, target_repo: str) -> float:
     if not playbook_repos:
-        return 1.5
+        return 0.5
     norm_target = normalize_repo_path(target_repo)
     best = -1.0
     for item in playbook_repos:
         norm_item = normalize_repo_path(item)
         if norm_item == "*" or not norm_target:
-            best = max(best, 1.5)
+            best = max(best, 0.5)
         elif norm_item == norm_target:
             return 4.0
         elif norm_target.startswith(norm_item + "/") or norm_item.startswith(norm_target + "/"):
@@ -158,11 +165,11 @@ def _score_playbook(pb: dict, target_repo: str, query_tokens: set) -> Optional[t
     if repo_score < 0:
         return None
     tag_tokens = extract_tokens("", pb.get("tags") or [])
-    body_text = f"{pb.get('title') or ''} {pb.get('rule') or ''} {pb.get('category') or ''}"
+    body_text = f"{pb.get('title') or ''} {pb.get('summary') or ''} {pb.get('rule') or ''} {pb.get('category') or ''}"
     body_tokens = extract_tokens(body_text) - tag_tokens
     tag_hits = len(query_tokens & tag_tokens)
     body_hits = len(query_tokens & body_tokens)
-    if query_tokens and repo_score <= 1.5 and tag_hits == 0 and body_hits == 0:
+    if query_tokens and repo_score <= 0.5 and tag_hits == 0 and body_hits < 2:
         return None
     utility = _playbook_utility(pb)
     total = round(repo_score + (2.5 * tag_hits) + (0.6 * min(body_hits, 5)) + (1.5 * utility), 4)
@@ -180,35 +187,8 @@ def _truncate_text(text: str, limit: int) -> str:
     return clean[: limit - 3].rstrip(" ,;:") + "..."
 
 
-def _format_single_segment(pb: dict, per_item: int) -> str:
-    pid = str(pb.get("id") or "PB")
-    title = _truncate_text(str(pb.get("title") or ""), 48)
-    rule_budget = max(32, per_item - len(pid) - len(title) - 6)
-    rule = _truncate_text(str(pb.get("rule") or ""), rule_budget)
-    return f"{pid} ({title}): {rule}" if title else f"{pid}: {rule}"
-
-
 def format_recall_block(playbooks: list, max_chars: int = DEFAULT_MAX_INJECT_CHARS) -> str:
-    if not playbooks or max_chars <= 0:
-        return ""
-    prefix = f"[Memory Top-{len(playbooks)}] "
-    budget = max_chars - len(prefix)
-    if budget <= 20:
-        return _truncate_text(prefix.strip(), max_chars)
-    per_item = max(80, (budget - 3 * (len(playbooks) - 1)) // len(playbooks))
-    segments = []
-    used = 0
-    for pb in playbooks:
-        seg = _format_single_segment(pb, per_item)
-        sep = 3 if segments else 0
-        rem = budget - used - sep
-        if len(seg) > rem:
-            if rem < 28:
-                break
-            seg = _truncate_text(seg, rem)
-        segments.append(seg)
-        used += sep + len(seg)
-    return prefix + " | ".join(segments) if segments else ""
+    return pack_recall_segments(playbooks, max_chars=max_chars)["text"]
 
 
 def _read_playbooks_doc(path: pathlib.Path) -> dict:
@@ -352,6 +332,7 @@ def _upsert_distilled_playbook(doc: dict, distilled: dict, event: dict, now_iso:
         "repos": [distilled["repo"]],
         "tags": distilled["tags"],
         "title": distilled["title"],
+        "summary": compact_playbook_summary({"rule": distilled["rule"]}),
         "rule": distilled["rule"],
         "category": distilled["category"],
         "fingerprint": distilled["fingerprint"],
@@ -395,6 +376,22 @@ def _revert_hits_in_doc(doc: dict, wanted: set, now_iso: str) -> list:
             pb["updated_at"] = now_iso
             updated.append(pid)
     return updated
+
+
+def _should_credit_helped(pb: dict, mission: Optional[dict]) -> bool:
+    if not isinstance(mission, dict):
+        return True
+    repo_score = _repo_match_score(pb.get("repos") or [], str(mission.get("repo") or ""))
+    if repo_score > 0.5:
+        return True
+    mission_text = " ".join([
+        str(mission.get("title") or ""),
+        str(mission.get("objective") or ""),
+        str(mission.get("done_criteria") or ""),
+    ])
+    mission_tokens = extract_tokens(mission_text, mission.get("tags") or [])
+    tag_tokens = extract_tokens("", pb.get("tags") or [])
+    return bool(mission_tokens & tag_tokens)
 
 
 def _apply_feedback_to_playbook(pb: dict, helped: bool, increment_hits: bool, now_iso: str) -> None:
@@ -520,22 +517,41 @@ class MemoryStore:
                 write_json_atomic(self.playbooks_path, doc)
         return {"updated": updated}
 
-    def record_feedback(self, playbook_ids: list, helped: bool, increment_hits: bool = False) -> dict:
+    def _apply_feedback_batch(self, doc: dict, wanted: set, opts: dict) -> tuple:
+        updated, skipped = [], []
+        helped, inc, mission, now_iso = opts["helped"], opts["inc"], opts["mission"], opts["now_iso"]
+        for pb in doc["playbooks"]:
+            pid = str(pb.get("id") or "")
+            if pid not in wanted:
+                continue
+            if helped and not _should_credit_helped(pb, mission):
+                skipped.append(pid)
+                if inc:
+                    _apply_feedback_to_playbook(pb, False, True, now_iso)
+                continue
+            _apply_feedback_to_playbook(pb, helped, inc, now_iso)
+            updated.append(pid)
+        return updated, skipped
+
+    def record_feedback(
+        self,
+        playbook_ids: list,
+        helped: bool,
+        increment_hits: bool = False,
+        mission: Optional[dict] = None,
+    ) -> dict:
         wanted = {str(pid) for pid in (playbook_ids or []) if str(pid)}
         if not wanted:
-            return {"updated": [], "helped": bool(helped)}
+            return {"updated": [], "helped": bool(helped), "skipped_wildcard_ids": []}
         now_iso = utc_now_iso()
-        updated = []
+        opts = {"helped": helped, "inc": increment_hits, "mission": mission, "now_iso": now_iso}
         with _FileLock(self.lock_path):
             doc = _read_playbooks_doc(self.playbooks_path)
-            for pb in doc["playbooks"]:
-                if str(pb.get("id") or "") in wanted:
-                    _apply_feedback_to_playbook(pb, helped, increment_hits, now_iso)
-                    updated.append(str(pb["id"]))
-            if updated:
+            updated, skipped = self._apply_feedback_batch(doc, wanted, opts)
+            if updated or (increment_hits and skipped):
                 doc["updated_at"] = now_iso
                 write_json_atomic(self.playbooks_path, doc)
-        return {"updated": updated, "helped": bool(helped)}
+        return {"updated": updated, "helped": bool(helped), "skipped_wildcard_ids": skipped}
 
     def record_episode(self, event: dict, promote: bool = True, max_episodes: int = DEFAULT_MAX_EPISODES) -> dict:
         now_iso = utc_now_iso()
@@ -576,6 +592,15 @@ class MemoryStore:
                 doc["updated_at"] = now_iso
                 write_json_atomic(self.playbooks_path, doc)
         return {"episode": episode, "promoted_playbook_id": promoted_id, "created": created}
+
+    def compact_summaries(self, dry_run: bool = False) -> dict:
+        with _FileLock(self.lock_path):
+            doc = _read_playbooks_doc(self.playbooks_path)
+            updated_ids = compact_playbooks_doc(doc)
+            if updated_ids and not dry_run:
+                doc["updated_at"] = utc_now_iso()
+                write_json_atomic(self.playbooks_path, doc)
+        return {"updated_ids": updated_ids, "dry_run": bool(dry_run)}
 
     def prune(self, config: Optional[dict] = None) -> dict:
         cfg = dict(config) if isinstance(config, dict) else {}
@@ -622,17 +647,28 @@ def build_prompt_memory_block(
     store = MemoryStore(root=root)
     repo = str(mission.get("repo") or "")
     tags = mission.get("tags") if isinstance(mission.get("tags"), list) else []
-    query_text = " ".join([
-        str(mission.get("title") or ""),
-        str(mission.get("objective") or ""),
-        str(mission.get("done_criteria") or ""),
-    ])
-    picked = store.recall(repo=repo, tags=tags, query_text=query_text, top_k=top_k)
-    pb_ids = [str(pb.get("id") or "") for pb in picked if pb.get("id")]
+    objective_text = f"{mission.get('objective') or ''}\n{mission.get('done_criteria') or ''}"
+    query_text = f"{mission.get('title') or ''} {objective_text}"
+    candidates = store.recall(repo=repo, tags=tags, query_text=query_text, top_k=max(top_k * 2, top_k + 3))
+    filtered, conflicts = filter_conflicting_playbooks(
+        candidates,
+        objective_text=objective_text,
+        commit_contract_active=bool(mission.get("commit_contract_active") or mission.get("commit_contract")),
+    )
+    packed = pack_recall_segments(filtered[: max(0, int(top_k))], max_chars=max_chars)
+    pb_ids = [str(pb.get("id") or "") for pb in packed["packed"] if pb.get("id")]
     if mark_hits and pb_ids:
         store.record_hits(pb_ids)
-    text = format_recall_block(picked, max_chars=max_chars)
-    return {"text": text, "playbook_ids": pb_ids, "count": len(picked), "chars": len(text)}
+    text = packed["text"]
+    return {
+        "text": text,
+        "playbook_ids": pb_ids,
+        "count": len(packed["packed"]),
+        "chars": len(text),
+        "dropped_count": packed["dropped_count"],
+        "truncated_count": packed["truncated_count"],
+        "conflicts": conflicts,
+    }
 
 
 def record_episode(event: dict, root: Optional[pathlib.Path] = None, promote: bool = True) -> dict:
@@ -644,6 +680,7 @@ def record_mission_outcome(
     helped: bool,
     root: Optional[pathlib.Path] = None,
     failure_event: Optional[dict] = None,
+    mission: Optional[dict] = None,
 ) -> dict:
     store = MemoryStore(root=root)
     is_ext_halt = (
@@ -667,11 +704,15 @@ def record_mission_outcome(
             "episode": episode_res,
             "exempt_external_halt": True,
         }
-    feedback = store.record_feedback(playbook_ids=playbook_ids, helped=helped)
+    feedback = store.record_feedback(playbook_ids=playbook_ids, helped=helped, mission=mission)
     episode_res = None
     if not helped and isinstance(failure_event, dict):
         episode_res = store.record_episode(failure_event, promote=True)
-    return {"feedback": feedback, "episode": episode_res}
+    return {
+        "feedback": feedback,
+        "episode": episode_res,
+        "skipped_wildcard_ids": feedback.get("skipped_wildcard_ids", []),
+    }
 
 
 def run_memory_maintenance(
@@ -681,9 +722,11 @@ def run_memory_maintenance(
 ) -> dict:
     store = MemoryStore(root=root)
     prune_res = store.prune({"now_ts": now_ts, "dry_run": dry_run})
+    compact_res = store.compact_summaries(dry_run=dry_run)
     episodes = store.load_episodes()
     return {
         "prune": prune_res,
+        "compact": compact_res,
         "episode_count": len(episodes),
         "memory_dir": str(store.dir),
     }

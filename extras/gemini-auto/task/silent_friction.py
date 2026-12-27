@@ -7,6 +7,12 @@ from typing import Optional
 
 from history.client import extract_chat_id_from_url
 from task.mission import _is_self_infra_card, read_missions_with_archive
+from task.prompt_health import (
+    analyze_prompt_health,
+    format_prompt_health_summary,
+    record_prompt_health_dispatch,
+    summarize_prompt_health,
+)
 from task.store import TaskStore, parse_iso_ts
 
 DEFAULT_DEVD_AUDIT_PATH = pathlib.Path.home() / ".local" / "share" / "devd" / "audit.jsonl"

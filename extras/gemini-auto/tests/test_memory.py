@@ -198,10 +198,12 @@ class MemorySystemUnitTests(unittest.TestCase):
         self.assertEqual(first[0]["id"], "PB-07")
 
         block = build_prompt_memory_block(mission, root=self.root, top_k=3, max_chars=420, mark_hits=True)
-        self.assertEqual(block["count"], 3)
+        self.assertGreaterEqual(block["count"], 1)
+        self.assertLessEqual(block["count"], 3)
         self.assertLessEqual(block["chars"], 420)
         self.assertNotIn("\n", block["text"])
-        self.assertTrue(block["text"].startswith("[Memory Top-3] "))
+        self.assertNotIn("...", block["text"])
+        self.assertTrue(block["text"].startswith(f"[Memory Top-{block['count']}] "))
 
         # Verify hits incremented atomically for recalled playbooks only
         doc = self.store.load_playbooks()
@@ -336,7 +338,7 @@ class MemorySystemUnitTests(unittest.TestCase):
         }]
         text = format_recall_block(huge_pb, max_chars=200)
         self.assertLessEqual(len(text), 200)
-        self.assertTrue(text.endswith("..."))
+        self.assertNotIn("...", text)
 
 
 class MemoryHeldOutRegressionEvalTests(unittest.TestCase):

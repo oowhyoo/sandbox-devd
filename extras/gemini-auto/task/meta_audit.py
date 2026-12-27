@@ -40,15 +40,10 @@ from task.sentinel import (
 )
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.silent_friction import (
-    DEFAULT_DEVD_AUDIT_PATH,
-    DONE_SAMPLE_COUNT,
-    DONE_SAMPLE_MAX_TURNS,
-    detect_sandbox_devd_gap,
-    extract_opening_turn_signals,
-    format_silent_friction_summary,
-    load_devd_audit_records,
-    sample_recent_done_tasks,
-    summarize_devd_audit,
+    DEFAULT_DEVD_AUDIT_PATH, DONE_SAMPLE_COUNT, DONE_SAMPLE_MAX_TURNS,
+    detect_sandbox_devd_gap, extract_opening_turn_signals, format_prompt_health_summary,
+    format_silent_friction_summary, load_devd_audit_records, sample_recent_done_tasks,
+    summarize_devd_audit, summarize_prompt_health,
 )
 from task.store import (
     TaskError,
@@ -494,6 +489,7 @@ def _build_meta_prompt_bundle(root: pathlib.Path, run_no: int, reason: str, bund
     mem = bundle.get("memory_summary") or get_memory_summary(root=root)
     l3 = bundle.get("l3_metrics") or compute_l3_batch_metrics(root)
     sf = bundle.get("silent_friction") or sample_recent_done_tasks(root)
+    ph = bundle.get("prompt_health") or summarize_prompt_health(root)
     d_idle = m.get("demand_idle_ratio", m["idle_ratio"])
     q_idle = m.get("drained_idle_ratio", 0.0)
     r_demand = m.get("runnable_demand", 0)
@@ -514,7 +510,7 @@ def _build_meta_prompt_bundle(root: pathlib.Path, run_no: int, reason: str, bund
         f"first_pass_rate={l3['first_pass_rate']}. "
         f"MEMORY_3TIER: active={mem['playbooks_active']}/{mem['playbooks_total']} "
         f"inactive={mem['playbooks_inactive']} episodes={mem['episodes_total']}. "
-        f"{format_silent_friction_summary(sf)}"
+        f"{format_silent_friction_summary(sf)} {format_prompt_health_summary(ph)}"
     )
     return " ".join([
         f"You are the L3 Batch Trajectory Miner & System Auditor (Run #{run_no}, trigger={reason}). Audit systemic friction across workers, scheduling, and quota ROI—not individual PR reviews.",
@@ -741,11 +737,10 @@ def run_trajectory_audit(
     mem_summary = get_memory_summary(root=store.root)
     devd_audit = summarize_devd_audit(audit_path)
     efficacy = evaluate_post_merge_efficacy(store.root, now_ts=now_ts, devd_audit_path=audit_path)
+    prompt_health = summarize_prompt_health(store.root)
     prompt_bundle = {
-        "metrics": metrics,
-        "memory_summary": mem_summary,
-        "l3_metrics": l3_metrics,
-        "silent_friction": silent_friction,
+        "metrics": metrics, "memory_summary": mem_summary,
+        "l3_metrics": l3_metrics, "silent_friction": silent_friction, "prompt_health": prompt_health,
     }
     prompt = _build_meta_prompt_bundle(store.root, int(state.get("runs_completed") or 0) + 1, reason, prompt_bundle)
     if efficacy["evaluated"] or efficacy["pending_count"]:
@@ -772,8 +767,8 @@ def run_trajectory_audit(
         "ok": True, "triggered": True, "skipped": False, "run": updated["runs_completed"], "run_kind": run_kind,
         "trigger": reason, "task_id": res.get("task_id"), "account": res.get("account"), "model": res.get("model"),
         "reused": bool(res.get("reused")), "rotated": rotated, "metrics": metrics, "l3_metrics": l3_metrics,
-        "devd_audit": devd_audit, "silent_friction": silent_friction, "efficacy": efficacy,
-        "memory": mem_summary, "memory_maintenance": mem_maint,
+        "devd_audit": devd_audit, "silent_friction": silent_friction, "prompt_health": prompt_health,
+        "efficacy": efficacy, "memory": mem_summary, "memory_maintenance": mem_maint,
     }
 
 

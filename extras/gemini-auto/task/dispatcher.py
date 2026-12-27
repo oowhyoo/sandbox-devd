@@ -22,12 +22,10 @@ from typing import Callable, Optional, Sequence
 from account_ctx import list_accounts, read_account_status, resolve_account
 from swarm.lease_client import UnixLeaseClient
 from task.blocker_routing import (
-    collect_needs_human_action,
-    compute_blocker_fingerprint,
-    evaluate_fingerprint_dedup,
-    is_human_authority_blocker,
-    record_blocker_fingerprint,
+    collect_needs_human_action, compute_blocker_fingerprint, evaluate_fingerprint_dedup,
+    is_human_authority_blocker, record_blocker_fingerprint,
 )
+from task.silent_friction import record_prompt_health_dispatch
 from task.critic_fanout import dispatch_critic_fanout, filter_wakes_for_critics
 from task.dag_kernel import (
     AccountBudget, BudgetPolicy, DispatchDecision, MissionNode, SchedulePlan, WakeEvent, WakeTrigger,
@@ -210,7 +208,7 @@ def _record_outcome_once(
     pb_ids = [str(pid) for pid in (mission.get("memory_playbook_ids") or []) if str(pid)]
     if not pb_ids and (helped or failure_event is None):
         return False
-    record_mission_outcome(pb_ids, helped=helped, root=root, failure_event=failure_event)
+    record_mission_outcome(pb_ids, helped=helped, root=root, failure_event=failure_event, mission=mission)
     mission["memory_outcome_recorded"] = True
     return True
 
@@ -439,17 +437,18 @@ def _execute_worker_dispatch(
     repo_ctx: dict,
     client_factory: Callable,
 ) -> dict:
-    wt_info = repo_ctx.get("worktree")
-    repo_state = repo_ctx.get("repo_state")
-    mem = build_prompt_memory_block(mission, root=store.root)
+    wt_info, repo_state = repo_ctx.get("worktree"), repo_ctx.get("repo_state")
+    commit_contract_active = bool(wt_info and not (repo_state and repo_state.get("commit_deferred")))
     next_attempt = int(mission.get("attempts") or 0) + 1
     proto = build_worker_protocol_block(mission, attempt=next_attempt)
-    prompt_mission = {**mission, "attempts": next_attempt}
+    prompt_mission = {**mission, "attempts": next_attempt, "commit_contract_active": commit_contract_active}
+    mem = build_prompt_memory_block(prompt_mission, root=store.root)
+    prompt = _build_worker_prompt(prompt_mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"])
+    prompt_health = record_prompt_health_dispatch(store.root, prompt_mission, prompt, memory_meta=mem, commit_contract_active=commit_contract_active)
     opts = {
         "account": decision.account, "auto": False, "model": decision.model, "fallback": False, "reuse": False,
         "title": f"Mission {decision.mission_id}: {mission.get('title', '')}".strip(),
-        "role": "worker", "idle": "10m", "auto_release": True, "max_steers": 6,
-        "prompt": _build_worker_prompt(prompt_mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"]),
+        "role": "worker", "idle": "10m", "auto_release": True, "max_steers": 6, "prompt": prompt,
     }
     res = cmd_new(store, opts, client_factory=client_factory)
     mission.pop("ephemeral_avoid_hint", None)
@@ -466,12 +465,13 @@ def _execute_worker_dispatch(
         "last_task_id": new_tid, "last_account": decision.account,
         "last_model": decision.model, "last_run_at": utc_now_iso(), "lock_key": decision.lock_key,
         "quota_start": qstart, "memory_playbook_ids": mem["playbook_ids"], "memory_outcome_recorded": False,
+        "prompt_health": prompt_health,
     })
     out = {
         "mission_id": decision.mission_id, "account": decision.account, "model": decision.model,
         "downshifted": decision.downshifted, "lock_key": decision.lock_key, "task_id": mission["last_task_id"],
         "reason": decision.reason, "quota_start": qstart, "memory_playbook_ids": mem["playbook_ids"],
-        "injected_protocols": proto["protocols"],
+        "injected_protocols": proto["protocols"], "prompt_health": prompt_health,
     }
     if repo_state and repo_state.get("commit_deferred"):
         out["commit_deferred"] = True
