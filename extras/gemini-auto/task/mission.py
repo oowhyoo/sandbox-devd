@@ -541,14 +541,14 @@ def _run_worktree_integration(target: dict, notes: str, verified: bool, now: str
     return int_res
 
 
-def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str, ctx: Optional[dict] = None) -> Optional[dict]:
-    root = ctx.get("root") if isinstance(ctx, dict) else None
-    gate_runner = ctx.get("gate_runner") if isinstance(ctx, dict) else None
+def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str, root: Optional[object] = None) -> Optional[dict]:
+    gate_runner = root.get("gate_runner") if isinstance(root, dict) else None
+    root_path = root.get("root") if isinstance(root, dict) else root
     has_worktree = bool(str(target.get("worktree_branch") or "").strip())
     use_det_gate = _should_use_deterministic_gate(target, verified, has_worktree)
     if use_det_gate:
         passed, _ = _try_deterministic_ticket_gate(target, notes, gate_runner)
-        return _run_worktree_integration(target, notes, verified, now, root) if passed else None
+        return _run_worktree_integration(target, notes, verified, now, root_path) if passed else None
     if not verified and not bool(target.get("read_only")):
         from task.critic import clear_critic_exhausted_state
 
@@ -560,7 +560,7 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     if not verified or not has_worktree:
         _apply_mission_done_fields(target, notes, verified, now)
         return None
-    return _run_worktree_integration(target, notes, verified, now, root)
+    return _run_worktree_integration(target, notes, verified, now, root_path)
 
 
 def _finalize_done_side_effects(store: TaskStore, root: pathlib.Path, last_task_id: str, report_ctx: tuple, client_factory: Callable) -> tuple:
@@ -591,7 +591,7 @@ def _cmd_mission_done(store: TaskStore, mpath: pathlib.Path, cfg_opts: dict, cli
         _enforce_clean_worktree_for_worker_done(target, mid, verified)
         last_task_id = str(target.get("last_task_id") or "").strip()
         int_res = _apply_integration_outcome(
-            target, notes, verified, utc_now_iso(), ctx={"root": mpath.parent, "gate_runner": cfg_opts.get("gate_runner")}
+            target, notes, verified, utc_now_iso(), root={"root": mpath.parent, "gate_runner": cfg_opts.get("gate_runner")}
         )
         _record_verified_done_memory(target, mpath.parent, verified)
         final_status = str(target.get("status") or "DONE")

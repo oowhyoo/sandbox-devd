@@ -290,6 +290,8 @@ def build_explore_promote_block(mission: dict) -> str:
     """Build concise explore-then-promote escalation rule for standalone non-read-only missions."""
     if not isinstance(mission, dict) or bool(mission.get("read_only")) or str(mission.get("epic_id") or "").strip():
         return ""
+    if str(mission.get("task_type") or "").strip().lower() in _NON_CODE_TASK_TYPES:
+        return ""
     mid = str(mission.get("id") or "M?").strip()
     model = str(mission.get("model") or "helium").strip().lower()
     if model == "helium":
