@@ -54,7 +54,8 @@ from task.router import (
     list_account_snapshots,
     summarize_account_quota,
 )
-from task.service import cmd_new, cmd_read, cmd_rm
+from task.lease_gc import reconcile_live_leases, reconcile_terminal_mission_leases, release_task_lease_quietly
+from task.service import cmd_new, cmd_read
 from task.spool import ensure_spool_dirs, process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, parse_iso_ts, utc_now_iso, write_json_atomic
 
@@ -195,13 +196,6 @@ def _load_efficiency(root: pathlib.Path) -> Optional[dict]:
     return eff if isinstance(eff, dict) else None
 
 
-def _release_lease_quietly(store: TaskStore, task_id: str, client_factory: Callable) -> None:
-    try:
-        cmd_rm(store, task_id, client_factory=client_factory)
-    except TaskError:
-        pass
-
-
 def _record_outcome_once(
     mission: dict,
     helped: bool,
@@ -248,8 +242,31 @@ def _transition_completed_mission(
     if not cfg.dry_run:
         _record_outcome_once(mission, True, store.root)
         if cfg.auto_release_completed:
-            _release_lease_quietly(store, task_id, client_factory)
+            release_task_lease_quietly(store, task_id, client_factory)
     return {"mission_id": str(mission.get("id") or ""), "task_id": task_id, "from": "IN_PROGRESS", "to": "VERIFY_PENDING", "lease_status": "TURN_COMPLETED"}
+
+
+def _transition_non_running_mission(
+    store: TaskStore,
+    mission: dict,
+    task_info: tuple,
+    cfg: DispatcherConfig,
+    client_factory: Callable,
+) -> dict:
+    mid, task_id, status, halt_reason = task_info
+    is_halted = status == "HALTED"
+    attempts = int(mission.get("attempts") or 0)
+    next_st = "HALTED" if (is_halted or attempts >= max(1, int(mission.get("max_attempts") or 3))) else "PENDING"
+    mission["status"] = next_st
+    if is_halted:
+        mission["last_halt_reason"] = halt_reason
+    if not cfg.dry_run:
+        if next_st == "HALTED":
+            kind = "halt_anomaly" if is_halted else "task_failure"
+            summary = halt_reason or (f"mission {mid} halted" if is_halted else f"mission {mid} failed ({status})")
+            _record_outcome_once(mission, False, store.root, _build_failure_event(mission, kind, summary))
+        release_task_lease_quietly(store, task_id, client_factory)
+    return {"mission_id": mid, "task_id": task_id, "from": "IN_PROGRESS", "to": next_st, "lease_status": status}
 
 
 def _reconcile_single_mission(
@@ -267,17 +284,7 @@ def _reconcile_single_mission(
         return None
     if status == "TURN_COMPLETED":
         return _transition_completed_mission(store, mission, task_id, cfg, client_factory)
-    if status == "HALTED":
-        mission.update({"status": "HALTED", "last_halt_reason": halt_reason})
-        if not cfg.dry_run:
-            _record_outcome_once(mission, False, store.root, _build_failure_event(mission, "halt_anomaly", halt_reason or f"mission {mid} halted"))
-        return {"mission_id": mid, "task_id": task_id, "from": "IN_PROGRESS", "to": "HALTED", "lease_status": status}
-    attempts = int(mission.get("attempts") or 0)
-    next_st = "HALTED" if attempts >= max(1, int(mission.get("max_attempts") or 3)) else "PENDING"
-    mission["status"] = next_st
-    if next_st == "HALTED" and not cfg.dry_run:
-        _record_outcome_once(mission, False, store.root, _build_failure_event(mission, "task_failure", halt_reason or f"mission {mid} failed ({status})"))
-    return {"mission_id": mid, "task_id": task_id, "from": "IN_PROGRESS", "to": next_st, "lease_status": status}
+    return _transition_non_running_mission(store, mission, (mid, task_id, status, halt_reason), cfg, client_factory)
 
 
 def _reconcile_terminal_memory_outcomes(doc: dict, root: pathlib.Path, dry_run: bool) -> bool:
@@ -309,6 +316,7 @@ def reconcile_running_missions(
         tr = _reconcile_single_mission(store, mission, cfg, client_factory)
         if tr is not None:
             transitions.append(tr)
+    transitions.extend(reconcile_terminal_mission_leases(store, doc, dry_run=cfg.dry_run, client_factory=client_factory))
     return transitions
 
 
@@ -586,6 +594,7 @@ def _plan_locked_missions(
             return None
         transitions = reconcile_running_missions(store, doc, conf, client_factory=client_factory)
         mem_changed = _reconcile_terminal_memory_outcomes(doc, store.root, conf.dry_run)
+        lease_gc = reconcile_live_leases(store, client_factory=client_factory, missions_doc=doc) if not conf.dry_run else {"reaped": [], "reaped_count": 0, "reaped_task_ids": [], "reaped_lease_ids": [], "grace_skipped": []}
         now_ts = time.time()
         nodes, repo_blocked = _index_missions_with_repo_guard(doc)
         snaps = list_account_snapshots(root=store.root, client_factory=client_factory)
@@ -598,7 +607,7 @@ def _plan_locked_missions(
         repo_blocked.extend(post_blocked)
         if not conf.dry_run and (transitions or dispatched or mem_changed):
             write_missions_compacted(mpath, doc)
-    return transitions, dispatched, repo_blocked, plan, (accounts, snaps), policy
+    return transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc), policy
 
 
 class _NonBlockingFileLock:
@@ -671,7 +680,7 @@ def _dispatch_once_unlocked(
     locked = _plan_locked_missions(store, conf, client_factory, efficiency)
     if locked is None:
         return {"ok": True, "configured": False, "dispatched": [], "wakes_dispatched": [], "scheduling_llm_turns": 0}
-    transitions, dispatched, repo_blocked, plan, (accounts, snaps), policy = locked
+    transitions, dispatched, repo_blocked, plan, (accounts, snaps, lease_gc), policy = locked
     wakes_out = dispatch_wake_events(store, plan.wake_events, accounts, conf, client_factory=client_factory)
     plan_doc = _serialize_plan(plan, policy)
     summary = {
@@ -680,6 +689,7 @@ def _dispatch_once_unlocked(
         "dry_run": conf.dry_run,
         "scheduling_llm_turns": 0,
         "transitions": transitions,
+        "lease_gc": lease_gc,
         "dispatched": dispatched,
         "repo_blocked": repo_blocked,
         "wakes_dispatched": wakes_out,

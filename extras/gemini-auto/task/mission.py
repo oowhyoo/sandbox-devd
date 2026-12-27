@@ -408,7 +408,12 @@ def _apply_mission_done_fields(target: dict, notes: str, verified: bool, now: st
         target["verified_at"] = now
 
 
-def _cmd_mission_done(mpath: pathlib.Path, cfg_opts: dict) -> dict:
+def _cmd_mission_done(
+    store: TaskStore,
+    mpath: pathlib.Path,
+    cfg_opts: dict,
+    client_factory: Callable = UnixLeaseClient,
+) -> dict:
     mid = str(cfg_opts.get("id") or "").strip()
     if not mid:
         raise TaskError("ERR_INVALID_ARGS", "gtask mission done requires <ID>", 2)
@@ -423,10 +428,14 @@ def _cmd_mission_done(mpath: pathlib.Path, cfg_opts: dict) -> dict:
             if mid in set(read_done_ids(fresh)):
                 return {"ok": True, "action": "done", "id": mid, "status": "DONE", "already_done": True}
             raise TaskError("ERR_UNKNOWN_MISSION", f"Unknown mission {mid!r}", 2)
+        last_task_id = str(target.get("last_task_id") or "").strip()
         _apply_mission_done_fields(target, notes, verified, utc_now_iso())
         archived = write_missions_compacted(mpath, fresh)
         done_count = len(read_done_ids(fresh))
-    return {
+    from task.lease_gc import release_task_lease_quietly
+
+    lease_released = release_task_lease_quietly(store, last_task_id, client_factory) if last_task_id else False
+    out = {
         "ok": True,
         "action": "done",
         "id": mid,
@@ -434,7 +443,11 @@ def _cmd_mission_done(mpath: pathlib.Path, cfg_opts: dict) -> dict:
         "verified": verified,
         "archived_count": archived,
         "done_ids_count": done_count,
+        "lease_released": lease_released,
     }
+    if lease_released:
+        out["released_task_id"] = last_task_id
+    return out
 
 
 def _parse_depends_on(raw: object) -> list:
@@ -536,7 +549,7 @@ def cmd_mission(
     if act == "add":
         return _cmd_mission_add(mpath, cfg_opts)
     if act == "done":
-        return _cmd_mission_done(mpath, cfg_opts)
+        return _cmd_mission_done(store, mpath, cfg_opts, client_factory=client_factory)
     if act == "compact":
         return _cmd_mission_compact(mpath)
     doc = read_missions(mpath)
