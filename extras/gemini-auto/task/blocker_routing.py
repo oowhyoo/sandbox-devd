@@ -178,7 +178,7 @@ def _merge_human_action(bucket: dict, blocker_type: str, target: str, detail: Ma
     single_mid = str(detail.get("mission_id") or "").strip()
     if single_mid:
         rec["mission_ids"].add(single_mid)
-    for field in ("account", "vnc_port", "repo", "branch", "staged_count", "unstaged_count", "reason", "status"):
+    for field in ("account", "vnc_port", "vnc_url", "repo", "branch", "staged_count", "unstaged_count", "reason", "status"):
         val = detail.get(field)
         if val not in (None, "", 0):
             rec["details"][field] = val
@@ -192,7 +192,7 @@ def _collect_from_sandboxes(bucket: dict, items: Sequence) -> None:
         if not btype:
             continue
         acct = str(item.get("name") or item.get("account") or "").strip()
-        _merge_human_action(bucket, btype, acct, {"account": acct, "vnc_port": item.get("vnc_port"), "reason": item.get("reason") or item.get("recent_halt_reason") or btype})
+        _merge_human_action(bucket, btype, acct, {"account": acct, "vnc_port": item.get("vnc_port"), "vnc_url": item.get("vnc_url"), "reason": item.get("reason") or item.get("recent_halt_reason") or btype})
 
 
 def _collect_from_anomalies(bucket: dict, items: Sequence) -> None:
@@ -269,11 +269,15 @@ def collect_needs_human_action(sources: Mapping) -> list:
         if mids:
             details["mission_ids"] = mids
         fp = compute_blocker_fingerprint(btype, {"target": target, "details": details})
-        out.append({
+        entry = {
             "blocker_type": btype,
             "target": target,
             "fingerprint": fp,
             "action_hint": _ACTION_HINTS.get(btype, "Human intervention required."),
             "details": details,
-        })
+        }
+        for k in ("account", "vnc_port", "vnc_url"):
+            if k in details:
+                entry[k] = details[k]
+        out.append(entry)
     return out

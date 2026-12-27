@@ -121,7 +121,7 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
             write_json_atomic(root / "missions.json", {
                 "config": {"enabled": True},
                 "missions": [
-                    {"id": "M-DIRTY", "priority": 10, "repo": str(dirty_repo), "status": "PENDING", "title": "Dirty primary checkout"},
+                    {"id": "M-DIRTY", "priority": 10, "repo": str(dirty_repo), "status": "PENDING", "worktree": "off", "title": "Dirty primary checkout"},
                     {"id": "M-DOWNSTREAM", "priority": 20, "repo": str(dirty_repo), "status": "PENDING", "depends_on": ["M-DIRTY"], "title": "Depends on dirty"},
                     {"id": "M-MERGE", "priority": 15, "repo": "~/r2", "status": "NEEDS_MERGE", "worktree_branch": "mission/m-merge", "title": "Ready for human merge"},
                     {"id": "M-CAP", "priority": 25, "repo": "~/r3", "status": "HALTED", "last_halt_reason": "CAPTCHA_HALT", "title": "Halted on captcha"},
