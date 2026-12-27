@@ -61,6 +61,9 @@ class MissionNode:
     run_at: str = ""
     recur: str = ""
     halt_reason: str = ""
+    epic_id: str = ""
+    integration_branch: str = ""
+    progress_file: str = ""
 
 @dataclass(frozen=True)
 class AccountBudget:
@@ -156,17 +159,12 @@ class SchedulePlan:
 
 
 def _opt_float(val: object) -> Optional[float]:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    return max(0.0, min(100.0, float(val)))
-
+    return None if (isinstance(val, bool) or not isinstance(val, (int, float))) else max(0.0, min(100.0, float(val)))
 
 def _norm_worktree(val: object, mission_id: str) -> str:
     if val is True:
         return f"auto:{mission_id}"
-    if val is False or val is None:
-        return ""
-    return str(val).strip()
+    return "" if (val is False or val is None) else str(val).strip()
 
 
 def normalize_lock_scope(raw: str) -> str:
@@ -179,19 +177,22 @@ def normalize_lock_scope(raw: str) -> str:
     return "/".join(parts)
 
 
+def _s(raw: Mapping, key: str, default: str = "") -> str:
+    val = raw.get(key)
+    return str(val).strip() if (val is not None and str(val).strip()) else default
+
 def mission_from_dict(raw: Mapping) -> MissionNode:
-    mid = str(raw.get("id") or "").strip()
+    mid = _s(raw, "id")
     deps = tuple(str(d).strip() for d in (raw.get("depends_on") or ()) if str(d).strip())
     return MissionNode(
-        id=mid, priority=int(raw.get("priority", 50)), repo=str(raw.get("repo") or "").strip(),
-        status=str(raw.get("status") or "PENDING").strip().upper(), model=str(raw.get("model") or "neon").strip().lower(),
-        depends_on=deps, worktree=_norm_worktree(raw.get("worktree"), mid),
-        lock_scope=normalize_lock_scope(str(raw.get("lock_scope") or "")), read_only=bool(raw.get("read_only", False)),
+        id=mid, priority=int(raw.get("priority", 50)), repo=_s(raw, "repo"), status=_s(raw, "status", "PENDING").upper(),
+        model=_s(raw, "model", "neon").lower(), depends_on=deps, worktree=_norm_worktree(raw.get("worktree"), mid),
+        lock_scope=normalize_lock_scope(_s(raw, "lock_scope")), read_only=bool(raw.get("read_only", False)),
         attempts=max(0, int(raw.get("attempts", 0))), max_attempts=max(1, int(raw.get("max_attempts", 3))),
         pin_model=bool(raw.get("pin_model", False)), needs_verification=bool(raw.get("needs_verification", False)),
-        needs_decomposition=bool(raw.get("needs_decomposition", False)),
-        run_at=str(raw.get("run_at") or "").strip(), recur=str(raw.get("recur") or "").strip(),
-        halt_reason=str(raw.get("last_halt_reason") or raw.get("halt_reason") or "").strip(),
+        needs_decomposition=bool(raw.get("needs_decomposition", False)), run_at=_s(raw, "run_at"), recur=_s(raw, "recur"),
+        halt_reason=_s(raw, "last_halt_reason", _s(raw, "halt_reason")), epic_id=_s(raw, "epic_id"),
+        integration_branch=_s(raw, "integration_branch"), progress_file=_s(raw, "progress_file"),
     )
 
 

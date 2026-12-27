@@ -348,6 +348,13 @@ def _build_worker_prompt(
         )
     if repo_state and repo_state.get("dirty") and not worktree:
         notes.append("[dirty_checkout: preserve all pre-existing staged/unstaged user changes untouched; never run git reset/checkout on unrelated files]")
+    epic_bits = [
+        f"{label}={str(mission.get(key) or '').strip()}"
+        for label, key in (("epic", "epic_id"), ("branch", "integration_branch"), ("progress", "progress_file"))
+        if str(mission.get(key) or "").strip()
+    ]
+    if epic_bits:
+        notes.append(f"[Epic Context: {' | '.join(epic_bits)}; read progress ledger before editing and never mutate main/user branch]")
     if memory_block:
         notes.append(str(memory_block).strip())
     parts = [
@@ -624,6 +631,10 @@ def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
         card["run_at"] = run_at
     if recur:
         card["recur"] = recur
+    for epic_key in ("epic_id", "integration_branch", "progress_file"):
+        val = _norm_str(cfg_opts, epic_key)
+        if val:
+            card[epic_key] = val
 
 
 def _build_new_mission_card(cfg_opts: dict) -> tuple:
