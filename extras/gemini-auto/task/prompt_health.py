@@ -251,16 +251,52 @@ def _count_prompt_memory_truncations(prompt: str) -> int:
     return count
 
 
-def _count_rendered_conflicts(prompt: str, objective_text: str) -> int:
+def _extract_prompt_playbook_ids(prompt: str) -> set:
+    ids = set()
+    for line in str(prompt or "").splitlines():
+        if "[Memory Top-" not in line:
+            continue
+        body = _MEMORY_PREFIX_RE.sub("", line.split("[Memory Top-", 1)[-1])
+        if "]" in body and not line.strip().startswith("[Memory Top-"):
+            body = body.split("]", 1)[-1].strip()
+        for seg in body.split(" | "):
+            pid = seg.strip().split(" ", 1)[0].rstrip(":") if seg.strip() else ""
+            if pid:
+                ids.add(pid)
+    return ids
+
+
+def _resolve_injected_playbook_ids(prompt: str, mission: dict, meta: dict) -> set:
+    injected = _extract_prompt_playbook_ids(prompt)
+    for raw in (meta.get("playbook_ids"), mission.get("memory_playbook_ids") if isinstance(mission, dict) else None):
+        if isinstance(raw, (list, tuple, set)):
+            injected.update(str(pid).strip() for pid in raw if str(pid).strip())
+    return injected
+
+
+def _inspect_rendered_conflicts(prompt: str, objective_text: str) -> tuple:
     low = str(prompt or "").lower()
-    hits = 1 if ("[commit_contract:" in low and "commit_deferred" in low) else 0
+    hits = 1 if ("[commit_contract:" in low and "[commit_deferred:" in low) else 0
     contract_on = "[commit_contract:" in low
+    ids = set()
     for line in str(prompt or "").splitlines():
         if "[Memory Top-" not in line:
             continue
         _, conflicts = strip_conflicting_memory_block(line, objective_text, commit_contract_active=contract_on)
         hits += len(conflicts)
-    return hits
+        ids.update(str(c.get("playbook_id") or "").strip() for c in conflicts if isinstance(c, dict) and c.get("playbook_id"))
+    return hits, ids
+
+
+def _collect_scoped_conflicts(prompt: str, objective_text: str, mission: dict, meta: dict) -> tuple:
+    injected_ids = _resolve_injected_playbook_ids(prompt, mission, meta)
+    meta_ids = [
+        str(c.get("playbook_id") or "").strip()
+        for c in (meta.get("conflicts") or [])
+        if isinstance(c, dict) and str(c.get("playbook_id") or "").strip() in injected_ids
+    ]
+    rendered_hits, rendered_ids = _inspect_rendered_conflicts(prompt, objective_text)
+    return len(meta_ids) + rendered_hits, sorted(set(meta_ids) | rendered_ids)
 
 
 def _compute_playbooks_chars(prompt: str) -> int:
@@ -299,9 +335,7 @@ def analyze_prompt_health(
 
     meta = memory_meta if isinstance(memory_meta, dict) else {}
     memory_truncated_count = max(int(meta.get("truncated_count") or 0), _count_prompt_memory_truncations(text))
-    conflicts = list(meta.get("conflicts") or [])
-    instruction_conflict_hits = len(conflicts) + _count_rendered_conflicts(text, f"{objective}\n{done_criteria}")
-    conflict_ids = sorted({str(c.get("playbook_id") or "") for c in conflicts if c.get("playbook_id")})
+    instruction_conflict_hits, conflict_ids = _collect_scoped_conflicts(text, f"{objective}\n{done_criteria}", mission, meta)
     alerts = _compute_health_alerts(prompt_chars, fixed_overhead_chars, memory_truncated_count, instruction_conflict_hits)
     return {
         "mission_id": str(mission.get("id") or ""),

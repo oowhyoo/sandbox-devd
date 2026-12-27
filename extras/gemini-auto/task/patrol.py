@@ -28,7 +28,7 @@ from task.dispatcher import DISPATCHER_STATE_FILE, detect_dispatcher_stale_anoma
 from task.lease_gc import TERMINAL_MISSION_STATES, reclaim_halted_terminal_tasks, reconcile_live_leases, release_task_lease_quietly
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_audit import META_STATE_FILE, META_TITLE, _count_mission_demand, maybe_trigger_reactive_meta_audit
-from task.sentinel import MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, evaluate_l05_sentinel, run_escalation_ladder
+from task.sentinel import MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, evaluate_l05_sentinel, filter_sentinel_after_supervision, run_escalation_ladder
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_with_archive, run_mission_tick
 from task.parity import build_parity_readiness_map, format_patrol_account_row, is_dormant_sandbox, run_idle_parity_gate, wake_dormant_sandboxes
 from task.policy_recovery import handle_patrol_policy_taint
@@ -650,17 +650,18 @@ def _build_patrol_quota_view(root: pathlib.Path, snaps: list, active_tasks: Opti
 
 
 def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_factory: Callable) -> tuple:
+    health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res = state
     if not cfg.get("supervise"):
-        return None, None, None, None, None, None
+        return None, None, None, None, None, None, sentinel_res
     from task.epic_gate import reconcile_epics_final_gate
     from task.primary_commit import prune_resolved_dirty_anomalies, reconcile_needs_merge_missions
 
-    health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res = state
     primary_commit = reconcile_needs_merge_missions(store, opts=cfg.get("primary_commit_opts"), client_factory=client_factory)
     prune_resolved_dirty_anomalies(health_anomalies, primary_commit.get("committed_repos") or [])
     rot_stalls, wake_anoms = prepare_supervision_anomalies(store, health_anomalies, stuck_worker_tabs, acct_quota, client_factory)
     all_reclaimed.extend(rot_stalls)
     supervised = run_mission_tick(store, client_factory=client_factory)
+    sentinel_res = filter_sentinel_after_supervision(sentinel_res, supervised)
     epic_gate = reconcile_epics_final_gate(store, opts=cfg.get("epic_opts"), client_factory=client_factory)
     exc_triggers = collect_exception_triggers(wake_anoms, supervised)
     exception_wake = None
@@ -669,7 +670,7 @@ def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_fa
         exception_wake = wake_exception_handler(store, exc_triggers, opts={"context": exc_ctx}, client_factory=client_factory)
     ladder_ctx = {"sentinel": sentinel_res, "supervised": supervised, "wake_anoms": wake_anoms, "reactive_fn": maybe_trigger_reactive_meta_audit}
     reactive_meta, mini_observer = run_escalation_ladder(store, ladder_ctx, client_factory=client_factory)
-    return supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit
+    return supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit, sentinel_res
 
 def _attach_vnc_state(snaps: list, vnc_ux: dict) -> None:
     for s in snaps:
@@ -748,7 +749,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     dormant_woken = wake_dormant_sandboxes(store.root, snaps, runnable_demand, opts=_resolve_dormant_wake_opts(cfg, client_factory))
     sentinel_ctx = {"snaps": snaps, "acct_quota": acct_quota, "health_anomalies": health_anomalies, "tasks": tasks, "runnable_demand": runnable_demand}
     sentinel_res = evaluate_l05_sentinel(store.root, sentinel_ctx)
-    supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit = _run_patrol_supervision(
+    supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit, sentinel_res = _run_patrol_supervision(
         store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res), client_factory,
     )
     needs_human = _collect_patrol_human_actions(store.root, snaps, sandbox_alerts, health_anomalies, supervised)

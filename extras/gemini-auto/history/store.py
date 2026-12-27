@@ -171,9 +171,12 @@ class HistoryStore:
         idx = index_doc if isinstance(index_doc, dict) else self.load_index()
         rec = idx.get("records", {}).get(chat_id)
         if isinstance(rec, dict) and isinstance(rec.get("exported_complete"), bool):
+            turns = rec.get("exported_turns")
+            if turns is not None and int(turns or 0) <= 0:
+                return False
             return bool(rec["exported_complete"])
         doc = self.load_exported_chat(chat_id)
-        return isinstance(doc, dict) and doc.get("complete") is not False
+        return isinstance(doc, dict) and doc.get("complete") is not False and len(doc.get("turns") or []) > 0
 
     def load_exported_chat(self, chat_id: str) -> Optional[dict]:
         jpath, _ = self.chat_paths(chat_id)

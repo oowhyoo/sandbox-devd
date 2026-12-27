@@ -353,6 +353,54 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
     }
 
 
+def _freshly_dispatched_critic_ids(supervised: Optional[dict]) -> set:
+    if not isinstance(supervised, dict):
+        return set()
+    ids = set()
+    for c in supervised.get("critics_dispatched") or ():
+        if not isinstance(c, dict) or c.get("skipped") or c.get("exhausted"):
+            continue
+        if c.get("triggered") is False or c.get("ok") is False:
+            continue
+        mid = str(c.get("mission_id") or "").strip()
+        if mid:
+            ids.add(mid)
+    return ids
+
+
+def _prune_deadlock_finding(item: object, fresh_ids: set) -> Optional[object]:
+    if not isinstance(item, dict) or item.get("kind") != "verify_pending_critic_deadlock":
+        return item
+    remaining = [str(m).strip() for m in (item.get("mission_ids") or ()) if str(m).strip() not in fresh_ids]
+    remaining = [m for m in remaining if m]
+    if not remaining:
+        return None
+    return {
+        **item,
+        "mission_ids": remaining,
+        "count": len(remaining),
+        "detail": f"{len(remaining)} VERIFY_PENDING mission(s) stalled >=15m without an active Critic: {remaining}",
+    }
+
+
+def filter_sentinel_after_supervision(sentinel_res: Optional[dict], supervised: Optional[dict]) -> Optional[dict]:
+    """Drop verify_pending_critic_deadlock entries for missions that just received a fresh Critic."""
+    if not isinstance(sentinel_res, dict):
+        return sentinel_res
+    fresh_ids = _freshly_dispatched_critic_ids(supervised)
+    if not fresh_ids:
+        return sentinel_res
+    findings = [pruned for item in (sentinel_res.get("findings") or ()) if (pruned := _prune_deadlock_finding(item, fresh_ids)) is not None]
+    reasons = [str(f.get("kind") or "") for f in findings if isinstance(f, dict) and f.get("kind")]
+    return {
+        **sentinel_res,
+        "triggered": bool(findings),
+        "findings": findings,
+        "reasons": reasons,
+        "trigger_reason": f"l05_sentinel:{reasons[0]}" if reasons else "",
+    }
+
+
 def _tally_done_records(records, done_ids: set, skip_ids: set) -> int:
     unnamed = 0
     for rec in records:

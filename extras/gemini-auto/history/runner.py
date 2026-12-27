@@ -105,8 +105,11 @@ def _export_one(client: HistoryClient, store: HistoryStore, cid: str, cfg: dict)
     if status == 200 and doc.get("ok") and isinstance(doc.get("chat"), dict):
         chat = dict(doc["chat"])
         chat["chat_id"] = cid
+        turns = chat.get("turns")
+        if not isinstance(turns, list) or len(turns) == 0:
+            return False, 422, "ERR_EMPTY_EXPORT", f"chat {cid} exported with 0 turns (empty DOM scrape)", {}
         store.save_exported_chat(chat, include_thoughts=cfg["inc_thoughts"])
-        meta = {"turns": len(chat.get("turns") or []), "complete": bool(chat.get("complete", True)), "title": str(chat.get("title") or cid)[:36]}
+        meta = {"turns": len(turns), "complete": bool(chat.get("complete", True)), "title": str(chat.get("title") or cid)[:36]}
         return True, 200, "", "", meta
     st, code, msg = _extract_error(status, doc)
     return False, st, code, msg, {}
