@@ -10,6 +10,7 @@
   const STALE_SOFT_SYNC_BACKOFF_MS = 300000;
   const NEW_CHAT_PROBE_MS = 180000;
   const HOT_PIN_MS = 600000;
+  const PASSIVE_IDLE_CLOSE_MS = 180000;
   const REMOTE_STALL_MS = 120000;
   const DEAD_STREAM_MS = 15000;
   const MAX_RELOADS_PER_HOUR = 6;
@@ -631,6 +632,13 @@
           await chrome.tabs.remove(t.id).catch(() => {});
           byTabId.delete(t.id);
           ctx.emitEvent('non_task_tab_closed', { url: r.url, title: r.title });
+          return;
+        }
+        const idleBaseTs = Math.max(r.attachedTs || 0, r.navTs || 0, r.lastMutTs || 0, r.lastClickTs || 0, r.lastHotTs || 0);
+        if (nonWarmLive.length > 1 && t.id !== sidebarCarrierTabId && r.hasAppShell && !r.isGenerating && !r.anyPendingCard && r.activeStreams.size === 0 && !r.captchaChallenge && r.sidebarPrio === 0 && normUrl(r.url) !== hubNorm && !desiredSet.has(normUrl(r.url)) && !desiredSet.has(normUrl(r.intendedUrl)) && (now - idleBaseTs) >= PASSIVE_IDLE_CLOSE_MS) {
+          await chrome.tabs.remove(t.id).catch(() => {});
+          byTabId.delete(t.id);
+          ctx.emitEvent('idle_passive_tab_closed', { url: r.url, title: r.title, idle_sec: Math.round((now - idleBaseTs) / 1000) });
           return;
         }
       }

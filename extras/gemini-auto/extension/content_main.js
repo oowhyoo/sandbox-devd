@@ -10,6 +10,11 @@
   }
 
   const LAYOUT_CSS = 'chat-window, conversation-container, remy-confirmation-card-v2, model-response:has(remy-confirmation-card-v2), model-response:nth-last-of-type(-n+3), user-query:nth-last-of-type(-n+3) { content-visibility: visible !important; }';
+  const SERVER_PERF_STYLE_ID = 'gaa-server-perf-css';
+  const SERVER_PERF_CSS = [
+    '*, *::before, *::after { animation-duration: 0.001s !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0.001s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }',
+    'model-response:not(:has(remy-confirmation-card-v2)):not(:nth-last-of-type(-n+2)), user-query:not(:nth-last-of-type(-n+2)) { content-visibility: auto !important; contain-intrinsic-size: auto 120px !important; }'
+  ].join('\n');
   const STATE_SEL = 'bard-sidenav, side-navigation-content, mat-sidenav, conversations-list, gem-icon-button.send-button, input-container, .response-container-header-processing-state, a[href*="/app/"]';
   const TASK_DOM_SEL = 'remy-plan-pill, remy-confirmation-card-v2, remy-goal-status-footer, spark-thinking-steps, spark-waiting-for-user-banner';
   const SOFT_SYNC_COOLDOWN_MS = 35000;
@@ -393,6 +398,24 @@
     }
   });
 
+  function syncServerPerfMode() {
+    const root = document.documentElement;
+    if (!root) return;
+    const enable = Boolean(serverState.active) && !isTabCaptchaChallenged();
+    if (enable) {
+      root.dataset.gautoLowPower = '1';
+      if (!document.getElementById(SERVER_PERF_STYLE_ID)) {
+        const st = document.createElement('style');
+        st.id = SERVER_PERF_STYLE_ID;
+        st.textContent = SERVER_PERF_CSS;
+        (document.head || root).appendChild(st);
+      }
+    } else {
+      delete root.dataset.gautoLowPower;
+      document.getElementById(SERVER_PERF_STYLE_ID)?.remove();
+    }
+  }
+
   function syncReflexConfig() {
     const en = isGuardEnabled();
     reflex.setConfig({
@@ -400,6 +423,7 @@
       onlyCommandCards: serverState.active ? false : Boolean(settings.onlyCommandCards),
       delayMs: serverState.active ? 0 : settings.delayMs
     });
+    syncServerPerfMode();
     if (serverState.active) pushStateNow();
     else pushDesktopActivityNow();
   }
@@ -531,6 +555,7 @@
     destroy() {
       instanceDestroyed = true;
       reflex.destroy();
+      try { delete document.documentElement?.dataset?.gautoLowPower; document.getElementById(SERVER_PERF_STYLE_ID)?.remove(); } catch (_) {}
       if (stateTimer) clearTimeout(stateTimer);
       if (phaseTickTimer) clearTimeout(phaseTickTimer);
       if (desktopReportTimer) clearTimeout(desktopReportTimer);
