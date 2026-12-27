@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -70,22 +71,150 @@ type bundleSpec struct {
 	token        string
 }
 
-func mintAndPersistStaticKey(cfgPath string) (string, error) {
-	cfg, err := config.Load(cfgPath, true)
-	if err != nil {
-		return "", err
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func tokenMatchesHash(tok, wantHash string) bool {
+	tok = strings.TrimSpace(tok)
+	wantHash = strings.ToLower(strings.TrimSpace(wantHash))
+	if tok == "" || wantHash == "" {
+		return false
+	}
+	got := sha256Hex(tok)
+	return subtle.ConstantTimeCompare([]byte(got), []byte(wantHash)) == 1
+}
+
+func mintAndPersistStaticKey(cfgPath string, cfg *config.Config) (string, error) {
+	if cfg == nil {
+		loaded, err := config.Load(cfgPath, true)
+		if err != nil {
+			return "", err
+		}
+		cfg = loaded
 	}
 	rawHex, err := config.GenerateSecretHex()
 	if err != nil {
 		return "", err
 	}
 	key := "dvk1_" + rawHex
-	sum := sha256.Sum256([]byte(key))
-	cfg.StaticTokenSHA256 = hex.EncodeToString(sum[:])
+	cfg.StaticTokenSHA256 = sha256Hex(key)
 	if err := config.Save(cfgPath, cfg); err != nil {
 		return "", err
 	}
 	return key, nil
+}
+
+func resolveBundleToken(cfgPath, outPath, explicitToken string, rotate bool) (string, error) {
+	tok := strings.TrimSpace(explicitToken)
+	if tok != "" {
+		if rotate {
+			return "", errors.New("cannot combine --token with --rotate")
+		}
+		return tok, nil
+	}
+	cfg, err := config.Load(cfgPath, true)
+	if err != nil {
+		return "", err
+	}
+	wantHash := strings.TrimSpace(cfg.StaticTokenSHA256)
+	if rotate || wantHash == "" {
+		return mintAndPersistStaticKey(cfgPath, cfg)
+	}
+	if reused, ok := findMatchingStaticToken(wantHash, outPath); ok {
+		return reused, nil
+	}
+	return "", fmt.Errorf("existing static token hash in %s cannot be recovered; pass --token <tok> to reuse it or --rotate to mint a new key", cfgPath)
+}
+
+func findMatchingStaticToken(wantHash, outPath string) (string, bool) {
+	if tok := readTokenFromBundleArchive(outPath); tokenMatchesHash(tok, wantHash) {
+		return tok, true
+	}
+	if tok := readTokenFromClientConfig(defaultClientConfigPath()); tokenMatchesHash(tok, wantHash) {
+		return tok, true
+	}
+	if tok := readTokenFromBundleArchive(defaultRecoveryBundlePath()); tokenMatchesHash(tok, wantHash) {
+		return tok, true
+	}
+	return "", false
+}
+
+func defaultClientConfigPath() string {
+	if p := strings.TrimSpace(os.Getenv("DEVCTL_CONFIG")); p != "" {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".config", "devctl", "config.json")
+}
+
+func defaultRecoveryBundlePath() string {
+	if p := strings.TrimSpace(os.Getenv("DEVD_RECOVERY_BUNDLE")); p != "" {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "backups", "devd", "devctl-sandbox-bundle.tar.gz")
+}
+
+func readTokenFromClientConfig(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var doc struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.Token)
+}
+
+func readTokenFromBundleArchive(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	gzr, err := gzip.NewReader(f)
+	if err != nil {
+		return ""
+	}
+	defer gzr.Close()
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			return ""
+		}
+		if strings.TrimPrefix(hdr.Name, "./") != "devctl-bundle/config.json" {
+			continue
+		}
+		raw, err := io.ReadAll(io.LimitReader(tr, 1<<20))
+		if err != nil {
+			return ""
+		}
+		var doc struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return ""
+		}
+		return strings.TrimSpace(doc.Token)
+	}
 }
 
 func parseCSVURLs(raw string) []string {
@@ -115,11 +244,12 @@ func runBundle(args []string) error {
 	clientArch := fs.String("client-arch", defaultBundleArch(), "target client arch for bundled devctl")
 	outPath := fs.String("out", "", "output .tar.gz bundle path")
 	tokFlag := fs.String("token", "", "optional pre-issued token")
+	rotateFlag := fs.Bool("rotate", false, "rotate and persist a new static token in server config.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*baseURL) == "" || strings.TrimSpace(*outPath) == "" {
-		return errors.New("usage: devd bundle --base-url <url> --out <bundle.tar.gz> [--fallback-urls <u1,u2>] [--client-os linux] [--client-arch amd64] [--config <path>] [--token <tok>]")
+		return errors.New("usage: devd bundle --base-url <url> --out <bundle.tar.gz> [--fallback-urls <u1,u2>] [--client-os linux] [--client-arch amd64] [--config <path>] [--token <tok>] [--rotate]")
 	}
 	cfgPath, err := resolveConfigPath(*cfgFlag)
 	if err != nil {
@@ -129,11 +259,9 @@ func runBundle(args []string) error {
 	if err != nil {
 		return err
 	}
-	tok := strings.TrimSpace(*tokFlag)
-	if tok == "" {
-		if tok, err = mintAndPersistStaticKey(cfgPath); err != nil {
-			return err
-		}
+	tok, err := resolveBundleToken(cfgPath, *outPath, *tokFlag, *rotateFlag)
+	if err != nil {
+		return err
 	}
 	entryName := "devctl-bundle/devctl"
 	if strings.EqualFold(strings.TrimSpace(*clientOS), "windows") {

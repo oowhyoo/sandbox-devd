@@ -55,6 +55,7 @@ pwsh -ExecutionPolicy Bypass -File .\ops\setup-host.ps1 `
 
 ## 4. Token Lifecycle & Emergency Revocation
 
+- Export/refresh client bundle without rotating the host key (reuses existing static token by default): `devd bundle --base-url <url> --out <path.tar.gz>` (pass `--rotate` to explicitly mint and persist a new static key)
 - Mint or replace permanent static key: `devd token static`
 - Mint short-lived session token (1s–168h): `devd token issue --ttl 12h`
 - Revoke all active keys & tokens immediately (hot-reloaded without restarting `devd`): `devd token rotate`
