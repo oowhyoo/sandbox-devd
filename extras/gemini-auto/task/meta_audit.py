@@ -6,6 +6,12 @@ from typing import Callable, Optional
 from swarm.lease_client import UnixLeaseClient
 from task.blocker_routing import all_repo_blocks_human_authority, is_human_authority_blocker
 from task.memory import get_memory_summary, run_memory_maintenance
+from task.meta_efficacy import (
+    DEFAULT_MAX_BATCH_RUNS_24H, DEFAULT_MAX_REACTIVE_RUNS_24H, EFFICACY_VERIFY_DELAY_SEC,
+    L3_ROLLING_WINDOW_SEC, capture_friction_snapshot, check_rolling_budget,
+    enrich_pending_infra_card, enqueue_or_enrich_infra_finding, evaluate_post_merge_efficacy,
+    prune_window_timestamps, record_pre_merge_baseline, record_rolling_run,
+)
 from task.mission import _is_self_infra_card, read_missions_with_archive
 from task.schedule import is_time_deferred
 from task.service import cmd_new, cmd_read, cmd_rm
@@ -55,7 +61,11 @@ def _default_state() -> dict:
     return {
         "enabled": True,
         "max_runs": DEFAULT_MAX_RUNS,
+        "max_batch_runs_24h": DEFAULT_MAX_BATCH_RUNS_24H,
+        "max_reactive_runs_24h": DEFAULT_MAX_REACTIVE_RUNS_24H,
         "runs_completed": 0,
+        "batch_run_timestamps": [],
+        "reactive_run_timestamps": [],
         "min_interval_sec": DEFAULT_MIN_INTERVAL_SEC,
         "reactive_cooldown_sec": DEFAULT_REACTIVE_COOLDOWN_SEC,
         "last_run_ts": 0,
@@ -63,6 +73,7 @@ def _default_state() -> dict:
         "last_l3_user_done_count": 0,
         "critic_runs": 0,
         "critic_history": {},
+        "efficacy_records": [],
     }
 
 
@@ -223,24 +234,11 @@ def compute_system_efficiency_metrics(
     eff_min_conc = _effective_min_concurrency(distinct_repos)
     if not rows:
         return {
-            "window_sec": window_sec,
-            "samples": 0,
-            "demand_samples": 0,
-            "drained_samples": 0,
-            "unknown_samples": 0,
-            "avg_concurrency": 0.0,
-            "demand_avg_concurrency": 0.0,
-            "effective_min_concurrency": eff_min_conc,
-            "distinct_runnable_repos": distinct_repos,
-            "idle_ratio": 0.0,
-            "demand_idle_ratio": 0.0,
-            "drained_idle_ratio": 0.0,
-            "runnable_demand": demand_cnt,
-            "quiescent": quiescent,
-            "turns_5h_total": 0,
-            "done_missions": done_cnt,
-            "total_missions": total_cnt,
-            "efficiency_alert": False,
+            "window_sec": window_sec, "samples": 0, "demand_samples": 0, "drained_samples": 0, "unknown_samples": 0,
+            "avg_concurrency": 0.0, "demand_avg_concurrency": 0.0, "effective_min_concurrency": eff_min_conc,
+            "distinct_runnable_repos": distinct_repos, "idle_ratio": 0.0, "demand_idle_ratio": 0.0,
+            "drained_idle_ratio": 0.0, "runnable_demand": demand_cnt, "quiescent": quiescent,
+            "turns_5h_total": 0, "done_missions": done_cnt, "total_missions": total_cnt, "efficiency_alert": False,
         }
     counts, demand_counts, drained_samples, drained_idle, unknown_samples = _partition_demand_samples(rows)
     avg_conc, idle_ratio = _ratio_and_avg(counts)
@@ -252,23 +250,12 @@ def compute_system_efficiency_metrics(
         and (demand_avg_conc < eff_min_conc or demand_idle_ratio > MAX_HEALTHY_IDLE_RATIO)
     )
     return {
-        "window_sec": window_sec,
-        "samples": len(rows),
-        "demand_samples": len(demand_counts),
-        "drained_samples": drained_samples,
-        "unknown_samples": unknown_samples,
-        "avg_concurrency": avg_conc,
-        "demand_avg_concurrency": demand_avg_conc,
-        "effective_min_concurrency": eff_min_conc,
-        "distinct_runnable_repos": distinct_repos,
-        "idle_ratio": idle_ratio,
-        "demand_idle_ratio": demand_idle_ratio,
-        "drained_idle_ratio": drained_idle_ratio,
-        "runnable_demand": demand_cnt,
-        "quiescent": quiescent,
-        "turns_5h_total": _sum_turns_5h(rows[-1]),
-        "done_missions": done_cnt,
-        "total_missions": total_cnt,
+        "window_sec": window_sec, "samples": len(rows), "demand_samples": len(demand_counts),
+        "drained_samples": drained_samples, "unknown_samples": unknown_samples, "avg_concurrency": avg_conc,
+        "demand_avg_concurrency": demand_avg_conc, "effective_min_concurrency": eff_min_conc,
+        "distinct_runnable_repos": distinct_repos, "idle_ratio": idle_ratio, "demand_idle_ratio": demand_idle_ratio,
+        "drained_idle_ratio": drained_idle_ratio, "runnable_demand": demand_cnt, "quiescent": quiescent,
+        "turns_5h_total": _sum_turns_5h(rows[-1]), "done_missions": done_cnt, "total_missions": total_cnt,
         "efficiency_alert": alert,
     }
 
@@ -419,9 +406,13 @@ def _accumulate_audit_record(summary: dict, rec: dict) -> None:
         summary["excluded_client_timing"] += 1
         return
     summary["records_analyzed"] += 1
-    if _is_policy_deny_record(rec):
+    is_deny = _is_policy_deny_record(rec)
+    is_nz = _is_nonzero_exit(rec)
+    if is_deny:
         summary["policy_denies"] += 1
-    if not _is_nonzero_exit(rec):
+    if is_deny or is_nz:
+        summary["error_records"] += 1
+    if not is_nz:
         return
     summary["nonzero_exits"] += 1
     tool_name = str(rec.get("tool") or rec.get("cmd") or "").strip()
@@ -437,6 +428,7 @@ def summarize_devd_audit(audit_path: pathlib.Path = DEFAULT_DEVD_AUDIT_PATH, max
         "excluded_client_timing": 0,
         "policy_denies": 0,
         "nonzero_exits": 0,
+        "error_records": 0,
         "edit_failures": 0,
     }
     if not audit_path.is_file() or max_lines <= 0:
@@ -590,7 +582,7 @@ def _build_meta_prompt(
         metric_line,
         "STAGE 1 (Read-Only Snapshot): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`) to inspect sandboxes, idle/expiring quota, TURN_COMPLETED lease bloat, VERIFY_PENDING queues, and patrol/dispatcher health.",
         "STAGE 2 (Silent-Friction & Drift Audit): (a) Compare recent DONE/retried worker traces (`~/.local/bin/devctl -- gtask export <task_id>`) against ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\") to flag POLICY_DECISION_DENY, cold-start path/warmup waste, and high-churn retries; (b) inspect `git log`, normalized quota ROI in quota_state.json, idle account headroom, and systemd vs. control-plane.md drift; (c) flag bloated/drifting SKILL.md or AGENTS.md (changelogs, --help caches, no-ops).",
-        f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20, respecting the hard <=20% self-infra queue cap; never P5-P15) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic (modularity/logic reduction, dead-code removal, scheduler/quota/token tuning, drift fixes, telemetry/spool observability); (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
+        f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20, respecting the hard <=20% self-infra queue cap; never P5-P15) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic; when the <=20% cap blocks a new card, append concise `l3_evidence` notes onto matching PENDING infra cards instead of dropping findings; (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
         "Guardrails: never touch live devd; never restart containers; never bypass hooks or CAPTCHA/login; never delete user data.",
     ])
 
@@ -640,11 +632,18 @@ def maybe_trigger_reactive_meta_audit(
     if not state.get("enabled"):
         return None
     now_ts = time.time()
+    ok_budget, budget_info = check_rolling_budget(state, "reactive", now_ts)
+    if not ok_budget:
+        return {**budget_info, "trigger": trigger}
     cooldown = _compute_reactive_cooldown(state, trigger)
     last_ts = max(float(state.get("last_reactive_ts") or 0), float(state.get("last_run_ts") or 0))
     if (now_ts - last_ts) < cooldown:
         return {"skipped": True, "reason": "reactive_cooldown", "trigger": trigger, "cooldown_sec": cooldown}
-    out = cmd_meta_audit(store, force=True, model="helium", reason=trigger, client_factory=client_factory)
+    out = run_trajectory_audit(
+        store,
+        opts={"force": True, "model": "helium", "reason": trigger, "run_kind": "reactive", "now_ts": now_ts},
+        client_factory=client_factory,
+    )
     if out.get("ok") and not out.get("skipped"):
         def _mark_reactive(fresh: dict) -> None:
             same = str(fresh.get("last_reactive_trigger") or "") == trigger
@@ -656,20 +655,15 @@ def maybe_trigger_reactive_meta_audit(
     return out
 
 
-def _l3_gate_skip(state: dict, l3_metrics: dict, force: bool) -> Optional[dict]:
+def _l3_gate_skip(state: dict, l3_metrics: dict, force: bool, now_ts: float, run_kind: str = "batch") -> Optional[dict]:
     runs = int(state.get("runs_completed") or 0)
-    max_runs = int(state.get("max_runs") or DEFAULT_MAX_RUNS)
     if force:
         return None
-    if not state.get("enabled") or runs >= max_runs:
-        return {
-            "ok": True,
-            "triggered": False,
-            "skipped": True,
-            "reason": "disabled_or_max_runs",
-            "runs_completed": runs,
-            "max_runs": max_runs,
-        }
+    if not state.get("enabled"):
+        return {"ok": True, "triggered": False, "skipped": True, "reason": "disabled", "runs_completed": runs}
+    ok_budget, budget_info = check_rolling_budget(state, run_kind, now_ts)
+    if not ok_budget:
+        return {**budget_info, "runs_completed": runs}
     if not l3_metrics.get("due"):
         return {
             "ok": True,
@@ -677,25 +671,28 @@ def _l3_gate_skip(state: dict, l3_metrics: dict, force: bool) -> Optional[dict]:
             "skipped": True,
             "reason": "batch_threshold_not_met",
             "runs_completed": runs,
-            "max_runs": max_runs,
+            "batch_runs_24h": budget_info["runs_24h"],
+            "max_batch_runs_24h": budget_info["max_runs_24h"],
             "l3_metrics": l3_metrics,
         }
     return None
 
 
 def _record_l3_run(spath: pathlib.Path, now_ts: float, res: dict, meta: dict) -> dict:
+    run_kind = str(meta.get("run_kind") or "batch")
+
     def _updater(fresh: dict) -> None:
         fresh["runs_completed"] = int(fresh.get("runs_completed") or 0) + 1
         fresh["last_run_ts"] = int(now_ts)
         fresh["last_run_at"] = utc_now_iso()
         fresh["last_task_id"] = res.get("task_id")
         fresh["last_reason"] = meta["reason"]
-        fresh["last_l3_user_done_count"] = meta["l3_metrics"]["user_done_count"]
+        if run_kind != "reactive":
+            fresh["last_l3_user_done_count"] = meta["l3_metrics"]["user_done_count"]
         fresh["last_first_pass_rate"] = meta["l3_metrics"]["first_pass_rate"]
         fresh["last_metrics"] = meta["metrics"]
         fresh["last_memory"] = meta["mem_summary"]
-        if fresh["runs_completed"] >= int(fresh.get("max_runs") or DEFAULT_MAX_RUNS):
-            fresh["enabled"] = False
+        record_rolling_run(fresh, run_kind, now_ts)
 
     return _update_meta_state(spath, _updater)
 
@@ -724,7 +721,8 @@ def run_trajectory_audit(
         batch_size=int(cfg.get("batch_size") or L3_BATCH_USER_MISSIONS),
         first_pass_threshold=float(cfg.get("first_pass_threshold") or L3_FIRST_PASS_RATE_THRESHOLD),
     )
-    skip = _l3_gate_skip(state, l3_metrics, force)
+    run_kind = str(cfg.get("run_kind") or "batch").strip().lower()
+    skip = _l3_gate_skip(state, l3_metrics, force, now_ts, run_kind=run_kind)
     if skip is not None:
         return skip
     busy, rotated = _prepare_sentinel(store, client_factory)
@@ -736,6 +734,10 @@ def run_trajectory_audit(
     mem_summary = get_memory_summary(root=store.root)
     audit_path = pathlib.Path(cfg["devd_audit_path"]) if cfg.get("devd_audit_path") else DEFAULT_DEVD_AUDIT_PATH
     devd_audit = summarize_devd_audit(audit_path)
+    efficacy = evaluate_post_merge_efficacy(store.root, now_ts=now_ts, devd_audit_path=audit_path)
+    prompt = _build_meta_prompt(store.root, int(state.get("runs_completed") or 0) + 1, reason=reason, metrics=metrics, memory_summary=mem_summary)
+    if efficacy["evaluated"] or efficacy["pending_count"]:
+        prompt += f" EFFICACY_2H: evaluated={len(efficacy['evaluated'])} improved={efficacy['improved_count']} regressed={efficacy['regressed_count']} pending={efficacy['pending_count']}."
     task_opts = {
         "auto": True,
         "model": str(cfg.get("model") or "helium").strip().lower(),
@@ -745,24 +747,19 @@ def run_trajectory_audit(
         "role": "meta_audit",
         "idle": "45m",
         "max_steers": 10,
-        "prompt": _build_meta_prompt(
-            store.root,
-            int(state.get("runs_completed") or 0) + 1,
-            reason=reason,
-            metrics=metrics,
-            memory_summary=mem_summary,
-        ),
+        "prompt": prompt,
     }
     try:
         res = cmd_new(store, task_opts, client_factory=client_factory)
     except TaskError as exc:
         return {"ok": False, "triggered": False, "error": exc.code, "message": exc.message}
-    updated = _record_l3_run(spath, now_ts, res, {"reason": reason, "l3_metrics": l3_metrics, "metrics": metrics, "mem_summary": mem_summary})
+    updated = _record_l3_run(spath, now_ts, res, {"reason": reason, "run_kind": run_kind, "l3_metrics": l3_metrics, "metrics": metrics, "mem_summary": mem_summary})
     return {
         "ok": True,
         "triggered": True,
         "skipped": False,
         "run": updated["runs_completed"],
+        "run_kind": run_kind,
         "trigger": reason,
         "task_id": res.get("task_id"),
         "account": res.get("account"),
@@ -772,6 +769,7 @@ def run_trajectory_audit(
         "metrics": metrics,
         "l3_metrics": l3_metrics,
         "devd_audit": devd_audit,
+        "efficacy": efficacy,
         "memory": mem_summary,
         "memory_maintenance": mem_maint,
     }

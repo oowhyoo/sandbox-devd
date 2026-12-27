@@ -25,6 +25,16 @@ DEFAULT_REHAB_MIN_HITS = 4
 DEFAULT_REHAB_MIN_HELP_RATE = 0.50
 
 _PROMOTABLE_KINDS = ("policy_deny", "task_failure", "reopened", "halt_anomaly", "quota_waste")
+EXTERNAL_INFRA_HALT_REASONS = (
+    "captcha_challenge",
+    "auth_required",
+    "bridge_ws_disconnected",
+)
+
+
+def is_external_infra_halt(reason: object = "", detail: object = "") -> bool:
+    blob = f"{reason or ''} {detail or ''}".lower()
+    return any(tok in blob for tok in EXTERNAL_INFRA_HALT_REASONS)
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_./-]*", re.IGNORECASE)
 _STOPWORDS = frozenset({
     "the", "and", "for", "with", "from", "into", "that", "this", "only", "your",
@@ -335,8 +345,6 @@ def _upsert_distilled_playbook(doc: dict, distilled: dict, event: dict, now_iso:
         existing["tags"] = sorted(set((existing.get("tags") or []) + distilled["tags"]))[:12]
         existing["recurrence"] = int(existing.get("recurrence") or 1) + 1
         existing["updated_at"] = now_iso
-        existing["active"] = True
-        existing.pop("pruned_reason", None)
         return str(existing.get("id") or ""), False
     pb_id = _next_reflexion_id(playbooks)
     playbooks.append({
@@ -372,6 +380,21 @@ def _prune_reason(pb: dict, now_ts: float, cfg: dict) -> str:
     if ref_ts is not None and helped == 0 and (now_ts - ref_ts) >= (stale_days * 86400):
         return f"stale_unused (>{stale_days}d)"
     return ""
+
+
+def _revert_hits_in_doc(doc: dict, wanted: set, now_iso: str) -> list:
+    updated = []
+    for pb in doc["playbooks"]:
+        pid = str(pb.get("id") or "")
+        if pid not in wanted:
+            continue
+        hits = max(0, int(pb.get("hits") or 0))
+        helped = max(0, int(pb.get("helped") or 0))
+        if hits > helped:
+            pb["hits"] = hits - 1
+            pb["updated_at"] = now_iso
+            updated.append(pid)
+    return updated
 
 
 def _apply_feedback_to_playbook(pb: dict, helped: bool, increment_hits: bool, now_iso: str) -> None:
@@ -484,6 +507,19 @@ class MemoryStore:
                 write_json_atomic(self.playbooks_path, doc)
         return {"updated": updated}
 
+    def revert_hits(self, playbook_ids: list) -> dict:
+        wanted = {str(pid) for pid in (playbook_ids or []) if str(pid)}
+        if not wanted:
+            return {"updated": []}
+        now_iso = utc_now_iso()
+        with _FileLock(self.lock_path):
+            doc = _read_playbooks_doc(self.playbooks_path)
+            updated = _revert_hits_in_doc(doc, wanted, now_iso)
+            if updated:
+                doc["updated_at"] = now_iso
+                write_json_atomic(self.playbooks_path, doc)
+        return {"updated": updated}
+
     def record_feedback(self, playbook_ids: list, helped: bool, increment_hits: bool = False) -> dict:
         wanted = {str(pid) for pid in (playbook_ids or []) if str(pid)}
         if not wanted:
@@ -517,9 +553,19 @@ class MemoryStore:
             "avoidance_rule": distilled["rule"],
             "fingerprint": distilled["fingerprint"],
         }
+        external_halt = is_external_infra_halt(
+            event.get("halt_reason") or event.get("summary"),
+            event.get("detail"),
+        )
+        if external_halt:
+            episode["external_infra_halt"] = True
         promoted_id = ""
         created = False
-        should_promote = bool(promote) and (kind in _PROMOTABLE_KINDS or bool(event.get("avoidance_rule")))
+        should_promote = (
+            bool(promote)
+            and not external_halt
+            and (kind in _PROMOTABLE_KINDS or bool(event.get("avoidance_rule")))
+        )
         with _FileLock(self.lock_path):
             episodes = _read_episodes_list(self.episodes_path, limit=max_episodes)
             episodes.append(episode)
@@ -600,6 +646,27 @@ def record_mission_outcome(
     failure_event: Optional[dict] = None,
 ) -> dict:
     store = MemoryStore(root=root)
+    is_ext_halt = (
+        not helped
+        and isinstance(failure_event, dict)
+        and is_external_infra_halt(
+            failure_event.get("halt_reason") or failure_event.get("summary"),
+            failure_event.get("detail"),
+        )
+    )
+    if is_ext_halt:
+        reverted = store.revert_hits(playbook_ids)
+        episode_res = store.record_episode(failure_event, promote=False)
+        return {
+            "feedback": {
+                "updated": [],
+                "helped": False,
+                "exempt_external_halt": True,
+                "reverted_hits": reverted["updated"],
+            },
+            "episode": episode_res,
+            "exempt_external_halt": True,
+        }
     feedback = store.record_feedback(playbook_ids=playbook_ids, helped=helped)
     episode_res = None
     if not helped and isinstance(failure_event, dict):

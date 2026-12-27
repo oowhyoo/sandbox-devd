@@ -518,15 +518,27 @@ class MemoryWiringAndConvergenceTest(unittest.TestCase):
             pb_after_first = json.loads((memory_dir_path(root) / PLAYBOOKS_FILE).read_text(encoding="utf-8"))
             self.assertEqual(pb_after_first["playbooks"][0]["helped"], 1)
 
-            # Second tick reconciles M_OK -> VERIFY_PENDING and records helped once more (helped == 2).
+            # Second tick reconciles M_OK -> VERIFY_PENDING and MUST defer helped=True until verified DONE.
             dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1), client_factory=factory)
             pb_after_second = json.loads((memory_dir_path(root) / PLAYBOOKS_FILE).read_text(encoding="utf-8"))
-            self.assertEqual(pb_after_second["playbooks"][0]["helped"], 2)
+            self.assertEqual(pb_after_second["playbooks"][0]["helped"], 1)
 
-            # Third tick must not double-count.
+            # Transition M_OK to verified DONE; next tick credits helped once (helped == 2).
+            mdoc = json.loads((root / "missions.json").read_text(encoding="utf-8"))
+            for item in mdoc["missions"]:
+                if item.get("id") == "M_OK":
+                    item["status"] = "DONE"
+                    item["verified"] = True
+            write_json_atomic(root / "missions.json", mdoc)
+
             dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1), client_factory=factory)
             pb_after_third = json.loads((memory_dir_path(root) / PLAYBOOKS_FILE).read_text(encoding="utf-8"))
             self.assertEqual(pb_after_third["playbooks"][0]["helped"], 2)
+
+            # Fourth tick must not double-count.
+            dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1), client_factory=factory)
+            pb_after_fourth = json.loads((memory_dir_path(root) / PLAYBOOKS_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(pb_after_fourth["playbooks"][0]["helped"], 2)
 
     def test_failure_records_episode_and_distills_avoidance_playbook(self):
         with tempfile.TemporaryDirectory() as td:

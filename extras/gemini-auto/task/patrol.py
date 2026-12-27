@@ -41,6 +41,7 @@ from task.router import (
     summarize_account_quota,
 )
 from task.service import cmd_ls, cmd_prune, cmd_read, cmd_rm
+from task.skills_sync import auto_sync_idle_sandboxes
 from task.spool import process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, task_title_match_rank, utc_now_iso, write_json_atomic, write_text_atomic
 from task.vnc_ux import clear_recovered_captcha_cooldowns, is_account_challenged, reconcile_challenge_vnc
@@ -746,6 +747,7 @@ def cmd_patrol(
     spool_summary = process_spool_inbox(store.root)
     readiness_map = build_parity_readiness_map(snaps)
     parity = run_idle_parity_gate(store.root, snaps, opts=cfg.get("parity_opts"))
+    skills_sync = auto_sync_idle_sandboxes(store, snaps, opts=cfg.get("skills_sync_opts"), client_factory=client_factory)
     acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps)
     portfolio_patrol = _maybe_run_portfolio(store, snaps, cfg)
     supervised, exception_wake, reactive_meta = _run_patrol_supervision(
@@ -757,6 +759,7 @@ def cmd_patrol(
         "ts": utc_now_iso(),
         "accounts": [format_patrol_account_row(s, acct_quota, readiness_map) for s in snaps],
         "parity": parity,
+        "skills_sync": skills_sync,
         "pacing": pacing_summary,
         "routing_deferrals": routing_deferrals,
         "sandbox_alerts": sandbox_alerts,

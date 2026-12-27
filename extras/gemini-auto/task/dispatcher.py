@@ -220,6 +220,7 @@ def _build_failure_event(mission: dict, kind: str, summary: str) -> dict:
         "mission_id": str(mission.get("id") or ""),
         "task_id": str(mission.get("last_task_id") or ""),
         "repo": str(mission.get("repo") or ""),
+        "halt_reason": str(mission.get("last_halt_reason") or summary),
         "summary": summary,
         "tags": list(mission.get("tags") or []) if isinstance(mission.get("tags"), list) else [],
     }
@@ -241,10 +242,8 @@ def _transition_completed_mission(
     client_factory: Callable,
 ) -> dict:
     mission.update({"status": "VERIFY_PENDING", "needs_verification": True, "completed_at": utc_now_iso()})
-    if not cfg.dry_run:
-        _record_outcome_once(mission, True, store.root)
-        if cfg.auto_release_completed:
-            release_task_lease_quietly(store, task_id, client_factory)
+    if not cfg.dry_run and cfg.auto_release_completed:
+        release_task_lease_quietly(store, task_id, client_factory)
     return {"mission_id": str(mission.get("id") or ""), "task_id": task_id, "from": "IN_PROGRESS", "to": "VERIFY_PENDING", "lease_status": "TURN_COMPLETED"}
 
 
@@ -297,7 +296,7 @@ def _reconcile_terminal_memory_outcomes(doc: dict, root: pathlib.Path, dry_run: 
         if not isinstance(mission, dict) or mission.get("memory_outcome_recorded") is not False:
             continue
         st = str(mission.get("status") or "").upper()
-        if st == "DONE":
+        if st == "DONE" and mission.get("verified") is not False:
             changed = _record_outcome_once(mission, True, root) or changed
         elif st in ("FAILED", "PARKED_NEEDS_DECISION"):
             note = str(mission.get("last_halt_reason") or mission.get("notes") or f"mission {mission.get('id', '')} {st.lower()}")

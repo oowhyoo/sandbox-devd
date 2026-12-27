@@ -515,13 +515,47 @@ def _enforce_clean_worktree_for_worker_done(target: dict, mid: str, verified: bo
             2,
         )
 
-def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str) -> Optional[dict]:
+def _record_verified_done_memory(target: dict, root: pathlib.Path, verified: bool) -> None:
+    if not verified or str(target.get("status") or "").upper() != "DONE":
+        return
+    if target.get("memory_outcome_recorded") is not False:
+        return
+    pb_ids = [str(pid) for pid in (target.get("memory_playbook_ids") or []) if str(pid)]
+    if not pb_ids:
+        return
+    from task.memory import record_mission_outcome
+
+    record_mission_outcome(pb_ids, helped=True, root=root)
+    target["memory_outcome_recorded"] = True
+
+
+def _apply_integration_outcome(
+    target: dict,
+    notes: str,
+    verified: bool,
+    now: str,
+    root: Optional[pathlib.Path] = None,
+) -> Optional[dict]:
     if not verified or not str(target.get("worktree_branch") or "").strip():
         _apply_mission_done_fields(target, notes, verified, now)
         return None
+    pre_merge = None
+    if root is not None:
+        from task.meta_efficacy import capture_friction_snapshot
+
+        pre_merge = capture_friction_snapshot(root)
     int_res = integrate_verified_mission(target)
     if int_res.get("status") != "SKIPPED":
         target["integration"] = int_res
+    if int_res.get("status") == "INTEGRATED" and root is not None:
+        from task.meta_efficacy import record_pre_merge_baseline
+
+        record_pre_merge_baseline(
+            root,
+            str(target.get("id") or ""),
+            integrated_sha=str(int_res.get("integrated_sha") or ""),
+            opts={"pre_merge": pre_merge},
+        )
     if int_res.get("status") == "NEEDS_MERGE":
         target["status"] = "NEEDS_MERGE"
         target["verified"] = True
@@ -570,7 +604,8 @@ def _cmd_mission_done(
             raise TaskError("ERR_UNKNOWN_MISSION", f"Unknown mission {mid!r}", 2)
         _enforce_clean_worktree_for_worker_done(target, mid, verified)
         last_task_id = str(target.get("last_task_id") or "").strip()
-        int_res = _apply_integration_outcome(target, notes, verified, utc_now_iso())
+        int_res = _apply_integration_outcome(target, notes, verified, utc_now_iso(), root=mpath.parent)
+        _record_verified_done_memory(target, mpath.parent, verified)
         final_status = str(target.get("status") or "DONE")
         report_snapshot = dict(target)
         archived = write_missions_compacted(mpath, fresh)
