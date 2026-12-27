@@ -1,15 +1,19 @@
 import datetime
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 
 from task.dag_kernel import _efficiency_alert_active
 from task.meta_audit import (
+    AGENT_DOC_AUDIT_ITEMS,
     CRITIC_ROLE,
     _build_meta_prompt,
+    build_critic_prompt,
     cmd_meta_audit,
     compute_system_efficiency_metrics,
+    detect_modified_agent_docs,
     run_trajectory_audit,
     should_trigger_critic,
     summarize_devd_audit,
@@ -216,6 +220,68 @@ class TestL2CriticAndL3TrajectoryMiner(unittest.TestCase):
             self.assertTrue(res_retry["triggered"])
             self.assertEqual(res_retry["reason"], "attempt_gte_2")
             self.assertEqual(len(stubs["pro"].created), 2)
+
+    def test_l2_critic_injects_writing_for_agents_audit_only_on_agent_doc_diffs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            root.mkdir(parents=True)
+            _setup_accounts(root, names=("pro",))
+            store = TaskStore(root=root)
+            stubs = {"pro": _AcctStub("pro")}
+            cf = _FakeClient(stubs)
+
+            # Non-doc diff omits AGENT-DOC AUDIT
+            res_code = trigger_critic(
+                store,
+                {"id": "CODE-1", "status": "VERIFY_PENDING", "attempts": 1, "repo": td, "changed_files": ["task/meta_audit.py"]},
+                client_factory=cf,
+            )
+            self.assertTrue(res_code["triggered"])
+            self.assertFalse(res_code["agent_doc_audit"])
+            self.assertEqual(res_code["modified_agent_docs"], [])
+            self.assertNotIn("AGENT-DOC AUDIT", stubs["pro"].created[0][1])
+
+            # Real Git repo on mission branch modifying SKILL.md and AGENTS.md triggers 6-item audit
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+            git_env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "t@example.com",
+            }
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "checkout", "-b", "mission/doc-1"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "skill").mkdir()
+            (repo / "skill" / "SKILL.md").write_text("# Skill\n", encoding="utf-8")
+            subprocess.run(["git", "add", "skill/SKILL.md"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add skill"], cwd=str(repo), check=True, capture_output=True, env=git_env)
+            (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+
+            detected = detect_modified_agent_docs({"worktree_path": str(repo)})
+            self.assertEqual(detected, ["AGENTS.md", "skill/SKILL.md"])
+
+            res_doc = trigger_critic(
+                store,
+                {"id": "DOC-2", "status": "VERIFY_PENDING", "attempts": 1, "worktree_path": str(repo)},
+                client_factory=cf,
+            )
+            self.assertTrue(res_doc["triggered"])
+            self.assertTrue(res_doc["agent_doc_audit"])
+            self.assertEqual(res_doc["modified_agent_docs"], ["AGENTS.md", "skill/SKILL.md"])
+            prompt_doc = stubs["pro"].created[1][1]
+            self.assertIn("AGENT-DOC AUDIT", prompt_doc)
+            self.assertIn("writing-for-agents checklist", prompt_doc)
+            self.assertIn("AGENTS.md, skill/SKILL.md", prompt_doc)
+            for item in AGENT_DOC_AUDIT_ITEMS:
+                self.assertIn(item, prompt_doc)
+
+            # Direct build_critic_prompt with empty changed_files stays clean
+            clean_prompt = build_critic_prompt({"id": "CLEAN-1", "repo": str(repo)}, root, changed_files=["app/bridge.py"])
+            self.assertNotIn("AGENT-DOC AUDIT", clean_prompt)
 
     def test_l3_trajectory_miner_never_fires_on_idle_or_wall_clock_ticks(self):
         with tempfile.TemporaryDirectory() as td:

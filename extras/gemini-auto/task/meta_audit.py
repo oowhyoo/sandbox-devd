@@ -4,6 +4,15 @@ import time
 from typing import Callable, Optional
 
 from swarm.lease_client import UnixLeaseClient
+from task.critic import (
+    AGENT_DOC_AUDIT_ITEMS,
+    CRITIC_ROLE,
+    CRITIC_TITLE,
+    CRITIC_VERDICTS,
+    build_critic_prompt,
+    detect_modified_agent_docs,
+    should_trigger_critic,
+)
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.mission import _is_self_infra_card, read_missions_with_archive
 from task.service import cmd_new, cmd_read, cmd_rm
@@ -20,9 +29,6 @@ from task.store import (
 META_STATE_FILE = "meta_audit_state.json"
 META_REPORT_REL = "~/projects/sandbox-devd/extras/gemini-auto/docs/meta-system-audit.md"
 META_TITLE = "GTask L3 Trajectory Miner"
-CRITIC_TITLE = "GTask L2 Critic"
-CRITIC_ROLE = "critic"
-CRITIC_VERDICTS = ("PASS", "REJECT", "PARK")
 DEFAULT_MIN_INTERVAL_SEC = 1500
 DEFAULT_REACTIVE_COOLDOWN_SEC = 900
 DEFAULT_MAX_RUNS = 24
@@ -37,7 +43,6 @@ L3_MIN_EVALUATED_MISSIONS = 2
 DEFAULT_DEVD_AUDIT_PATH = pathlib.Path.home() / ".local" / "share" / "devd" / "audit.jsonl"
 _RUNNING_STATES = ("RUNNING", "ACTIVE", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL")
 _DEMAND_STATES = ("PENDING", "IN_PROGRESS", "VERIFY_PENDING")
-_CRITIC_FAILURE_STATES = ("FAILED", "HALTED", "PENDING", "RETRY_PENDING")
 _TERMINAL_EVAL_STATES = ("DONE", "FAILED", "PARKED_NEEDS_DECISION", "HALTED")
 _REACTIVE_SUPERVISED_REASONS = (
     "all_missions_repo_blocked",
@@ -271,44 +276,7 @@ def compute_system_efficiency_metrics(
     }
 
 
-def should_trigger_critic(mission: dict) -> tuple:
-    """L2 Critic gate: fire on VERIFY_PENDING or attempt>=2 failure; bypass when critic_skip=True."""
-    if not isinstance(mission, dict):
-        return False, "invalid_mission"
-    if bool(mission.get("critic_skip")):
-        return False, "critic_skip"
-    status = str(mission.get("status") or "").strip().upper()
-    if status == "VERIFY_PENDING":
-        return True, "verify_pending"
-    attempts = int(mission.get("attempts") or mission.get("attempt") or 0)
-    if attempts >= 2 and status in _CRITIC_FAILURE_STATES:
-        return True, "attempt_gte_2"
-    return False, "not_eligible"
-
-
-def build_critic_prompt(mission: dict, root: pathlib.Path, reason: str = "verify_pending") -> str:
-    """Build fresh-context read-only helium L2 Critic prompt."""
-    _ = root
-    mid = str(mission.get("id") or "M?").strip()
-    repo = str(mission.get("repo") or "").strip() or "(target repo)"
-    task_id = str(mission.get("last_task_id") or "").strip()
-    attempts = int(mission.get("attempts") or mission.get("attempt") or 1)
-    criteria = str(mission.get("done_criteria") or "").strip()
-    read_cmd = f"`devctl -- gtask read {task_id}`" if task_id else "`devctl -- gtask ls`"
-    parts = [
-        f"[GTask L2 Critic] Read-only verification for mission {mid} (trigger={reason}, attempt={attempts}, repo={repo}).",
-        f"STAGE 1 (Primary Evidence): Run `devctl -- gtask snapshot --json`, inspect `git diff` and test output in {repo}, and check worker trajectory tail via {read_cmd}.",
-    ]
-    if criteria:
-        parts.append(f"Done Criteria: {criteria}")
-    parts.extend([
-        f"STAGE 2 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
-        f"(a) PASS: run `devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
-        f"(b) REJECT: record 1 concise root-cause retry note and return mission to PENDING for 1 targeted retry; "
-        f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION.",
-        "Guardrails: strictly read-only on target repo code; never edit source files directly, never bypass git hooks or CAPTCHA/login.",
-    ])
-    return " ".join(parts)
+# Critic eligibility, prompt synthesis, and agent-doc diff audit live in task.critic.
 
 
 def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool) -> Optional[dict]:
@@ -359,6 +327,8 @@ def trigger_critic(
             "mission_id": mid,
             "task_id": prior.get("task_id", ""),
         }
+    changed_files = cfg.get("changed_files")
+    modified_docs = detect_modified_agent_docs(mission, changed_files=changed_files)
     task_opts = {
         "auto": True,
         "model": "helium",
@@ -368,7 +338,7 @@ def trigger_critic(
         "role": CRITIC_ROLE,
         "idle": "30m",
         "max_steers": 4,
-        "prompt": build_critic_prompt(mission, store.root, reason=reason),
+        "prompt": build_critic_prompt(mission, store.root, reason=reason, changed_files=modified_docs),
     }
     try:
         res = cmd_new(store, task_opts, client_factory=client_factory)
@@ -388,6 +358,8 @@ def trigger_critic(
         "model": "helium",
         "role": CRITIC_ROLE,
         "verdicts": list(CRITIC_VERDICTS),
+        "agent_doc_audit": bool(modified_docs),
+        "modified_agent_docs": modified_docs,
     }
 
 
