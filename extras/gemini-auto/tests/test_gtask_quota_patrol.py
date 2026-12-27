@@ -1722,6 +1722,59 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             self.assertEqual(costs["helium"], 12.0)
             self.assertEqual(costs["neon"], 12.0)  # unchanged default; saturated/stale rows ignored
 
+    def test_reload_budget_exhausted_scoped_to_active_paused_tab(self):
+        from app.diag_store import append_diag
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _setup_accounts(root)
+            now = time.time()
+            pro_state = root / "accounts" / "pro" / "state"
+            stale_url = "https://gemini.google.com/app/closed1111111111"
+            recovered_url = "https://gemini.google.com/app/recov22222222222"
+            paused_url = "https://gemini.google.com/app/pause33333333333"
+            append_diag(pro_state, "reload_budget_exhausted", severity="warn", fields={"url": stale_url, "reason": "max_reloads_per_hour"}, now=now - 120)
+            append_diag(pro_state, "reload_budget_exhausted", severity="warn", fields={"url": recovered_url, "reason": "max_reloads_per_hour"}, now=now - 100)
+            append_diag(pro_state, "reload_budget_exhausted", severity="warn", fields={"url": paused_url, "reason": "max_reloads_per_hour"}, now=now - 80)
+
+            # 1. Closed tab and recovered tab must NOT replay reload_budget_exhausted
+            (pro_state / "status.json").write_text(
+                json.dumps({
+                    "running": True,
+                    "auth_state": "OK",
+                    "mode": "guard",
+                    "ws_connected": True,
+                    "tabs": [
+                        {"role": "HUB", "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "url": recovered_url, "state": "IDLE"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            store = TaskStore(root=root)
+            cf = _FakeClient({"pro": _AcctStub("pro"), "pro01": _AcctStub("pro01")})
+            res_clear = cmd_patrol(store, opts={"idle": "2h"}, client_factory=cf)
+            by_kind_clear = {(a["account"], a["kind"]): a["count"] for a in res_clear["health_anomalies"]}
+            self.assertNotIn(("pro", "reload_budget_exhausted"), by_kind_clear)
+
+            # 2. Active tab still in RELOAD_BUDGET_PAUSED must still be reported
+            (pro_state / "status.json").write_text(
+                json.dumps({
+                    "running": True,
+                    "auth_state": "OK",
+                    "mode": "guard",
+                    "ws_connected": True,
+                    "tabs": [
+                        {"role": "HUB", "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "url": paused_url, "state": "RELOAD_BUDGET_PAUSED"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            res_active = cmd_patrol(store, opts={"idle": "2h"}, client_factory=cf)
+            by_kind_active = {(a["account"], a["kind"]): a["count"] for a in res_active["health_anomalies"]}
+            self.assertEqual(by_kind_active.get(("pro", "reload_budget_exhausted")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

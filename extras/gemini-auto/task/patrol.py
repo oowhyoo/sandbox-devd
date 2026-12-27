@@ -12,6 +12,7 @@ from task.anomalies import (
     detect_dead_stream_stall_anomalies,
     detect_task_dead_stream_stall,
     extract_stuck_worker_tabs,
+    is_active_reload_budget_diag,
 )
 from task.exception_wake import (
     EXCEPTION_WAKE_ROLE,
@@ -154,13 +155,15 @@ def _count_orphan_passive_tabs(st_doc: dict) -> int:
     return count
 
 
-def _collect_diag_health(acct_name: str, state_dir: pathlib.Path, now_ts: float) -> list:
+def _collect_diag_health(acct_name: str, state_dir: pathlib.Path, now_ts: float, st_doc: Optional[dict] = None) -> list:
     rows = query_logs(state_dir, LogQuery(errors_only=True, since_sec=HEALTH_WINDOW_SEC, limit=500), now=now_ts)
     counts = {"reload_budget_exhausted": 0, "ws_disconnect": 0, "sidenav_expand_failed": 0, "stale_flag_orphaned_card": 0}
     for rec in rows:
         kind = str(rec.get("kind") or "")
         if kind == "bridge_ws_disconnected" and str(rec.get("reason") or "") != "stopping":
             counts["ws_disconnect"] += 1
+        elif kind == "reload_budget_exhausted":
+            counts[kind] += int(is_active_reload_budget_diag(rec, st_doc))
         elif kind in counts:
             counts[kind] += 1
     anomalies = []
@@ -193,7 +196,7 @@ def _check_sandbox_health(
         if orphans > 0:
             anomalies.append({"account": acct.name, "kind": "orphan_passive_app_tab", "count": orphans, "window_sec": 0})
         anomalies.extend(detect_dead_stream_stall_anomalies(acct.name, st_doc, task_index=task_index))
-        anomalies.extend(_collect_diag_health(acct.name, acct.state_dir, ts_now))
+        anomalies.extend(_collect_diag_health(acct.name, acct.state_dir, ts_now, st_doc=st_doc))
     anomalies.extend(detect_ext_version_drift(ext_versions))
     return anomalies
 

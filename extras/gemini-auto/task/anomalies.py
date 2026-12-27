@@ -340,3 +340,20 @@ def detect_task_dead_stream_stall(
         if rec_url and _norm_tab_url(stall.get("url")) == rec_url:
             return stall
     return None
+
+
+def is_active_reload_budget_diag(rec: dict, st_doc: Optional[dict]) -> bool:
+    """Return True if a reload_budget_exhausted diag still applies to an open tab."""
+    rec_url = _norm_tab_url(rec.get("url"))
+    if not rec_url or not isinstance(st_doc, dict):
+        return True
+    tabs = st_doc.get("tabs")
+    if not isinstance(tabs, list):
+        return True
+    for tab in tabs:
+        if not isinstance(tab, dict):
+            continue
+        if rec_url in (_norm_tab_url(tab.get("url")), _norm_tab_url(tab.get("intended_url"))):
+            state = str(tab.get("state") or "").strip().upper()
+            return not state or state == "RELOAD_BUDGET_PAUSED"
+    return False
