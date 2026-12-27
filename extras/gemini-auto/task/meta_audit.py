@@ -43,9 +43,9 @@ from task.sentinel import (
 from task.service import cmd_new, cmd_read, cmd_rm
 from task.silent_friction import (
     DEFAULT_DEVD_AUDIT_PATH, DONE_SAMPLE_COUNT, DONE_SAMPLE_MAX_TURNS,
-    detect_sandbox_devd_gap, extract_opening_turn_signals, format_prompt_health_summary,
-    format_silent_friction_summary, load_devd_audit_records, sample_recent_done_tasks,
-    summarize_devd_audit, summarize_prompt_health,
+    build_silent_friction_state_snapshot, detect_sandbox_devd_gap, detect_silent_scope_drops,
+    extract_opening_turn_signals, format_prompt_health_summary, format_silent_friction_summary,
+    load_devd_audit_records, sample_recent_done_tasks, summarize_devd_audit, summarize_prompt_health,
 )
 from task.store import (
     TaskError,
@@ -107,6 +107,7 @@ def _default_state() -> dict:
         "critic_runs": 0,
         "critic_history": {},
         "sampled_done_task_ids": [],
+        "sampled_scope_drop_mission_ids": [],
         "last_silent_friction": {},
         "efficacy_records": [],
     }
@@ -686,14 +687,11 @@ def _record_l3_run(spath: pathlib.Path, now_ts: float, res: dict, meta: dict) ->
         fresh["last_metrics"] = meta["metrics"]
         fresh["last_memory"] = meta["mem_summary"]
         fresh["sampled_done_task_ids"] = _merge_sampled_done_ids(fresh.get("sampled_done_task_ids"), sf)
-        fresh["last_silent_friction"] = {
-            "sampled_count": int(sf.get("sampled_count") or 0),
-            "exported_count": int(sf.get("exported_count") or 0),
-            "flagged_count": int(sf.get("flagged_count") or 0),
-            "flagged_task_ids": list(sf.get("flagged_task_ids") or []),
-            "recurring_warmup_patterns": list(sf.get("recurring_warmup_patterns") or []),
-            "silent_friction_alert": bool(sf.get("silent_friction_alert")),
-        }
+        fresh["sampled_scope_drop_mission_ids"] = list(dict.fromkeys([
+            *(fresh.get("sampled_scope_drop_mission_ids") or []),
+            *(sf.get("silent_scope_drop_mission_ids") or []),
+        ]))[-50:]
+        fresh["last_silent_friction"] = build_silent_friction_state_snapshot(sf)
         record_rolling_run(fresh, run_kind, now_ts)
 
     return _update_meta_state(spath, _updater)
@@ -713,6 +711,7 @@ def _evaluate_l3_inputs(root: pathlib.Path, state: dict, cfg: dict) -> tuple:
         "sample_size": int(cfg.get("done_sample_size") or DONE_SAMPLE_COUNT),
         "max_turns": int(cfg.get("done_sample_max_turns") or DONE_SAMPLE_MAX_TURNS),
         "exclude_task_ids": state.get("sampled_done_task_ids") or [],
+        "exclude_mission_ids": state.get("sampled_scope_drop_mission_ids") or [],
         "include_already_sampled": bool(cfg.get("include_already_sampled")),
         "export_loader": cfg.get("export_loader"),
     }

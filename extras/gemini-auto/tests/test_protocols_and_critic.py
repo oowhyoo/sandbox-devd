@@ -13,6 +13,7 @@ from task.protocols import (
     DIAGNOSING_BUGS_PROTOCOL_NAME,
     TDD_PROTOCOL_BLOCK,
     TDD_PROTOCOL_NAME,
+    build_critic_two_axis_rubric,
     build_worker_protocol_block,
     is_code_feature_or_bugfix_mission,
 )
@@ -122,6 +123,18 @@ class TwoAxisCriticGatingTest(unittest.TestCase):
             self.assertEqual(res["axes"], list(CRITIC_AXES))
             self.assertIn("STANDARDS_AXIS", stubs["pro"].created[0][1])
             self.assertIn("SPEC_AXIS", stubs["pro"].created[0][1])
+
+    def test_spec_axis_rubric_forbids_pass_on_skipped_or_deferred_criteria(self):
+        rubric = build_critic_two_axis_rubric("NORN-35")
+        lower = rubric.lower()
+        self.assertIn("SPEC_AXIS", rubric)
+        self.assertIn("forbidden from pass", lower)
+        self.assertIn("done_criteria", rubric)
+        self.assertIn("deferred to human review", lower)
+        self.assertIn("~/tools/", rubric)
+        self.assertIn("whitelisted installers", lower)
+        self.assertIn("REJECT", rubric)
+        self.assertIn("PARKED_NEEDS_DECISION", rubric)
 
 
 class OnDemandProtocolInjectionTest(unittest.TestCase):

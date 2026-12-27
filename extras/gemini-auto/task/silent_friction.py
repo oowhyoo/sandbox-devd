@@ -18,6 +18,7 @@ from task.store import TaskStore, parse_iso_ts
 DEFAULT_DEVD_AUDIT_PATH = pathlib.Path.home() / ".local" / "share" / "devd" / "audit.jsonl"
 DONE_SAMPLE_COUNT = 2
 DONE_SAMPLE_MAX_TURNS = 3
+SCOPE_DROP_SCAN_LIMIT = 20
 SILENT_FRICTION_MIN_NONZERO_EXITS = 2
 SILENT_FRICTION_MIN_RETRIES = 2
 SILENT_FRICTION_MIN_RETRY_GAP = 2
@@ -65,6 +66,19 @@ _WARMUP_RULES = (
 )
 
 _FIX_BY_PATTERN = {name: fix for name, _, fix in _WARMUP_RULES}
+_SCOPE_DROP_FIX = "Block partial-DONE scope drops in L2 SPEC_AXIS; install user-space tools in ~/tools/ or PARK."
+_ZH_NEG_PREFIX_RE = re.compile(r"(?:无需|不需要|无任何|无|零|清理|消除|解决)\s*$")
+_EN_NEG_PREFIX_RE = re.compile(r"(?:\b(?:0|zero|no|none|not|without|never)\s+)$", re.IGNORECASE)
+_SCOPE_DROP_RULES = (
+    ("human_deferral_zh", re.compile(r"(?:需要?人工|待人工|人工介入|人工复核)"), _ZH_NEG_PREFIX_RE),
+    ("unresolved_leftover_zh", re.compile(r"遗留"), _ZH_NEG_PREFIX_RE),
+    ("missing_tool_zh", re.compile(r"(?:未安装|未能运行|无法运行)"), None),
+    ("hook_blocked_zh", re.compile(r"(?:钩子拦截|hook\s*拦截|被\s*hook\s*拦截)", re.IGNORECASE), None),
+    ("not_installed_en", re.compile(r"\bnot\s+installed\b", re.IGNORECASE), None),
+    ("skipped_en", re.compile(r"\bskipped\b", re.IGNORECASE), _EN_NEG_PREFIX_RE),
+    ("deferred_to_human_en", re.compile(r"\bdeferred\s+to\s+human\b", re.IGNORECASE), _EN_NEG_PREFIX_RE),
+    ("manual_review_en", re.compile(r"\bmanual\s+review\b", re.IGNORECASE), _EN_NEG_PREFIX_RE),
+)
 
 
 def _is_policy_deny_record(rec: dict) -> bool:
@@ -467,13 +481,118 @@ def _resolve_sample_config(root: pathlib.Path, opts: Optional[dict]) -> tuple:
     return cfg, sample_size, max_turns, exclude_ids, audit_records
 
 
+def _rule_matches_unnegated(text: str, regex, neg_re) -> bool:
+    for match in regex.finditer(text):
+        if neg_re is None:
+            return True
+        prefix = text[max(0, match.start() - 16):match.start()]
+        if not neg_re.search(prefix):
+            return True
+    return False
+
+
+def find_scope_drop_signals(text: str) -> list:
+    """Return deterministic silent_scope_drop pattern names matched in DONE notes."""
+    if not text:
+        return []
+    return [name for name, regex, neg_re in _SCOPE_DROP_RULES if _rule_matches_unnegated(text, regex, neg_re)]
+
+
+def _eligible_scope_drop_mission_id(mission: object, exclude_ids: set) -> str:
+    if not isinstance(mission, dict):
+        return ""
+    mid = str(mission.get("id") or "").strip()
+    if not mid or mid in exclude_ids or _is_self_infra_card(mid):
+        return ""
+    return mid if str(mission.get("status") or "").strip().upper() == "DONE" else ""
+
+
+def _dedup_ordered_by_mid(ordered: list, limit: int) -> list:
+    seen, selected = set(), []
+    for _, _, mid, mission in ordered:
+        if mid in seen:
+            continue
+        seen.add(mid)
+        selected.append(mission)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def _collect_recent_done_missions_for_notes(root: pathlib.Path, exclude_ids: set, limit: int) -> list:
+    ordered = []
+    for idx, m in enumerate(read_missions_with_archive(root)):
+        mid = _eligible_scope_drop_mission_id(m, exclude_ids)
+        if not mid:
+            continue
+        ts = parse_iso_ts(m.get("completed_at")) or parse_iso_ts(m.get("last_run_at")) or float(idx)
+        ordered.append((ts, idx, mid, m))
+    ordered.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return _dedup_ordered_by_mid(ordered, limit)
+
+
+def _build_scope_drop_sample(mission: dict) -> Optional[dict]:
+    parts = [str(mission.get(k) or "").strip() for k in ("notes", "verification_notes")]
+    note_text = "\n".join(p for p in parts if p)
+    matched = find_scope_drop_signals(note_text)
+    if not matched:
+        return None
+    return {
+        "mission_id": str(mission.get("id") or "").strip(),
+        "task_id": str(mission.get("last_task_id") or "").strip(),
+        "matched_patterns": matched,
+        "excerpt": " ".join(note_text.split())[:160],
+        "completed_at": str(mission.get("completed_at") or "").strip(),
+    }
+
+
+def detect_silent_scope_drops(root: pathlib.Path, opts: Optional[dict] = None) -> dict:
+    """Scan recent archived/active DONE mission notes for unresolved silent scope drops."""
+    cfg = opts if isinstance(opts, dict) else {}
+    limit = max(1, min(100, int(cfg.get("limit") or SCOPE_DROP_SCAN_LIMIT)))
+    raw_excl = [] if cfg.get("include_already_sampled") else (cfg.get("exclude_mission_ids") or [])
+    exclude_ids = {str(m).strip() for m in raw_excl if str(m).strip()}
+    candidates = _collect_recent_done_missions_for_notes(root, exclude_ids, limit)
+    samples = [s for s in (_build_scope_drop_sample(m) for m in candidates) if s is not None]
+    return {
+        "scanned_count": len(candidates),
+        "count": len(samples),
+        "mission_ids": [s["mission_id"] for s in samples],
+        "samples": samples,
+    }
+
+
+def build_silent_friction_state_snapshot(sf: dict) -> dict:
+    """Build compact persistent state summary of the latest silent_friction scan."""
+    return {
+        "sampled_count": int(sf.get("sampled_count") or 0),
+        "exported_count": int(sf.get("exported_count") or 0),
+        "flagged_count": int(sf.get("flagged_count") or 0),
+        "flagged_task_ids": list(sf.get("flagged_task_ids") or []),
+        "recurring_warmup_patterns": list(sf.get("recurring_warmup_patterns") or []),
+        "silent_scope_drop_count": int(sf.get("silent_scope_drop_count") or 0),
+        "silent_scope_drop_mission_ids": list(sf.get("silent_scope_drop_mission_ids") or []),
+        "silent_friction_alert": bool(sf.get("silent_friction_alert")),
+    }
+
+
 def sample_recent_done_tasks(root: pathlib.Path, opts: Optional[dict] = None) -> dict:
-    """Sample 1-2 recent DONE tasks (first 3 turns) for silent friction and warmup waste."""
+    """Sample 1-2 recent DONE tasks (first 3 turns) for silent friction, warmup waste, and scope drops."""
     cfg, sample_size, max_turns, exclude_ids, audit_records = _resolve_sample_config(root, opts)
     candidates = _collect_done_candidates(root, exclude_ids, sample_size)
     samples = [_sample_single_done_task(root, c, audit_records, cfg) for c in candidates]
     flagged_ids = [s["task_id"] for s in samples if s.get("flagged")]
     counts, recurring, fixes = _aggregate_warmup_fixes(samples)
+    scope_drops = detect_silent_scope_drops(
+        root,
+        opts={
+            "limit": cfg.get("scope_drop_limit") or SCOPE_DROP_SCAN_LIMIT,
+            "exclude_mission_ids": cfg.get("exclude_mission_ids") or [],
+            "include_already_sampled": bool(cfg.get("include_already_sampled")),
+        },
+    )
+    if scope_drops["count"] > 0 and _SCOPE_DROP_FIX not in fixes:
+        fixes = (fixes + [_SCOPE_DROP_FIX])[:3]
     return {
         "sampled_count": len(samples),
         "exported_count": sum(1 for s in samples if s.get("exported")),
@@ -483,22 +602,28 @@ def sample_recent_done_tasks(root: pathlib.Path, opts: Optional[dict] = None) ->
         "samples": samples,
         "warmup_pattern_counts": counts,
         "recurring_warmup_patterns": recurring,
+        "silent_scope_drop_count": scope_drops["count"],
+        "silent_scope_drop_mission_ids": scope_drops["mission_ids"],
+        "silent_scope_drop_samples": scope_drops["samples"],
         "proposed_fixes": fixes,
-        "silent_friction_alert": bool(flagged_ids or recurring),
+        "silent_friction_alert": bool(flagged_ids or recurring or scope_drops["count"]),
     }
 
 
 def format_silent_friction_summary(report: dict) -> str:
     """Render a compact one-line silent-friction telemetry summary for L3 prompts."""
     if not isinstance(report, dict):
-        return "SILENT_FRICTION_DONE_SAMPLE: sampled=0 flagged=0 recurring=none."
+        return "SILENT_FRICTION_DONE_SAMPLE: sampled=0 flagged=0 recurring=none silent_scope_drop=0 (none)."
     tids = [s.get("task_id") for s in (report.get("samples") or []) if s.get("task_id")]
     rec = ",".join(report.get("recurring_warmup_patterns") or []) or "none"
     flagged = ",".join(report.get("flagged_task_ids") or []) or "none"
+    sd_count = int(report.get("silent_scope_drop_count") or 0)
+    sd_ids = ",".join(report.get("silent_scope_drop_mission_ids") or []) or "none"
     return (
         f"SILENT_FRICTION_DONE_SAMPLE: sampled={report.get('sampled_count', 0)} "
         f"exported={report.get('exported_count', 0)} max_turns={report.get('max_turns', DONE_SAMPLE_MAX_TURNS)} "
         f"flagged={report.get('flagged_count', 0)} ({flagged}) "
         f"sample_task_ids={','.join(tids) or 'none'} recurring_warmup={rec} "
+        f"silent_scope_drop={sd_count} ({sd_ids}) "
         f"alert={bool(report.get('silent_friction_alert'))}."
     )
