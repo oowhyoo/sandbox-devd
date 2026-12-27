@@ -153,6 +153,7 @@ def _handle_new(args) -> int:
         "title": args.title,
         "max_steers": args.max_steers,
         "idle": args.idle,
+        "auto_release": bool(args.auto_release),
         "files": list(args.files or []),
         "prompt": prompt,
     }
@@ -174,6 +175,7 @@ def _handle_attach(args) -> int:
         "chat_url": args.target,
         "max_steers": args.max_steers,
         "idle": args.idle,
+        "auto_release": bool(args.auto_release),
     }
     res = cmd_attach(store, opts)
     preview = str(res.get("latest_response") or "").replace("\n", " ").strip()[:200]
@@ -535,6 +537,7 @@ def _add_session_parsers(sub) -> None:
     p_new.add_argument("-t", "--title", default="", help="Optional session title")
     p_new.add_argument("--max-steers", type=int, default=DEFAULT_MAX_STEERS, help="Max follow-up steers")
     p_new.add_argument("--idle", default=DEFAULT_IDLE_SPEC, help="Idle timeout duration (e.g. 90m, 2h)")
+    p_new.add_argument("--auto-release", action="store_true", help="Auto-release lease once TURN_COMPLETED (one-shot/mission tasks)")
     p_new.add_argument("-f", "--file", dest="files", action="append", default=[], help="Attach local file (repeatable)")
     p_new.add_argument("--prompt-file", default="", help="Read prompt text from file")
     p_new.add_argument("--stdin", dest="use_stdin", action="store_true", help="Read prompt text from stdin")
@@ -545,6 +548,7 @@ def _add_session_parsers(sub) -> None:
     p_att.add_argument("-a", "--account", default="", help="Target account sandbox name")
     p_att.add_argument("--max-steers", type=int, default=DEFAULT_MAX_STEERS, help="Max follow-up steers")
     p_att.add_argument("--idle", default=DEFAULT_IDLE_SPEC, help="Idle timeout duration (e.g. 90m, 2h)")
+    p_att.add_argument("--auto-release", action="store_true", help="Auto-release lease once TURN_COMPLETED")
     p_att.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_att.add_argument("target", help="Canonical https://gemini.google.com/app/<id> URL or bare chat_id")
 
@@ -782,14 +786,9 @@ def main(argv=None) -> int:
     try:
         return handlers[args.cmd](args)
     except (AccountError, TaskError) as exc:
-        code = getattr(exc, "code", "ERR_TASK")
-        exit_code = getattr(exc, "exit_code", 2)
-        err_body = {"code": code, "message": str(exc)}
-        extra = getattr(exc, "extra", None)
-        if isinstance(extra, dict):
-            err_body.update(extra)
-        err_doc = {"ok": False, "error": err_body}
-        _emit(err_doc, getattr(args, "json", False), f"[gtask] ERROR ({code}): {exc}")
+        code, exit_code = getattr(exc, "code", "ERR_TASK"), getattr(exc, "exit_code", 2)
+        err_body = {"code": code, "message": str(exc), **(exc.extra if isinstance(getattr(exc, "extra", None), dict) else {})}
+        _emit({"ok": False, "error": err_body}, getattr(args, "json", False), f"[gtask] ERROR ({code}): {exc}")
         return exit_code
 
 

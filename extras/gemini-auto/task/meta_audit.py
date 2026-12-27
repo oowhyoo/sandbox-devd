@@ -372,6 +372,7 @@ def trigger_critic(
         "title": f"{CRITIC_TITLE}: {mid}",
         "role": CRITIC_ROLE,
         "idle": "30m",
+        "auto_release": True,
         "max_steers": 4,
         "prompt": build_critic_prompt(mission, store.root, reason=reason),
     }
@@ -579,7 +580,7 @@ def _build_meta_prompt(
         metric_line,
         "STAGE 1 (Read-Only Snapshot): Read `~/.local/share/gemini-auto/snapshot.json` via `~/.local/bin/devctl read_file` (fallback: `~/.local/bin/devctl -- gtask snapshot --json`) to inspect sandboxes, idle/expiring quota, TURN_COMPLETED lease bloat, VERIFY_PENDING queues, and patrol/dispatcher health.",
         "STAGE 2 (Silent-Friction & Drift Audit): (a) Compare recent DONE/retried worker traces (`~/.local/bin/devctl -- gtask export <task_id>`) against ~/.local/share/devd/audit.jsonl (excluding record_kind == \"client_timing\") to flag POLICY_DECISION_DENY, cold-start path/warmup waste, and high-churn retries; (b) inspect `git log`, normalized quota ROI in quota_state.json, idle account headroom, and systemd vs. control-plane.md drift; (c) flag bloated/drifting SKILL.md or AGENTS.md (changelogs, --help caches, no-ops).",
-        f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20, respecting the hard <=20% self-infra queue cap; NEVER auto-inject P5-P15) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic (modularity/logic reduction, dead-code removal, scheduler/quota/token tuning, drift fixes, telemetry/spool observability); (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
+        f"STAGE 3 (Autonomous Triage & Anti-Goodhart Output): Append concise bulleted findings (metric + evidence + fix) to {META_REPORT_REL}, then self-triage each structural finding: (A) Auto-enqueue directly via `~/.local/bin/devctl -- gtask mission add` (priority >= 20, respecting the hard <=20% self-infra queue cap; never P5-P15) for internal codebase/engineering improvements that are worktree-reversible and objectively verifiable by tests + harnesscheck + L2 Critic (modularity/logic reduction, dead-code removal, scheduler/quota/token tuning, drift fixes, telemetry/spool observability); (B) Escalate via RFC (`~/.local/share/gemini-auto/audits/rfc-*.md`, outside live git checkouts) ONLY when a change crosses trust/security boundaries (sudo/auth/devd/data deletion), product direction, or irreversible migrations.",
         "Guardrails: never touch live devd; never restart containers; never bypass hooks or CAPTCHA/login; never delete user data.",
     ])
 
@@ -615,6 +616,16 @@ def _compute_reactive_cooldown(state: dict, trigger: str) -> int:
     return max(base, _REACTIVE_BACKOFF_SCHEDULE[idx])
 
 
+def _sentinel_reactive_trigger(supervised: Optional[dict], sentinel: Optional[dict]) -> str:
+    if not isinstance(sentinel, dict) or not sentinel.get("triggered"):
+        return ""
+    reasons = [str(r) for r in (sentinel.get("reasons") or []) if r]
+    human_blocked = isinstance(supervised, dict) and str(supervised.get("reason") or "") == "all_missions_repo_blocked" and all_repo_blocks_human_authority(supervised)
+    if human_blocked:
+        reasons = [r for r in reasons if r != "concurrency_starvation"]
+    return f"l05_sentinel:{reasons[0]}" if reasons else ("" if human_blocked else str(sentinel.get("trigger_reason") or "l05_sentinel"))
+
+
 def maybe_trigger_reactive_meta_audit(
     store: TaskStore,
     supervised: Optional[dict],
@@ -622,9 +633,7 @@ def maybe_trigger_reactive_meta_audit(
     client_factory: Callable = UnixLeaseClient,
     sentinel: Optional[dict] = None,
 ) -> Optional[dict]:
-    trigger = _detect_reactive_trigger(supervised, health_anomalies)
-    if not trigger and isinstance(sentinel, dict) and sentinel.get("triggered"):
-        trigger = str(sentinel.get("trigger_reason") or "l05_sentinel")
+    trigger = _detect_reactive_trigger(supervised, health_anomalies) or _sentinel_reactive_trigger(supervised, sentinel)
     if not trigger:
         return None
     spath = store.root / META_STATE_FILE
@@ -737,6 +746,7 @@ def run_trajectory_audit(
         "title": META_TITLE,
         "role": "meta_audit",
         "idle": "45m",
+        "auto_release": True,
         "max_steers": 10,
         "prompt": _build_meta_prompt(
             store.root,

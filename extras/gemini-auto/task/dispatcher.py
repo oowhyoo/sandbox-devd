@@ -62,6 +62,11 @@ from task.repo_guard import should_use_worktree
 from task.parity import enrich_dispatch_accounts
 from task.portfolio_patrol import maybe_wake_quota_harvester
 from task.quota import QuotaStore
+from task.reclamation import (
+    reclaim_completed_mission_leases,
+    record_mission_attempt,
+    release_superseded_task_quietly,
+)
 from task.router import (
     build_account_budget,
     build_budget_policy,
@@ -183,17 +188,11 @@ class LeaseEventWatcher:
     def close(self) -> None:
         for fd in (self._wake_r, self._wake_w, self._inotify_fd):
             if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                try: os.close(fd)
+                except OSError: pass
         self._inotify_fd = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self.close()
+    def __enter__(self): return self
+    def __exit__(self, exc_type, exc, tb): self.close()
 
 def _read_json_dict(path: pathlib.Path) -> Optional[dict]:
     if not path.is_file():
@@ -257,6 +256,9 @@ def _transition_completed_mission(
         _record_outcome_once(mission, True, store.root)
         if cfg.auto_release_completed:
             release_task_lease_quietly(store, task_id, client_factory)
+            for prev_tid in mission.get("attempt_task_ids") or []:
+                if prev_tid and prev_tid != task_id:
+                    release_superseded_task_quietly(store, str(prev_tid), client_factory)
     return {"mission_id": str(mission.get("id") or ""), "task_id": task_id, "from": "IN_PROGRESS", "to": "VERIFY_PENDING", "lease_status": "TURN_COMPLETED"}
 
 
@@ -328,6 +330,8 @@ def reconcile_running_missions(
         if tr is not None:
             transitions.append(tr)
     transitions.extend(reconcile_terminal_mission_leases(store, doc, dry_run=cfg.dry_run, client_factory=client_factory))
+    if not cfg.dry_run and cfg.auto_release_completed:
+        reclaim_completed_mission_leases(store, doc, client_factory)
     return transitions
 
 
@@ -356,7 +360,7 @@ def _wake_task_opts(event: WakeEvent, choice: tuple, root: pathlib.Path, mission
         "account": acct_name, "auto": False, "model": eff_model, "fallback": False, "reuse": False,
         "title": f"{CRITIC_TITLE}: {mid}" if is_critic else f"GTask Brain ({event.trigger.value})",
         "role": CRITIC_ROLE if is_critic else f"brain:{event.trigger.value}",
-        "idle": "30m" if is_critic else "1h", "max_steers": 4 if is_critic else 8, "prompt": prompt,
+        "idle": "30m", "auto_release": True, "max_steers": 4 if is_critic else 8, "prompt": prompt,
     }
 
 
@@ -444,18 +448,22 @@ def _execute_worker_dispatch(
     opts = {
         "account": decision.account, "auto": False, "model": decision.model, "fallback": False, "reuse": False,
         "title": f"Mission {decision.mission_id}: {mission.get('title', '')}".strip(),
-        "role": "worker", "idle": "10m", "max_steers": 6,
+        "role": "worker", "idle": "10m", "auto_release": True, "max_steers": 6,
         "prompt": _build_worker_prompt(mission, store.root, worktree=wt_info, repo_state=repo_state, memory_block=mem["text"]),
     }
     res = cmd_new(store, opts, client_factory=client_factory)
     mission.pop("ephemeral_avoid_hint", None)
     mission.pop("avoid_account", None)
+    new_tid = str(res.get("task_id") or "")
+    superseded_tid = record_mission_attempt(mission, new_tid)
+    if superseded_tid:
+        release_superseded_task_quietly(store, superseded_tid, client_factory)
     qstart = QuotaStore(root=store.root).record_mission_start(
         decision.mission_id, decision.account, decision.model, _account_usage(store.root, decision.account)
     )
     mission.update({
         "status": "IN_PROGRESS", "attempts": int(mission.get("attempts") or 0) + 1,
-        "last_task_id": str(res.get("task_id") or ""), "last_account": decision.account,
+        "last_task_id": new_tid, "last_account": decision.account,
         "last_model": decision.model, "last_run_at": utc_now_iso(), "lock_key": decision.lock_key,
         "quota_start": qstart, "memory_playbook_ids": mem["playbook_ids"], "memory_outcome_recorded": False,
     })
@@ -785,10 +793,7 @@ def cmd_dispatch(store: TaskStore, action: str = "status", opts: Optional[dict] 
         res = dispatch_once(store, cfg=cfg, client_factory=client_factory)
         if act == "status":
             res["state"] = _read_json_dict(store.root / DISPATCHER_STATE_FILE) or {}
-        res["action"] = act
-        return res
+        return {**res, "action": act}
     if act == "run":
-        res = run_event_loop(store, cfg=cfg, client_factory=client_factory, max_cycles=max(0, int(o.get("max_cycles") or 0)))
-        res["action"] = "run"
-        return res
+        return {**run_event_loop(store, cfg=cfg, client_factory=client_factory, max_cycles=max(0, int(o.get("max_cycles") or 0))), "action": "run"}
     raise TaskError("ERR_INVALID_ARGS", f"Unknown dispatch action {act!r} (use status | once | run)", 2)

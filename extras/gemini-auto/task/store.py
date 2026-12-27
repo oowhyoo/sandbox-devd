@@ -241,7 +241,22 @@ class TaskStore:
         return changed
 
 
-def _sync_live_record_fields(record: dict, url: str, meta: dict) -> bool:
+def _sync_completion_timestamp(record: dict, meta: dict, now: str) -> bool:
+    live_status = str(meta.get("status") or "").upper()
+    is_busy = bool(meta.get("is_generating") or meta.get("has_pending_card") or int(meta.get("active_streams") or 0) > 0)
+    if live_status == "TURN_COMPLETED" and not is_busy:
+        if not record.get("turn_completed_at"):
+            record["turn_completed_at"] = str(meta.get("turn_completed_at") or now or utc_now_iso())
+            return True
+        return False
+    if live_status in ("RUNNING", "STARTING", "SETTLING") or is_busy:
+        if record.get("turn_completed_at"):
+            record["turn_completed_at"] = ""
+            return True
+    return False
+
+
+def _sync_live_record_fields(record: dict, url: str, meta: dict, now: str = "") -> bool:
     dirty = False
     merged = merge_chat_url(record.get("chat_url", ""), url)
     if merged and merged != str(record.get("chat_url") or ""):
@@ -251,11 +266,14 @@ def _sync_live_record_fields(record: dict, url: str, meta: dict) -> bool:
         live_turn = int(meta.get("turn_seq") or 0)
         if live_turn > int(record.get("turn_seq") or 0):
             record["turn_seq"] = live_turn
+            record["turn_completed_at"] = ""
+            record["last_activity_at"] = now or utc_now_iso()
             dirty = True
         live_st = str(meta.get("status") or "").strip().upper()
         if live_st and live_st != str(record.get("lease_status") or "").strip().upper():
             record["lease_status"] = live_st
             dirty = True
+        dirty = _sync_completion_timestamp(record, meta, now) or dirty
     return dirty
 
 
@@ -268,7 +286,7 @@ def _reconcile_active_record(
 ) -> tuple:
     lid = str(record.get("lease_id") or "")
     if lid in live_lease_ids:
-        dirty = _sync_live_record_fields(record, url_map.get(lid, ""), meta_map.get(lid) or {})
+        dirty = _sync_live_record_fields(record, url_map.get(lid, ""), meta_map.get(lid) or {}, now=now)
         if dirty:
             record["updated_at"] = now
         return False, dirty

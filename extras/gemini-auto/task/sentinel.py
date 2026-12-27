@@ -192,13 +192,55 @@ def _resolve_sentinel_inputs(root: pathlib.Path, data: dict) -> tuple:
     return tasks, recent_rows, missions, int(cur_running)
 
 
+def _has_healthy_online_account(snaps: list) -> bool:
+    if not snaps:
+        return True
+    return any(isinstance(s, dict) and s.get("running") and str(s.get("auth_state") or "").upper() == "OK" for s in snaps)
+
+
+def _is_mission_runnable_now(m: dict, done_ids: set, dirty_repos: set) -> bool:
+    st = str(m.get("status") or "").upper()
+    if st in ("IN_PROGRESS", "VERIFY_PENDING"):
+        return True
+    if st != "PENDING":
+        return False
+    deps = m.get("depends_on") or []
+    if any(str(d or "") not in done_ids for d in deps if d):
+        return False
+    repo = str(m.get("repo") or "").strip().rstrip("/")
+    wt = str(m.get("worktree") or "").strip().lower()
+    return not (repo and repo in dirty_repos and wt in ("off", "false", "0", "none"))
+
+
+def _dirty_repo_set(anomalies: list) -> set:
+    out = set()
+    for a in anomalies or []:
+        if isinstance(a, dict) and a.get("kind") == "repo_dirty" and a.get("repo"):
+            out.add(str(a["repo"]).strip().rstrip("/"))
+    return out
+
+
+def _effective_runnable_demand(missions: list, anomalies: list, raw_demand: int) -> int:
+    dict_missions = [m for m in (missions or []) if isinstance(m, dict)]
+    if not dict_missions:
+        return raw_demand
+    done_ids = {str(m.get("id") or "") for m in dict_missions if str(m.get("status") or "").upper() == "DONE"}
+    dirty_repos = _dirty_repo_set(anomalies)
+    eff = sum(1 for m in dict_missions if _is_mission_runnable_now(m, done_ids, dirty_repos))
+    return min(raw_demand, eff)
+
+
 def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dict:
     """Run all 0-token L0.5 deterministic efficiency sentinel checks."""
     data = ctx if isinstance(ctx, dict) else {}
     tasks, recent_rows, missions, cur_running = _resolve_sentinel_inputs(root, data)
-    findings = list(detect_idle_expiring_quota(data.get("acct_quota") or {}, data.get("snaps") or []))
+    snaps = data.get("snaps") or []
+    anomalies = data.get("health_anomalies") or []
+    findings = list(detect_idle_expiring_quota(data.get("acct_quota") or {}, snaps))
+    eff_demand = _effective_runnable_demand(missions, anomalies, int(data.get("runnable_demand") or 0))
+    starvation = detect_concurrency_starvation(recent_rows, eff_demand, cur_running) if _has_healthy_online_account(snaps) else None
     candidates = (
-        detect_concurrency_starvation(recent_rows, int(data.get("runnable_demand") or 0), cur_running),
+        starvation,
         detect_repeated_policy_tainted(missions, anomalies=data.get("health_anomalies") or [], tasks=tasks),
         detect_repeated_zero_commit_reopens(missions),
     )

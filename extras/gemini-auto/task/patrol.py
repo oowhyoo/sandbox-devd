@@ -32,6 +32,12 @@ from task.parity import build_parity_readiness_map, format_patrol_account_row, r
 from task.policy_recovery import handle_patrol_policy_taint
 from task.portfolio_patrol import run_portfolio_patrol
 from task.quota import QuotaStore, detect_quota_signal
+from task.reclamation import (
+    reclaim_mission_leases,
+    reclaim_saturated_sandbox_leases,
+    safe_reclaim_completed_task,
+    safe_reclaim_terminal_mission_task,
+)
 from task.snapshot import write_snapshot_file
 from task.repo_guard import cleanup_clean_worktree, inspect_repo_state
 from task.router import (
@@ -350,42 +356,8 @@ def _inspect_active_tasks(store: TaskStore, qstore: QuotaStore, client_factory: 
     return summaries, quota_hits
 
 
-def _terminal_mission_task_ids(root: pathlib.Path) -> set:
-    return {
-        str(item.get("last_task_id") or "")
-        for item in read_missions_with_archive(root)
-        if str(item.get("status") or "").upper() in TERMINAL_MISSION_STATES and str(item.get("last_task_id") or "")
-    }
-
-
-def _safe_reclaim_completed_task(store: TaskStore, tid: str, client_factory: Callable) -> bool:
-    try:
-        fresh = cmd_read(store, tid, full=False, client_factory=client_factory)
-    except TaskError:
-        return False
-    if str(fresh.get("status") or "") != "TURN_COMPLETED":
-        return False
-    if fresh.get("is_generating") or fresh.get("has_pending_card") or int(fresh.get("active_streams") or 0) > 0:
-        return False
-    return release_task_lease_quietly(store, tid, client_factory)
-
-
-def _safe_reclaim_terminal_mission_task(store: TaskStore, tid: str, client_factory: Callable) -> bool:
-    try:
-        fresh = cmd_read(store, tid, full=False, client_factory=client_factory)
-    except TaskError:
-        return False
-    status = str(fresh.get("status") or "").upper()
-    if status in ("HALTED", "FAILED"):
-        return release_task_lease_quietly(store, tid, client_factory)
-    if fresh.get("has_pending_card") or int(fresh.get("active_streams") or 0) > 0:
-        return False
-    if status == "TURN_COMPLETED":
-        if fresh.get("is_generating"):
-            return False
-    elif detect_task_dead_stream_stall(store.root, fresh) is None:
-        return False
-    return release_task_lease_quietly(store, tid, client_factory)
+_safe_reclaim_completed_task = safe_reclaim_completed_task
+_safe_reclaim_terminal_mission_task = safe_reclaim_terminal_mission_task
 
 
 _CONTROL_ROLE_TITLES = (
@@ -426,7 +398,7 @@ def _control_role_of_task(rec: dict, tracked_ids: dict) -> str:
     role = str(rec.get("role") or "").strip().lower()
     if role in ("oneshot", "sync_skills"):
         return "oneshot"
-    if role in ("meta_audit", MINI_OBSERVER_ROLE, "critic", "quota_harvester", EXCEPTION_WAKE_ROLE) or role.startswith("brain:"): 
+    if role in ("meta_audit", MINI_OBSERVER_ROLE, "observer", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE) or role.startswith("brain:"): 
         return "brain" if role.startswith("brain:") else role
     title_lc = str(rec.get("title") or rec.get("requested_title") or "").strip().lower()
     if title_lc.startswith(("sync-skills", "skill sync", "skill archive synchronization")):
@@ -470,13 +442,13 @@ def _halted_lease_anomaly(rec: dict) -> dict:
 
 
 def _is_superseded_control(role: str, tid: str, current_ids: dict) -> bool:
-    if role in ("brain", MINI_OBSERVER_ROLE, "critic", "quota_harvester", EXCEPTION_WAKE_ROLE):
+    if role in ("brain", MINI_OBSERVER_ROLE, "observer", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE):
         return True
     return role == "meta_audit" and bool(current_ids.get(role)) and tid != current_ids.get(role)
 
 
 def _should_reclaim_completed_control(role: str, rec: dict, ctx: dict) -> bool:
-    return role in ("meta_audit", MINI_OBSERVER_ROLE, "brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE, "oneshot")
+    return role in ("meta_audit", MINI_OBSERVER_ROLE, "observer", "brain", "critic", "quota_harvester", EXCEPTION_WAKE_ROLE, "oneshot") or bool(rec.get("auto_release"))
 
 
 def _reclaim_completed_control_leases(store: TaskStore, all_tasks: list, ctx: dict, client_factory: Callable) -> list:
@@ -528,30 +500,7 @@ def _reclaim_control_and_audit_halted_leases(store: TaskStore, tasks: list, alre
     return completed_reclaimed + halted_reclaimed, halted_anomalies
 
 
-def _reclaim_finished_mission_leases(
-    store: TaskStore,
-    tasks: list,
-    already_reclaimed: set,
-    client_factory: Callable,
-    stuck_worker_ids: Optional[set] = None,
-) -> list:
-    terminal_ids = _terminal_mission_task_ids(store.root)
-    if not terminal_ids:
-        return []
-    stalled_ids = stuck_worker_ids if stuck_worker_ids is not None else set()
-    reclaimed, seen = [], set(already_reclaimed)
-    for task in tasks:
-        tid = str(task.get("task_id") or "")
-        st = str(task.get("status") or "").upper()
-        if not tid or tid in seen or tid not in terminal_ids:
-            continue
-        if st not in ("TURN_COMPLETED", "HALTED", "FAILED") and tid not in stalled_ids:
-            continue
-        if _safe_reclaim_terminal_mission_task(store, tid, client_factory):
-            reclaimed.append(tid)
-            seen.add(tid)
-    reclaimed.extend(reclaim_halted_terminal_tasks(store, terminal_ids - seen, client_factory))
-    return reclaimed
+_reclaim_finished_mission_leases = reclaim_mission_leases
 
 
 def _cleanup_stale_tmp_files(root: pathlib.Path, max_age_sec: int = STALE_TMP_AGE_SEC) -> int:
@@ -705,6 +654,18 @@ def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_fa
     reactive_meta, mini_observer = run_escalation_ladder(store, ladder_ctx, client_factory=client_factory)
     return supervised, exception_wake, reactive_meta, mini_observer
 
+def _attach_vnc_state(snaps: list, vnc_ux: dict) -> None:
+    for s in snaps:
+        vinfo = vnc_ux["by_account"].get(s.get("name")) or {}
+        s["needs_human_action"], s["vnc_url"] = bool(vinfo.get("needs_human_action")), vinfo.get("vnc_url")
+
+
+def _refresh_snap_quotas(snaps: list, qstore: QuotaStore, quota_hits: list) -> None:
+    if quota_hits:
+        for s in snaps:
+            s["quota"] = qstore.summarize_account(s["name"])
+
+
 def cmd_patrol(
     store: TaskStore,
     opts: Optional[dict] = None,
@@ -715,9 +676,7 @@ def cmd_patrol(
     lease_gc = reconcile_live_leases(store, client_factory=client_factory)
     snaps = list_account_snapshots(root=store.root, client_factory=client_factory)
     vnc_ux = reconcile_challenge_vnc(store.root, snaps, opts=cfg.get("vnc_opts"))
-    for s in snaps:
-        vinfo = vnc_ux["by_account"].get(s.get("name")) or {}
-        s["needs_human_action"], s["vnc_url"] = bool(vinfo.get("needs_human_action")), vinfo.get("vnc_url")
+    _attach_vnc_state(snaps, vnc_ux)
     sandbox_alerts = _record_sandbox_halts(snaps, qstore, vnc_by_acct=vnc_ux["by_account"])
     health_anomalies = _check_sandbox_health(store.root, snaps, store=store)
     stuck_worker_tabs = extract_stuck_worker_tabs(health_anomalies)
@@ -727,20 +686,26 @@ def cmd_patrol(
     woken = _refresh_guards_and_usage(store.root, snaps, client_factory)
     vnc_stopped = reap_idle_vnc(snaps, runner=cfg["vnc_runner"]) if cfg.get("vnc_runner") else (reap_idle_vnc(snaps) if client_factory is UnixLeaseClient else [])
     tasks, quota_hits = _inspect_active_tasks(store, qstore, client_factory)
+    control_reclaimed, halted_anomalies = _reclaim_control_and_audit_halted_leases(
+        store, tasks, set(), client_factory, cfg=cfg,
+    )
     idle_spec = str(cfg.get("idle") or DEFAULT_PATROL_IDLE)
     pruned = cmd_prune(store, idle_spec=idle_spec, client_factory=client_factory)
     pruned_ids = list(pruned.get("reclaimed_ids") or [])
     stuck_worker_ids = {str(a.get("task_id") or "") for a in stuck_worker_tabs if a.get("task_id")}
-    mission_reclaimed = _reclaim_finished_mission_leases(store, tasks, set(pruned_ids), client_factory, stuck_worker_ids=stuck_worker_ids)
-    control_reclaimed, halted_anomalies = _reclaim_control_and_audit_halted_leases(
-        store, tasks, set(pruned_ids) | set(mission_reclaimed), client_factory, cfg=cfg,
+    mission_reclaimed = _reclaim_finished_mission_leases(
+        store, tasks, set(control_reclaimed) | set(pruned_ids), client_factory, stuck_worker_ids=stuck_worker_ids,
+    )
+    _refresh_snap_quotas(snaps, qstore, quota_hits)
+    saturated_reclaimed = reclaim_saturated_sandbox_leases(
+        store, snaps, tasks, set(pruned_ids) | set(mission_reclaimed) | set(control_reclaimed), client_factory,
     )
     health_anomalies.extend(halted_anomalies)
     worktrees_cleaned = _cleanup_terminal_worktrees(store.root)
     mem_maint = run_memory_maintenance(root=store.root)
     mem_summary = get_memory_summary(root=store.root)
     gc_tids = list(lease_gc.get("reaped_task_ids") or [])
-    all_reclaimed = list(dict.fromkeys(gc_tids + pruned_ids + mission_reclaimed + control_reclaimed))
+    all_reclaimed = list(dict.fromkeys(gc_tids + pruned_ids + mission_reclaimed + control_reclaimed + saturated_reclaimed))
     _append_dispatcher_stale(store.root, health_anomalies)
     spool_summary = process_spool_inbox(store.root)
     readiness_map = build_parity_readiness_map(snaps)
@@ -780,6 +745,7 @@ def cmd_patrol(
         "lease_gc": lease_gc,
         "mission_reclaimed_ids": mission_reclaimed,
         "control_reclaimed_ids": control_reclaimed,
+        "saturated_reclaimed_ids": saturated_reclaimed,
         "worktrees_cleaned": worktrees_cleaned,
         "portfolio_patrol": portfolio_patrol,
         "supervised": supervised,
