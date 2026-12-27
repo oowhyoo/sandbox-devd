@@ -21,6 +21,25 @@ def run_cmd(cmd, check=True, capture=False):
     return subprocess.run(cmd, check=check, text=True, capture_output=capture)
 
 
+def _gpu_docker_args() -> list[str]:
+    if os.environ.get("GAUTO_DISABLE_GPU", "").strip().lower() in ("1", "true", "yes"):
+        return []
+    render_node = pathlib.Path("/dev/dri/renderD128")
+    if not render_node.exists():
+        return []
+    args: list[str] = []
+    seen_gids: set[int] = set()
+    for dev in (render_node, pathlib.Path("/dev/dri/card0")):
+        if not dev.exists():
+            continue
+        args.extend(["--device", str(dev)])
+        gid = dev.stat().st_gid
+        if gid not in seen_gids:
+            seen_gids.add(gid)
+            args.extend(["--group-add", str(gid)])
+    return args
+
+
 def dockerfile_sha() -> str:
     df = REPO_DIR / "Dockerfile"
     if not df.is_file():
@@ -256,6 +275,7 @@ def ensure_container_running(ctx: account_ctx.AccountContext, port=None, runner=
         "--mac-address", mac_addr,
         "--cap-add=SYS_ADMIN",
         "--shm-size=2g",
+        *_gpu_docker_args(),
         "-p", f"{use_port}:6080",
         "-e", "HOME=/data/home",
         "-e", f"GAUTO_PROXY_URL={resolve_proxy_url()}",

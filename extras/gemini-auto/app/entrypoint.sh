@@ -37,6 +37,18 @@ if [[ -n "${GAUTO_PROXY_URL:-}" ]]; then
     )
 fi
 
+GPU_ARGS=()
+if [[ "${GAUTO_DISABLE_GPU:-0}" != "1" && -r /dev/dri/renderD128 && -w /dev/dri/renderD128 ]]; then
+    GPU_ARGS+=(
+        "--use-gl=angle"
+        "--use-angle=gl-egl"
+        "--ignore-gpu-blocklist"
+        "--enable-gpu-rasterization"
+    )
+else
+    GPU_ARGS+=("--disable-gpu")
+fi
+
 chromium \
     "${PROXY_ARGS[@]}" \
     --user-data-dir=/data/profile \
@@ -50,8 +62,8 @@ chromium \
     --no-default-browser-check \
     --hide-crash-restore-bubble \
     --disable-quic \
-    --disable-gpu \
-    --num-raster-threads=2 \
+    "${GPU_ARGS[@]}" \
+    --num-raster-threads=1 \
     --renderer-process-limit=16 \
     --disable-background-timer-throttling \
     --disable-backgrounding-occluded-windows \

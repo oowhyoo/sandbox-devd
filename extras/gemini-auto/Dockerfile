@@ -10,6 +10,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
     fonts-liberation \
     fonts-noto-cjk \
+    libegl-mesa0 \
+    libegl1 \
+    libgl1 \
+    libgles2 \
+    libglx-mesa0 \
     novnc \
     openbox \
     procps \
