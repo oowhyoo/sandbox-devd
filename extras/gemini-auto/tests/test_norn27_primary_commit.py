@@ -83,20 +83,16 @@ class TestNorn27PrimaryCommit(unittest.TestCase):
                     "config": {"enabled": True},
                     "missions": [{
                         "id": "N27-OK",
-                        "status": "VERIFY_PENDING",
+                        "status": "NEEDS_MERGE",
                         "repo": str(repo),
                         "title": "Unblock test",
                         "worktree_path": wt["worktree_path"],
                         "worktree_branch": wt["branch"],
+                        "integration": {"status": "NEEDS_MERGE", "reason": "primary_checkout_dirty", "branch": wt["branch"]},
                     }],
                 }),
                 encoding="utf-8",
             )
-
-            # Initial verified done marks NEEDS_MERGE (primary_checkout_dirty)
-            first = cmd_mission(store, action="done", opts={"id": "N27-OK", "verified": True, "notes": "L2 PASS"})
-            self.assertEqual(first["status"], "NEEDS_MERGE")
-            self.assertEqual(first["integration"]["reason"], "primary_checkout_dirty")
 
             # Patrol/reconcile auto-commits primary checkout and retries integration -> DONE
             rec = reconcile_needs_merge_missions(store)

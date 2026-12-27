@@ -9,7 +9,7 @@ from task.cli_ux import nested_action_hint
 from task.critic import SUBAGENT_FANOUT_INSTRUCTION, build_critic_prompt
 from task.dag_kernel import normalize_lock_scope
 from task.epic_progress import record_epic_child_progress, requeue_epic_conflict
-from task.integrator import integrate_verified_mission, worktree_is_dirty
+from task.integrator import integrate_verified_mission, requeue_integration_repair, worktree_is_dirty
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
 from task.reports import append_mission_report
 from task.worker_prompt import _build_worker_prompt, _repo_advisory_notes
@@ -506,6 +506,15 @@ def _record_merge_efficacy_baseline(root: Optional[pathlib.Path], target: dict, 
     record_pre_merge_baseline(root, str(target.get("id") or ""), integrated_sha=str(int_res.get("integrated_sha") or ""), opts={"pre_merge": pre_merge})
 
 
+def _apply_needs_merge_state(target: dict, int_res: dict, notes: str, now: str) -> dict:
+    if requeue_epic_conflict(target, int_res, notes, now) or requeue_integration_repair(target, int_res, notes, now):
+        return int_res
+    target.update({"status": "NEEDS_MERGE", "verified": True, "verified_at": now, "needs_verification": False})
+    if notes:
+        target["notes"] = notes
+    return int_res
+
+
 def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: str, root: Optional[pathlib.Path] = None) -> Optional[dict]:
     has_worktree = bool(str(target.get("worktree_branch") or "").strip())
     if not verified and not bool(target.get("read_only")):
@@ -524,13 +533,9 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
         target["integration"] = int_res
     _record_merge_efficacy_baseline(root, target, int_res, pre_merge)
     if int_res.get("status") == "NEEDS_MERGE":
-        if requeue_epic_conflict(target, int_res, notes, now):
-            return int_res
-        target.update({"status": "NEEDS_MERGE", "verified": True, "verified_at": now, "needs_verification": False})
-        if notes:
-            target["notes"] = notes
-        return int_res
+        return _apply_needs_merge_state(target, int_res, notes, now)
     target.pop("conflict_context", None)
+    target.pop("repair_context", None)
     _apply_mission_done_fields(target, notes, verified, now)
     return int_res
 
@@ -623,6 +628,8 @@ def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
         card["severity"] = severity
     if cfg_opts.get("read_only"):
         card["read_only"] = True
+    if cfg_opts.get("allow_guarded"):
+        card["allow_guarded"] = True
     worktree = _norm_str(cfg_opts, "worktree")
     if worktree:
         card["worktree"] = worktree

@@ -34,6 +34,7 @@ class AccountContext:
     created_at: str = ""
     note: str = ""
     passive_guard: bool = False
+    disabled: bool = False
 
     @property
     def container_name(self) -> str:
@@ -169,6 +170,7 @@ def _ctx_from_meta(root_path: pathlib.Path, meta: dict) -> AccountContext:
         created_at=str(meta.get("created_at") or ""),
         note=str(meta.get("note") or ""),
         passive_guard=bool(meta.get("passive_guard", False)),
+        disabled=bool(meta.get("disabled", False)),
     )
 
 

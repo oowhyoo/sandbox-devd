@@ -30,7 +30,7 @@ from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_audit import META_STATE_FILE, META_TITLE, _count_mission_demand, maybe_trigger_reactive_meta_audit
 from task.sentinel import MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, evaluate_l05_sentinel, run_escalation_ladder
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_with_archive, run_mission_tick
-from task.parity import build_parity_readiness_map, format_patrol_account_row, is_dormant_sandbox, run_idle_parity_gate
+from task.parity import build_parity_readiness_map, format_patrol_account_row, is_dormant_sandbox, run_idle_parity_gate, wake_dormant_sandboxes
 from task.policy_recovery import handle_patrol_policy_taint
 from task.portfolio_patrol import run_portfolio_patrol
 from task.quota import QuotaStore, detect_quota_signal
@@ -55,12 +55,7 @@ from task.service import cmd_ls, cmd_prune, cmd_read, cmd_rm
 from task.skills_sync import auto_sync_idle_sandboxes
 from task.spool import process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, task_title_match_rank, utc_now_iso, write_json_atomic, write_text_atomic
-from task.vnc_ux import (
-    clear_recovered_captcha_cooldowns,
-    is_account_challenged,
-    reconcile_challenge_vnc,
-    recover_cleared_challenge_missions,
-)
+from task.vnc_ux import clear_recovered_captcha_cooldowns, is_account_challenged, reconcile_challenge_vnc, recover_cleared_challenge_missions
 
 PATROL_LOG_MAX_LINES = 200
 STALE_TMP_AGE_SEC = 3600
@@ -692,11 +687,14 @@ def _resolve_parity_opts(cfg: dict, client_factory: Callable) -> dict:
     return parity_opts
 
 
-def cmd_patrol(
-    store: TaskStore,
-    opts: Optional[dict] = None,
-    client_factory: Callable = UnixLeaseClient,
-) -> dict:
+def _resolve_dormant_wake_opts(cfg: dict, client_factory: Callable) -> dict:
+    wake_opts = dict(cfg.get("dormant_wake_opts") or {})
+    if client_factory is not UnixLeaseClient and "auto_wake" not in wake_opts and "start_fn" not in wake_opts:
+        wake_opts["auto_wake"] = False
+    return wake_opts
+
+
+def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
     cfg = opts if isinstance(opts, dict) else {}
     qstore = QuotaStore(root=store.root)
     lease_gc = reconcile_live_leases(store, client_factory=client_factory)
@@ -743,6 +741,7 @@ def cmd_patrol(
     acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps, active_tasks=tasks)
     portfolio_patrol = _maybe_run_portfolio(store, snaps, cfg)
     runnable_demand = _count_mission_demand(store.root)[2]
+    dormant_woken = wake_dormant_sandboxes(store.root, snaps, runnable_demand, opts=_resolve_dormant_wake_opts(cfg, client_factory))
     sentinel_ctx = {"snaps": snaps, "acct_quota": acct_quota, "health_anomalies": health_anomalies, "tasks": tasks, "runnable_demand": runnable_demand}
     sentinel_res = evaluate_l05_sentinel(store.root, sentinel_ctx)
     supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit = _run_patrol_supervision(
@@ -765,6 +764,7 @@ def cmd_patrol(
         "stuck_worker_tabs": stuck_worker_tabs,
         "repo_health": repo_health,
         "guards_woken": woken,
+        "dormant_woken": dormant_woken,
         "vnc_stopped": vnc_stopped,
         "active_tasks": tasks,
         "quota_alerts": quota_hits,

@@ -8,6 +8,8 @@ import subprocess
 import time
 from typing import Callable, Optional
 
+from account_ctx import list_accounts
+from task.quota import QuotaStore, is_5h_usage_reset
 from task.router import latest_ext_version, parse_ext_version
 from task.store import _FileLock, write_json_atomic
 from task.vnc_ux import is_account_challenged
@@ -298,3 +300,57 @@ def run_idle_parity_gate(root: pathlib.Path, snaps: list, opts: Optional[dict] =
         "triggered": triggered,
         "runbook_commands": [f"gauto restart -a {c['account']}" for c in candidates],
     }
+
+
+def _default_start_account(account_name: str) -> tuple:
+    gauto_bin = str(_REPO_ROOT / "gauto")
+    try:
+        proc = subprocess.run(
+            [gauto_bin, "start", "-a", account_name, "--ttl", "0", "--idle", "0"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if proc.returncode == 0:
+        return True, (proc.stdout or "").strip()
+    return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+
+
+def _dormant_wake_reason(snap: dict, acct, qstore: QuotaStore, runnable_demand: int, now_ts: float) -> str:
+    if not is_dormant_sandbox(snap) or acct is None or bool(getattr(acct, "disabled", False)):
+        return ""
+    if str(snap.get("auth_state") or "").strip().upper() != "OK" or is_account_challenged(snap)[0]:
+        return ""
+    usage = snap.get("usage") if isinstance(snap.get("usage"), dict) else qstore.get_last_usage(acct.name)
+    if is_5h_usage_reset(usage, now_ts=now_ts):
+        return "quota_5h_reset"
+    return "runnable_demand" if runnable_demand > 0 else ""
+
+
+def wake_dormant_sandboxes(
+    root: pathlib.Path,
+    snaps: list,
+    runnable_demand: int,
+    opts: Optional[dict] = None,
+) -> list:
+    """Auto-wake dormant auth=OK worker sandboxes (not disabled) on 5h quota reset or runnable demand."""
+    cfg = opts if isinstance(opts, dict) else {}
+    if not cfg.get("auto_wake", True) or cfg.get("dry_run"):
+        return []
+    now_ts = time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"])
+    start_fn = cfg.get("start_fn") or _default_start_account
+    by_name = {a.name: a for a in list_accounts(root=root)}
+    qstore = QuotaStore(root=root)
+    woken = []
+    for snap in snaps or []:
+        if not isinstance(snap, dict) or not snap.get("name"):
+            continue
+        name = str(snap["name"])
+        reason = _dormant_wake_reason(snap, by_name.get(name), qstore, runnable_demand, now_ts)
+        if not reason:
+            continue
+        ok, detail = start_fn(name)
+        woken.append({"account": name, "ok": bool(ok), "reason": reason, "detail": str(detail)[:200]})
+    return woken

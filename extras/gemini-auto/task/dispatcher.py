@@ -37,12 +37,7 @@ from task.memory import build_prompt_memory_block, record_mission_outcome
 from task.meta_audit import CRITIC_ROLE, CRITIC_TITLE, build_critic_prompt, select_critic_model
 from task.policy_recovery import recover_policy_tainted_mission
 from task.mission import (
-    DEFAULT_MISSIONS_FILE,
-    _build_worker_prompt,
-    build_done_id_stubs,
-    check_worker_repo_readonly,
-    compact_skipped_entry,
-    guard_worker_repo,
+    DEFAULT_MISSIONS_FILE, _build_worker_prompt, build_done_id_stubs, check_worker_repo_readonly, compact_skipped_entry, guard_worker_repo,
     write_missions_compacted,
 )
 from task.repo_guard import should_use_worktree

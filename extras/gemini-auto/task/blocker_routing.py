@@ -8,16 +8,24 @@ import json
 from typing import Mapping, Optional, Sequence
 
 HUMAN_AUTHORITY_BLOCKERS = frozenset({
-    "repo_dirty",
     "AUTH_REQUIRED",
     "NEEDS_MERGE",
     "CI_FAILURE_ESCALATED",
 })
 
+_AUTO_HANDLED_TECHNICAL_REASONS = frozenset({
+    "repo_dirty",
+    "repo_dirty_working_tree",
+    "primary_checkout_dirty",
+    "cherry_pick_conflict",
+    "fast_forward_failed",
+    "harness_gate_failed",
+    "primary_commit_harness_gate_failed",
+})
+
 _ACTION_HINTS = {
-    "repo_dirty": "Commit, stash, or clean primary-checkout changes in target repo.",
     "AUTH_REQUIRED": "Sign in to the sandbox via VNC; never automate login.",
-    "NEEDS_MERGE": "Review and merge the mission branch into the primary checkout.",
+    "NEEDS_MERGE": "Review and resolve the human-gated merge blocker in the target repo.",
     "CI_FAILURE_ESCALATED": "Investigate repeated post-push GitHub Actions CI failures in target repo.",
 }
 
@@ -39,17 +47,25 @@ MAX_TRACKED_FINGERPRINTS = 64
 
 
 def classify_human_authority_blocker(reason_or_kind: object, status: object = "") -> str:
-    """Return canonical human-authority blocker type, or '' if agent-actionable."""
+    """Return canonical human-authority blocker type, or '' if Norn handles it autonomously."""
     st = str(status or "").strip().upper()
     raw = str(reason_or_kind or "").strip().lower()
-    if st == "NEEDS_MERGE" or "needs_merge" in raw:
-        return "NEEDS_MERGE"
     if st == "AUTH_REQUIRED" or "auth_required" in raw or raw == "stale_auth_tab_closed":
         return "AUTH_REQUIRED"
-    if raw in ("repo_dirty", "repo_dirty_working_tree"):
-        return "repo_dirty"
     if st == "CI_FAILURE_ESCALATED" or raw == "ci_failure_escalated":
         return "CI_FAILURE_ESCALATED"
+    if raw in _AUTO_HANDLED_TECHNICAL_REASONS:
+        return ""
+    if "repair_budget_exhausted" in raw:
+        return "NEEDS_MERGE"
+    if st == "NEEDS_MERGE" or "needs_merge" in raw:
+        return "NEEDS_MERGE"
+    if (
+        "guarded_harness_files_" in raw
+        or "secret_or_env_file_detected" in raw
+        or "plaintext_secret_detected" in raw
+    ):
+        return "NEEDS_MERGE"
     return ""
 
 
@@ -233,6 +249,8 @@ def _needs_merge_context(item: Mapping, status: str) -> tuple:
     pc = integ.get("primary_commit")
     if isinstance(pc, Mapping) and str(pc.get("status") or "").upper() == "DISPATCHED_SPLIT":
         return True, ""
+    if bool(integ.get("repair_budget_exhausted")):
+        return False, "repair_budget_exhausted"
     return False, str(integ.get("primary_commit_halt_reason") or integ.get("reason") or "").strip()
 
 
@@ -242,7 +260,7 @@ _ACTIVE_MISSION_BLOCKER_STATES = frozenset({"HALTED", "BLOCKED", "NEEDS_MERGE"})
 def _mission_blocker_detail(item: Mapping, btype: str, status: str, reason: str) -> tuple:
     mid = str(item.get("id") or "").strip()
     repo = str(item.get("repo") or "").strip()
-    target = (repo or mid) if btype == "repo_dirty" else (mid or repo or "host")
+    target = mid or repo or "host"
     branch = item.get("worktree_branch") or item.get("branch")
     return target, {"mission_id": mid, "repo": repo, "branch": branch, "status": status, "reason": reason or status}
 

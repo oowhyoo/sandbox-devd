@@ -139,13 +139,7 @@ _TIME_ONLY_RE = re.compile(
 
 
 def _iso_from_ts(ts: float) -> str:
-    return (
-        datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
-
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 def detect_quota_signal(text: str) -> str:
     raw = str(text or "")
@@ -153,37 +147,23 @@ def detect_quota_signal(text: str) -> str:
     match = _QUOTA_SIGNAL_RE.search(sample)
     return match.group(0) if match else ""
 
-
 def extract_usage_pct(usage: Optional[dict], key: str) -> Optional[float]:
-    if not isinstance(usage, dict):
-        return None
-    raw = usage.get(key)
+    raw = usage.get(key) if isinstance(usage, dict) else None
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
     return max(0.0, min(100.0, float(raw)))
 
-
 def _parse_clock_hm(hour_s: str, min_s: str, meridiem: str = "") -> Optional[tuple]:
-    hour, minute = int(hour_s), int(min_s)
-    mer = str(meridiem or "").strip().lower()
+    hour, minute, mer = int(hour_s), int(min_s), str(meridiem or "").strip().lower()
     if mer in ("pm", "下午", "晚上") and 1 <= hour <= 11:
         hour += 12
     elif mer in ("am", "上午") and hour == 12:
         hour = 0
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return None
-    return hour, minute
+    return (hour, minute) if (0 <= hour <= 23 and 0 <= minute <= 59) else None
 
-
-def _resolve_month_day_dt(
-    now_dt: datetime.datetime,
-    month: int,
-    day: int,
-    hm: tuple,
-) -> Optional[datetime.datetime]:
+def _resolve_month_day_dt(now_dt: datetime.datetime, month: int, day: int, hm: tuple) -> Optional[datetime.datetime]:
     hour, minute = hm
-    best = None
-    best_abs = None
+    best, best_abs = None, None
     for year in (now_dt.year - 1, now_dt.year, now_dt.year + 1):
         try:
             cand = datetime.datetime(year, month, day, hour, minute)
@@ -191,8 +171,7 @@ def _resolve_month_day_dt(
             continue
         diff = abs((cand - now_dt).total_seconds())
         if best_abs is None or diff < best_abs:
-            best_abs = diff
-            best = cand
+            best, best_abs = cand, diff
     return best
 
 
@@ -208,38 +187,47 @@ def _parse_md_reset(raw: str, now_dt: datetime.datetime) -> Optional[datetime.da
     return None
 
 
-def _parse_time_only_reset(raw: str, now_dt: datetime.datetime) -> Optional[datetime.datetime]:
+def _parse_time_only_reset(
+    raw: str, anchor_dt: datetime.datetime, max_forward_sec: Optional[float] = None
+) -> Optional[datetime.datetime]:
     m_tm = _TIME_ONLY_RE.search(raw)
     if not m_tm:
         return None
     hm = _parse_clock_hm(m_tm.group(2), m_tm.group(3), m_tm.group(4) or m_tm.group(1) or "")
     if not hm:
         return None
-    cand = now_dt.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
-    if (cand - now_dt).total_seconds() < -900:
-        cand += datetime.timedelta(days=1)
+    cand = anchor_dt.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+    if (cand - anchor_dt).total_seconds() < -900:
+        nxt = cand + datetime.timedelta(days=1)
+        if max_forward_sec is None or (nxt - anchor_dt).total_seconds() <= max_forward_sec:
+            cand = nxt
     return cand
 
-
-def _parse_reset_datetime(text: str, now_dt: datetime.datetime) -> Optional[datetime.datetime]:
+def _parse_reset_datetime(
+    text: str, anchor_dt: datetime.datetime, max_forward_sec: Optional[float] = None
+) -> Optional[datetime.datetime]:
     raw = str(text or "").strip()
     if not raw:
         return None
-    md_dt = _parse_md_reset(raw, now_dt)
+    md_dt = _parse_md_reset(raw, anchor_dt)
     if md_dt is not None:
         return md_dt
     m_rel = _REL_HOURS_RE.search(raw)
     if m_rel:
-        return now_dt + datetime.timedelta(hours=int(m_rel.group(1)), minutes=int(m_rel.group(2) or 0))
+        return anchor_dt + datetime.timedelta(hours=int(m_rel.group(1)), minutes=int(m_rel.group(2) or 0))
     m_min = _REL_MINS_RE.search(raw)
     if m_min:
-        return now_dt + datetime.timedelta(minutes=int(m_min.group(1)))
-    return _parse_time_only_reset(raw, now_dt)
+        return anchor_dt + datetime.timedelta(minutes=int(m_min.group(1)))
+    return _parse_time_only_reset(raw, anchor_dt, max_forward_sec=max_forward_sec)
 
+def _usage_anchor_dt(usage: dict, ts_now: float) -> datetime.datetime:
+    fetched = usage.get("fetched_at")
+    if isinstance(fetched, (int, float)) and not isinstance(fetched, bool) and fetched > 0:
+        return datetime.datetime.fromtimestamp(float(fetched))
+    return datetime.datetime.fromtimestamp(ts_now)
 
 def iso_from_ts(ts: float) -> str:
     return _iso_from_ts(ts)
-
 
 def minutes_until_5h_reset(usage: Optional[dict], now_ts: Optional[float] = None) -> Optional[float]:
     if not isinstance(usage, dict):
@@ -249,10 +237,13 @@ def minutes_until_5h_reset(usage: Optional[dict], now_ts: Optional[float] = None
     if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
         return round((float(raw_ts) - ts_now) / 60.0, 1)
     now_dt = datetime.datetime.fromtimestamp(ts_now)
-    target = _parse_reset_datetime(str(usage.get("current_reset") or ""), now_dt)
-    if target is None:
-        return None
-    return round((target - now_dt).total_seconds() / 60.0, 1)
+    anchor_dt = _usage_anchor_dt(usage, ts_now)
+    target = _parse_reset_datetime(str(usage.get("current_reset") or ""), anchor_dt, max_forward_sec=WINDOW_5H_SEC + 1800)
+    return None if target is None else round((target - now_dt).total_seconds() / 60.0, 1)
+
+def is_5h_usage_reset(usage: Optional[dict], now_ts: Optional[float] = None) -> bool:
+    mins = minutes_until_5h_reset(usage, now_ts=now_ts)
+    return mins is not None and mins <= 0.0
 
 
 def next_5h_reset_ts(usage: Optional[dict], now_ts: Optional[float] = None) -> Optional[float]:
@@ -263,14 +254,9 @@ def next_5h_reset_ts(usage: Optional[dict], now_ts: Optional[float] = None) -> O
     return round(ts_now + mins * 60.0, 1)
 
 
-def is_5h_reset_imminent(
-    usage: Optional[dict],
-    now_ts: Optional[float] = None,
-    window_minutes: float = RESET_5H_IMMINENT_MINUTES,
-) -> bool:
+def is_5h_reset_imminent(usage: Optional[dict], now_ts: Optional[float] = None, window_minutes: float = RESET_5H_IMMINENT_MINUTES) -> bool:
     mins = minutes_until_5h_reset(usage, now_ts=now_ts)
     return mins is not None and -5.0 <= mins <= float(window_minutes)
-
 
 def hours_until_weekly_reset(usage: Optional[dict], now_ts: Optional[float] = None) -> Optional[float]:
     if not isinstance(usage, dict):
@@ -281,16 +267,9 @@ def hours_until_weekly_reset(usage: Optional[dict], now_ts: Optional[float] = No
         return round((float(raw_ts) - ts_now) / 3600.0, 2)
     now_dt = datetime.datetime.fromtimestamp(ts_now)
     target = _parse_reset_datetime(str(usage.get("weekly_reset") or ""), now_dt)
-    if target is None:
-        return None
-    return round((target - now_dt).total_seconds() / 3600.0, 2)
+    return None if target is None else round((target - now_dt).total_seconds() / 3600.0, 2)
 
-
-def is_weekly_reset_imminent(
-    usage: Optional[dict],
-    now_ts: Optional[float] = None,
-    window_hours: float = WEEKLY_RESET_IMMINENT_HOURS,
-) -> bool:
+def is_weekly_reset_imminent(usage: Optional[dict], now_ts: Optional[float] = None, window_hours: float = WEEKLY_RESET_IMMINENT_HOURS) -> bool:
     hrs = hours_until_weekly_reset(usage, now_ts=now_ts)
     return hrs is not None and -0.25 <= hrs <= float(window_hours)
 

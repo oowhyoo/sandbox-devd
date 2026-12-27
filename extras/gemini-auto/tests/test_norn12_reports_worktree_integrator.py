@@ -209,22 +209,28 @@ class TestNorn12ReportsWorktreeIntegrator(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            res_w = cmd_mission(store, action="done", opts={"id": "N12-WIP", "verified": True, "notes": "verified"})
-            self.assertEqual(res_w["status"], "NEEDS_MERGE")
-            self.assertEqual(res_w["integration"]["reason"], "primary_checkout_dirty")
-            self.assertEqual(res_w["integration"]["branch"], "mission/n12-wip")
-            self.assertIn("new_mod.py", res_w["integration"]["diff_summary"])
-            # Mission remains active in missions.json with NEEDS_MERGE status
-            saved = read_missions(root / "missions.json")
-            self.assertEqual(saved["missions"][0]["status"], "NEEDS_MERGE")
-            # Primary WIP preserved untouched
+            # When auto_commit_primary is explicitly disabled, dirty primary WIP returns NEEDS_MERGE
+            res_opt_out = integrate_verified_mission(
+                {
+                    "id": "N12-WIP",
+                    "repo": str(repo),
+                    "worktree_path": wt_w["worktree_path"],
+                    "worktree_branch": wt_w["branch"],
+                },
+                auto_commit_primary=False,
+            )
+            self.assertEqual(res_opt_out["status"], "NEEDS_MERGE")
+            self.assertEqual(res_opt_out["reason"], "primary_checkout_dirty")
+            self.assertEqual(res_opt_out["branch"], "mission/n12-wip")
+            self.assertIn("new_mod.py", res_opt_out["diff_summary"])
             self.assertIn("line1 = 42", (repo / "app.py").read_text(encoding="utf-8"))
 
-            # Clean primary checkout and retry via `gtask mission integrate N12-WIP`
-            subprocess.run(["git", "checkout", "--", "app.py"], cwd=str(repo), check=True, capture_output=True)
-            res_retry = cmd_mission(store, action="integrate", opts={"id": "N12-WIP"})
-            self.assertEqual(res_retry["status"], "DONE")
-            self.assertEqual(res_retry["integration"]["status"], "INTEGRATED")
+            # By default (NORN-30: auto_commit_primary=True), verified done auto-commits clean WIP and integrates -> DONE
+            res_w = cmd_mission(store, action="done", opts={"id": "N12-WIP", "verified": True, "notes": "verified"})
+            self.assertEqual(res_w["status"], "DONE")
+            self.assertEqual(res_w["integration"]["status"], "INTEGRATED")
+            self.assertEqual(res_w["integration"]["primary_commit"]["status"], "COMMITTED")
+            self.assertIn("line1 = 42", (repo / "app.py").read_text(encoding="utf-8"))
             self.assertTrue((repo / "new_mod.py").is_file())
 
             # Case C: Cherry-pick content conflict -> abort cleanly & mark NEEDS_MERGE

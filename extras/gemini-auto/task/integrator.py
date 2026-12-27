@@ -12,6 +12,97 @@ from task.repo_guard import GUARDRAIL_CONFIGS, cleanup_clean_worktree, ensure_ep
 from task.store import utc_now_iso
 
 _MAX_REPORTED_FILES = 50
+DEFAULT_MAX_REPAIR_ROUNDS = 2
+_REPAIRABLE_CONFLICT_REASONS = frozenset({"cherry_pick_conflict", "fast_forward_failed"})
+_REPAIRABLE_HARNESS_REASONS = frozenset({"harness_gate_failed", "primary_commit_harness_gate_failed"})
+REPAIRABLE_INTEGRATION_REASONS = _REPAIRABLE_CONFLICT_REASONS | _REPAIRABLE_HARNESS_REASONS
+
+
+def _build_repair_instructions(target: dict, int_res: dict, target_branch: str, head_sha: str) -> str:
+    reason = str(int_res.get("reason") or "").strip()
+    wt_branch = str(target.get("worktree_branch") or "mission branch").strip()
+    head_label = f"{target_branch} ({head_sha})" if head_sha else target_branch
+    if reason in _REPAIRABLE_CONFLICT_REASONS:
+        c_files = ", ".join(str(f) for f in (int_res.get("conflicts") or [])[:6]) or "conflicting files"
+        return (
+            f"Integration into {head_label} hit {reason} on {c_files}. "
+            f"Rebase or merge current {target_branch} into {wt_branch}, resolve all conflicts cleanly, "
+            f"re-run tests and ./ops/verify-harness.sh, commit on {wt_branch}, and re-run gtask mission done."
+        )
+    err = str(int_res.get("error") or (int_res.get("primary_commit") or {}).get("error") or reason).strip()[:240]
+    return (
+        f"Integration against {head_label} hit {reason} ({err}). "
+        f"Rebase onto current {target_branch} in {wt_branch}, fix the failing harness gate so "
+        f"./ops/verify-harness.sh passes cleanly, commit on {wt_branch}, and re-run gtask mission done."
+    )
+
+
+def _repair_metadata(target: dict, int_res: dict) -> tuple:
+    pc = int_res.get("primary_commit") if isinstance(int_res.get("primary_commit"), dict) else {}
+    target_branch = str(target.get("integration_branch") or int_res.get("primary_branch") or "HEAD").strip()
+    head_sha = str(int_res.get("primary_head") or pc.get("commit_sha") or "").strip()[:12]
+    err_text = str(int_res.get("error") or pc.get("error") or "")[:300]
+    return target_branch, head_sha, list(int_res.get("conflicts") or []), err_text
+
+
+def _apply_repair_requeue_fields(target: dict, int_res: dict, meta: dict, notes: str) -> None:
+    reason, next_round, limit = meta["reason"], meta["round"], meta["max_rounds"]
+    target_branch, conflicts = meta["target_branch"], meta["conflicts"]
+    target.update({
+        "status": "PENDING",
+        "verified": False,
+        "needs_verification": False,
+        "integration_repair_rounds": next_round,
+        "merge_conflict_retries": next_round,
+        "repair_context": meta,
+    })
+    if reason in _REPAIRABLE_CONFLICT_REASONS:
+        target["conflict_context"] = {
+            "integration_branch": target_branch,
+            "conflicts": conflicts,
+            "error": meta["error"],
+            "retry": next_round,
+            "recorded_at": meta["recorded_at"],
+        }
+    c_summary = ", ".join(conflicts[:4]) or reason
+    prefix = f"Requeued for autonomous repair #{next_round}/{limit} into {target_branch} ({c_summary})"
+    target["notes"] = f"{prefix}; {notes}" if notes else prefix
+    int_res.update({"requeued": True, "retry": next_round, "repair_round": next_round})
+
+
+def requeue_integration_repair(
+    target: dict,
+    int_res: dict,
+    notes: str,
+    now: str,
+    max_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS,
+) -> bool:
+    """Transition a mission with conflict or harness-gate integration failure back to PENDING up to max_rounds."""
+    reason = str(int_res.get("reason") or "").strip()
+    if reason not in REPAIRABLE_INTEGRATION_REASONS:
+        return False
+    limit = max(1, int(target.get("max_repair_rounds") or max_rounds))
+    retries = max(int(target.get("integration_repair_rounds") or 0), int(target.get("merge_conflict_retries") or 0))
+    if retries >= limit:
+        int_res.update({"repair_budget_exhausted": True, "repair_rounds": retries})
+        return False
+    target_branch, head_sha, conflicts, err_text = _repair_metadata(target, int_res)
+    meta = {
+        "kind": "conflict" if reason in _REPAIRABLE_CONFLICT_REASONS else "harness_gate",
+        "reason": reason,
+        "target_branch": target_branch,
+        "primary_head": head_sha,
+        "conflicts": conflicts,
+        "error": err_text,
+        "round": retries + 1,
+        "max_rounds": limit,
+        "instructions": _build_repair_instructions(target, int_res, target_branch, head_sha),
+        "recorded_at": now,
+    }
+    _apply_repair_requeue_fields(target, int_res, meta, notes)
+    return True
+
+
 DEFAULT_AUTO_PUSH_REPOS = ("sandbox-devd", "leigod-auto-pause")
 
 
@@ -167,15 +258,24 @@ def _abort_cherry_pick(git_root: pathlib.Path, primary_head: str) -> list:
     return conflicts
 
 
+def _git_integration_env(allow_guarded: bool) -> dict:
+    env = ensure_git_identity_env()
+    if allow_guarded:
+        env = {**env, "ALLOW_HARNESS_CONFIG_EDIT": "1"}
+    return env
+
+
 def _try_integrate_commits(
     git_root: pathlib.Path,
     primary_head: str,
     branch: str,
     merge_base: str,
+    allow_guarded: bool = False,
 ) -> tuple:
+    git_env = _git_integration_env(allow_guarded)
     anc = run_git(git_root, ["merge-base", "--is-ancestor", primary_head, branch], check=False)
     if anc.returncode == 0:
-        ff = run_git(git_root, ["merge", "--ff-only", branch], check=False)
+        ff = run_git(git_root, ["merge", "--ff-only", branch], env=git_env, check=False)
         if ff.returncode == 0:
             sha = run_git(git_root, ["rev-parse", "--short", "HEAD"], check=False).stdout.strip()
             return True, "fast_forward", {"integrated_sha": sha}
@@ -184,13 +284,13 @@ def _try_integrate_commits(
     commits = [c.strip() for c in rev.stdout.splitlines() if c.strip()]
     if not commits:
         return True, "no_changes", {"integrated_sha": primary_head[:7]}
-    cp = run_git(git_root, ["cherry-pick", *commits], env=ensure_git_identity_env(), check=False)
+    cp = run_git(git_root, ["cherry-pick", *commits], env=git_env, check=False)
     if cp.returncode == 0:
         sha = run_git(git_root, ["rev-parse", "--short", "HEAD"], check=False).stdout.strip()
         return True, "cherry_pick", {"integrated_sha": sha}
     conflicts = _abort_cherry_pick(git_root, primary_head)
     err = (cp.stderr or cp.stdout or "").strip()[-400:]
-    return False, "cherry_pick_conflict", {"conflicts": conflicts, "error": err}
+    return False, "cherry_pick_conflict", {"conflicts": conflicts, "error": err, "primary_head": primary_head[:12]}
 
 
 def _check_primary_safety(primary_state: dict, changed_files: list) -> tuple:
@@ -231,7 +331,7 @@ def _preflight_integration(
     if _worktree_is_dirty(str(mission.get("worktree_path") or "")):
         return _needs_merge_result(mission, primary_branch, "worktree_uncommitted_changes", base_meta)
     guarded = touches_guarded_harness_files(changed)
-    if guarded:
+    if guarded and not bool(mission.get("allow_guarded")):
         return _needs_merge_result(mission, primary_branch, "guarded_harness_files_touched", {**base_meta, "guarded_files": guarded})
     unsafe_reason, unsafe_extra = _check_primary_safety(primary_state, changed)
     if unsafe_reason:
@@ -284,9 +384,9 @@ def _integrate_in_ephemeral_worktree(
     git_root: pathlib.Path,
     integration_branch: str,
     target_head: str,
-    branch: str,
-    merge_base: str,
+    branch_spec: tuple,
 ) -> tuple:
+    branch, merge_base, allow_guarded = branch_spec
     tmp_parent = pathlib.Path(tempfile.mkdtemp(prefix="norn-epic-int-"))
     tmp_wt = tmp_parent / "wt"
     try:
@@ -294,7 +394,7 @@ def _integrate_in_ephemeral_worktree(
         if add.returncode != 0:
             err = (add.stderr or add.stdout or "").strip()[-400:]
             return False, "ephemeral_worktree_failed", {"error": err}
-        return _try_integrate_commits(tmp_wt, target_head, branch, merge_base)
+        return _try_integrate_commits(tmp_wt, target_head, branch, merge_base, allow_guarded=allow_guarded)
     finally:
         prune_worktree(git_root, tmp_wt)
         shutil.rmtree(tmp_parent, ignore_errors=True)
@@ -327,10 +427,11 @@ def _integrate_into_epic_branch(
         return _finalize_no_changes(repo_raw, mission, primary_branch, {"integrated_sha": target_head[:7], **base_meta})
     if wt_dirty:
         return _needs_merge_result(mission, primary_branch, "worktree_uncommitted_changes", base_meta)
+    allow_guarded = bool(mission.get("allow_guarded"))
     guarded = touches_guarded_harness_files(changed)
-    if guarded:
+    if guarded and not allow_guarded:
         return _needs_merge_result(mission, primary_branch, "guarded_harness_files_touched", {**base_meta, "guarded_files": guarded})
-    ok, method, extra = _integrate_in_ephemeral_worktree(git_root, integration_branch, target_head, branch, merge_base)
+    ok, method, extra = _integrate_in_ephemeral_worktree(git_root, integration_branch, target_head, (branch, merge_base, allow_guarded))
     if not ok:
         return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
     return _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
@@ -365,7 +466,7 @@ def _retry_after_primary_commit(
     blocked = _preflight_integration(mission, primary_state, base_meta, changed)
     if blocked is not None:
         return blocked
-    ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base)
+    ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base, allow_guarded=bool(mission.get("allow_guarded")))
     if not ok:
         return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
     res = _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
@@ -382,7 +483,7 @@ def _build_push_ctx(root: Optional[pathlib.Path], push_opts: Optional[dict]) -> 
 
 def integrate_verified_mission(
     mission: dict,
-    auto_commit_primary: bool = False,
+    auto_commit_primary: bool = True,
     commit_opts: Optional[dict] = None,
     root: Optional[pathlib.Path] = None,
     push_opts: Optional[dict] = None,
@@ -414,7 +515,7 @@ def integrate_verified_mission(
         if auto_commit_primary and blocked.get("reason") == "primary_checkout_dirty":
             return _retry_after_primary_commit(git_root, repo_raw, mission, commit_opts, push_ctx=push_ctx)
         return blocked
-    ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base)
+    ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base, allow_guarded=bool(mission.get("allow_guarded")))
     if not ok:
         return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
     res = _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})

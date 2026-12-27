@@ -452,8 +452,9 @@ def _handle_mission(args) -> int:
         'notes': args.notes, 'verified': args.verified, 'priority': args.priority, 'repo': args.repo,
         'model': args.model, 'lock_scope': args.lock_scope, 'title': args.title, 'objective': objective,
         'done_criteria': args.done_criteria, 'depends_on': args.depends_on, 'severity': args.severity,
-        'worktree': args.worktree, 'read_only': args.read_only, 'run_at': args.run_at, 'recur': args.recur,
-        'epic_id': args.epic_id, 'integration_branch': args.integration_branch, 'progress_file': args.progress_file,
+        'worktree': args.worktree, 'read_only': args.read_only, 'allow_guarded': args.allow_guarded,
+        'run_at': args.run_at, 'recur': args.recur, 'epic_id': args.epic_id,
+        'integration_branch': args.integration_branch, 'progress_file': args.progress_file,
     }
     res = cmd_mission(store, action=args.action, opts=opts)
     _emit(res, args.json, _format_mission(res))
@@ -627,6 +628,7 @@ def _add_control_parsers(sub) -> None:
     p_miss.add_argument("--severity", default="", help="Optional severity (P0 exempts self-infra cap)")
     p_miss.add_argument("--worktree", default="", help="Optional explicit worktree path")
     p_miss.add_argument("--read-only", action="store_true", help="Mark mission as read-only")
+    p_miss.add_argument("--allow-guarded", action="store_true", help="Pre-authorize guarded harness file edits during integration")
     p_miss.add_argument("--run-at", default="", help="Optional ISO-8601 scheduled start time (UTC or offset)")
     p_miss.add_argument("--recur", default="", help="Optional recurrence (daily@HH:MM, weekly@MON,FRI@HH:MM, every:Nh/Nd)")
     p_miss.add_argument("--epic-id", default="", help="Optional parent Epic ID")

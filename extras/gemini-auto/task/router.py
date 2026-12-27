@@ -31,6 +31,7 @@ from task.quota import (
     QuotaStore,
     classify_account_leases,
     hours_until_weekly_reset,
+    is_5h_usage_reset,
     is_captcha_cooldown_reason,
     is_weekly_reset_imminent,
     minutes_until_5h_reset,
@@ -156,6 +157,8 @@ def _resolve_account_usage(qstore: QuotaStore, account: str, status: dict, runni
     cached = qstore.get_last_usage(account)
     if is_usage_fresh(cached):
         return cached, False
+    if not running and raw_usage is None and cached is not None:
+        return cached, False
     unhydrated = bool(
         running and raw_usage is None
         and (cached is not None or "usage" in status or status.get("started_at") is not None)
@@ -215,6 +218,8 @@ def is_usage_fresh(
     if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)) or not math.isfinite(fetched_at) or fetched_at <= 0:
         return False
     ref = time.time() if now_ts is None else float(now_ts)
+    if is_5h_usage_reset(usage, now_ts=ref):
+        return False
     return (ref - float(fetched_at)) <= max_age_sec
 
 
@@ -327,6 +332,8 @@ def build_account_budget(
     turns_5h = int((quota.get("turns_5h") or {}).get("total") or 0)
     cds, cd_until = _extract_cooldowns(quota)
     usage = snap.get("usage") if isinstance(snap.get("usage"), dict) else {}
+    mins_5h = minutes_until_5h_reset(usage, now_ts=now_ts)
+    eff_usage = {**usage, "current_pct": 0.0} if (mins_5h is not None and mins_5h <= 0.0 and usage.get("current_pct") is not None) else usage
     leases = _resolve_lease_breakdown(snap, quota, in_flight_models, in_flight_meta)
     free = int(snap.get("free_slots") or 0)
     auth = _resolve_auth_state(snap)
@@ -340,11 +347,11 @@ def build_account_budget(
         "auth_state": auth,
         "max_leases": (leases["active_leases"] + free) or MAX_WORKER_LEASES,
         "turns_5h": turns_5h,
-        "usage": usage,
+        "usage": eff_usage,
         "usage_fresh": is_usage_fresh(usage, now_ts=now_ts),
         "usage_unhydrated": bool(snap.get("usage_unhydrated", False)),
         "weekly_reset_imminent": is_weekly_reset_imminent(usage, now_ts=now_ts),
-        "mins_to_5h_reset": minutes_until_5h_reset(usage, now_ts=now_ts),
+        "mins_to_5h_reset": mins_5h,
         "hours_to_weekly_reset": hours_until_weekly_reset(usage, now_ts=now_ts),
         "next_reset_ts": next_5h_reset_ts(usage, now_ts=now_ts),
         "cooldown_models": cds,

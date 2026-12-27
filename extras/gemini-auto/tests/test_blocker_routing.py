@@ -98,12 +98,19 @@ def _init_dirty_repo(repo: pathlib.Path) -> None:
 
 class BlockerRoutingAndDedupTest(unittest.TestCase):
     def test_authority_boundary_classification(self):
-        self.assertEqual(classify_human_authority_blocker("repo_dirty"), "repo_dirty")
-        self.assertEqual(classify_human_authority_blocker("repo_dirty_working_tree"), "repo_dirty")
+        # Technical blockers handled autonomously by Norn (NORN-30)
+        self.assertEqual(classify_human_authority_blocker("repo_dirty"), "")
+        self.assertEqual(classify_human_authority_blocker("repo_dirty_working_tree"), "")
+        self.assertEqual(classify_human_authority_blocker("cherry_pick_conflict"), "")
+        self.assertEqual(classify_human_authority_blocker("harness_gate_failed"), "")
+        # True human-only boundaries
         self.assertEqual(classify_human_authority_blocker("AUTH_REQUIRED"), "AUTH_REQUIRED")
         self.assertEqual(classify_human_authority_blocker("auth_required_detected"), "AUTH_REQUIRED")
         self.assertEqual(classify_human_authority_blocker("", status="NEEDS_MERGE"), "NEEDS_MERGE")
         self.assertEqual(classify_human_authority_blocker("NEEDS_MERGE"), "NEEDS_MERGE")
+        self.assertEqual(classify_human_authority_blocker("guarded_harness_files_touched"), "NEEDS_MERGE")
+        self.assertEqual(classify_human_authority_blocker("repair_budget_exhausted"), "NEEDS_MERGE")
+        self.assertEqual(classify_human_authority_blocker("plaintext_secret_detected"), "NEEDS_MERGE")
         # NORN-32: CAPTCHA must NOT be classified as a human-authority blocker
         self.assertNotIn("CAPTCHA_HALT", HUMAN_AUTHORITY_BLOCKERS)
         self.assertNotIn("CAPTCHA_HALT", _ACTION_HINTS)
@@ -119,8 +126,6 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
     def test_repeated_repo_dirty_auth_and_needs_merge_emit_zero_llm_wakes(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td) / "state"
-            dirty_repo = pathlib.Path(td) / "dirty_repo"
-            _init_dirty_repo(dirty_repo)
             store, state, factory = _setup_root(root, {
                 "pro01": {"running": True, "auth_state": "OK"},
                 "pro02": {"running": True, "auth_state": "AUTH_REQUIRED"},
@@ -129,9 +134,8 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
             write_json_atomic(root / "missions.json", {
                 "config": {"enabled": True},
                 "missions": [
-                    {"id": "M-DIRTY", "priority": 10, "repo": str(dirty_repo), "status": "PENDING", "worktree": "off", "title": "Dirty primary checkout"},
-                    {"id": "M-DOWNSTREAM", "priority": 20, "repo": str(dirty_repo), "status": "PENDING", "depends_on": ["M-DIRTY"], "title": "Depends on dirty"},
-                    {"id": "M-MERGE", "priority": 15, "repo": "~/r2", "status": "NEEDS_MERGE", "worktree_branch": "mission/m-merge", "title": "Ready for human merge"},
+                    {"id": "M-MERGE", "priority": 15, "repo": "~/r2", "status": "NEEDS_MERGE", "worktree_branch": "mission/m-merge", "title": "Guarded edit awaiting human merge", "integration": {"reason": "guarded_harness_files_touched"}},
+                    {"id": "M-DOWNSTREAM", "priority": 20, "repo": "~/r2", "status": "PENDING", "depends_on": ["M-MERGE"], "title": "Depends on guarded merge"},
                     {"id": "M-AUTH", "priority": 30, "repo": "~/r4", "status": "HALTED", "last_halt_reason": "AUTH_REQUIRED", "title": "Halted on auth"},
                     {"id": "M-PARKED", "priority": 35, "repo": "~/r5", "status": "PARKED_NEEDS_DECISION", "title": "Product direction decision gate"},
                 ],
@@ -148,17 +152,15 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
                 types = {(item["blocker_type"], item["target"]) for item in pat["needs_human_action"]}
                 self.assertIn(("AUTH_REQUIRED", "pro02"), types)
                 self.assertIn(("NEEDS_MERGE", "M-MERGE"), types)
-                self.assertIn(("repo_dirty", str(dirty_repo.resolve())), types)
                 # Verify each (blocker_type, target) surfaces only once (deduplicated)
                 self.assertEqual(len(pat["needs_human_action"]), len(types))
 
             # Snapshot surfaces needs_human_action cleanly in both JSON and text
             snap = cmd_snapshot(store, client_factory=factory)
-            self.assertGreaterEqual(snap["summary"]["needs_human_action_count"], 3)
+            self.assertGreaterEqual(snap["summary"]["needs_human_action_count"], 2)
             snap_types = {(item["blocker_type"], item["target"]) for item in snap["needs_human_action"]}
             self.assertIn(("AUTH_REQUIRED", "pro02"), snap_types)
             self.assertIn(("NEEDS_MERGE", "M-MERGE"), snap_types)
-            self.assertIn(("repo_dirty", str(dirty_repo.resolve())), snap_types)
             self.assertIn("Needs Human Action", format_snapshot_text(snap))
 
     def test_captcha_does_not_suppress_l05_l3_and_decision_gates_stay_intact(self):
@@ -231,8 +233,8 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
             root = pathlib.Path(td) / "state"
             store, state, factory = _setup_root(root, {"pro": {"running": True, "auth_state": "OK"}})
 
-            # Human-authority triggers emit 0 wakes (CAPTCHA_HALT is no longer human_authority_only)
-            for trig in (["auth_required_detected"], ["repo_dirty"], ["NEEDS_MERGE"]):
+            # Human-authority triggers emit 0 wakes (CAPTCHA_HALT and repo_dirty are autonomous)
+            for trig in (["auth_required_detected"], ["guarded_harness_files_touched"], ["NEEDS_MERGE"]):
                 res = wake_exception_handler(store, trig, opts={"now_ts": 1000, "cooldown_sec": 0}, client_factory=factory)
                 self.assertTrue(res["skipped"])
                 self.assertEqual(res["reason"], "human_authority_only")
@@ -240,8 +242,8 @@ class BlockerRoutingAndDedupTest(unittest.TestCase):
 
             # collect_exception_triggers ignores human-authority anomalies and skipped wakes
             trigs = collect_exception_triggers(
-                [{"kind": "auth_required_detected"}, {"kind": "repo_dirty_working_tree"}],
-                supervised={"reason": "repo_dirty", "wakes_dispatched": [{"trigger": "deadlock_exception", "skipped": True}]},
+                [{"kind": "auth_required_detected"}, {"kind": "guarded_harness_files_touched"}],
+                supervised={"reason": "guarded_harness_files_touched", "wakes_dispatched": [{"trigger": "deadlock_exception", "skipped": True}]},
             )
             self.assertEqual(trigs, [])
 
