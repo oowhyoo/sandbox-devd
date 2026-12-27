@@ -366,7 +366,7 @@ def _guard_shared_checkout(doc: dict, mission: dict, state: dict) -> Optional[di
         if state.get("dirty"):
             state["dirty_main_checkout"] = True
         return None
-    allow_dirty = bool(mission.get("allow_dirty") or cfg.get("allow_dirty") or state.get("commit_deferred"))
+    allow_dirty = bool(mission.get("allow_dirty") or cfg.get("allow_dirty"))
     if state.get("dirty") and not allow_dirty:
         return _skip_repo_outcome(mid, "repo_dirty", state)
     return None
@@ -458,7 +458,7 @@ def _apply_mission_done_fields(target: dict, notes: str, verified: bool, now: st
 
 
 def _enforce_clean_worktree_for_worker_done(target: dict, mid: str, verified: bool) -> None:
-    if verified or bool(target.get("commit_deferred")):
+    if verified:
         return
     wt_path = str(target.get("worktree_path") or "").strip()
     if not wt_path or not pathlib.Path(wt_path).exists():
@@ -528,6 +528,24 @@ def _should_use_deterministic_gate(target: dict, verified: bool, has_worktree: b
     return str(target.get("per_ticket_gate") or "") == "deterministic" and bool(target.get("critic_skip"))
 
 
+def _can_critic_fast_path(target: dict, notes: str, has_worktree: bool) -> bool:
+    if not has_worktree:
+        return False
+    from task.critic import should_trigger_critic
+
+    probe = {**target, "status": "VERIFY_PENDING", "notes": notes or str(target.get("notes") or "")}
+    return should_trigger_critic(probe) == (False, "critic_fast_path")
+
+
+def _mark_verify_pending(target: dict, notes: str, now: str) -> None:
+    from task.critic import clear_critic_exhausted_state
+
+    target.update({"status": "VERIFY_PENDING", "completed_at": now, "needs_verification": True})
+    clear_critic_exhausted_state(target)
+    if notes:
+        target["notes"] = notes
+
+
 def _run_worktree_integration(target: dict, notes: str, verified: bool, now: str, root: Optional[pathlib.Path]) -> dict:
     from task.meta_efficacy import capture_friction_snapshot, is_self_infra_mission
 
@@ -548,18 +566,16 @@ def _apply_integration_outcome(target: dict, notes: str, verified: bool, now: st
     gate_runner = root.get("gate_runner") if isinstance(root, dict) else None
     root_path = root.get("root") if isinstance(root, dict) else root
     has_worktree = bool(str(target.get("worktree_branch") or "").strip())
-    use_det_gate = _should_use_deterministic_gate(target, verified, has_worktree)
-    if use_det_gate:
+    if _should_use_deterministic_gate(target, verified, has_worktree):
         passed, _ = _try_deterministic_ticket_gate(target, notes, gate_runner)
         return _run_worktree_integration(target, notes, verified, now, root_path) if passed else None
     if not verified and not bool(target.get("read_only")):
-        from task.critic import clear_critic_exhausted_state
-
-        target.update({"status": "VERIFY_PENDING", "completed_at": now, "needs_verification": True})
-        clear_critic_exhausted_state(target)
-        if notes:
-            target["notes"] = notes
-        return None
+        if _can_critic_fast_path(target, notes, has_worktree):
+            verified = True
+            target["critic_fast_path"] = True
+        else:
+            _mark_verify_pending(target, notes, now)
+            return None
     if not verified or not has_worktree:
         _apply_mission_done_fields(target, notes, verified, now)
         return None

@@ -52,9 +52,9 @@ def _seed_verified_playbooks(store: MemoryStore) -> list:
         {
             "id": "PB-03",
             "repos": ["~/projects/sandbox-devd", "~/projects/doudizhu-assist", "~/projects/leigod-auto-pause"],
-            "tags": ["git", "harness", "commit_deferred", "wip", "pre-commit"],
+            "tags": ["git", "harness", "wip", "pre-commit"],
             "title": "Two-Tier Harness Guard & User WIP Preservation",
-            "rule": "Never bypass pre-commit hooks (--no-verify); respect commit_deferred and preserve user WIP untouched.",
+            "rule": "Never bypass pre-commit hooks (--no-verify); commit cleanly in worktree and preserve user WIP untouched.",
             "category": "harness_guard",
             "hits": 0,
             "helped": 0,

@@ -88,7 +88,7 @@ def _detect_harness_drift(git_root: pathlib.Path) -> dict:
     reason = "harness_working_tree_tampered" if wt_mod else ("harness_guardrail_merge_base_drift" if blocked else "")
     return {
         "commit_blocked": blocked,
-        "commit_deferred": blocked and not wt_mod,
+        "commit_deferred": False,
         "commit_block_reason": reason,
         "merge_base_ref": base_ref,
         "merge_base_sha": mb_sha[:7],

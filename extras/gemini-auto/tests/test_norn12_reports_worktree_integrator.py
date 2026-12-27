@@ -276,8 +276,8 @@ class TestNorn12ReportsWorktreeIntegrator(unittest.TestCase):
             self.assertIn(wt["branch"], prompt_wt)
 
             prompt_def = _build_worker_prompt({"id": "N12-GATE", "title": "T", "repo": str(repo)}, root, worktree=wt, repo_state={"commit_deferred": True})
-            self.assertNotIn("commit_contract", prompt_def)
-            self.assertIn("commit_deferred", prompt_def)
+            self.assertIn("commit_contract", prompt_def)
+            self.assertNotIn("commit_deferred", prompt_def)
 
             # Dirty worktree blocks worker (unverified) mission done
             (pathlib.Path(wt["target_path"]) / "uncommitted.txt").write_text("wip\n", encoding="utf-8")

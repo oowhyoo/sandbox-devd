@@ -482,7 +482,7 @@ class MemoryStore:
         query_tokens = extract_tokens(query_text, tags)
         scored = []
         for pb in doc["playbooks"]:
-            if commit_contract_active and is_commit_deferred_playbook(pb):
+            if is_commit_deferred_playbook(pb):
                 continue
             key = _score_playbook(pb, repo, query_tokens)
             if key is not None:

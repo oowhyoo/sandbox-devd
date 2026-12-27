@@ -11,12 +11,6 @@ from task.reports import format_report_path_hint
 
 def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Optional[dict]) -> list:
     notes = []
-    if repo_state and repo_state.get("commit_deferred"):
-        base_ref = repo_state.get("merge_base_ref") or "origin/main"
-        notes.append(
-            f"[commit_deferred: hook blocks commits vs {base_ref}; "
-            "leave guarded harness files untouched, verify tests/harness, and leave ready for human commit]"
-        )
     dirty_main = bool(
         (worktree and worktree.get("dirty_main_checkout"))
         or (repo_state and repo_state.get("dirty") and (worktree or mission.get("read_only")))
@@ -82,7 +76,7 @@ def _build_worker_prompt(
     target = worktree["target_path"] if worktree else mission.get("repo", "")
     wt_note = f" [worktree: {worktree['branch']}]" if worktree else ""
     report_hint = format_report_path_hint(root)
-    commit_contract_active = bool(worktree and not (repo_state and repo_state.get("commit_deferred")))
+    commit_contract_active = bool(worktree)
 
     objective = str(mission.get("objective") or "").strip()
     done_criteria = str(mission.get("done_criteria") or "").strip()

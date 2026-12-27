@@ -381,11 +381,11 @@ class TestNorn23WorkerPromptAndL3Telemetry(unittest.TestCase):
         health = analyze_prompt_health(prompt, base_mission, memory_meta=mem_contract, commit_contract_active=True)
         self.assertEqual(health["instruction_conflict_hits"], 0)
 
-        # PB-03 remains active and is still recalled for commit_deferred repos
+        # commit_deferred is retired: PB-03 is always suppressed even without commit_contract_active
         mem_deferred = build_prompt_memory_block(
             {**base_mission, "commit_contract_active": False}, root=self.root, mark_hits=False
         )
-        self.assertIn("PB-03", mem_deferred["playbook_ids"])
+        self.assertNotIn("PB-03", mem_deferred["playbook_ids"])
 
     def test_worker_prompt_deduplicates_conflict_retry_and_repair_headers_and_trims_boilerplate(self):
         from task.prompt_health import analyze_prompt_health

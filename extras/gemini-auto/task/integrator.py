@@ -221,12 +221,105 @@ def _diff_summary_and_files(git_root: pathlib.Path, base_sha: str, branch_head: 
     return summary, changed
 
 
+VERIFICATION_SIDE_EFFECT_FILES = frozenset({
+    "uv.lock",
+    "package-lock.json",
+    "Cargo.lock",
+    "poetry.lock",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "go.sum",
+    ".coverage",
+    "coverage.xml",
+    ".pytest_cache",
+})
+
+
 def _worktree_is_dirty(wt_path: str) -> bool:
     wt = pathlib.Path(str(wt_path or "")).expanduser()
     if not wt_path or not wt.exists():
         return False
     proc = run_git(wt, ["status", "--porcelain"], check=False)
     return proc.returncode != 0 or bool(proc.stdout.strip())
+
+
+def _is_verification_side_effect_path(rel_path: str) -> bool:
+    norm = str(rel_path or "").strip().replace("\\", "/").strip("/")
+    if not norm or " -> " in norm:
+        return False
+    return pathlib.PurePosixPath(norm).name in VERIFICATION_SIDE_EFFECT_FILES
+
+
+def _parse_dirty_worktree_entries(porcelain: str) -> tuple:
+    tracked, untracked = [], []
+    for line in porcelain.splitlines():
+        if len(line) < 4:
+            continue
+        idx_st, wt_st, rel = line[0], line[1], line[3:].strip()
+        if rel.startswith("\"") and rel.endswith("\"") and len(rel) >= 2:
+            rel = rel[1:-1]
+        if idx_st == "?" and wt_st == "?":
+            untracked.append(rel)
+        else:
+            tracked.append(rel)
+    return tracked, untracked
+
+
+def _remove_untracked_side_effect(wt_root: pathlib.Path, rel_path: str) -> bool:
+    target = (wt_root / rel_path).resolve()
+    root_resolved = wt_root.resolve()
+    if root_resolved != target and root_resolved not in target.parents:
+        return False
+    if target.is_dir():
+        shutil.rmtree(target, ignore_errors=True)
+        return not target.exists()
+    if target.exists() or target.is_symlink():
+        target.unlink(missing_ok=True)
+        return not target.exists()
+    return True
+
+
+def _all_dirty_are_reselectable_side_effects(all_dirty: list, committed_files: Optional[list]) -> bool:
+    committed = {str(p).strip().replace("\\", "/").removeprefix("./") for p in (committed_files or ()) if str(p).strip()}
+    for rel in all_dirty:
+        norm = rel.replace("\\", "/").removeprefix("./").rstrip("/")
+        if not _is_verification_side_effect_path(norm) or norm in committed:
+            return False
+    return bool(all_dirty)
+
+
+def _revert_worktree_entries(wt: pathlib.Path, tracked: list, untracked: list) -> None:
+    if tracked:
+        chk = run_git(wt, ["checkout", "HEAD", "--", *tracked], check=False)
+        if chk.returncode != 0:
+            run_git(wt, ["checkout", "--", *tracked], check=False)
+    for rel in untracked:
+        _remove_untracked_side_effect(wt, rel)
+
+
+def auto_revert_verification_side_effects(wt_path: str, committed_files: Optional[list] = None) -> list:
+    """Revert dirty worktree files only if ALL are known verification side-effects not in mission commits."""
+    wt = pathlib.Path(str(wt_path or "")).expanduser()
+    if not wt_path or not wt.exists():
+        return []
+    proc = run_git(wt, ["status", "--porcelain"], check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    tracked, untracked = _parse_dirty_worktree_entries(proc.stdout)
+    all_dirty = tracked + untracked
+    if not _all_dirty_are_reselectable_side_effects(all_dirty, committed_files):
+        return []
+    _revert_worktree_entries(wt, tracked, untracked)
+    return sorted(all_dirty) if not _worktree_is_dirty(wt_path) else []
+
+
+def _clean_worktree_or_dirty(wt_path: str, committed_files: list, base_meta: dict) -> bool:
+    if not _worktree_is_dirty(wt_path):
+        return False
+    reverted = auto_revert_verification_side_effects(wt_path, committed_files)
+    if reverted:
+        base_meta["auto_reverted_side_effects"] = reverted
+    return _worktree_is_dirty(wt_path)
 
 
 def _needs_merge_result(
@@ -328,7 +421,7 @@ def _preflight_integration(
     changed: list,
 ) -> Optional[dict]:
     primary_branch = str(primary_state.get("branch") or "")
-    if _worktree_is_dirty(str(mission.get("worktree_path") or "")):
+    if _clean_worktree_or_dirty(str(mission.get("worktree_path") or ""), changed, base_meta):
         return _needs_merge_result(mission, primary_branch, "worktree_uncommitted_changes", base_meta)
     guarded = touches_guarded_harness_files(changed)
     if guarded and not bool(mission.get("allow_guarded")):
@@ -422,7 +515,7 @@ def _integrate_into_epic_branch(
         "diff_summary": summary,
         "changed_files": changed[:_MAX_REPORTED_FILES],
     }
-    wt_dirty = _worktree_is_dirty(str(mission.get("worktree_path", "")))
+    wt_dirty = _clean_worktree_or_dirty(str(mission.get("worktree_path", "")), changed, base_meta)
     if commit_count == 0 and not wt_dirty:
         return _finalize_no_changes(repo_raw, mission, primary_branch, {"integrated_sha": target_head[:7], **base_meta})
     if wt_dirty:
@@ -508,7 +601,7 @@ def integrate_verified_mission(
         return _needs_merge_result(mission, primary_branch, "branch_not_found")
     commit_count = _count_ahead(git_root, merge_base, branch_head)
     base_meta = {"commit_count": commit_count, "diff_summary": summary, "changed_files": changed[:_MAX_REPORTED_FILES]}
-    if commit_count == 0 and not _worktree_is_dirty(str(mission.get("worktree_path", ""))):
+    if commit_count == 0 and not _clean_worktree_or_dirty(str(mission.get("worktree_path", "")), changed, base_meta):
         return _finalize_no_changes(repo_raw, mission, primary_branch, {"integrated_sha": primary_head[:7], **base_meta})
     blocked = _preflight_integration(mission, primary_state, base_meta, changed)
     if blocked is not None:

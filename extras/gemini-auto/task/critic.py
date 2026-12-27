@@ -1,8 +1,10 @@
 import pathlib
+import re
 import subprocess
 from typing import Mapping, Optional
 
 from task.protocols import build_critic_two_axis_rubric
+from task.repo_guard import GUARDRAIL_CONFIGS
 from task.store import TaskStore
 
 CRITIC_TITLE = "GTask L2 Critic"
@@ -127,14 +129,159 @@ def detect_modified_agent_docs(mission: dict, changed_files: Optional[list] = No
     return sorted({p for p in raw_paths if _is_agent_doc_path(p)})
 
 
+FAST_PATH_MAX_FILES = 3
+FAST_PATH_MAX_CHANGED_LINES = 150
+CORE_CONTROL_PLANE_FILES = frozenset({
+    "task/dispatcher.py",
+    "task/integrator.py",
+    "task/patrol.py",
+    "task/dag_kernel.py",
+    "task/mission.py",
+    "task/critic.py",
+    "task/meta_audit.py",
+})
+_TESTS_PASS_RE = re.compile(
+    r"(?:\b(?:pytest|unittest|go\s+test|npm\s+test|cargo\s+test|tests?)\b[^\n.;]{0,60}\b(?:pass(?:ed)?|ok)\b"
+    r"|\b\d+/\d+\s+(?:tests?\s+)?pass(?:ed)?\b)",
+    re.IGNORECASE,
+)
+_HARNESS_PASS_RE = re.compile(
+    r"(?:verify-harness\.sh|\bharness\b)[^\n.;]{0,60}\b(?:pass(?:ed)?|ok|green)\b",
+    re.IGNORECASE,
+)
+_CHECK_FAIL_RE = re.compile(
+    r"(?:verify-harness\.sh|\b(?:pytest|unittest|tests?|harness)\b)[^\n.;]{0,40}\b(?:fail(?:ed|ure)?|error(?:ed)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _norm_rel_path(path: str) -> str:
+    return str(path or "").strip().replace("\\", "/").removeprefix("./")
+
+
+def _is_guarded_fast_path_file(rel: str) -> bool:
+    if _is_agent_doc_path(rel):
+        return True
+    for guard in GUARDRAIL_CONFIGS:
+        prefix = guard.rstrip("/")
+        if rel == prefix or rel.startswith(prefix + "/") or rel.endswith("/" + prefix) or f"/{prefix}/" in f"/{rel}":
+            return True
+    return False
+
+
+def _is_core_control_plane_file(rel: str) -> bool:
+    return any(rel == core or rel.endswith("/" + core) for core in CORE_CONTROL_PLANE_FILES)
+
+
+def _path_has_dir_segment(rel: str, segment: str) -> bool:
+    parts = pathlib.PurePosixPath(rel).parts
+    return segment in parts[:-1]
+
+
+def _prod_module_key(rel: str) -> str:
+    if _path_has_dir_segment(rel, "tests") or _path_has_dir_segment(rel, "docs"):
+        return ""
+    parts = list(pathlib.PurePosixPath(rel).parts)
+    if len(parts) >= 3 and parts[0] == "extras":
+        parts = parts[2:]
+    return parts[0] if len(parts) > 1 else "."
+
+
+def _parse_numstat_lines(lines: list) -> tuple:
+    files = []
+    total_lines = 0
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        add_s, del_s, rel = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if not rel:
+            continue
+        files.append(rel)
+        if not add_s.isdigit() or not del_s.isdigit():
+            return sorted(set(files)), None
+        total_lines += int(add_s) + int(del_s)
+    return sorted(set(files)), total_lines
+
+
+def _collect_repo_diff_stats(repo_dir: pathlib.Path, base_branch: str = "") -> tuple:
+    base_ref = _resolve_diff_base(repo_dir, base_branch)
+    diff_spec = f"{base_ref}...HEAD" if base_ref else "HEAD~1..HEAD"
+    lines = _git_lines(repo_dir, ["diff", "--numstat", diff_spec])
+    if not lines:
+        return [], None
+    return _parse_numstat_lines(lines)
+
+
+def _resolve_diff_stats(mission: dict) -> tuple:
+    if isinstance(mission.get("changed_files"), list):
+        files = [_norm_rel_path(p) for p in mission["changed_files"] if str(p or "").strip()]
+        raw_lines = mission.get("changed_lines")
+        if raw_lines is not None:
+            return files, int(raw_lines)
+        if mission.get("diff_insertions") is not None or mission.get("diff_deletions") is not None:
+            return files, int(mission.get("diff_insertions") or 0) + int(mission.get("diff_deletions") or 0)
+        return files, None
+    repo_dir = _resolve_mission_repo_dir(mission)
+    if repo_dir is None:
+        return [], None
+    base_branch = str(mission.get("base_branch") or "").strip()
+    files, total_lines = _collect_repo_diff_stats(repo_dir, base_branch=base_branch)
+    return [_norm_rel_path(p) for p in files], total_lines
+
+
+def _deterministic_checks_passed(mission: dict, note_text: str) -> bool:
+    for flag in ("deterministic_checks_passed", "tests_passed", "harness_passed"):
+        if mission.get(flag) is False:
+            return False
+    if mission.get("deterministic_checks_passed") is True:
+        return True
+    if mission.get("tests_passed") is True and mission.get("harness_passed") is True:
+        return True
+    if not note_text or _CHECK_FAIL_RE.search(note_text):
+        return False
+    return bool(_TESTS_PASS_RE.search(note_text) and _HARNESS_PASS_RE.search(note_text))
+
+
+def _is_low_risk_diff(changed_files: list, changed_lines: Optional[int]) -> bool:
+    if not changed_files:
+        return False
+    for rel in changed_files:
+        if _is_guarded_fast_path_file(rel) or _is_core_control_plane_file(rel):
+            return False
+    if all(_path_has_dir_segment(rel, "tests") for rel in changed_files):
+        return True
+    if all(_path_has_dir_segment(rel, "docs") for rel in changed_files):
+        return True
+    if len(changed_files) > FAST_PATH_MAX_FILES or changed_lines is None or changed_lines > FAST_PATH_MAX_CHANGED_LINES:
+        return False
+    prod_modules = {m for m in (_prod_module_key(rel) for rel in changed_files) if m}
+    return len(prod_modules) <= 1
+
+
+def _qualifies_for_critic_fast_path(mission: dict) -> bool:
+    from task.silent_friction import find_scope_drop_signals
+
+    parts = [str(mission.get(k) or "").strip() for k in ("notes", "verification_notes")]
+    note_text = "\n".join(p for p in parts if p)
+    if find_scope_drop_signals(note_text):
+        return False
+    if not _deterministic_checks_passed(mission, note_text):
+        return False
+    changed_files, changed_lines = _resolve_diff_stats(mission)
+    return _is_low_risk_diff(changed_files, changed_lines)
+
+
 def should_trigger_critic(mission: dict) -> tuple:
-    """L2 Critic gate: fire on VERIFY_PENDING or attempt>=2 failure; bypass when critic_skip=True."""
+    """L2 Critic gate: tiered fast-path for verified low-risk VERIFY_PENDING diffs; full LLM Critic otherwise."""
     if not isinstance(mission, dict):
         return False, "invalid_mission"
     if bool(mission.get("critic_skip")):
         return False, "critic_skip"
     status = str(mission.get("status") or "").strip().upper()
     if status == "VERIFY_PENDING":
+        if _qualifies_for_critic_fast_path(mission):
+            return False, "critic_fast_path"
         return True, "verify_pending"
     attempts = int(mission.get("attempts") or mission.get("attempt") or 0)
     if attempts >= 2 and status in _CRITIC_FAILURE_STATES:

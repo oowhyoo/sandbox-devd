@@ -204,6 +204,12 @@ def dispatch_critic_fanout(
     return results
 
 
+def _is_critic_bypassed_mission(mission: object) -> bool:
+    if not isinstance(mission, Mapping):
+        return False
+    return bool(mission.get("critic_skip")) or should_trigger_critic(dict(mission)) == (False, "critic_fast_path")
+
+
 def _handled_critic_ids(critics_out: Sequence[Mapping], missions: Sequence[Mapping]) -> set:
     handled: set = set()
     for c in critics_out or ():
@@ -211,9 +217,7 @@ def _handled_critic_ids(critics_out: Sequence[Mapping], missions: Sequence[Mappi
             continue
         if not c.get("skipped") or c.get("reason") == "critic_already_dispatched":
             handled.add(str(c.get("mission_id") or ""))
-    for m in missions or ():
-        if isinstance(m, Mapping) and m.get("critic_skip"):
-            handled.add(str(m.get("id") or "").strip())
+    handled.update(str(m.get("id") or "").strip() for m in (missions or ()) if _is_critic_bypassed_mission(m))
     return handled
 
 

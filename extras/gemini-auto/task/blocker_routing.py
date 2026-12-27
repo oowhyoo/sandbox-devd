@@ -17,6 +17,7 @@ _AUTO_HANDLED_TECHNICAL_REASONS = frozenset({
     "repo_dirty",
     "repo_dirty_working_tree",
     "primary_checkout_dirty",
+    "worktree_uncommitted_changes",
     "cherry_pick_conflict",
     "fast_forward_failed",
     "harness_gate_failed",
@@ -272,7 +273,10 @@ def _mission_human_action(item: Mapping) -> Optional[tuple]:
     in_split, merge_reason = _needs_merge_context(item, status)
     if in_split:
         return None
-    reason = str(item.get("last_halt_reason") or item.get("halt_reason") or merge_reason).strip()
+    if status == "NEEDS_MERGE" and merge_reason:
+        reason = merge_reason
+    else:
+        reason = str(item.get("last_halt_reason") or item.get("halt_reason") or merge_reason).strip()
     btype = classify_human_authority_blocker(reason, status=status)
     if not btype:
         return None

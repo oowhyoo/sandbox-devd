@@ -423,11 +423,11 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
                 "missions": [{"id": "M11", "priority": 10, "status": "PENDING", "repo": str(repo), "model": "neon", "title": "Blocked repo"}],
             }), encoding="utf-8")
 
-            self.assertTrue(st["commit_deferred"])
+            self.assertFalse(st["commit_deferred"])
             self.assertFalse(st["harness_working_tree_modified"])
             out = run_mission_tick(store, force=True, client_factory=cf)
             self.assertTrue(out.get("ok"))
-            self.assertTrue(out["dispatched"][0].get("commit_deferred"))
+            self.assertFalse(out["dispatched"][0].get("commit_deferred"))
             (repo / "ops" / "verify-harness.sh").write_text("#!/usr/bin/env bash\n# tamper\nexit 0\n", encoding="utf-8")
             (root / "missions.json").write_text(json.dumps({
                 "config": {"enabled": True, "observer_every_n_ticks": 9, "ticks_completed": 1, "last_tick_ts": 0},

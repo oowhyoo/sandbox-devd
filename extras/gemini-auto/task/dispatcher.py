@@ -421,8 +421,6 @@ def _account_usage(root: pathlib.Path, account: str) -> Optional[dict]:
 
 
 def _attach_worker_repo_metadata(mission: dict, out: dict, repo_state: Optional[dict], wt_info: Optional[dict]) -> None:
-    if repo_state and repo_state.get("commit_deferred"):
-        out["commit_deferred"] = True
     if repo_state and repo_state.get("dirty") and (wt_info or mission.get("read_only")):
         out["dirty_main_checkout"] = True
     if wt_info:
@@ -434,7 +432,7 @@ def _attach_worker_repo_metadata(mission: dict, out: dict, repo_state: Optional[
 
 def _execute_worker_dispatch(store: TaskStore, mission: dict, decision: DispatchDecision, repo_ctx: dict, client_factory: Callable) -> dict:
     wt_info, repo_state = repo_ctx.get("worktree"), repo_ctx.get("repo_state")
-    commit_contract_active = bool(wt_info and not (repo_state and repo_state.get("commit_deferred")))
+    commit_contract_active = bool(wt_info)
     next_attempt = int(mission.get("attempts") or 0) + 1
     proto = build_worker_protocol_block(mission, attempt=next_attempt)
     prompt_mission = {**mission, "attempts": next_attempt, "commit_contract_active": commit_contract_active}

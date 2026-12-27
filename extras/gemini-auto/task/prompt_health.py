@@ -178,12 +178,13 @@ def is_commit_deferred_playbook(pb: dict) -> bool:
 
 
 def detect_playbook_conflict(pb: dict, objective_text: str, commit_contract_active: bool = False) -> Optional[dict]:
+    _ = commit_contract_active
     pid = str(pb.get("id") or "PB")
-    if commit_contract_active and is_commit_deferred_playbook(pb):
+    if is_commit_deferred_playbook(pb):
         return {
             "signal": "playbook_conflict",
             "playbook_id": pid,
-            "reason": "commit_deferred_vs_commit_contract",
+            "reason": "commit_deferred_retired",
             "target": "commit_deferred",
         }
     text = f"{pb.get('summary') or ''} {pb.get('rule') or ''}"
