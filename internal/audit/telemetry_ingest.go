@@ -3,6 +3,7 @@ package audit
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -24,6 +25,9 @@ type telemetryBatch struct {
 type telemetryItem struct {
 	ID          string `json:"id"`
 	K           string `json:"k"`
+	SID         string `json:"sid,omitempty"`
+	CVer        string `json:"cver,omitempty"`
+	Tag         string `json:"tag,omitempty"`
 	Op          string `json:"op"`
 	ReqID       string `json:"req_id,omitempty"`
 	ErrCat      string `json:"err_cat,omitempty"`
@@ -34,6 +38,12 @@ type telemetryItem struct {
 	CapMode     string `json:"cap_mode,omitempty"`
 	InputMode   string `json:"input_mode,omitempty"`
 	AtMS        int64  `json:"at_ms"`
+}
+
+type reqIdentity struct {
+	SID  string
+	CVer string
+	Tag  string
 }
 
 var (
@@ -147,6 +157,67 @@ func (rec *Recorder) markTelemetryIDSeen(id string) bool {
 	return true
 }
 
+func sanitizeMetaField(raw string, maxLen int) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r >= 0x21 && r <= 0x7e && r != '&' && r != '=' {
+			b.WriteRune(r)
+			if b.Len() >= maxLen {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
+func (rec *Recorder) rememberReqIdentity(reqID string, meta metaInfo) {
+	if reqID == "" {
+		return
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.reqOrigin == nil {
+		rec.reqOrigin = make(map[string]reqIdentity, 64)
+	}
+	if _, exists := rec.reqOrigin[reqID]; !exists {
+		if len(rec.reqOrder) >= maxSeenTelemetryIDs {
+			oldest := rec.reqOrder[0]
+			rec.reqOrder = rec.reqOrder[1:]
+			delete(rec.reqOrigin, oldest)
+		}
+		rec.reqOrder = append(rec.reqOrder, reqID)
+	}
+	rec.reqOrigin[reqID] = reqIdentity{SID: meta.SID, CVer: meta.CVer, Tag: meta.Tag}
+}
+
+func (rec *Recorder) lookupReqIdentity(reqID string) (reqIdentity, bool) {
+	if reqID == "" {
+		return reqIdentity{}, false
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	orig, ok := rec.reqOrigin[reqID]
+	return orig, ok
+}
+
+func (rec *Recorder) resolveItemIdentity(it telemetryItem, reqID string, carrier metaInfo) reqIdentity {
+	if orig, ok := rec.lookupReqIdentity(reqID); ok {
+		return orig
+	}
+	if itSID := sanitizeMetaField(it.SID, maxIDTokenLen); itSID != "" {
+		cver := sanitizeMetaField(it.CVer, maxIDTokenLen)
+		if cver == "" {
+			cver = carrier.CVer
+		}
+		return reqIdentity{
+			SID:  itSID,
+			CVer: cver,
+			Tag:  sanitizeMetaField(it.Tag, maxIDTokenLen),
+		}
+	}
+	return reqIdentity{SID: carrier.SID, CVer: carrier.CVer, Tag: carrier.Tag}
+}
+
 func (rec *Recorder) ingestTelemetryHeader(raw string, meta metaInfo, now time.Time) {
 	batch, ok := decodeTelemetryBatch(raw)
 	if !ok {
@@ -157,14 +228,16 @@ func (rec *Recorder) ingestTelemetryHeader(raw string, meta metaInfo, now time.T
 		if !valid || !rec.markTelemetryIDSeen(id) {
 			continue
 		}
+		reqID := sanitizeIDToken(it.ReqID, maxIDTokenLen)
+		ident := rec.resolveItemIdentity(it, reqID, meta)
 		ev := Event{
 			TS:          time.UnixMilli(it.AtMS).UTC().Format(time.RFC3339Nano),
-			SID:         meta.SID,
-			CVer:        meta.CVer,
+			SID:         ident.SID,
+			CVer:        ident.CVer,
 			SVer:        rec.serverVer,
-			Tag:         meta.Tag,
+			Tag:         ident.Tag,
 			Op:          it.Op,
-			ReqID:       sanitizeIDToken(it.ReqID, maxIDTokenLen),
+			ReqID:       reqID,
 			RecordKind:  recordKind,
 			ClientDurMS: it.ClientDurMS,
 			DialMS:      it.DialMS,

@@ -299,3 +299,63 @@ func TestValidateTelemetryOpsExcludesJobAndAcceptsRun(t *testing.T) {
 		t.Fatalf("expected op \"run\" to be accepted as %q, got ok=%v kind=%q", RecordKindClientTiming, ok, kind)
 	}
 }
+
+func TestPiggybackedTelemetryPreservesOriginSIDAcrossConcurrentSessions(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.jsonl")
+	rec := NewRecorder(logPath, "0.5.0+test")
+	h := rec.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 1. Session A (sid=sess_a) executes req_id=req_a1.
+	reqA := httptest.NewRequest(http.MethodPost, "/v1/runs", nil)
+	reqA.Header.Set(HeaderMeta, "sid=sess_a&seq=1&cver=0.5.0%2Ba&tag=worker-a&op=run-argv")
+	reqA.Header.Set(HeaderReqID, "req_a1")
+	wA := httptest.NewRecorder()
+	h.ServeHTTP(wA, reqA)
+
+	// 2. Session B (sid=sess_b) flushes shared telemetry buffer containing:
+	//    - legacy un-stamped timing item for req_a1 (resolved via server reqIdentity cache)
+	//    - client-stamped failure item from sess_c (no prior server record, resolved via item.SID)
+	nowMS := time.Now().UnixMilli()
+	hdr := encodeTestTelemetry(t, map[string]any{
+		"v": 1,
+		"items": []map[string]any{
+			{"id": "t_a1", "k": "timing", "op": "run-argv", "req_id": "req_a1", "client_dur_ms": 42, "at_ms": nowMS},
+			{"id": "f_c1", "k": "failure", "sid": "sess_c", "cver": "0.5.0+c", "tag": "worker-c", "op": "read_file", "req_id": "req_c_fail", "err_cat": "timeout", "client_dur_ms": 500, "at_ms": nowMS},
+		},
+	})
+	reqB := httptest.NewRequest(http.MethodPost, "/v1/runs", nil)
+	reqB.Header.Set(HeaderMeta, "sid=sess_b&seq=1&cver=0.5.0+b&tag=worker-b&op=run-argv")
+	reqB.Header.Set(HeaderReqID, "req_b1")
+	reqB.Header.Set(HeaderTelemetry, hdr)
+	wB := httptest.NewRecorder()
+	h.ServeHTTP(wB, reqB)
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	var srvA, cliA, failC Event
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var ev Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("unmarshal %s: %v", line, err)
+		}
+		switch {
+		case ev.RecordKind == "" && ev.ReqID == "req_a1":
+			srvA = ev
+		case ev.RecordKind == RecordKindClientTiming && ev.ReqID == "req_a1":
+			cliA = ev
+		case ev.RecordKind == RecordKindClientFailure && ev.ReqID == "req_c_fail":
+			failC = ev
+		}
+	}
+	if srvA.SID != "sess_a" || cliA.SID != "sess_a" || cliA.Tag != "worker-a" || cliA.CVer != "0.5.0+a" {
+		t.Fatalf("expected req_a1 client_timing to match server sid=sess_a/tag=worker-a, got srv=%+v cli=%+v", srvA, cliA)
+	}
+	if failC.SID != "sess_c" || failC.Tag != "worker-c" || failC.CVer != "0.5.0+c" {
+		t.Fatalf("expected client_failure to preserve item sid=sess_c/tag=worker-c, got %+v", failC)
+	}
+}

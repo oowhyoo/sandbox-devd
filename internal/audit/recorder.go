@@ -104,6 +104,8 @@ type Recorder struct {
 	lastWarn  time.Time
 	seenIDs   map[string]struct{}
 	seenOrder []string
+	reqOrigin map[string]reqIdentity
+	reqOrder  []string
 }
 
 func DefaultLogPath() string {
@@ -144,6 +146,8 @@ func (rec *Recorder) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		acceptedAt := time.Now()
+		reqID := sanitizeIDToken(r.Header.Get(HeaderReqID), maxIDTokenLen)
+		rec.rememberReqIdentity(reqID, meta)
 		rec.ingestTelemetryHeader(r.Header.Get(HeaderTelemetry), meta, acceptedAt)
 		ev := Event{
 			TS:           acceptedAt.UTC().Format(time.RFC3339Nano),
@@ -156,7 +160,7 @@ func (rec *Recorder) Middleware(next http.Handler) http.Handler {
 			Retries:      meta.Retries,
 			Op:           meta.Op,
 			LegacyExec:   meta.LegacyExec,
-			ReqID:        sanitizeIDToken(r.Header.Get(HeaderReqID), maxIDTokenLen),
+			ReqID:        reqID,
 			ClientSentMS: meta.ClientSentMS,
 			BatchID:      meta.BatchID,
 		}

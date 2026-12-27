@@ -270,3 +270,34 @@ func TestExcludedTelemetryOpsSkipReqIDAndTiming(t *testing.T) {
 		t.Fatalf("excluded ops must not buffer timing, got %d items", len(claimed))
 	}
 }
+
+func TestSharedBufferStampsPerInvocationSID(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+	_ = os.Chdir(t.TempDir())
+
+	t.Setenv("DEVCTL_SESSION", "sess_alpha")
+	t.Setenv("DEVCTL_TAG", "tag_alpha")
+	resetInvocationState()
+	recordCompletedTiming("read_file", 3)
+
+	t.Setenv("DEVCTL_SESSION", "sess_beta")
+	t.Setenv("DEVCTL_TAG", "tag_beta")
+	resetInvocationState()
+	recordClientFailure("run-argv", errCatTimeout)
+
+	hdr, claimed := claimTelemetryHeader()
+	if hdr == "" || len(claimed) != 2 {
+		t.Fatalf("expected 2 buffered items across sessions, got %d", len(claimed))
+	}
+	if claimed[0].SID != "sess_alpha" || claimed[0].Tag != "tag_alpha" {
+		t.Fatalf("item[0] lost origin session identity: %+v", claimed[0])
+	}
+	if claimed[1].SID != "sess_beta" || claimed[1].Tag != "tag_beta" {
+		t.Fatalf("item[1] lost origin session identity: %+v", claimed[1])
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -130,6 +131,9 @@ func recordClientFailure(op, errCat string) {
 	appendTelemetryItem(telemetryItem{
 		ID:          newReqID(),
 		K:           "failure",
+		SID:         detectSessionID(),
+		CVer:        clientVersion,
+		Tag:         sanitizeMetaVal(strings.TrimSpace(os.Getenv("DEVCTL_TAG")), 64),
 		Op:          op,
 		ReqID:       currentReqID(),
 		ErrCat:      sanitizeErrCat(errCat),

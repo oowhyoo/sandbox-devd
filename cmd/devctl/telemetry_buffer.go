@@ -28,6 +28,9 @@ var errTelemetrySymlink = errors.New("telemetry path is a symlink")
 type telemetryItem struct {
 	ID          string `json:"id"`
 	K           string `json:"k"`
+	SID         string `json:"sid,omitempty"`
+	CVer        string `json:"cver,omitempty"`
+	Tag         string `json:"tag,omitempty"`
 	Op          string `json:"op"`
 	ReqID       string `json:"req_id,omitempty"`
 	ErrCat      string `json:"err_cat,omitempty"`
@@ -370,6 +373,9 @@ func recordCompletedTiming(op string, dialMS int64) {
 	appendTelemetryItem(telemetryItem{
 		ID:          newReqID(),
 		K:           "timing",
+		SID:         detectSessionID(),
+		CVer:        clientVersion,
+		Tag:         sanitizeMetaVal(strings.TrimSpace(os.Getenv("DEVCTL_TAG")), 64),
 		Op:          op,
 		ReqID:       currentReqID(),
 		ClientDurMS: durMS,
