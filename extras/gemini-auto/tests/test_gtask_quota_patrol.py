@@ -1703,12 +1703,15 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
     def test_patrol_and_dispatch_surface_parity_readiness_and_idle_gate(self):
         from task.dispatcher import cmd_dispatch
         from task.parity import PARITY_STATE_FILE, run_idle_parity_gate
+        from task.router import latest_ext_version
+
+        latest_ver = ".".join(str(p) for p in latest_ext_version([]))
 
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             _setup_accounts(root)
             (root / "missions.json").write_text(json.dumps({"missions": []}), encoding="utf-8")
-            # pro: missing ext_version & warm_pool, active_leases=0; pro01: ext 4.0.19 & warm_pool.ready=True
+            # pro: missing ext_version & warm_pool, active_leases=0; pro01: latest ext & warm_pool.ready=True
             (root / "accounts" / "pro" / "state" / "status.json").write_text(
                 json.dumps({"running": True, "auth_state": "OK", "active_leases": 0}),
                 encoding="utf-8",
@@ -1717,7 +1720,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
                 json.dumps({
                     "running": True,
                     "auth_state": "OK",
-                    "ext_version": "4.0.32",
+                    "ext_version": latest_ver,
                     "active_leases": 0,
                     "warm_pool": {"ready": True, "hits": 2, "misses": 0},
                 }),
@@ -1760,7 +1763,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
 
             snaps_busy = [
                 {"name": "pro", "running": True, "auth_state": "OK", "ext_version": "", "active_leases": 2, "warm_pool": None},
-                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.32", "active_leases": 0, "warm_pool": {"ready": True}},
+                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": latest_ver, "active_leases": 0, "warm_pool": {"ready": True}},
             ]
             gate_busy = run_idle_parity_gate(
                 root, snaps_busy, opts={"auto_reload": True, "self_account": "pro01", "restart_fn": fake_restart, "now_ts": 1000}
@@ -1772,7 +1775,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             # 4. PB-04: self-container strictly blocks parity reload trigger even when active_leases == 0
             snaps_idle = [
                 {"name": "pro", "running": True, "auth_state": "OK", "ext_version": "", "active_leases": 0, "warm_pool": None},
-                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.32", "active_leases": 0, "warm_pool": {"ready": True}},
+                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": latest_ver, "active_leases": 0, "warm_pool": {"ready": True}},
             ]
             gate_self = run_idle_parity_gate(
                 root, snaps_idle, opts={"auto_reload": True, "self_account": "pro", "restart_fn": fake_restart, "now_ts": 1000}
