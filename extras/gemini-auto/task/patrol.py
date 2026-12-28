@@ -703,6 +703,8 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     challenge_recovered = recover_cleared_challenge_missions(store, snaps)
     captcha_missions_recovered = recovered_challenge_mission_ids(challenge_recovered)
     health_anomalies = _check_sandbox_health(store.root, snaps, store=store)
+    prev_cands = _read_json_dict(store.root / "patrol_status.json").get("unmounted_flagged_candidates") or {}
+    health_anomalies, unmounted_cands = _ah.confirm_unmounted_flagged_chats(health_anomalies, prev_cands, time.time())
     stuck_worker_tabs = extract_stuck_worker_tabs(health_anomalies)
     _reconcile_completed_mission_roi(store.root, snaps, qstore)
     repo_health, repo_anomalies = _check_mission_repos(store.root)
@@ -753,6 +755,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
         "vnc_actions": vnc_ux["actions"],
         "challenge_missions_recovered": challenge_recovered,
         "health_anomalies": health_anomalies,
+        "unmounted_flagged_candidates": unmounted_cands,
         "routine_pool_yield": routine_pool_yield,
         "stuck_worker_tabs": stuck_worker_tabs,
         "repo_health": repo_health,

@@ -9,6 +9,7 @@ STAGGER_COOLDOWN_ALERT_THRESHOLD = 5
 STAGGER_COOLDOWN_RECENCY_SEC = 900
 CARD_SKIPPED_ALERT_THRESHOLD = 5
 UNMOUNTED_FLAGGED_GRACE_SEC = 45
+UNMOUNTED_FLAGGED_CONFIRM_WINDOW_SEC = 600
 APPROVAL_QUEUE_SENTINEL_KINDS = frozenset({
     "unmounted_flagged_chat",
     "stale_flag_orphaned_card",
@@ -102,6 +103,54 @@ def detect_unmounted_flagged_chats(
         "chat_ids": missing[:10],
         "window_sec": 0,
     }]
+
+
+def _confirm_account_unmounted(acct: str, cids, prev_acct: dict, ts_now: float, window_sec: int) -> tuple:
+    acct_next = {}
+    acct_hits = []
+    for cid in cids:
+        key = str(cid).strip().lower()
+        if not key:
+            continue
+        acct_next[key] = ts_now
+        prev_ts = _parse_positive_epoch(prev_acct.get(key))
+        if prev_ts is not None and 0 <= (ts_now - prev_ts) <= window_sec:
+            acct_hits.append(key)
+    hit_doc = {
+        "account": acct,
+        "kind": "unmounted_flagged_chat",
+        "count": len(acct_hits),
+        "chat_ids": acct_hits[:10],
+        "window_sec": int(window_sec),
+    } if acct_hits else None
+    return hit_doc, acct_next
+
+
+def confirm_unmounted_flagged_chats(
+    raw_anomalies: list,
+    prev_candidates: Optional[dict],
+    now_ts: float,
+    window_sec: int = UNMOUNTED_FLAGGED_CONFIRM_WINDOW_SEC,
+) -> tuple:
+    """Emit unmounted_flagged_chat only when seen on 2 consecutive ticks within window_sec."""
+    prev = prev_candidates if isinstance(prev_candidates, dict) else {}
+    ts_now = float(now_ts)
+    confirmed = []
+    next_candidates = {}
+    for anom in raw_anomalies:
+        if not isinstance(anom, dict) or anom.get("kind") != "unmounted_flagged_chat":
+            confirmed.append(anom)
+            continue
+        acct = str(anom.get("account") or "").strip()
+        if not acct:
+            continue
+        prev_acct = prev.get(acct) if isinstance(prev.get(acct), dict) else {}
+        hit_doc, acct_next = _confirm_account_unmounted(acct, anom.get("chat_ids") or (), prev_acct, ts_now, window_sec)
+        if acct_next:
+            next_candidates[acct] = acct_next
+        if hit_doc:
+            confirmed.append(hit_doc)
+    return confirmed, next_candidates
 
 
 def _tab_is_leased(tab: dict) -> bool:

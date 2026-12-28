@@ -8,9 +8,11 @@ from task.approval_health import (
     CARD_SKIPPED_ALERT_THRESHOLD,
     STAGGER_COOLDOWN_ALERT_THRESHOLD,
     STAGGER_COOLDOWN_RECENCY_SEC,
+    UNMOUNTED_FLAGGED_CONFIRM_WINDOW_SEC,
     UNMOUNTED_FLAGGED_GRACE_SEC,
     collect_active_chat_ids,
     collect_approval_diag_anomalies,
+    confirm_unmounted_flagged_chats,
     detect_approval_queue_findings,
     detect_unmounted_flagged_chats,
     is_active_stale_flag_diag,
@@ -103,6 +105,51 @@ class UnmountedFlaggedChatTests(unittest.TestCase):
             anoms = detect_unmounted_flagged_chats("pro01", st_doc, now_ts=ts_arg)
             self.assertEqual(len(anoms), 1)
             self.assertEqual(anoms[0]["kind"], "unmounted_flagged_chat")
+
+    def test_confirm_requires_two_consecutive_ticks_within_600s(self):
+        self.assertEqual(UNMOUNTED_FLAGGED_CONFIRM_WINDOW_SEC, 600)
+        t0 = 1_700_000_000.0
+        st_unmounted = {
+            "sidebar_hot": [{"chat_id": "1b155b0105deeac1", "priority": 2}],
+            "tabs": [{"url": "https://gemini.google.com/app", "role": "PASSIVE"}],
+        }
+        other = {"account": "ultra", "kind": "ws_disconnected", "count": 1, "window_sec": 0}
+        raw1 = detect_unmounted_flagged_chats("ultra", st_unmounted, now_ts=t0) + [other]
+
+        # Tick 1: tracked as candidate, not escalated; unrelated anomalies pass through
+        conf1, cands1 = confirm_unmounted_flagged_chats(raw1, {}, now_ts=t0)
+        self.assertEqual(conf1, [other])
+        self.assertEqual(cands1, {"ultra": {"1b155b0105deeac1": t0}})
+
+        # Tick 2 within 600s: still unmounted+flagged -> confirmed and wakes sentinel
+        t2 = t0 + 180.0
+        raw2 = detect_unmounted_flagged_chats("ultra", st_unmounted, now_ts=t2)
+        conf2, cands2 = confirm_unmounted_flagged_chats(raw2, cands1, now_ts=t2)
+        self.assertEqual(len(conf2), 1)
+        self.assertEqual(conf2[0]["account"], "ultra")
+        self.assertEqual(conf2[0]["kind"], "unmounted_flagged_chat")
+        self.assertEqual(conf2[0]["chat_ids"], ["1b155b0105deeac1"])
+        self.assertEqual(cands2, {"ultra": {"1b155b0105deeac1": t2}})
+
+        # Tick 3 mounted: clears cleanly
+        t3 = t2 + 120.0
+        conf3, cands3 = confirm_unmounted_flagged_chats([], cands2, now_ts=t3)
+        self.assertEqual(conf3, [])
+        self.assertEqual(cands3, {})
+
+        # Re-appearing after clearing requires another 2 consecutive ticks
+        t4 = t3 + 60.0
+        raw4 = detect_unmounted_flagged_chats("ultra", st_unmounted, now_ts=t4)
+        conf4, cands4 = confirm_unmounted_flagged_chats(raw4, cands3, now_ts=t4)
+        self.assertEqual(conf4, [])
+        self.assertEqual(cands4, {"ultra": {"1b155b0105deeac1": t4}})
+
+    def test_confirm_rejects_stale_candidate_over_600s(self):
+        t0 = 1_700_000_000.0
+        raw = [{"account": "ultra", "kind": "unmounted_flagged_chat", "count": 1, "chat_ids": ["1b155b0105deeac1"], "window_sec": 0}]
+        conf, cands = confirm_unmounted_flagged_chats(raw, {"ultra": {"1b155b0105deeac1": t0}}, now_ts=t0 + 601.0)
+        self.assertEqual(conf, [])
+        self.assertEqual(cands, {"ultra": {"1b155b0105deeac1": t0 + 601.0}})
 
 
 class StaleFlagDiagFilterTests(unittest.TestCase):
