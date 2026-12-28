@@ -59,9 +59,8 @@ def build_oversized_scope_hint(mission: dict) -> str:
         return ""
     mid = str(mission.get("id") or "M?").strip()
     return (
-        f"[80%-Horizon Scope Hint]: Objective spans {scope['file_count']} files / "
-        f"{scope['module_count']} modules; evaluate `devctl -- gtask mission promote {mid}` "
-        "before editing source files."
+        f"[80%-Horizon]: {scope['file_count']}f/{scope['module_count']}m; "
+        f"eval `devctl -- gtask mission promote {mid}` pre-edit."
     )
 from task.prompt_health import strip_conflicting_memory_block
 from task.protocols import build_explore_promote_block, build_worker_protocol_block
@@ -75,9 +74,9 @@ def _repo_advisory_notes(mission: dict, worktree: Optional[dict], repo_state: Op
         or (repo_state and repo_state.get("dirty") and (worktree or mission.get("read_only")))
     )
     if dirty_main:
-        notes.append("[dirty_main_checkout: main checkout is dirty; work only in this worktree/read-only and keep main untouched]")
+        notes.append("[dirty_main_checkout: keep main untouched; stay in worktree/read-only]")
     elif repo_state and repo_state.get("dirty") and not worktree:
-        notes.append("[dirty_checkout: preserve unrelated staged/unstaged files]")
+        notes.append("[dirty_checkout: keep unrelated edits]")
     return notes
 
 
@@ -87,11 +86,11 @@ def _build_contract_line(
     worktree: Optional[dict],
     commit_contract_active: bool,
 ) -> str:
-    done_cmd = f'`devctl -- gtask mission done {mid} --notes "..."` ({report_hint}; File-Spool if policy-blocked)'
+    done_cmd = f'`devctl -- gtask mission done {mid} --notes "..."` ({report_hint}; File-Spool if blocked)'
     if commit_contract_active and worktree:
         branch = worktree["branch"]
-        return f"- [commit_contract: commit verified changes on {branch} (keep hooks; no --no-verify)], then {done_cmd}."
-    return f"- Keep git hooks intact (no --no-verify); finish via {done_cmd}."
+        return f"- [commit_contract: commit {branch}, keep hooks/no --no-verify]; {done_cmd}."
+    return f"- Keep hooks/no --no-verify; {done_cmd}."
 
 
 def _format_repair_note(mission: dict) -> str:

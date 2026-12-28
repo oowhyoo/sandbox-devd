@@ -299,15 +299,12 @@ def build_explore_promote_block(mission: dict) -> str:
         return ""
     model = str(mission.get("model") or "helium").strip().lower()
     if model == "helium":
-        action = f"run `devctl -- gtask mission promote {mid} --escalate --files <f1,f2,...>` to hand discovered files to a neon planner"
+        action = f"`devctl -- gtask mission promote {mid} --escalate --files <f1,f2,...>` (neon planner)"
     else:
-        action = (
-            f"run `devctl -- gtask mission promote {mid}`, then run to-spec + to-tickets on epic/<slug> "
-            "and materialize via `devctl -- gtask epic materialize <EPIC_ID> --tickets-dir <dir>`"
-        )
+        action = f"`devctl -- gtask mission promote {mid}` -> to-spec/to-tickets on epic/<slug> -> `devctl -- gtask epic materialize <EPIC_ID> --tickets-dir <dir>`"
     return (
-        "[Explore-then-Promote]: After read-only exploration, if scope spans >=3 independent modules/lock scopes, "
-        f">5 implementation files, or hits unresolved product ambiguity, stop before editing source code and {action}."
+        "[Explore-then-Promote]: After exploration, if >=3 modules, >5 files, or ambiguity, "
+        f"stop pre-edit and run {action}."
     )
 
 

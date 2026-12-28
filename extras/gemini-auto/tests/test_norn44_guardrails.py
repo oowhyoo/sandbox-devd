@@ -225,6 +225,31 @@ class OversizedScopeHintTest(unittest.TestCase):
             )["mission"]
             self.assertNotIn("oversized_scope_hint", ro)
 
+    def test_oversized_prompt_stays_within_950_fixed_overhead_without_bloat(self):
+        from task.prompt_health import MAX_FIXED_OVERHEAD_CHARS, analyze_prompt_health
+
+        self.assertEqual(MAX_FIXED_OVERHEAD_CHARS, 1000)
+        root = pathlib.Path("~/.local/share/gemini-auto").expanduser()
+        mission = {
+            "id": "MM-AUDIT-01",
+            "title": "Cross-module audit",
+            "objective": "Modify task/mission.py, swarm/git_ops.py, and extension/background.js together.",
+            "done_criteria": "All tests pass.",
+            "repo": "/home/ffmx_debian/.local/share/gemini-auto/worktrees/sandbox-devd-mm-audit-01",
+            "model": "helium",
+        }
+        for model, dirty_main in (("helium", False), ("neon", False), ("helium", True)):
+            m = dict(mission, model=model)
+            wt = {"target_path": m["repo"], "branch": "mission/mm-audit-01", "dirty_main_checkout": dirty_main}
+            prompt = _build_worker_prompt(m, root, worktree=wt, repo_state={"dirty": dirty_main})
+            self.assertIn("80%-Horizon", prompt)
+            self.assertIn("[commit_contract:", prompt)
+            self.assertIn("File-Spool", prompt)
+            health = analyze_prompt_health(prompt, m, commit_contract_active=True)
+            overhead = health["fixed_overhead_chars"]
+            self.assertLessEqual(overhead, 950, f"{model}/dirty={dirty_main}: {overhead}")
+            self.assertNotIn("prompt_bloat", health["alerts"])
+
 
 class NonRegressionEfficacyGuardTest(unittest.TestCase):
     def test_compute_efficacy_delta_flags_first_pass_rate_drop_ge_010(self):
