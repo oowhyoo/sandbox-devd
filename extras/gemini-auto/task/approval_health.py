@@ -104,10 +104,48 @@ def detect_unmounted_flagged_chats(
     }]
 
 
-def is_active_stale_flag_diag(rec: dict, st_doc: Optional[dict]) -> bool:
-    """Return True if a stale_flag_orphaned_card diag is still flagged priority>=2."""
+def _tab_is_leased(tab: dict) -> bool:
+    role = str(tab.get("role") or "").strip().upper()
+    return role in ("LEASE", "LEASED") or bool(str(tab.get("lease_id") or "").strip())
+
+
+def collect_active_chat_ids(
+    acct_name: str,
+    st_doc: Optional[dict] = None,
+    task_index: Optional[dict] = None,
+) -> set:
+    """Return normalized chat IDs for ACTIVE tasks and LEASED tabs on acct_name."""
+    active = set()
+    tabs = st_doc.get("tabs") if isinstance(st_doc, dict) and isinstance(st_doc.get("tabs"), list) else ()
+    for tab in tabs:
+        if isinstance(tab, dict) and _tab_is_leased(tab):
+            active.update(_mounted_tab_keys([tab]))
+    by_url = task_index.get("by_url") if isinstance(task_index, dict) and isinstance(task_index.get("by_url"), dict) else {}
+    for (acct, url), rec in by_url.items():
+        if acct != acct_name or not isinstance(rec, dict):
+            continue
+        if str(rec.get("status") or "").strip().upper() != "ACTIVE":
+            continue
+        key = _norm_url_key(url) or _norm_chat_key(rec)
+        if key:
+            active.add(key)
+    return active
+
+
+def is_active_stale_flag_diag(
+    rec: dict,
+    st_doc: Optional[dict],
+    active_chat_ids: Optional[set] = None,
+) -> bool:
+    """Return True if a stale_flag_orphaned_card diag is active and flagged priority>=2."""
     rec_key = _norm_chat_key(rec) if isinstance(rec, dict) else ""
-    if not rec_key or not isinstance(st_doc, dict):
+    if not rec_key:
+        return True
+    if active_chat_ids is not None:
+        norm_active = {_norm_url_key(cid) for cid in active_chat_ids if str(cid or "").strip()}
+        if rec_key not in norm_active:
+            return False
+    if not isinstance(st_doc, dict):
         return True
     hot = st_doc.get("sidebar_hot")
     if not isinstance(hot, list):
@@ -148,7 +186,7 @@ def _classify_approval_diag(rec: object, now_ts: Optional[float]) -> str:
         return ""
     kind = str(rec.get("kind") or "")
     if kind == "card_skipped":
-        return "card_skipped"
+        return "" if "button_disabled" in str(rec.get("reason") or "") else "card_skipped"
     if kind != "pool_open_blocked":
         return ""
     reason = str(rec.get("reason") or "")

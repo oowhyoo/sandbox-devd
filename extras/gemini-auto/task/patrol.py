@@ -22,7 +22,7 @@ from task.exception_wake import (
     prepare_supervision_anomalies,
     wake_exception_handler,
 )
-from task.approval_health import collect_approval_diag_anomalies, detect_unmounted_flagged_chats, is_active_stale_flag_diag
+from task import approval_health as _ah
 from task.blocker_routing import collect_needs_human_action
 from task.ci_watch import poll_post_push_ci
 from task.dag_kernel import compute_pacing_state
@@ -159,7 +159,7 @@ def _count_orphan_passive_tabs(st_doc: dict) -> int:
     return count
 
 
-def _collect_diag_health(acct_name: str, state_dir: pathlib.Path, now_ts: float, st_doc: Optional[dict] = None) -> list:
+def _collect_diag_health(acct_name: str, state_dir: pathlib.Path, now_ts: float, st_doc=None, active_chat_ids=None) -> list:
     rows = query_logs(state_dir, LogQuery(errors_only=True, since_sec=HEALTH_WINDOW_SEC, limit=500), now=now_ts)
     counts = {"reload_budget_exhausted": 0, "ws_disconnect": 0, "sidenav_expand_failed": 0, "stale_flag_orphaned_card": 0}
     for rec in rows:
@@ -169,14 +169,14 @@ def _collect_diag_health(acct_name: str, state_dir: pathlib.Path, now_ts: float,
         elif kind == "reload_budget_exhausted":
             counts[kind] += int(is_active_reload_budget_diag(rec, st_doc))
         elif kind == "stale_flag_orphaned_card":
-            counts[kind] += int(is_active_stale_flag_diag(rec, st_doc))
+            counts[kind] += int(_ah.is_active_stale_flag_diag(rec, st_doc, active_chat_ids))
         elif kind in counts:
             counts[kind] += 1
     anomalies = []
     for kind, thresh in (("reload_budget_exhausted", 1), ("ws_disconnect", 1), ("sidenav_expand_failed", SIDENAV_FAIL_ALERT_THRESHOLD), ("stale_flag_orphaned_card", 1)):
         if counts[kind] >= thresh:
             anomalies.append({"account": acct_name, "kind": kind, "count": counts[kind], "window_sec": HEALTH_WINDOW_SEC})
-    anomalies.extend(collect_approval_diag_anomalies(acct_name, rows, HEALTH_WINDOW_SEC, now_ts=now_ts))
+    anomalies.extend(_ah.collect_approval_diag_anomalies(acct_name, rows, HEALTH_WINDOW_SEC, now_ts=now_ts))
     return anomalies
 
 
@@ -203,8 +203,8 @@ def _check_sandbox_health(
         if orphans > 0:
             anomalies.append({"account": acct.name, "kind": "orphan_passive_app_tab", "count": orphans, "window_sec": 0})
         anomalies.extend(detect_dead_stream_stall_anomalies(acct.name, st_doc, task_index=task_index))
-        anomalies.extend(detect_unmounted_flagged_chats(acct.name, st_doc, now_ts=ts_now))
-        anomalies.extend(_collect_diag_health(acct.name, acct.state_dir, ts_now, st_doc=st_doc))
+        anomalies.extend(_ah.detect_unmounted_flagged_chats(acct.name, st_doc, now_ts=ts_now))
+        anomalies.extend(_collect_diag_health(acct.name, acct.state_dir, ts_now, st_doc, _ah.collect_active_chat_ids(acct.name, st_doc, task_index) if store else None))
     anomalies.extend(detect_ext_version_drift(ext_versions))
     return anomalies
 

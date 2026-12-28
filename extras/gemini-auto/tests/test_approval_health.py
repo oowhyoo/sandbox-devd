@@ -9,6 +9,7 @@ from task.approval_health import (
     STAGGER_COOLDOWN_ALERT_THRESHOLD,
     STAGGER_COOLDOWN_RECENCY_SEC,
     UNMOUNTED_FLAGGED_GRACE_SEC,
+    collect_active_chat_ids,
     collect_approval_diag_anomalies,
     detect_approval_queue_findings,
     detect_unmounted_flagged_chats,
@@ -137,6 +138,48 @@ class StaleFlagDiagFilterTests(unittest.TestCase):
             active_anoms = _collect_diag_health("acct1", state_dir, now_ts, st_doc=active_doc)
             self.assertIn("stale_flag_orphaned_card", {a["kind"] for a in active_anoms})
 
+    def test_active_chat_ids_scopes_stale_flag_and_preserves_fail_open(self):
+        rec = {"kind": "stale_flag_orphaned_card", "chat_id": "AAAA1111BBBB2222"}
+        flagged = {"sidebar_hot": [{"chat_id": "aaaa1111bbbb2222", "priority": 2}]}
+
+        self.assertTrue(is_active_stale_flag_diag(rec, flagged))
+        self.assertTrue(is_active_stale_flag_diag(rec, flagged, active_chat_ids=None))
+        self.assertFalse(is_active_stale_flag_diag(rec, flagged, active_chat_ids=set()))
+        self.assertFalse(is_active_stale_flag_diag(rec, flagged, active_chat_ids={"other1234567890"}))
+        self.assertTrue(is_active_stale_flag_diag(rec, flagged, active_chat_ids={"aaaa1111bbbb2222"}))
+        self.assertTrue(is_active_stale_flag_diag(rec, flagged, active_chat_ids={"https://gemini.google.com/app/AAAA1111BBBB2222"}))
+
+    def test_collect_active_chat_ids_includes_active_tasks_and_leased_tabs(self):
+        st_doc = {
+            "tabs": [
+                {"role": "LEASED", "url": "https://gemini.google.com/app/leased11112222"},
+                {"role": "PASSIVE", "lease_id": "lease-9", "intended_url": "https://gemini.google.com/app/leased33334444"},
+                {"role": "PASSIVE", "url": "https://gemini.google.com/app/human55556666"},
+            ],
+        }
+        task_index = {
+            "by_url": {
+                ("acct1", "https://gemini.google.com/app/active77778888"): {"status": "ACTIVE", "chat_url": "https://gemini.google.com/app/active77778888"},
+                ("acct1", "https://gemini.google.com/app/done99990000"): {"status": "RELEASED", "chat_url": "https://gemini.google.com/app/done99990000"},
+                ("acct2", "https://gemini.google.com/app/otheracct12345"): {"status": "ACTIVE", "chat_url": "https://gemini.google.com/app/otheracct12345"},
+            },
+        }
+        active = collect_active_chat_ids("acct1", st_doc, task_index)
+        self.assertEqual(active, {"leased11112222", "leased33334444", "active77778888"})
+
+    def test_patrol_collect_diag_health_scopes_stale_flag_with_active_chat_ids(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            now_ts = 1_700_000_000.0
+            append_diag(state_dir, "stale_flag_orphaned_card", "warn", {"chat_id": "passive11112222"}, now=now_ts - 60)
+            active_doc = {"sidebar_hot": [{"chat_id": "passive11112222", "priority": 2}]}
+
+            suppressed = _collect_diag_health("acct1", state_dir, now_ts, st_doc=active_doc, active_chat_ids={"leased99998888"})
+            self.assertNotIn("stale_flag_orphaned_card", {a["kind"] for a in suppressed})
+
+            kept = _collect_diag_health("acct1", state_dir, now_ts, st_doc=active_doc, active_chat_ids={"passive11112222"})
+            self.assertIn("stale_flag_orphaned_card", {a["kind"] for a in kept})
+
 
 class ApprovalDiagAggregationTests(unittest.TestCase):
     def test_pool_full_no_victim_triggers_at_one(self):
@@ -184,11 +227,29 @@ class ApprovalDiagAggregationTests(unittest.TestCase):
         self.assertEqual(pf_anoms[0]["pool_full_no_victim"], 1)
 
     def test_card_skipped_requires_sustained_spike(self):
-        below = [{"kind": "card_skipped", "reason": "button_disabled"} for _ in range(CARD_SKIPPED_ALERT_THRESHOLD - 1)]
+        below = [{"kind": "card_skipped", "reason": "button_not_found"} for _ in range(CARD_SKIPPED_ALERT_THRESHOLD - 1)]
         self.assertEqual(collect_approval_diag_anomalies("acct1", below, window_sec=3600), [])
 
-        at_thresh = [{"kind": "card_skipped", "reason": "button_disabled"} for _ in range(CARD_SKIPPED_ALERT_THRESHOLD)]
+        at_thresh = [{"kind": "card_skipped", "reason": "button_not_found"} for _ in range(CARD_SKIPPED_ALERT_THRESHOLD)]
         anoms = collect_approval_diag_anomalies("acct1", at_thresh, window_sec=3600)
+        self.assertEqual(len(anoms), 1)
+        self.assertEqual(anoms[0]["kind"], "card_skipped")
+        self.assertEqual(anoms[0]["count"], CARD_SKIPPED_ALERT_THRESHOLD)
+
+    def test_card_skipped_ignores_button_disabled_reason(self):
+        disabled_rows = [
+            {"kind": "card_skipped", "reason": "button_disabled"}
+            for _ in range(CARD_SKIPPED_ALERT_THRESHOLD + 2)
+        ] + [
+            {"kind": "card_skipped", "reason": "already_clicked_button_disabled"},
+        ]
+        self.assertEqual(collect_approval_diag_anomalies("acct1", disabled_rows, window_sec=3600), [])
+
+        mixed = disabled_rows + [
+            {"kind": "card_skipped", "reason": "button_not_found"}
+            for _ in range(CARD_SKIPPED_ALERT_THRESHOLD)
+        ]
+        anoms = collect_approval_diag_anomalies("acct1", mixed, window_sec=3600)
         self.assertEqual(len(anoms), 1)
         self.assertEqual(anoms[0]["kind"], "card_skipped")
         self.assertEqual(anoms[0]["count"], CARD_SKIPPED_ALERT_THRESHOLD)
@@ -199,7 +260,7 @@ class ApprovalDiagAggregationTests(unittest.TestCase):
             now_ts = 1_700_000_000.0
             append_diag(state_dir, "pool_open_blocked", "warn", {"reason": "pool_full_no_victim", "chat_id": "chat0001"}, now=now_ts - 10)
             for idx in range(CARD_SKIPPED_ALERT_THRESHOLD):
-                append_diag(state_dir, "card_skipped", "warn", {"reason": "button_disabled", "chat_id": f"chat{idx:04d}"}, now=now_ts - 20 - idx)
+                append_diag(state_dir, "card_skipped", "warn", {"reason": "button_not_found", "chat_id": f"chat{idx:04d}"}, now=now_ts - 20 - idx)
             anoms = _collect_diag_health("acct1", state_dir, now_ts)
             kinds = {a["kind"] for a in anoms}
             self.assertIn("pool_open_blocked", kinds)
