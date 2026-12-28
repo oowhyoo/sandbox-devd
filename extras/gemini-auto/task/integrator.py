@@ -50,20 +50,14 @@ def _apply_repair_requeue_fields(target: dict, int_res: dict, meta: dict, notes:
     reason, next_round, limit = meta["reason"], meta["round"], meta["max_rounds"]
     target_branch, conflicts = meta["target_branch"], meta["conflicts"]
     target.update({
-        "status": "PENDING",
-        "verified": False,
-        "needs_verification": False,
-        "integration_repair_rounds": next_round,
-        "merge_conflict_retries": next_round,
-        "repair_context": meta,
+        "status": "PENDING", "verified": False, "needs_verification": False,
+        "max_attempts": max(int(target.get("max_attempts") or 3), int(target.get("attempts") or 0) + 1),
+        "integration_repair_rounds": next_round, "merge_conflict_retries": next_round, "repair_context": meta,
     })
     if reason in _REPAIRABLE_CONFLICT_REASONS:
         target["conflict_context"] = {
-            "integration_branch": target_branch,
-            "conflicts": conflicts,
-            "error": meta["error"],
-            "retry": next_round,
-            "recorded_at": meta["recorded_at"],
+            "integration_branch": target_branch, "conflicts": conflicts,
+            "error": meta["error"], "retry": next_round, "recorded_at": meta["recorded_at"],
         }
     c_summary = ", ".join(conflicts[:4]) or reason
     prefix = f"Requeued for autonomous repair #{next_round}/{limit} into {target_branch} ({c_summary})"
@@ -223,16 +217,8 @@ def _diff_summary_and_files(git_root: pathlib.Path, base_sha: str, branch_head: 
 
 
 VERIFICATION_SIDE_EFFECT_FILES = frozenset({
-    "uv.lock",
-    "package-lock.json",
-    "Cargo.lock",
-    "poetry.lock",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "go.sum",
-    ".coverage",
-    "coverage.xml",
-    ".pytest_cache",
+    "uv.lock", "package-lock.json", "Cargo.lock", "poetry.lock", "pnpm-lock.yaml",
+    "yarn.lock", "go.sum", ".coverage", "coverage.xml", ".pytest_cache",
 })
 
 
