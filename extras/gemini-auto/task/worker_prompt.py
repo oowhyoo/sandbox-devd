@@ -16,6 +16,18 @@ _MODULE_DIR_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])([A-Za-z][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*)/(?=[\s,;)\]}`\"']|$)"
 )
 _NON_CODE_SCOPE_TYPES = frozenset({"audit", "research", "review", "docs", "patrol"})
+_NEGATIVE_CLAUSE_RE = re.compile(
+    r"\b(?:(?:do\s+not|don't|never|avoid|must\s+not)\s+"
+    r"(?:modify|edit|touch|change|alter|update|refactor|rewrite|delete|remove|write\s+to)"
+    r"|without\s+(?:modifying|editing|touching|changing|altering|updating)"
+    r"|zero\s+(?:unintended\s+)?(?:edits|changes|modifications)\s+(?:outside|in|to)"
+    r"|no\s+(?:edits|changes|modifications)\s+(?:outside|in|to))\b"
+    r"(?:[^.;\n)]|\.(?!\s|$))*",
+    re.IGNORECASE,
+)
+_CONCRETE_FILE_RE = re.compile(
+    r"^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|go|sh|json|yaml|yml|md|css|html|sql|toml|txt|cfg|ini)$"
+)
 
 
 def _is_scope_hint_eligible(mission: dict) -> bool:
@@ -24,6 +36,39 @@ def _is_scope_hint_eligible(mission: dict) -> bool:
     if str(mission.get("epic_id") or "").strip():
         return False
     return str(mission.get("task_type") or "").strip().lower() not in _NON_CODE_SCOPE_TYPES
+
+
+def _parse_lock_scope_items(raw: object) -> list:
+    if isinstance(raw, (list, tuple, set)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    raw_str = str(raw or "").strip()
+    if not raw_str or raw_str.lower() == "none":
+        return []
+    return [part.strip() for part in re.split(r"[\s,;]+", raw_str) if part.strip()]
+
+
+def _narrow_lock_scope(mission: dict) -> Optional[dict]:
+    items = _parse_lock_scope_items(mission.get("lock_scope"))
+    if not items:
+        return None
+    normed = [item.replace("\\", "/").lstrip("./") for item in items]
+    if any(not p or p.endswith("/") or not _CONCRETE_FILE_RE.match(p) for p in normed):
+        return None
+    unique_files = sorted(set(normed))
+    modules = sorted({f.rsplit("/", 1)[0] for f in unique_files if "/" in f})
+    if len(unique_files) > OVERSIZED_FILE_THRESHOLD or len(modules) >= OVERSIZED_MODULE_THRESHOLD:
+        return None
+    return {
+        "oversized": False,
+        "file_count": len(unique_files),
+        "module_count": len(modules),
+        "files": unique_files,
+        "modules": modules,
+    }
+
+
+def _strip_negative_clauses(text: str) -> str:
+    return _NEGATIVE_CLAUSE_RE.sub(" ", text)
 
 
 def _collect_scope_modules(blob: str, files: list) -> list:
@@ -39,7 +84,11 @@ def detect_oversized_scope(mission: dict) -> dict:
     """Detect non-Epic missions whose objective spans >5 target files or >=3 modules (80%-horizon hint)."""
     if not _is_scope_hint_eligible(mission):
         return {"oversized": False, "file_count": 0, "module_count": 0, "files": [], "modules": []}
-    blob = _URL_RE.sub(" ", " ".join(str(mission.get(k) or "") for k in ("title", "objective", "done_criteria")))
+    narrow = _narrow_lock_scope(mission)
+    if narrow is not None:
+        return narrow
+    raw_blob = _URL_RE.sub(" ", " ".join(str(mission.get(k) or "") for k in ("title", "objective", "done_criteria")))
+    blob = _strip_negative_clauses(raw_blob)
     files = sorted({m.group(1).lstrip("./") for m in _TARGET_FILE_RE.finditer(blob)})
     mod_list = _collect_scope_modules(blob, files)
     oversized = len(files) > OVERSIZED_FILE_THRESHOLD or len(mod_list) >= OVERSIZED_MODULE_THRESHOLD
@@ -117,9 +166,10 @@ def _collect_worker_advisory(
     proto = build_worker_protocol_block(mission)
     if proto["text"]:
         advisory.append(proto["text"])
-    scope_hint = str(mission.get("oversized_scope_hint") or "").strip() or build_oversized_scope_hint(mission)
-    if scope_hint:
-        advisory.append(scope_hint)
+    if _is_scope_hint_eligible(mission):
+        scope_hint = build_oversized_scope_hint(mission)
+        if scope_hint:
+            advisory.append(scope_hint)
     promote_rule = build_explore_promote_block(mission)
     if promote_rule:
         advisory.append(promote_rule)

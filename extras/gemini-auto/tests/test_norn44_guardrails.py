@@ -250,6 +250,79 @@ class OversizedScopeHintTest(unittest.TestCase):
             self.assertLessEqual(overhead, 950, f"{model}/dirty={dirty_main}: {overhead}")
             self.assertNotIn("prompt_bloat", health["alerts"])
 
+    def test_negative_guardrail_clauses_excluded_from_oversized_detection(self):
+        mission = {
+            "id": "AR-NEG-01",
+            "title": "Single test update",
+            "objective": (
+                "Update tests/test_worker.py to verify parsing. "
+                "Do NOT modify task/mission.py, swarm/git_ops.py, or extension/background.js. "
+                "Never edit app/bridge.py or ops/verify-harness.sh. "
+                "Keep behavior intact without modifying docs/arch.md, config/a.json, and web/index.html; "
+                "zero unintended edits outside tests/test_worker.py."
+            ),
+            "done_criteria": "tests/test_worker.py passes.",
+        }
+        scope = detect_oversized_scope(mission)
+        self.assertFalse(scope["oversized"])
+        self.assertEqual(scope["files"], ["tests/test_worker.py"])
+        self.assertEqual(scope["module_count"], 1)
+        self.assertEqual(build_oversized_scope_hint(mission), "")
+
+    def test_narrow_lock_scope_suppresses_oversized_hint_only_for_concrete_small_paths(self):
+        single_file_card = {
+            "id": "AR-TEST-04",
+            "title": "Add regression test",
+            "lock_scope": "tests/test_ar04.py",
+            "objective": "Inspect task/a.py, swarm/b.py, extension/c.js, app/d.py and assert behavior in tests/test_ar04.py.",
+            "done_criteria": "Unit test passes.",
+        }
+        scope = detect_oversized_scope(single_file_card)
+        self.assertFalse(scope["oversized"])
+        self.assertEqual(scope["file_count"], 1)
+        self.assertEqual(scope["module_count"], 1)
+        self.assertEqual(scope["files"], ["tests/test_ar04.py"])
+
+        two_file_card = dict(single_file_card, lock_scope="task/worker_prompt.py, tests/test_norn44_guardrails.py")
+        scope_two = detect_oversized_scope(two_file_card)
+        self.assertFalse(scope_two["oversized"])
+        self.assertEqual(scope_two["file_count"], 2)
+        self.assertEqual(scope_two["module_count"], 2)
+
+        dir_scope_card = dict(single_file_card, lock_scope="tests/")
+        self.assertTrue(detect_oversized_scope(dir_scope_card)["oversized"])
+
+        wide_lock_scope_card = dict(
+            single_file_card,
+            lock_scope="task/a.py, swarm/b.py, extension/c.js",
+        )
+        self.assertTrue(detect_oversized_scope(wide_lock_scope_card)["oversized"])
+
+    def test_repair_context_and_stale_persisted_hint_do_not_emit_promote_hint(self):
+        root = pathlib.Path("~/.local/share/gemini-auto").expanduser()
+        repair_card = {
+            "id": "REPAIR-01",
+            "title": "Fix integration failure",
+            "objective": "Modify task/a.py, swarm/b.py, extension/c.js.",
+            "oversized_scope_hint": "[80%-Horizon]: 3f/3m; eval `devctl -- gtask mission promote REPAIR-01` pre-edit.",
+            "repair_context": {"round": 1, "max_rounds": 2, "instructions": "Fix failing test."},
+        }
+        prompt_repair = _build_worker_prompt(repair_card, root)
+        self.assertNotIn("80%-Horizon", prompt_repair)
+        self.assertNotIn("gtask mission promote REPAIR-01", prompt_repair)
+        self.assertIn("Integration Repair Round 1/2", prompt_repair)
+
+        legacy_stale = {
+            "id": "AR-TEST-04",
+            "title": "Legacy single-file card with stale hint",
+            "lock_scope": "tests/test_ar04.py",
+            "objective": "Inspect task/a.py, swarm/b.py, extension/c.js. Do NOT modify them.",
+            "oversized_scope_hint": "[80%-Horizon]: 3f/3m; eval `devctl -- gtask mission promote AR-TEST-04` pre-edit.",
+        }
+        prompt_legacy = _build_worker_prompt(legacy_stale, root)
+        self.assertNotIn("80%-Horizon", prompt_legacy)
+        self.assertNotIn("gtask mission promote AR-TEST-04` pre-edit", prompt_legacy)
+
 
 class NonRegressionEfficacyGuardTest(unittest.TestCase):
     def test_compute_efficacy_delta_flags_first_pass_rate_drop_ge_010(self):
