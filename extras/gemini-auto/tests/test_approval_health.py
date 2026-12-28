@@ -7,9 +7,11 @@ from task.approval_health import (
     APPROVAL_QUEUE_SENTINEL_KINDS,
     CARD_SKIPPED_ALERT_THRESHOLD,
     STAGGER_COOLDOWN_ALERT_THRESHOLD,
+    STAGGER_COOLDOWN_RECENCY_SEC,
     collect_approval_diag_anomalies,
     detect_approval_queue_findings,
     detect_unmounted_flagged_chats,
+    is_active_stale_flag_diag,
 )
 from task.meta_audit import _sentinel_reactive_trigger
 from task.patrol import _collect_diag_health
@@ -61,6 +63,40 @@ class UnmountedFlaggedChatTests(unittest.TestCase):
         self.assertEqual(anoms[0]["chat_ids"], ["deadbeef00001111"])
 
 
+class StaleFlagDiagFilterTests(unittest.TestCase):
+    def test_active_only_when_chat_still_flagged_priority2_in_sidebar_hot(self):
+        rec_by_id = {"kind": "stale_flag_orphaned_card", "chat_id": "AAAA1111BBBB2222"}
+        rec_by_url = {"kind": "stale_flag_orphaned_card", "url": "https://gemini.google.com/app/aaaa1111bbbb2222?hl=en"}
+        flagged = {"sidebar_hot": [{"url": "https://gemini.google.com/app/aaaa1111bbbb2222", "priority": 2}]}
+        demoted = {"sidebar_hot": [{"chat_id": "aaaa1111bbbb2222", "priority": 1}]}
+        cleared = {"sidebar_hot": []}
+
+        self.assertTrue(is_active_stale_flag_diag(rec_by_id, flagged))
+        self.assertTrue(is_active_stale_flag_diag(rec_by_url, flagged))
+        self.assertFalse(is_active_stale_flag_diag(rec_by_id, demoted))
+        self.assertFalse(is_active_stale_flag_diag(rec_by_url, cleared))
+
+    def test_fails_open_when_sidebar_hot_missing_or_rec_lacks_key(self):
+        rec = {"kind": "stale_flag_orphaned_card", "chat_id": "aaaa1111bbbb2222"}
+        self.assertTrue(is_active_stale_flag_diag(rec, None))
+        self.assertTrue(is_active_stale_flag_diag(rec, {}))
+        self.assertTrue(is_active_stale_flag_diag(rec, {"sidebar_hot": None}))
+        self.assertTrue(is_active_stale_flag_diag({"kind": "stale_flag_orphaned_card"}, {"sidebar_hot": []}))
+
+    def test_patrol_collect_diag_health_filters_resolved_stale_flag_and_keeps_active(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            now_ts = 1_700_000_000.0
+            append_diag(state_dir, "stale_flag_orphaned_card", "warn", {"chat_id": "aaaa1111bbbb2222"}, now=now_ts - 60)
+
+            cleared_anoms = _collect_diag_health("acct1", state_dir, now_ts, st_doc={"sidebar_hot": []})
+            self.assertNotIn("stale_flag_orphaned_card", {a["kind"] for a in cleared_anoms})
+
+            active_doc = {"sidebar_hot": [{"chat_id": "aaaa1111bbbb2222", "priority": 2}]}
+            active_anoms = _collect_diag_health("acct1", state_dir, now_ts, st_doc=active_doc)
+            self.assertIn("stale_flag_orphaned_card", {a["kind"] for a in active_anoms})
+
+
 class ApprovalDiagAggregationTests(unittest.TestCase):
     def test_pool_full_no_victim_triggers_at_one(self):
         rows = [{"kind": "pool_open_blocked", "reason": "pool_full_no_victim", "chat_id": "abc12345"}]
@@ -80,6 +116,31 @@ class ApprovalDiagAggregationTests(unittest.TestCase):
         self.assertEqual(len(anoms), 1)
         self.assertEqual(anoms[0]["kind"], "pool_open_blocked")
         self.assertEqual(anoms[0]["stagger_cooldown"], STAGGER_COOLDOWN_ALERT_THRESHOLD)
+
+    def test_stagger_cooldown_bounded_to_900s_recency_window_when_now_ts_given(self):
+        now_ts = 1_700_000_000.0
+        self.assertEqual(STAGGER_COOLDOWN_RECENCY_SEC, 900)
+        stale_burst = [
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "epoch": now_ts - 901 - i}
+            for i in range(STAGGER_COOLDOWN_ALERT_THRESHOLD)
+        ]
+        self.assertEqual(collect_approval_diag_anomalies("acct1", stale_burst, window_sec=3600, now_ts=now_ts), [])
+
+        recent_burst = [
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "epoch": now_ts - 60 - i}
+            for i in range(STAGGER_COOLDOWN_ALERT_THRESHOLD)
+        ]
+        anoms = collect_approval_diag_anomalies("acct1", recent_burst, window_sec=3600, now_ts=now_ts)
+        self.assertEqual(len(anoms), 1)
+        self.assertEqual(anoms[0]["kind"], "pool_open_blocked")
+        self.assertEqual(anoms[0]["stagger_cooldown"], STAGGER_COOLDOWN_ALERT_THRESHOLD)
+
+        stale_pool_full = [
+            {"kind": "pool_open_blocked", "reason": "pool_full_no_victim", "epoch": now_ts - 1800},
+        ]
+        pf_anoms = collect_approval_diag_anomalies("acct1", stale_pool_full, window_sec=3600, now_ts=now_ts)
+        self.assertEqual(len(pf_anoms), 1)
+        self.assertEqual(pf_anoms[0]["pool_full_no_victim"], 1)
 
     def test_card_skipped_requires_sustained_spike(self):
         below = [{"kind": "card_skipped", "reason": "button_disabled"} for _ in range(CARD_SKIPPED_ALERT_THRESHOLD - 1)]
@@ -102,6 +163,15 @@ class ApprovalDiagAggregationTests(unittest.TestCase):
             kinds = {a["kind"] for a in anoms}
             self.assertIn("pool_open_blocked", kinds)
             self.assertIn("card_skipped", kinds)
+
+    def test_patrol_collect_diag_health_ages_out_old_stagger_cooldown_burst(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            now_ts = 1_700_000_000.0
+            for idx in range(STAGGER_COOLDOWN_ALERT_THRESHOLD):
+                append_diag(state_dir, "pool_open_blocked", "warn", {"reason": "stagger_cooldown", "chat_id": f"chat{idx:04d}"}, now=now_ts - 1200 - idx)
+            anoms = _collect_diag_health("acct1", state_dir, now_ts)
+            self.assertNotIn("pool_open_blocked", {a["kind"] for a in anoms})
 
 
 class ApprovalSentinelEscalationTests(unittest.TestCase):

@@ -5,6 +5,7 @@ from typing import Optional
 from app.diag_store import extract_chat_id
 
 STAGGER_COOLDOWN_ALERT_THRESHOLD = 5
+STAGGER_COOLDOWN_RECENCY_SEC = 900
 CARD_SKIPPED_ALERT_THRESHOLD = 5
 APPROVAL_QUEUE_SENTINEL_KINDS = frozenset({
     "unmounted_flagged_chat",
@@ -82,27 +83,68 @@ def detect_unmounted_flagged_chats(acct_name: str, st_doc: Optional[dict]) -> li
     }]
 
 
-def _tally_approval_diags(rows: list) -> tuple:
-    pool_full = 0
-    stagger = 0
-    card_skipped = 0
+def is_active_stale_flag_diag(rec: dict, st_doc: Optional[dict]) -> bool:
+    """Return True if a stale_flag_orphaned_card diag is still flagged priority>=2."""
+    rec_key = _norm_chat_key(rec) if isinstance(rec, dict) else ""
+    if not rec_key or not isinstance(st_doc, dict):
+        return True
+    hot = st_doc.get("sidebar_hot")
+    if not isinstance(hot, list):
+        return True
+    return any(
+        isinstance(item, dict)
+        and _norm_chat_key(item) == rec_key
+        and _coerce_priority(item.get("priority")) >= 2
+        for item in hot
+    )
+
+
+def _is_within_recency(rec: dict, now_ts: Optional[float], recency_sec: int) -> bool:
+    if now_ts is None:
+        return True
+    raw_epoch = rec.get("epoch")
+    if raw_epoch is None:
+        return True
+    try:
+        epoch = float(raw_epoch)
+    except (TypeError, ValueError):
+        return True
+    return (float(now_ts) - epoch) <= recency_sec
+
+
+def _classify_approval_diag(rec: object, now_ts: Optional[float]) -> str:
+    if not isinstance(rec, dict):
+        return ""
+    kind = str(rec.get("kind") or "")
+    if kind == "card_skipped":
+        return "card_skipped"
+    if kind != "pool_open_blocked":
+        return ""
+    reason = str(rec.get("reason") or "")
+    if reason == "pool_full_no_victim":
+        return "pool_full"
+    if reason == "stagger_cooldown" and _is_within_recency(rec, now_ts, STAGGER_COOLDOWN_RECENCY_SEC):
+        return "stagger"
+    return ""
+
+
+def _tally_approval_diags(rows: list, now_ts: Optional[float] = None) -> tuple:
+    counts = {"pool_full": 0, "stagger": 0, "card_skipped": 0}
     for rec in rows or ():
-        if not isinstance(rec, dict):
-            continue
-        kind = str(rec.get("kind") or "")
-        reason = str(rec.get("reason") or "")
-        if kind == "pool_open_blocked" and reason == "pool_full_no_victim":
-            pool_full += 1
-        elif kind == "pool_open_blocked" and reason == "stagger_cooldown":
-            stagger += 1
-        elif kind == "card_skipped":
-            card_skipped += 1
-    return pool_full, stagger, card_skipped
+        bucket = _classify_approval_diag(rec, now_ts)
+        if bucket:
+            counts[bucket] += 1
+    return counts["pool_full"], counts["stagger"], counts["card_skipped"]
 
 
-def collect_approval_diag_anomalies(acct_name: str, rows: list, window_sec: int = 3600) -> list:
+def collect_approval_diag_anomalies(
+    acct_name: str,
+    rows: list,
+    window_sec: int = 3600,
+    now_ts: Optional[float] = None,
+) -> list:
     """Aggregate pool_open_blocked and sustained card_skipped spikes from diag rows."""
-    pool_full, stagger, card_skipped = _tally_approval_diags(rows)
+    pool_full, stagger, card_skipped = _tally_approval_diags(rows, now_ts=now_ts)
     anomalies = []
     if pool_full >= 1 or stagger >= STAGGER_COOLDOWN_ALERT_THRESHOLD:
         anomalies.append({
@@ -111,7 +153,7 @@ def collect_approval_diag_anomalies(acct_name: str, rows: list, window_sec: int 
             "count": pool_full + stagger,
             "pool_full_no_victim": pool_full,
             "stagger_cooldown": stagger,
-            "window_sec": int(window_sec),
+            "window_sec": min(int(window_sec), STAGGER_COOLDOWN_RECENCY_SEC) if (pool_full == 0 and now_ts is not None) else int(window_sec),
         })
     if card_skipped >= CARD_SKIPPED_ALERT_THRESHOLD:
         anomalies.append({

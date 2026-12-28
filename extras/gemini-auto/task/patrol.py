@@ -22,7 +22,7 @@ from task.exception_wake import (
     prepare_supervision_anomalies,
     wake_exception_handler,
 )
-from task.approval_health import collect_approval_diag_anomalies, detect_unmounted_flagged_chats
+from task.approval_health import collect_approval_diag_anomalies, detect_unmounted_flagged_chats, is_active_stale_flag_diag
 from task.blocker_routing import collect_needs_human_action
 from task.ci_watch import poll_post_push_ci
 from task.dag_kernel import compute_pacing_state
@@ -168,13 +168,15 @@ def _collect_diag_health(acct_name: str, state_dir: pathlib.Path, now_ts: float,
             counts["ws_disconnect"] += 1
         elif kind == "reload_budget_exhausted":
             counts[kind] += int(is_active_reload_budget_diag(rec, st_doc))
+        elif kind == "stale_flag_orphaned_card":
+            counts[kind] += int(is_active_stale_flag_diag(rec, st_doc))
         elif kind in counts:
             counts[kind] += 1
     anomalies = []
     for kind, thresh in (("reload_budget_exhausted", 1), ("ws_disconnect", 1), ("sidenav_expand_failed", SIDENAV_FAIL_ALERT_THRESHOLD), ("stale_flag_orphaned_card", 1)):
         if counts[kind] >= thresh:
             anomalies.append({"account": acct_name, "kind": kind, "count": counts[kind], "window_sec": HEALTH_WINDOW_SEC})
-    anomalies.extend(collect_approval_diag_anomalies(acct_name, rows, HEALTH_WINDOW_SEC))
+    anomalies.extend(collect_approval_diag_anomalies(acct_name, rows, HEALTH_WINDOW_SEC, now_ts=now_ts))
     return anomalies
 
 
