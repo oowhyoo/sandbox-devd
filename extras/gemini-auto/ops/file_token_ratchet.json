@@ -4,7 +4,7 @@
   "app/tab_telemetry.py": 20371,
   "extension/background.js": 36783,
   "extension/bg_lease.js": 33949,
-  "extension/bg_pool.js": 40774,
+  "extension/bg_pool.js": 40836,
   "extension/content_main.js": 27746,
   "extension/reflex_core.js": 30554,
   "gauto": 28293,
