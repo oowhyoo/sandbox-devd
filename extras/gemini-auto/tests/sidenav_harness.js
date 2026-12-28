@@ -319,11 +319,152 @@ async function testSidenavExpandDiagSuppressesTransientFirstNoMenuButton() {
   assert(bgSrc.includes('shouldEmitSidenavExpandDiag(res, nextBackoff)'), 'background.js must gate sidenav_expand_failed via shouldEmitSidenavExpandDiag');
 }
 
+async function testWarmAndUsageTabsSkipTrustedSidenavExpandWithoutDiag() {
+  const clock = createVirtualClock(7_000_000);
+  const session = createMemorySessionStorage();
+  const runtimeListeners = [];
+  const wsFrames = [];
+  let expandCalls = 0;
+
+  const loadExtScript = (f) => fs.readFileSync(path.join(__dirname, '..', 'extension', f), 'utf8');
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 1;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onclose = null;
+      this.onerror = null;
+    }
+    send(raw) {
+      try { wsFrames.push(JSON.parse(raw)); } catch (_) {}
+    }
+    close() { this.readyState = 3; }
+  }
+  FakeWebSocket.OPEN = 1;
+
+  const bgSelf = {};
+  const bgChrome = {
+    runtime: {
+      id: 'ext-test',
+      getManifest: () => ({ version: '4.0.35' }),
+      onMessage: { addListener: (fn) => runtimeListeners.push(fn) },
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} }
+    },
+    storage: {
+      managed: { get: async () => ({ role: 'server', bridgeUrl: 'ws://127.0.0.1:9223/ws' }) },
+      local: { get: async () => ({}), set: async () => {} },
+      session: session.api,
+      onChanged: { addListener: () => {} }
+    },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+    notifications: { create: async () => {}, getAll: async () => ({}), clear: async () => true, onClicked: { addListener: () => {} } },
+    windows: { update: async () => ({}) },
+    tabs: {
+      query: async () => [],
+      get: async () => null,
+      update: async () => ({}),
+      sendMessage: async () => undefined,
+      onUpdated: { addListener: () => {} },
+      onRemoved: { addListener: () => {} }
+    },
+    scripting: { executeScript: async () => {}, registerContentScripts: async () => {}, unregisterContentScripts: async () => {} },
+    webRequest: {
+      onBeforeRequest: { addListener: () => {} },
+      onCompleted: { addListener: () => {} },
+      onErrorOccurred: { addListener: () => {} }
+    },
+    debugger: { attach: async () => {}, detach: async () => {}, sendCommand: async () => ({}), onDetach: { addListener: () => {} } }
+  };
+
+  const bgCtx = vm.createContext({
+    self: bgSelf,
+    chrome: bgChrome,
+    Date: clock.FakeDate,
+    console,
+    URL,
+    WebSocket: FakeWebSocket,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    importScripts: (...files) => {
+      for (const f of files) {
+        vm.runInContext(loadExtScript(f), bgCtx, { filename: f });
+      }
+      const origCreateUI = bgSelf.GautoUI.createForegroundUI;
+      bgSelf.GautoUI.createForegroundUI = () => {
+        const ui = origCreateUI();
+        ui.performTrustedSidenavExpand = async () => {
+          expandCalls += 1;
+          return { ok: false, reason: 'expand_unverified' };
+        };
+        return ui;
+      };
+      const origCreateWarm = bgSelf.GautoWarm.createWarmController;
+      bgSelf.GautoWarm.createWarmController = (ctx) => {
+        const wc = origCreateWarm(ctx);
+        wc.isWarmTab = (tid) => tid === 101;
+        return wc;
+      };
+      const origCreateUsage = bgSelf.GautoUsage.createUsageController;
+      bgSelf.GautoUsage.createUsageController = (ctx) => {
+        const uc = origCreateUsage(ctx);
+        uc.isUsageTab = (tid) => tid === 102;
+        return uc;
+      };
+      const origCreatePool = bgSelf.GautoPool.createPoolController;
+      bgSelf.GautoPool.createPoolController = (ctx) => {
+        const pc = origCreatePool(ctx);
+        pc.getRec = (tid) => {
+          if (tid === 101 || tid === 102) return { tabId: tid, hasAppShell: true };
+          if (tid === 103) return { tabId: tid, hasAppShell: true, role: 'WARM' };
+          if (tid === 104) return { tabId: tid, hasAppShell: true, role: 'USAGE' };
+          return null;
+        };
+        return pc;
+      };
+    }
+  });
+  bgSelf.chrome = bgChrome;
+  vm.runInContext(loadExtScript('background.js'), bgCtx, { filename: 'background.js' });
+
+  // Wait for syncManagedConfig() to flip serverRole=true and connect FakeWebSocket
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert(runtimeListeners.length > 0, 'background.js must register runtime.onMessage listener');
+
+  const sendToBg = (msg, sender) => new Promise((resolve) => {
+    runtimeListeners[0](msg, sender, resolve);
+  });
+
+  for (const [tid, label] of [[101, 'WARM(isWarmTab)'], [102, 'USAGE(isUsageTab)'], [103, 'WARM(pool.role)'], [104, 'USAGE(pool.role)']]) {
+    const resp = await sendToBg(
+      { type: 'GAUTO_TRUSTED_EXPAND_SIDENAV' },
+      { tab: { id: tid, url: 'https://gemini.google.com/app' } }
+    );
+    assert.deepStrictEqual({ ...resp }, { ok: false, reason: 'warm_tab_skip' }, `${label} tab must return warm_tab_skip`);
+  }
+
+  assert.strictEqual(expandCalls, 0, 'WARM/USAGE tabs must never invoke performTrustedSidenavExpand');
+  assert.strictEqual(
+    wsFrames.filter((f) => f.type === 'DIAG' && f.kind === 'sidenav_expand_failed').length,
+    0,
+    'WARM/USAGE tabs must never emit sidenav_expand_failed'
+  );
+  assert.strictEqual(
+    Object.keys(session.store.gautoSidenavBackoffV1 || {}).length,
+    0,
+    'WARM/USAGE tabs must never update sidenavBackoff'
+  );
+}
+
 runHarnessTests([
   ['sidenav_backoff_persists_across_sw_restart_and_resets_on_success', testSidenavBackoffPersistsAcrossSwRestartAndResetsOnSuccess],
   ['content_main_post_reload_grace_window_suppresses_early_no_menu_button', testContentMainPostReloadGraceWindowSuppressesEarlyNoMenuButton],
   ['content_main_respects_persisted_backoff_synced_from_sw_after_reload', testContentMainRespectsPersistedBackoffSyncedFromSwAfterReload],
   ['content_main_worker_only_suppresses_sidenav_expand', testContentMainWorkerOnlySuppressesSidenavExpand],
   ['content_main_captcha_standby_keeps_healthy_tab_guard_enabled', testContentMainCaptchaStandbyKeepsHealthyTabGuardEnabled],
-  ['sidenav_expand_diag_suppresses_transient_first_no_menu_button', testSidenavExpandDiagSuppressesTransientFirstNoMenuButton]
+  ['sidenav_expand_diag_suppresses_transient_first_no_menu_button', testSidenavExpandDiagSuppressesTransientFirstNoMenuButton],
+  ['warm_and_usage_tabs_skip_trusted_sidenav_expand_without_diag', testWarmAndUsageTabsSkipTrustedSidenavExpandWithoutDiag]
 ]);

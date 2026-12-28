@@ -693,40 +693,27 @@ importScripts('bg_ui.js', 'bg_tab_telemetry.js', 'bg_pool_challenge.js', 'bg_poo
         return;
       }
       if (msg?.type === 'GAUTO_TRUSTED_EXPAND_SIDENAV' && serverRole) {
+        const tid = tab?.id, r = tid && pool.getRec(tid), url = tab?.url || '';
+        if (tid && (ctx.isWarmTab(tid) || ctx.isUsageTab(tid) || /^(WARM|USAGE)$/i.test(r?.role || ''))) { sendResponse({ ok: false, reason: 'warm_tab_skip' }); return; }
         await sidenavBackoff.rehydrate();
-        const tid = tab?.id;
-        const sKey = pool.normUrl(tab?.url || '') || (tid ? `tab:${tid}` : '');
-        const prevBackoff = sidenavBackoff.getState(sKey);
-        if (prevBackoff.active) {
-          sendResponse({ ok: false, reason: 'backoff_active', ...prevBackoff });
-          return;
-        }
-        const allowed = Boolean(tid && (historyCtl.isHistoryTab(tid) || (passiveGuard && Boolean(pool.getRec(tid)?.hasAppShell))));
-        const res = allowed
-          ? await ui.performTrustedSidenavExpand(tid, () => serverRole && (serverMode === 'guard' || (serverMode === 'standby' && serverStopReason === 'captcha_challenge')))
-          : { ok: false, reason: 'not_hub_or_history_tab' };
+        const sKey = pool.normUrl(url) || (tid ? `tab:${tid}` : ''), prev = sidenavBackoff.getState(sKey);
+        if (prev.active) { sendResponse({ ok: false, reason: 'backoff_active', ...prev }); return; }
+        const okTab = tid && (historyCtl.isHistoryTab(tid) || (passiveGuard && r?.hasAppShell));
+        const res = okTab ? await ui.performTrustedSidenavExpand(tid, () => serverRole && (serverMode === 'guard' || (serverMode === 'standby' && serverStopReason === 'captcha_challenge'))) : { ok: false, reason: 'not_hub_or_history_tab' };
         const nextBackoff = sidenavBackoff.recordResult(sKey, res);
-        if (self.GautoUI.shouldEmitSidenavExpandDiag(res, nextBackoff)) {
-          ctx.emitDiag('sidenav_expand_failed', 'warn', { url: tab?.url || '', reason: res?.reason || 'unknown', fail_count: nextBackoff.failCount });
-        }
-        sendResponse({ ...res, ...nextBackoff });
-        return;
+        if (self.GautoUI.shouldEmitSidenavExpandDiag(res, nextBackoff)) ctx.emitDiag('sidenav_expand_failed', 'warn', { url, reason: res?.reason || 'unknown', fail_count: nextBackoff.failCount });
+        sendResponse({ ...res, ...nextBackoff }); return;
       }
       if (msg?.type === 'GAA_DESKTOP_ACTIVITY') { onDesktopActivity(tab, msg); sendResponse({ ok: true }); return; }
       if (msg?.type === 'GAA_TASK_ALERT') { sendResponse(await raiseTaskAlert(tab, msg)); return; }
       if (msg?.type === 'GAA_CLEAR_ALERT') { if (tab?.id) await clearNotificationsForTab(tab.id); sendResponse({ ok: true }); return; }
       if (msg?.type === 'GAA_SCAN_ALL_NOW') { sendResponse({ ok: true, ...(await broadcastDesktopScan('popup')) }); return; }
       if (msg?.type === 'GAA_GET_OVERVIEW') {
-        const all = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
-        const liveTabs = all.map((t) => ({ id: t.id, windowId: t.windowId, title: t.title || t.url, url: t.url, active: t.active }));
-        sendResponse({ ok: true, extVersion: EXT_VERSION, ...(await getDesktopState()), liveTabs, suspendedTabs: [] });
-        return;
+        const liveTabs = (await chrome.tabs.query({ url: 'https://gemini.google.com/*' })).map((t) => ({ id: t.id, windowId: t.windowId, title: t.title || t.url, url: t.url, active: t.active }));
+        sendResponse({ ok: true, extVersion: EXT_VERSION, ...(await getDesktopState()), liveTabs, suspendedTabs: [] }); return;
       }
       if (msg?.type === 'GAA_CLEAR_LOGS') {
-        await chrome.storage.local.set({ totalApproved: 0, logs: [], desktopDiagLogs: [] });
-        await updateBadge();
-        sendResponse({ ok: true });
-        return;
+        await chrome.storage.local.set({ totalApproved: 0, logs: [], desktopDiagLogs: [] }); await updateBadge(); sendResponse({ ok: true }); return;
       }
       sendResponse({ ok: false, reason: 'unknown_message' });
     })();
