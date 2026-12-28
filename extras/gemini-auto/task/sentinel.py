@@ -43,7 +43,10 @@ def _row_running_count(row: dict) -> int:
     if isinstance(row.get("running"), int) and not isinstance(row.get("running"), bool):
         return int(row["running"])
     tasks = row.get("active_tasks") or []
-    return sum(1 for t in tasks if isinstance(t, dict) and str(t.get("status") or "") in _RUNNING_STATES)
+    active = sum(1 for t in tasks if isinstance(t, dict) and str(t.get("status") or "") in _RUNNING_STATES)
+    raw_disp = row.get("dispatched_count")
+    dispatched = int(raw_disp) if isinstance(raw_disp, int) and not isinstance(raw_disp, bool) and raw_disp > 0 else 0
+    return active + dispatched
 
 
 def _load_tail_patrol_rows(root: pathlib.Path, limit: int = 10) -> list:
@@ -380,8 +383,12 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
         now_ts=data.get("now_ts"),
         repo_blocked=data.get("repo_blocked"),
     )
-    findings = list(detect_idle_expiring_quota(data.get("acct_quota") or {}, snaps)) if pending_demand > 0 else []
-    starvation = detect_concurrency_starvation(recent_rows, eff_demand, cur_running) if _has_healthy_online_account(snaps) else None
+    findings = []
+    starvation = None
+    if pending_demand > 0:
+        findings.extend(detect_idle_expiring_quota(data.get("acct_quota") or {}, snaps))
+        if _has_healthy_online_account(snaps):
+            starvation = detect_concurrency_starvation(recent_rows, eff_demand, cur_running)
     candidates = (
         starvation,
         detect_repeated_policy_tainted(missions, anomalies=data.get("health_anomalies") or [], tasks=tasks),
@@ -426,10 +433,15 @@ def _prune_idle_expiring_finding(item: object, dispatched_accounts: set, demand_
     return item
 
 
-def _prune_starvation_finding(item: object, has_worker_dispatch: bool, blocked_ids: set) -> Optional[object]:
+def _prune_starvation_finding(
+    item: object,
+    has_worker_dispatch: bool,
+    blocked_ids: set,
+    demand_exhausted: bool = False,
+) -> Optional[object]:
     if not isinstance(item, dict) or item.get("kind") != "concurrency_starvation":
         return item
-    if has_worker_dispatch:
+    if has_worker_dispatch or demand_exhausted:
         return None
     if blocked_ids:
         eff_after = max(0, int(item.get("runnable_demand") or 0) - len(blocked_ids))
@@ -501,7 +513,7 @@ def _build_supervision_prune_ctx(sentinel_res: dict, supervised: dict) -> dict:
 def _prune_after_supervision_item(item: object, ctx: dict) -> Optional[object]:
     fresh_ids = ctx["fresh_ids"]
     pruned = _prune_deadlock_finding(item, fresh_ids) if fresh_ids else item
-    pruned = _prune_starvation_finding(pruned, ctx["has_worker_dispatch"], ctx["blocked_ids"])
+    pruned = _prune_starvation_finding(pruned, ctx["has_worker_dispatch"], ctx["blocked_ids"], ctx["demand_exhausted"])
     return _prune_idle_expiring_finding(pruned, ctx["dispatched_accounts"], ctx["demand_exhausted"])
 
 
