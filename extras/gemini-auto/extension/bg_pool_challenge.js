@@ -4,6 +4,9 @@
   const CAPTCHA_RECOVER_MAX_ATTEMPTS = 2;
   const CAPTCHA_RECOVER_WINDOW_MS = 600000;
   const CAPTCHA_RECOVER_COOLDOWN_MS = 15000;
+  const STANDBY_HEAL_WAIT_MS = 300000;
+  const STANDBY_HEAL_MAX_RETRIES = 2;
+  const STANDBY_HEAL_HEALTHY_RESET_MS = 120000;
 
   function normUrl(u) {
     return String(u || '').split('#')[0].split('?')[0].replace(/\/+$/, '');
@@ -30,6 +33,25 @@
   function createChallengeHelper({ ctx, byTabId, ensureRec, resolveTabRole, getAuthState, isCaptchaHalt, isTabCaptchaConfirmed, setLastTabOpenTs }) {
     let captchaRecoverTimes = [];
     let lastFocusedChallengeTabId = 0;
+    let standbyHealRetryCount = 0;
+    let standbyHealWaitStartedAt = 0;
+    let standbyHealExhausted = false;
+    let standbyHealHealthySince = 0;
+
+    function resolveHealWaitMs() {
+      const raw = ctx.getCaptchaHealWaitMs ? ctx.getCaptchaHealWaitMs() : STANDBY_HEAL_WAIT_MS;
+      return Number.isFinite(Number(raw)) ? Math.max(0, Number(raw)) : STANDBY_HEAL_WAIT_MS;
+    }
+
+    function resolveHealMaxRetries() {
+      const raw = ctx.getCaptchaHealMaxRetries ? ctx.getCaptchaHealMaxRetries() : STANDBY_HEAL_MAX_RETRIES;
+      return Number.isFinite(Number(raw)) ? Math.max(0, Math.floor(Number(raw))) : STANDBY_HEAL_MAX_RETRIES;
+    }
+
+    function resolveHealHealthyResetMs() {
+      const raw = ctx.getCaptchaHealHealthyResetMs ? ctx.getCaptchaHealHealthyResetMs() : STANDBY_HEAL_HEALTHY_RESET_MS;
+      return Number.isFinite(Number(raw)) ? Math.max(0, Number(raw)) : STANDBY_HEAL_HEALTHY_RESET_MS;
+    }
 
     async function tryRecoverCaptchaTabs(managed, origin, now) {
       const capTabs = managed.filter((t) => {
@@ -91,13 +113,117 @@
       }
     }
 
+    async function tickStandbyCaptchaHeal(managed, origin, now) {
+      if (ctx.getMode() !== 'standby') return false;
+      const stopReason = ctx.getStopReason ? String(ctx.getStopReason() || '') : '';
+      if (stopReason !== 'captcha_challenge') return false;
+      const capTabs = managed.filter((t) => {
+        const r = ensureRec(t.id, t.url, t.title);
+        return isCaptchaUrl(t.url || '') || r.captchaChallenge;
+      });
+      if (capTabs.length === 0) return false;
+      standbyHealHealthySince = 0;
+      const waitMs = resolveHealWaitMs();
+      const maxRetries = resolveHealMaxRetries();
+      if (standbyHealRetryCount >= maxRetries) {
+        if (!standbyHealExhausted) {
+          standbyHealExhausted = true;
+          ctx.emitEvent('captcha_standby_heal_exhausted', {
+            retries: standbyHealRetryCount,
+            max_retries: maxRetries,
+            tab_ids: capTabs.map((t) => t.id)
+          });
+        }
+        return false;
+      }
+      if (standbyHealWaitStartedAt === 0) {
+        standbyHealWaitStartedAt = now;
+        ctx.emitEvent('captcha_standby_heal_armed', {
+          wait_ms: waitMs,
+          next_attempt: standbyHealRetryCount + 1,
+          max_retries: maxRetries
+        });
+        return false;
+      }
+      if ((now - standbyHealWaitStartedAt) < waitMs) return false;
+      const hubUrl = origin + '/app';
+      let replacedAny = false;
+      for (const t of capTabs) {
+        const r = ensureRec(t.id, t.url, t.title);
+        const created = await chrome.tabs.create({ url: hubUrl, pinned: false, active: false }).catch(() => null);
+        if (!created?.id) continue;
+        ensureRec(created.id, hubUrl);
+        const releasedLeaseId = ctx.releaseTabLease ? (ctx.releaseTabLease(t.id) || null) : null;
+        await chrome.tabs.remove(t.id).catch(() => {});
+        byTabId.delete(t.id);
+        replacedAny = true;
+        ctx.emitEvent('captcha_standby_tab_replaced', {
+          old_tab_id: t.id,
+          new_tab_id: created.id,
+          url: t.url || r.url,
+          reopen_url: hubUrl,
+          attempt: standbyHealRetryCount + 1,
+          max_attempts: maxRetries,
+          released_lease_id: releasedLeaseId
+        });
+      }
+      if (replacedAny) {
+        standbyHealRetryCount += 1;
+        standbyHealWaitStartedAt = 0;
+        setLastTabOpenTs(now);
+        ctx.markDirty();
+      }
+      return replacedAny;
+    }
+
+    function noteHealthyIfClear(managed, now) {
+      const hasCap = isCaptchaHalt() || managed.some((t) => isCaptchaUrl(t.url || '') || ensureRec(t.id, t.url).captchaChallenge);
+      if (getAuthState() !== 'OK' || hasCap) {
+        standbyHealHealthySince = 0;
+        return false;
+      }
+      if (standbyHealRetryCount === 0 && !standbyHealExhausted && standbyHealWaitStartedAt === 0) {
+        standbyHealHealthySince = 0;
+        return false;
+      }
+      if (standbyHealHealthySince === 0) standbyHealHealthySince = now;
+      if ((now - standbyHealHealthySince) >= resolveHealHealthyResetMs()) {
+        const prevRetries = standbyHealRetryCount;
+        standbyHealRetryCount = 0;
+        standbyHealExhausted = false;
+        standbyHealWaitStartedAt = 0;
+        standbyHealHealthySince = 0;
+        ctx.emitEvent('captcha_standby_heal_reset', { prev_retries: prevRetries });
+        return true;
+      }
+      return false;
+    }
+
+    function getStandbyHealState() {
+      return {
+        retryCount: standbyHealRetryCount,
+        maxRetries: resolveHealMaxRetries(),
+        waitStartedAt: standbyHealWaitStartedAt,
+        exhausted: standbyHealExhausted,
+        healthySince: standbyHealHealthySince
+      };
+    }
+
     return {
       tryRecoverCaptchaTabs,
+      tickStandbyCaptchaHeal,
+      noteHealthyIfClear,
+      getStandbyHealState,
       focusChallengeTab,
       maybeAutoResumeGuard,
       resetFocus: () => { lastFocusedChallengeTabId = 0; }
     };
   }
 
-  self.GautoPoolChallenge = { normUrl, chatIdOf, isCaptchaUrl, isAuthUrl, isWatchableUrl, createChallengeHelper };
+  self.GautoPoolChallenge = {
+    STANDBY_HEAL_WAIT_MS,
+    STANDBY_HEAL_MAX_RETRIES,
+    STANDBY_HEAL_HEALTHY_RESET_MS,
+    normUrl, chatIdOf, isCaptchaUrl, isAuthUrl, isWatchableUrl, createChallengeHelper
+  };
 })();

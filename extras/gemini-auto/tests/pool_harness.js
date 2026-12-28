@@ -8,10 +8,25 @@ const {
   runHarnessTests
 } = require('./sw_vm_common');
 
-function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true, mode = 'guard', stopReason = null, passiveGuard = true, captchaGraceMs = 20000 } = {}) {
+function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true, mode = 'guard', stopReason = null, passiveGuard = true, captchaGraceMs = 20000, captchaHealWaitMs = undefined, captchaHealMaxRetries = undefined, captchaHealHealthyResetMs = undefined, failTabCreate = false } = {}) {
   const clock = createVirtualClock(1_000_000);
   const tabFake = createFakeChromeTabs({ initialTabs, startId: 100, clock });
   const { tabs, sentMessages, closedTabIds, reloadedTabIds } = tabFake;
+  const tabOps = [];
+  const releasedLeaseTabIds = [];
+  const rawCreate = tabFake.api.create;
+  const rawRemove = tabFake.api.remove;
+  tabFake.api.create = async (opts) => {
+    if (failTabCreate) throw new Error('simulated_create_failure');
+    const created = await rawCreate(opts);
+    tabOps.push({ op: 'create', url: opts?.url || '', tabId: created?.id || 0, openCountAfter: tabs.length });
+    return created;
+  };
+  tabFake.api.remove = async (tabId) => {
+    const openCountBefore = tabs.length;
+    tabOps.push({ op: 'remove', tabId, openCountBefore });
+    return rawRemove(tabId);
+  };
   const events = [];
   const diags = [];
   const autoResumes = [];
@@ -42,6 +57,9 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
     getAppOrigin: () => 'https://gemini.google.com',
     getTabStaggerSec: () => tabStaggerSec,
     getCaptchaGraceMs: () => curCaptchaGraceMs,
+    ...(captchaHealWaitMs !== undefined ? { getCaptchaHealWaitMs: () => captchaHealWaitMs } : {}),
+    ...(captchaHealMaxRetries !== undefined ? { getCaptchaHealMaxRetries: () => captchaHealMaxRetries } : {}),
+    ...(captchaHealHealthyResetMs !== undefined ? { getCaptchaHealHealthyResetMs: () => captchaHealHealthyResetMs } : {}),
     getTotalApproved: () => 0,
     getLastActivitySec: () => clock.now() / 1000,
     isWsConnected: () => wsUp,
@@ -50,6 +68,16 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
     emitEvent: (kind, fields = {}) => events.push({ kind, fields, ts: clock.now() }),
     emitDiag: (kind, severity = 'warn', fields = {}) => diags.push({ kind, severity, fields, ts: clock.now() }),
     isLeased: (tabId) => leaseByTabId.has(tabId) || historyTabIds.has(tabId),
+    releaseTabLease: (tabId) => {
+      const lid = leaseByTabId.get(tabId) || '';
+      if (lid) {
+        leaseByTabId.delete(tabId);
+        leaseChatUrlByTabId.delete(tabId);
+        releasedLeaseTabIds.push(tabId);
+        tabOps.push({ op: 'release_lease', tabId, leaseId: lid });
+      }
+      return lid;
+    },
     isWarmTab: (tabId) => warmTabIds.has(tabId),
     getWarmPoolStatus: () => warmPoolStatus,
     isHistoryTab: (tabId) => historyTabIds.has(tabId),
@@ -66,6 +94,8 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
   return {
     pool,
     tabs,
+    tabOps,
+    releasedLeaseTabIds,
     events,
     diags,
     sentMessages,
@@ -1304,5 +1334,125 @@ runHarnessTests([
     });
     sigs = h.diags.filter((d) => d.kind === 'sidebar_signal_changed');
     assert.strictEqual(sigs.length, 2, 'Carrier failover must allow genuine sidebar_signal_changed transition');
+  }],
+  ['standby_captcha_heal_waits_5min_replaces_open_before_close_and_releases_lease', async function testStandbyCaptchaHeal5MinOpenBeforeCloseAndLease() {
+    const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=ep1';
+    const h = createPoolHarness({
+      mode: 'standby',
+      stopReason: 'captcha_challenge',
+      captchaGraceMs: 0,
+      initialTabs: [{ id: 1, url: sorryUrl, pinned: false, active: true }]
+    });
+    h.leaseByTabId.set(1, 'ls_stale_sorry');
+    await h.pool.reconcile();
+    assert.strictEqual(h.tabOps.length, 0, 'Must arm 5-min timer without immediate replacement');
+
+    h.advance(299_000);
+    await h.pool.reconcile();
+    assert.strictEqual(h.tabOps.length, 0, 'Must not replace before 5-min (300s) timer expires');
+
+    h.advance(1_000);
+    await h.pool.reconcile();
+    const createIdx = h.tabOps.findIndex((o) => o.op === 'create' && o.url === 'https://gemini.google.com/app');
+    const removeIdx = h.tabOps.findIndex((o) => o.op === 'remove' && o.tabId === 1);
+    assert(createIdx >= 0, 'Must create replacement /app tab after 5-min wait');
+    assert(removeIdx > createIdx, 'Must strictly open replacement /app tab BEFORE removing old /sorry tab');
+    assert(h.tabOps[removeIdx].openCountBefore >= 2, 'Chromium must never reach 0 tabs during replacement');
+    assert.strictEqual(h.leaseByTabId.has(1), false, 'Must release stale worker lease on old /sorry tab');
+    assert(h.releasedLeaseTabIds.includes(1), 'releaseTabLease must be called for old /sorry tab');
+    assert.strictEqual(h.sentMessages.filter((m) => m.tabId === 1).length, 0, 'Must never interact with /sorry DOM');
+    const ev = h.events.find((e) => e.kind === 'captcha_standby_tab_replaced');
+    assert(ev && ev.fields.attempt === 1 && ev.fields.max_attempts === 2 && ev.fields.released_lease_id === 'ls_stale_sorry');
+  }],
+  ['standby_captcha_heal_caps_at_2_retries_then_stops_permanently', async function testStandbyCaptchaHealCapsAtTwoRetries() {
+    const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=cap';
+    const h = createPoolHarness({
+      mode: 'standby',
+      stopReason: 'captcha_challenge',
+      captchaGraceMs: 0,
+      initialTabs: [{ id: 1, url: sorryUrl, pinned: false, active: true }]
+    });
+    // Arm & fire retry 1 after 5 min
+    await h.pool.reconcile();
+    h.advance(300_000);
+    await h.pool.reconcile();
+    assert.strictEqual(h.events.filter((e) => e.kind === 'captcha_standby_tab_replaced').length, 1);
+
+    // Replacement bounces back to /sorry -> arm & fire retry 2 after another 5 min
+    const tabAfter1 = h.tabs[0];
+    tabAfter1.url = sorryUrl;
+    h.reportTab(tabAfter1.id, { url: sorryUrl, hasAppShell: false, captchaChallenge: true });
+    await h.pool.reconcile();
+    h.advance(300_000);
+    await h.pool.reconcile();
+    assert.strictEqual(h.events.filter((e) => e.kind === 'captcha_standby_tab_replaced').length, 2);
+
+    // Replacement 2 bounces back to /sorry -> must stop permanently in human standby
+    const tabAfter2 = h.tabs[0];
+    tabAfter2.url = sorryUrl;
+    h.reportTab(tabAfter2.id, { url: sorryUrl, hasAppShell: false, captchaChallenge: true });
+    await h.pool.reconcile();
+    h.advance(600_000);
+    await h.pool.reconcile();
+    assert.strictEqual(h.events.filter((e) => e.kind === 'captcha_standby_tab_replaced').length, 2, 'Must never exceed 2 retries');
+    assert.strictEqual(h.events.filter((e) => e.kind === 'captcha_standby_heal_exhausted').length, 1);
+    const st = h.pool.getStandbyHealState();
+    assert.strictEqual(st.retryCount, 2);
+    assert.strictEqual(st.exhausted, true);
+  }],
+  ['standby_captcha_heal_resets_counter_on_healthy_recovery_and_auto_resumes', async function testStandbyCaptchaHealResetsOnHealthyRecovery() {
+    const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=rec';
+    const h = createPoolHarness({
+      mode: 'standby',
+      stopReason: 'captcha_challenge',
+      captchaGraceMs: 0,
+      initialTabs: [{ id: 1, url: sorryUrl, pinned: false, active: true }]
+    });
+    await h.pool.reconcile();
+    h.advance(300_000);
+    await h.pool.reconcile();
+    assert.strictEqual(h.pool.getStandbyHealState().retryCount, 1);
+
+    // Replacement lands on authenticated /app -> triggers AUTO_RESUME_GUARD
+    const newTab = h.tabs[0];
+    h.reportTab(newTab.id, { url: 'https://gemini.google.com/app', hasAppShell: true, authRequired: false, captchaChallenge: false });
+    await h.pool.reconcile();
+    assert.strictEqual(h.getMode(), 'guard', 'Must trigger AUTO_RESUME_GUARD on healthy /app recovery');
+    assert.deepStrictEqual(h.autoResumes, ['captcha_challenge']);
+
+    // Brief bounce to /sorry before 2-min healthy window must NOT reset retry counter
+    h.advance(30_000);
+    h.setMode('standby', 'captcha_challenge');
+    newTab.url = sorryUrl;
+    h.reportTab(newTab.id, { url: sorryUrl, hasAppShell: false, captchaChallenge: true });
+    await h.pool.reconcile();
+    assert.strictEqual(h.pool.getStandbyHealState().retryCount, 1, 'Retry count must not reset before 2-min healthy window');
+
+    // Now recover to authenticated /app and remain healthy for >= 2 min -> counter resets to 0
+    newTab.url = 'https://gemini.google.com/app';
+    h.reportTab(newTab.id, { url: 'https://gemini.google.com/app', hasAppShell: true, authRequired: false, captchaChallenge: false });
+    await h.pool.reconcile();
+    assert.strictEqual(h.getMode(), 'guard');
+    h.advance(120_000);
+    h.reportTab(newTab.id, { url: 'https://gemini.google.com/app', hasAppShell: true, authRequired: false, captchaChallenge: false });
+    await h.pool.reconcile();
+    assert.strictEqual(h.pool.getStandbyHealState().retryCount, 0, 'Retry count must reset to 0 after 2-min healthy recovery');
+    assert.strictEqual(h.pool.getStandbyHealState().exhausted, false);
+  }],
+  ['standby_captcha_heal_aborts_remove_if_create_fails', async function testStandbyCaptchaHealAbortsRemoveIfCreateFails() {
+    const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=fail';
+    const h = createPoolHarness({
+      mode: 'standby',
+      stopReason: 'captcha_challenge',
+      captchaGraceMs: 0,
+      failTabCreate: true,
+      initialTabs: [{ id: 1, url: sorryUrl, pinned: false, active: true }]
+    });
+    await h.pool.reconcile();
+    h.advance(300_000);
+    await h.pool.reconcile();
+    assert.strictEqual(h.closedTabIds.length, 0, 'Must never remove last /sorry tab when chrome.tabs.create fails');
+    assert.strictEqual(h.tabs.length, 1);
+    assert.strictEqual(h.pool.getStandbyHealState().retryCount, 0);
   }]
 ]);

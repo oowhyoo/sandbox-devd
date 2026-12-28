@@ -690,10 +690,14 @@
           captchaHalt = false;
           return;
         }
+        if (ctx.getMode() === 'standby' && await challenge.tickStandbyCaptchaHeal(managed, origin, now)) {
+          return;
+        }
         if (captchaHalt || authState === 'AUTH_REQUIRED') {
           await challenge.focusChallengeTab(managed, now);
         } else {
           challenge.resetFocus();
+          challenge.noteHealthyIfClear(managed, now);
           await challenge.maybeAutoResumeGuard(managed);
         }
         if (ctx.getMode() === 'guard' && !captchaHalt) {
@@ -764,7 +768,7 @@
     }
 
     return {
-      normUrl, isCaptchaUrl, ensureRec, getRec: (id) => byTabId.get(id),
+      normUrl, isCaptchaUrl, ensureRec, getRec: (id) => byTabId.get(id), getStandbyHealState: () => challenge.getStandbyHealState(),
       isTabCaptchaConfirmed: (id, now = Date.now()) => { const r = byTabId.get(id); return isTabCaptchaConfirmed(r, r?.url || '', now); },
       markNavigating, onStreamStart, onStreamEnd, onNetworkError, onContentReport,
       noteClick: (id) => {

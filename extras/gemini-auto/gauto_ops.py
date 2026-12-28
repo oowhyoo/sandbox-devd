@@ -199,11 +199,26 @@ def detect_lan_ips() -> list:
 
 
 DEFAULT_VNC_IDLE_SEC = 900
+CHALLENGE_STANDBY_REASONS = ("captcha_challenge", "auth_required")
 
 
 def toggle_vnc(container_name: str, enable: bool, runner=run_cmd) -> None:
     action = "start" if enable else "stop"
     runner(["docker", "exec", container_name, "/opt/gauto/vnc-ctl.sh", action], check=False, capture=True)
+
+
+def sync_standby_vnc(container_name: str, status_doc: dict, prev_mode: str = "", runner=run_cmd):
+    if not isinstance(status_doc, dict) or not container_name:
+        return None
+    mode = str(status_doc.get("mode") or "")
+    reason = str(status_doc.get("stop_reason") or "")
+    if mode == "standby" and reason in CHALLENGE_STANDBY_REASONS:
+        toggle_vnc(container_name, True, runner=runner)
+        return True
+    if mode == "guard" and not status_doc.get("needs_human_action") and not reason and (prev_mode == "standby" or status_doc.get("vnc_auto_enabled")):
+        toggle_vnc(container_name, False, runner=runner)
+        return False
+    return None
 
 
 def reap_idle_vnc(snaps: list, max_idle_sec: int = DEFAULT_VNC_IDLE_SEC, runner=run_cmd) -> list:

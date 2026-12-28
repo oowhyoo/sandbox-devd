@@ -10,14 +10,17 @@ import random
 import secrets
 import signal
 import struct
+import subprocess
 import time
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from diag_store import append_diag, prune_diag_if_needed
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+DEFAULT_VNC_CTL_PATH = pathlib.Path("/opt/gauto/vnc-ctl.sh")
+_CHALLENGE_STANDBY_REASONS = ("captcha_challenge", "auth_required")
 EXT_ID = "epafeeafgjmplilgakdbjbgiihcanbnd"
 ALLOWED_WS_ORIGIN = f"chrome-extension://{EXT_ID}"
 MANAGED_POLICY_PATH = pathlib.Path("/etc/chromium/policies/managed/gauto.json")
@@ -57,6 +60,8 @@ class BridgeConfig:
     ws_wait_sec: float = 3.0
     ping_sec: float = 15.0
     ws_token: Optional[str] = None
+    vnc_ctl_path: Optional[pathlib.Path] = None
+    vnc_toggle_fn: Optional[Callable[[bool], Any]] = None
 
     def __post_init__(self):
         if self.ws_token is None:
@@ -207,6 +212,7 @@ class ExtensionBridge:
         self.ttl_sec, self.idle_sec = int(os.environ.get("GAUTO_TTL_SEC", "0")), int(os.environ.get("GAUTO_IDLE_SEC", "0"))
         self.mode_started_ts, self.standby_reason, self.control_sig = now, None, None
         self.auth_required_since, self.dirty, self.stopping = 0.0, True, False
+        self._auto_vnc_enabled = False
         self.ws_writer: Optional[asyncio.StreamWriter] = None
         self.ws_ready, self.ws_port_bound = asyncio.Event(), self.cfg.ws_port
         self.boot_id, self.ws_gen = secrets.token_hex(4), 0
@@ -261,6 +267,7 @@ class ExtensionBridge:
             "ttl_sec": self.ttl_sec, "idle_limit_sec": self.idle_sec if self.idle_sec > 0 else None,
             "running": bool(running and not self.stopping), "stop_reason": self.standby_reason,
             "needs_human_action": bool(self.summary["captcha_halt"] or self.summary["auth_state"] == "AUTH_REQUIRED" or self.standby_reason in ("captcha_challenge", "auth_required")),
+            "vnc_auto_enabled": bool(self._auto_vnc_enabled),
             "ws_connected": bool(self.ws_ready.is_set()),
             "auth_state": self.summary["auth_state"], "passive_guard": bool(self.passive_guard), "signed_in_account": self.summary["signed_in_account"], "sidebar_hot": list(self.summary.get("sidebar_hot") or []), "active_leases": int(self.summary["active_leases"]),
             "total_approved": int(self.summary["total_approved"]), "total_dead_stream_refreshes": int(self.summary["total_refreshes"]),
@@ -300,6 +307,7 @@ class ExtensionBridge:
             cfg = json.loads(raw.decode("utf-8"))
         except Exception:
             return False
+        prev_mode = self.mode
         self.control_sig, self.mode = sig, str(cfg.get("mode") or self.mode)
         self.ttl_sec, self.idle_sec = int(cfg.get("ttl_sec", self.ttl_sec)), int(cfg.get("idle_sec", self.idle_sec))
         self.max_tabs = max(2, int(cfg.get("max_tabs", self.max_tabs)))
@@ -309,6 +317,8 @@ class ExtensionBridge:
         self.standby_reason, self.dirty = None, True
         if self.mode == "guard":
             self.summary["last_activity_ts"] = max(float(self.summary["last_activity_ts"]), now)
+            if prev_mode == "standby":
+                self._set_auto_vnc(False, reason="guard_mode")
         if self.summary["auth_state"] == "AUTH_REQUIRED" and self.mode == "guard":
             self.auth_required_since = now
         if push:
@@ -330,10 +340,34 @@ class ExtensionBridge:
             return "idle_timeout"
         return None
 
+    def _set_auto_vnc(self, enable: bool, reason: str = "") -> bool:
+        want = bool(enable)
+        if want == self._auto_vnc_enabled:
+            return False
+        fn = self.cfg.vnc_toggle_fn
+        ctl = self.cfg.vnc_ctl_path if self.cfg.vnc_ctl_path is not None else DEFAULT_VNC_CTL_PATH
+        if fn is not None:
+            try:
+                fn(want)
+            except Exception:
+                return False
+        elif ctl and ctl.is_file():
+            try:
+                subprocess.run([str(ctl), "start" if want else "stop"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                return False
+        else:
+            return False
+        self._auto_vnc_enabled = want
+        self.log_event("vnc_auto_enabled" if want else "vnc_auto_disabled", reason=reason)
+        return True
+
     async def _enter_standby(self, reason: str) -> None:
         self.mode, self.standby_reason, self.dirty = "standby", reason, True
         if reason == "captcha_challenge":
             self.log_event("captcha_breaker_halt")
+        if reason in _CHALLENGE_STANDBY_REASONS:
+            self._set_auto_vnc(True, reason=reason)
         self.log_event("entered_standby", reason=reason)
         await self._send_ws_json(self._mode_frame())
         self.write_status(running=True)
@@ -358,6 +392,7 @@ class ExtensionBridge:
         now, prev_reason = time.time(), self.standby_reason
         self.mode, self.mode_started_ts, self.standby_reason, self.dirty = "guard", now, None, True
         self.summary["last_activity_ts"] = max(float(self.summary["last_activity_ts"]), now)
+        self._set_auto_vnc(False, reason="auto_resume")
         self.log_event("challenge_auto_resumed", prev_reason=prev_reason)
         await self._send_ws_json(self._mode_frame())
         self.write_status(running=True)
@@ -473,6 +508,7 @@ class ExtensionBridge:
         if wake and self.mode == "standby":
             self.mode, self.mode_started_ts, self.standby_reason, self.dirty = "guard", now, None, True
             self.summary["last_activity_ts"] = max(float(self.summary["last_activity_ts"]), now)
+            self._set_auto_vnc(False, reason="rpc_wake")
             self.log_event("rpc_auto_woke_guard")
             await self._send_ws_json(self._mode_frame())
             self.write_status(running=True)

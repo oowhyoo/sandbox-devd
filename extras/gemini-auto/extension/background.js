@@ -52,7 +52,7 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
       if (!serverRole || serverMode !== 'standby') return false;
       if (prevReason !== 'captcha_challenge' && prevReason !== 'auth_required') return false;
       serverMode = 'guard';
-      serverStopReason = null;
+      serverStopReason = null; ctx.noteActivity();
       await chrome.storage.local.set({ gaaServerState: { active: true, mode: serverMode, stopReason: null, appOrigin, passiveGuard } }).catch(() => {});
       sendBridgeFrame({ type: 'AUTO_RESUME_GUARD', prev_reason: prevReason });
       updateBadge().catch(() => {});
@@ -74,6 +74,7 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
       if (serverRole) sendBridgeFrame({ type: 'DIAG', kind, severity, fields });
     },
     isLeased: (tabId) => Boolean((leaseCtl && leaseCtl.isLeased(tabId)) || (historyCtl && historyCtl.isHistoryTab(tabId)) || (usageCtl && usageCtl.isUsageTab(tabId))),
+    releaseTabLease: (tabId) => { const lid = leaseCtl ? leaseCtl.getLeaseIdForTab(tabId) : ''; if (lid) leaseCtl.onTabRemoved(tabId); return lid; },
     isWarmTab: (tabId) => Boolean(warmCtl && warmCtl.isWarmTab(tabId)),
     claimWarmTab: () => (warmCtl ? warmCtl.claimTab() : null),
     scheduleWarmReplenish: () => { if (warmCtl) warmCtl.scheduleReplenish(); },
