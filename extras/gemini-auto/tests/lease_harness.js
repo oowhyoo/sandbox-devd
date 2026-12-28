@@ -559,7 +559,9 @@ async function testCanonicalUrlMonotonicAndReturnedOnSendAndRelease() {
   assert.strictEqual(sent.data.chat_url, canon, 'send_turn must return preserved canonical chat_url');
 
   const hijacked = 'https://gemini.google.com/app/upgraded999';
+  h.leaseCtl.onLeaseReport(tid, { url: hijacked, title: 'Other Chat', turnSeq: 1, phase: 'RUNNING', activeStreams: new Set() });
   h.leaseCtl.onTabUrlChanged(tid, hijacked);
+  assert.strictEqual(h.leaseCtl.getLeaseChatUrlForTab(tid), canon, 'different canonical URL must not overwrite established lease.chatUrl');
   const rel = await h.leaseCtl.handleRpc('release_lease', { lease_id: lid });
   assert.strictEqual(rel.data.chat_url, canon, 'release_lease must preserve original canonical chat_url on drift');
 }
