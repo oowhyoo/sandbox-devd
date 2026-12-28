@@ -464,6 +464,29 @@ def _bundle_skill_names(mirror_dir: pathlib.Path, bundle_path: pathlib.Path) -> 
     return sorted(n for n in names if n and not n.startswith("."))
 
 
+def _is_completed_sync_record(rec: Optional[dict]) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    lease_status = str(rec.get("lease_status") or "").upper()
+    has_halt_or_error = bool(
+        str(rec.get("halt_reason") or "").strip() or str(rec.get("error") or "").strip()
+    )
+    if lease_status in ("HALTED", "FAILED", "ERROR") or has_halt_or_error:
+        return False
+    return lease_status == "TURN_COMPLETED" or bool(str(rec.get("turn_completed_at") or "").strip())
+
+
+def _resolve_pending_sync_status(store: TaskStore, tid: str, client_factory: Callable) -> str:
+    try:
+        snap = cmd_read(store, tid, full=False, client_factory=client_factory)
+        status = str(snap.get("lease_status") or snap.get("status") or "").upper()
+    except TaskError:
+        status = "RELEASED"
+    if status == "RELEASED" and _is_completed_sync_record(store.get_task(tid)):
+        return "TURN_COMPLETED"
+    return status
+
+
 def _reconcile_pending_sync_tasks(store: TaskStore, state: dict, client_factory: Callable, now_iso: str) -> list:
     completed = []
     accts = state.setdefault("accounts", {})
@@ -472,11 +495,7 @@ def _reconcile_pending_sync_tasks(store: TaskStore, state: dict, client_factory:
         tid = str(rec.get("pending_task_id") or "").strip()
         if not tid:
             continue
-        try:
-            snap = cmd_read(store, tid, full=False, client_factory=client_factory)
-            status = str(snap.get("lease_status") or snap.get("status") or "").upper()
-        except TaskError:
-            status = "RELEASED"
+        status = _resolve_pending_sync_status(store, tid, client_factory)
         if status == "TURN_COMPLETED":
             rec["synced_sha256"] = str(rec.get("pending_sha256") or "")
             rec["synced_at"] = now_iso

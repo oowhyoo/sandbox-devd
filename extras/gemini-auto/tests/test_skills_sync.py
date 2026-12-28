@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from task.skills_sync import (
     DEFAULT_SYNC_MODEL,
+    _reconcile_pending_sync_tasks,
     build_sync_prompt,
     cmd_sync_skills,
     format_skills_sync_text,
@@ -215,6 +216,69 @@ class TestSkillsSync(unittest.TestCase):
         self.assertEqual(caps.returncode, 0, caps.stderr)
         caps_doc = json.loads(caps.stdout)
         self.assertIn("sync-skills", caps_doc.get("commands") or {})
+
+    def test_reconcile_pending_sync_reclaimed_turn_completed_fallback(self):
+        self.store.create_task({
+            "task_id": "t_ce70f1",
+            "account": "pro",
+            "role": "sync_skills",
+            "status": "RELEASED",
+            "lease_status": "TURN_COMPLETED",
+            "turn_completed_at": "2026-12-27T16:00:00Z",
+        })
+        self.store.create_task({
+            "task_id": "t_ce70f2",
+            "account": "pro01",
+            "role": "sync_skills",
+            "status": "RELEASED",
+            "lease_status": "",
+            "turn_completed_at": "2026-12-27T16:01:00Z",
+        })
+        state = {
+            "accounts": {
+                "pro": {"pending_task_id": "t_ce70f1", "pending_sha256": "abc123"},
+                "pro01": {"pending_task_id": "t_ce70f2", "pending_sha256": "abc123"},
+            }
+        }
+        with mock.patch("task.skills_sync.cmd_read", side_effect=TaskError("ERR_LEASE_NOT_FOUND", "gone")):
+            completed = _reconcile_pending_sync_tasks(self.store, state, lambda *a, **k: None, "2026-12-27T16:05:00Z")
+        self.assertEqual(len(completed), 2)
+        self.assertEqual(state["accounts"]["pro"]["synced_sha256"], "abc123")
+        self.assertEqual(state["accounts"]["pro"]["last_status"], "TURN_COMPLETED")
+        self.assertEqual(state["accounts"]["pro"].get("last_failed_sha256", ""), "")
+        self.assertEqual(state["accounts"]["pro01"]["synced_sha256"], "abc123")
+
+    def test_reconcile_pending_sync_reclaimed_halted_or_missing_marks_failed(self):
+        self.store.create_task({
+            "task_id": "t_bad1",
+            "account": "pro",
+            "role": "sync_skills",
+            "status": "RELEASED",
+            "lease_status": "HALTED",
+            "halt_reason": "CAPTCHA_HALT",
+            "turn_completed_at": "2026-12-27T16:00:00Z",
+        })
+        self.store.create_task({
+            "task_id": "t_bad2",
+            "account": "pro01",
+            "role": "sync_skills",
+            "status": "RELEASED",
+            "lease_status": "RELEASED",
+            "turn_completed_at": "",
+        })
+        state = {
+            "accounts": {
+                "pro": {"pending_task_id": "t_bad1", "pending_sha256": "def456"},
+                "pro01": {"pending_task_id": "t_bad2", "pending_sha256": "def456"},
+                "ultra": {"pending_task_id": "t_missing", "pending_sha256": "def456"},
+            }
+        }
+        with mock.patch("task.skills_sync.cmd_read", side_effect=TaskError("ERR_LEASE_NOT_FOUND", "gone")):
+            completed = _reconcile_pending_sync_tasks(self.store, state, lambda *a, **k: None, "2026-12-27T16:05:00Z")
+        self.assertEqual(completed, [])
+        for acct in ("pro", "pro01", "ultra"):
+            self.assertEqual(state["accounts"][acct]["last_failed_sha256"], "def456")
+            self.assertEqual(state["accounts"][acct]["last_status"], "RELEASED")
 
 
 if __name__ == "__main__":

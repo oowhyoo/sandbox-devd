@@ -481,10 +481,17 @@ class TestNorn23WorkerPromptAndL3Telemetry(unittest.TestCase):
         self.assertFalse(summary["prompt_health_alert"])
         self.assertIn(f"fixed_overhead={health['fixed_overhead_chars']}", format_prompt_health_summary(summary))
 
-        # Static overhead > 600 chars still triggers prompt_bloat even when total chars <= 2400
-        bloated_template = prompt + "\n\n" + ("static_pad " * 40)
+        # Slimmed baseline overhead (818-939 chars, <= 1000) does NOT trigger prompt_bloat
+        baseline_template = prompt + "\n\n" + ("static_pad " * 45)
+        baseline_health = analyze_prompt_health(baseline_template, short_mission, commit_contract_active=True)
+        self.assertGreater(baseline_health["fixed_overhead_chars"], 800)
+        self.assertLessEqual(baseline_health["fixed_overhead_chars"], 1000)
+        self.assertNotIn("prompt_bloat", baseline_health["alerts"])
+
+        # Static overhead > 1000 chars still triggers prompt_bloat even when total chars <= 2400
+        bloated_template = prompt + "\n\n" + ("static_pad " * 65)
         bloated_health = analyze_prompt_health(bloated_template, short_mission, commit_contract_active=True)
-        self.assertGreater(bloated_health["fixed_overhead_chars"], 600)
+        self.assertGreater(bloated_health["fixed_overhead_chars"], 1000)
         self.assertIn("prompt_bloat", bloated_health["alerts"])
 
 
