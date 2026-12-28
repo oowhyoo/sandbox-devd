@@ -1269,22 +1269,50 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             by_lease,
             by_url,
         )
+        _index_task_record(
+            {
+                "task_id": "t_rel_passive",
+                "account": "pro",
+                "lease_id": "ls_rel_passive",
+                "chat_url": "https://gemini.google.com/app/relpassive",
+                "role": "worker",
+                "status": "RELEASED",
+            },
+            by_lease,
+            by_url,
+        )
+        _index_task_record(
+            {
+                "task_id": "t_active_passive",
+                "account": "pro",
+                "lease_id": "ls_active_passive",
+                "chat_url": "https://gemini.google.com/app/activepassive",
+                "role": "worker",
+                "status": "ACTIVE",
+            },
+            by_lease,
+            by_url,
+        )
         anoms = detect_dead_stream_stall_anomalies(
             "pro",
             {
                 "tabs": [
-                    {"role": "HISTORY", "lease_id": "", "url": "https://gemini.google.com/app/relhist", "state": "REMOTE_THINKING (idle 796s/120s)", "active_streams": 0},
-                    {"role": "LEASED", "lease_id": "ls_rel_leased", "url": "https://gemini.google.com/app/relleased", "state": "REMOTE_THINKING (idle 796s/120s)", "active_streams": 0},
+                    {"role": "HISTORY", "lease_id": "", "url": "https://gemini.google.com/app/relhist", "state": "REMOTE_THINKING (idle 1756s/120s)", "active_streams": 0},
                     {"role": "HISTORY", "lease_id": "", "url": "https://gemini.google.com/app/activenol", "state": "REMOTE_THINKING (idle 796s/120s)", "active_streams": 0},
+                    {"role": "PASSIVE", "lease_id": "", "url": "https://gemini.google.com/app/relpassive", "state": "REMOTE_THINKING (idle 796s/120s)", "active_streams": 0},
+                    {"role": "PASSIVE", "lease_id": "", "url": "https://gemini.google.com/app/activepassive", "state": "REMOTE_THINKING (idle 796s/120s)", "active_streams": 0},
+                    {"role": "LEASED", "lease_id": "ls_rel_leased", "url": "https://gemini.google.com/app/relleased", "state": "REMOTE_THINKING (idle 796s/120s)", "active_streams": 0},
                 ]
             },
             task_index={"by_lease": by_lease, "by_url": by_url},
         )
         by_url_out = {a["url"]: a for a in anoms}
-        self.assertFalse(by_url_out["https://gemini.google.com/app/relhist"]["stuck_worker"])
-        self.assertEqual(collect_exception_triggers([by_url_out["https://gemini.google.com/app/relhist"]]), [])
+        self.assertNotIn("https://gemini.google.com/app/relhist", by_url_out)
+        self.assertNotIn("https://gemini.google.com/app/activenol", by_url_out)
+        self.assertNotIn("https://gemini.google.com/app/relpassive", by_url_out)
+        self.assertTrue(by_url_out["https://gemini.google.com/app/activepassive"]["stuck_worker"])
         self.assertTrue(by_url_out["https://gemini.google.com/app/relleased"]["stuck_worker"])
-        self.assertTrue(by_url_out["https://gemini.google.com/app/activenol"]["stuck_worker"])
+        self.assertEqual(collect_exception_triggers(anoms), ["stuck_worker_dead_stream_stall"])
 
     def test_patrol_reclaims_terminal_missions_stuck_in_dead_stream_stall(self):
         from task.patrol import _safe_reclaim_terminal_mission_task

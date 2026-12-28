@@ -333,6 +333,16 @@ def extract_stuck_worker_tabs(anomalies: list) -> list:
     return [a for a in anomalies if isinstance(a, dict) and a.get("kind") == "dead_stream_stall" and a.get("stuck_worker")]
 
 
+def _should_skip_stalled_tab(acct_name: str, tab: dict, task_index: Optional[dict]) -> bool:
+    tab_role = str(tab.get("role") or "").strip().upper()
+    if bool(str(tab.get("lease_id") or "").strip()) or tab_role in ("LEASE", "LEASED"):
+        return False
+    if tab_role == "HISTORY":
+        return True
+    rec = _match_tab_record(acct_name, tab, task_index)
+    return rec is not None and str(rec.get("status") or "").strip().upper() == "RELEASED"
+
+
 def detect_dead_stream_stall_anomalies(
     acct_name: str,
     st_doc: dict,
@@ -345,7 +355,7 @@ def detect_dead_stream_stall_anomalies(
         if not isinstance(tab, dict) or int(tab.get("active_streams") or 0) != 0:
             continue
         idle_sec = parse_remote_thinking_idle_sec(tab.get("state"))
-        if idle_sec is None or idle_sec < idle_threshold_sec:
+        if idle_sec is None or idle_sec < idle_threshold_sec or _should_skip_stalled_tab(acct_name, tab, task_index):
             continue
         task_id, task_role, is_worker = _classify_stalled_tab(acct_name, tab, task_index)
         anomalies.append({

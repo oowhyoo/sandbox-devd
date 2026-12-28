@@ -295,3 +295,39 @@ class TestClassifyPipelineProgressAndParity(unittest.TestCase):
         eff = _effective_runnable_demand(raw, [], raw_demand=4, now_ts=now_ts)
         self.assertEqual(eff, 0)
         self.assertIsNone(detect_concurrency_starvation([{"runnable_demand": 2, "running": 0}], eff, 0, min_ticks=2))
+
+    def test_classify_pipeline_progress_expands_human_blocked_transitively(self):
+        from task.dag_kernel import WakeTrigger, _deadlock_mission_ids, mission_from_dict, plan_dispatch
+        from task.invariants import classify_pipeline_progress
+
+        now_ts = 1_800_000_000.0
+        raw_missions = [
+            {"id": "MM-FACTORY-REGISTRY-01", "status": "PARKED_NEEDS_DECISION", "halt_reason": "NEEDS_MERGE", "repo": "~/r1"},
+            {"id": "MM-SCALE-01", "status": "PENDING", "depends_on": ["MM-FACTORY-REGISTRY-01"], "repo": "~/r1"},
+            {"id": "MM-SCALE-02", "status": "PENDING", "depends_on": ["MM-SCALE-01"], "repo": "~/r1"},
+            {"id": "MM-SCALE-03", "status": "PENDING", "depends_on": ["MM-SCALE-02"], "repo": "~/r1"},
+            {"id": "AUTH-ROOT", "status": "HALTED", "halt_reason": "AUTH_REQUIRED", "repo": "~/r2"},
+            {"id": "AUTH-CHILD", "status": "PENDING", "depends_on": ["AUTH-ROOT"], "repo": "~/r2"},
+            {"id": "CI-ROOT", "status": "HALTED", "halt_reason": "CI_FAILURE_ESCALATED", "repo": "~/r3"},
+            {"id": "CI-CHILD", "status": "PENDING", "depends_on": ["CI-ROOT"], "repo": "~/r3"},
+            {"id": "CI-GRANDCHILD", "status": "PENDING", "depends_on": ["CI-CHILD"], "repo": "~/r3"},
+            {"id": "REAL-STALL", "status": "PENDING", "depends_on": ["MISSING-DEP"], "repo": "~/r4"},
+        ]
+        res = classify_pipeline_progress(raw_missions, now_ts=now_ts)
+        expected_blocked = [
+            "AUTH-CHILD", "AUTH-ROOT", "CI-CHILD", "CI-GRANDCHILD", "CI-ROOT",
+            "MM-FACTORY-REGISTRY-01", "MM-SCALE-01", "MM-SCALE-02", "MM-SCALE-03",
+        ]
+        self.assertEqual(res["human_blocked"], expected_blocked)
+        self.assertEqual(res["actionable_pending"], ["REAL-STALL"])
+
+        nodes = [mission_from_dict(m) for m in raw_missions]
+        self.assertEqual(
+            _deadlock_mission_ids(nodes, (), {}, stalled_queue=True, now_ts=now_ts),
+            ("REAL-STALL",),
+        )
+        # Without REAL-STALL, queue is entirely human-blocked -> no DEADLOCK_EXCEPTION wake.
+        only_blocked = [m for m in nodes if m.id != "REAL-STALL"]
+        self.assertEqual(_deadlock_mission_ids(only_blocked, (), {}, stalled_queue=True, now_ts=now_ts), ())
+        plan = plan_dispatch(only_blocked, [], now_ts=now_ts)
+        self.assertNotIn(WakeTrigger.DEADLOCK_EXCEPTION, {w.trigger for w in plan.wake_events})

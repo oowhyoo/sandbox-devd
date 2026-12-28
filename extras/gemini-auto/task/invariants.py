@@ -195,6 +195,18 @@ def _expand_sched_once(pending: list, status_by_id: dict[str, str], sched: set[s
     return changed
 
 
+def _expand_human_blocked_once(pending: list, human_blocked: set[str]) -> bool:
+    changed = False
+    for mid, m in pending:
+        deps = _norm_deps(m)
+        if mid in human_blocked or not deps:
+            continue
+        if any(d in human_blocked for d in deps):
+            human_blocked.add(mid)
+            changed = True
+    return changed
+
+
 def _partition_missions(missions: Sequence[Mapping]) -> tuple:
     buckets = {"IN_PROGRESS": [], "VERIFY_PENDING": [], "DONE": [], "PENDING": []}
     human_blocked, status_by_id = set(), {}
@@ -237,6 +249,8 @@ def classify_pipeline_progress(
     sched = {str(s).strip() for s in (seed_scheduled_ids or ()) if str(s).strip()}
     sched.update(mid for mid, m in pending if is_time_deferred(_mget(m, "run_at"), now_ts))
     while _expand_sched_once(pending, status_by_id, sched):
+        pass
+    while _expand_human_blocked_once(pending, human_blocked):
         pass
     ready, actionable = _classify_pending(pending, sched, done_ids, human_blocked, dirty_repos)
     return {
