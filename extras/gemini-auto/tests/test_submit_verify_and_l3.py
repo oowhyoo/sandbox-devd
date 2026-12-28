@@ -27,7 +27,7 @@ class _FakeClient:
             "ok": True,
             "auth_state": "OK",
             "active_leases": len(self.state["leases"].get(self.acct, {})),
-            "ext_version": "4.0.32",
+            "ext_version": "4.0.33",
         }
 
     def wake_supervisor(self):

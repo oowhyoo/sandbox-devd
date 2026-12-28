@@ -60,11 +60,22 @@ function createContentLeaseEnv({
   initialUrl = 'https://gemini.google.com/app',
   onSubmitClick = null,
   onComposerKeydown = null,
-  hasStopButton = false
+  hasStopButton = false,
+  stopButtonTier1 = null,
+  stopButtonTier2 = null
 } = {}) {
   const ce = hasComposer ? createFakeElement('div') : null;
   const execCalls = [];
-  const state = { respCount, hasStopButton, submitClicks: 0, enterKeydowns: 0 };
+  const querySelectorsSeen = [];
+  const state = {
+    hasComposer,
+    respCount,
+    hasStopButton,
+    stopButtonTier1,
+    stopButtonTier2,
+    submitClicks: 0,
+    enterKeydowns: 0
+  };
 
   class FakeEvent {
     constructor(type, init = {}) {
@@ -117,9 +128,19 @@ function createContentLeaseEnv({
 
   const document = {
     querySelector(sel) {
-      if (sel === 'rich-textarea [contenteditable="true"]') return ce;
+      querySelectorsSeen.push(sel);
+      if (sel === 'rich-textarea [contenteditable="true"]') return state.hasComposer ? ce : null;
       if (sel.includes('send-button.submit')) return submitBtn;
-      if (sel.includes('send-button.stop')) return state.hasStopButton ? stopBtn : null;
+      if (sel === 'gem-icon-button.send-button.stop button:not([disabled])') {
+        if (state.stopButtonTier1) return state.stopButtonTier1;
+        return state.hasStopButton ? stopBtn : null;
+      }
+      if (sel === 'button.stop-button:not([disabled])') {
+        return state.stopButtonTier2 || null;
+      }
+      if (sel.includes('send-button.stop')) {
+        return state.stopButtonTier1 || state.stopButtonTier2 || (state.hasStopButton ? stopBtn : null);
+      }
       return null;
     },
     querySelectorAll(sel) {
@@ -189,6 +210,7 @@ function createContentLeaseEnv({
     ctl: windowObj.__gautoLeaseCtl,
     ce,
     execCalls,
+    querySelectorsSeen,
     state,
     location: windowObj.location
   };
@@ -327,6 +349,52 @@ async function testActuateTurnFailsWithErrSubmitNotConfirmedWhenSilentNoop() {
   assert.strictEqual(env.state.enterKeydowns >= 1, true, 'Should try Enter key before failing');
 }
 
+async function testStopButtonPriorityFallbackAndExcludedAncestor() {
+  const excludedTier1 = {
+    tagName: 'BUTTON',
+    closest(sel) { return sel.includes('model-response') ? { tagName: 'MODEL-RESPONSE' } : null; }
+  };
+  const validTier2 = {
+    tagName: 'BUTTON',
+    closest() { return null; }
+  };
+
+  // Tier 1 inside excluded ancestor must fall through to Tier 2 without comma-merging selectors.
+  const envFallback = createContentLeaseEnv({
+    onSubmitClick: (_n, ctx) => {
+      ctx.state.stopButtonTier1 = excludedTier1;
+      ctx.state.stopButtonTier2 = validTier2;
+    }
+  });
+  const resFallback = await envFallback.ctl.actuateTurn({ prompt: 'Stop fallback test', confirmTimeoutMs: 120 });
+  assert.strictEqual(resFallback.ok, true, 'Valid tier-2 stop button must confirm when tier-1 is inside excluded ancestor');
+  assert.strictEqual(
+    envFallback.querySelectorsSeen.some((s) => s.includes('send-button.stop') && s.includes('stop-button')),
+    false,
+    'Stop button fallback selectors must not be comma-merged in a single querySelector call'
+  );
+
+  // Excluded tier-1 without valid tier-2 must not confirm.
+  const envExcludedOnly = createContentLeaseEnv({
+    onSubmitClick: (_n, ctx) => {
+      ctx.state.stopButtonTier1 = excludedTier1;
+      ctx.state.stopButtonTier2 = null;
+    }
+  });
+  const resExcluded = await envExcludedOnly.ctl.actuateTurn({ prompt: 'Excluded stop only', confirmTimeoutMs: 80 });
+  assert.strictEqual(resExcluded.ok, false);
+  assert.strictEqual(resExcluded.code, 'ERR_SUBMIT_NOT_CONFIRMED');
+}
+
+async function testMissingComposerDoesNotFalseConfirmSubmit() {
+  const env = createContentLeaseEnv({
+    onSubmitClick: (_n, ctx) => { ctx.state.hasComposer = false; }
+  });
+  const res = await env.ctl.actuateTurn({ prompt: 'Unmount test', confirmTimeoutMs: 80 });
+  assert.strictEqual(res.ok, false, 'Missing/unmounted composer must not false-confirm submit');
+  assert.strictEqual(res.code, 'ERR_SUBMIT_NOT_CONFIRMED');
+}
+
 runHarnessTests([
   ['multiline_paragraph_insertion_without_truncation', testMultilineParagraphInsertionWithoutTruncation],
   ['crlf_multiline_prompt', testCrlfMultilinePrompt],
@@ -336,5 +404,7 @@ runHarnessTests([
   ['actuate_turn_confirms_on_composer_clear', testActuateTurnConfirmsOnComposerClear],
   ['actuate_turn_confirms_on_url_or_stop_or_resp_count', testActuateTurnConfirmsOnUrlOrStopOrRespCount],
   ['actuate_turn_retries_once_and_succeeds', testActuateTurnRetriesOnceAndSucceedsOnRetry],
-  ['actuate_turn_fails_err_submit_not_confirmed', testActuateTurnFailsWithErrSubmitNotConfirmedWhenSilentNoop]
+  ['actuate_turn_fails_err_submit_not_confirmed', testActuateTurnFailsWithErrSubmitNotConfirmedWhenSilentNoop],
+  ['stop_button_priority_fallback_and_excluded_ancestor', testStopButtonPriorityFallbackAndExcludedAncestor],
+  ['missing_composer_does_not_false_confirm_submit', testMissingComposerDoesNotFalseConfirmSubmit]
 ]);

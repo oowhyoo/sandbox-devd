@@ -14,7 +14,7 @@ class BgLeaseTest(unittest.TestCase):
         harness = pathlib.Path(__file__).resolve().parent / "content_lease_harness.js"
         proc = subprocess.run(["node", str(harness)], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
-        self.assertIn("Summary: 9/9 passed", proc.stdout)
+        self.assertIn("Summary: 11/11 passed", proc.stdout)
 
 
 if __name__ == "__main__":

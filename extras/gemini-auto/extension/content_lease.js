@@ -262,9 +262,23 @@
     return { ok: _compactText(ce.textContent) === expected, respCount };
   }
 
+  const STOP_BUTTON_SELS = [
+    'gem-icon-button.send-button.stop button:not([disabled])',
+    'button.stop-button:not([disabled])'
+  ];
+  const EXCLUDED_STOP_ANCESTORS = 'model-response, message-actions, user-query, conversations-list';
+
+  function findVisibleStopButton() {
+    for (const sel of STOP_BUTTON_SELS) {
+      const btn = document.querySelector(sel);
+      if (btn && !btn.closest(EXCLUDED_STOP_ANCESTORS)) return btn;
+    }
+    return null;
+  }
+
   function stopGeneration() {
-    const btn = document.querySelector('gem-icon-button.send-button.stop button:not([disabled]), button.stop-button:not([disabled])');
-    if (!btn || btn.closest('model-response, message-actions, user-query, conversations-list')) {
+    const btn = findVisibleStopButton();
+    if (!btn) {
       return { ok: true, stopped: false };
     }
     clickSynthetic(btn);
@@ -322,13 +336,12 @@
   }
 
   function hasVisibleStopButton() {
-    const stopBtn = document.querySelector('gem-icon-button.send-button.stop button:not([disabled]), button.stop-button:not([disabled])');
-    return Boolean(stopBtn && !stopBtn.closest('model-response, message-actions, user-query, conversations-list'));
+    return Boolean(findVisibleStopButton());
   }
 
   function isSubmitConfirmed(baseline) {
     const ce = document.querySelector('rich-textarea [contenteditable="true"]');
-    if (!ce || _compactText(ce.textContent) === '') return true;
+    if (ce && _compactText(ce.textContent) === '') return true;
     if (hasVisibleStopButton()) return true;
     if (baseline.startedBare && isCanonicalChatUrl(location.href || '')) return true;
     if (document.querySelectorAll('model-response').length > baseline.respCount) return true;
