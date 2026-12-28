@@ -732,7 +732,6 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     mem_summary = get_memory_summary(root=store.root)
     gc_tids = list(lease_gc.get("reaped_task_ids") or [])
     all_reclaimed = list(dict.fromkeys(gc_tids + pruned_ids + mission_reclaimed + control_reclaimed + saturated_reclaimed))
-    _append_dispatcher_stale(store.root, health_anomalies)
     routine_pool_yield = append_routine_yield_anomaly(store.root, health_anomalies)
     spool_summary = process_spool_inbox(store.root)
     orphan_reconciled = run_patrol_orphan_reconciler(store, tasks, client_factory)
@@ -748,6 +747,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit, sentinel_res = _run_patrol_supervision(
         store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res), client_factory,
     )
+    _append_dispatcher_stale(store.root, health_anomalies)
     needs_human = _collect_patrol_human_actions(store.root, snaps, sandbox_alerts, health_anomalies, supervised)
     entry = {
         "ok": True,

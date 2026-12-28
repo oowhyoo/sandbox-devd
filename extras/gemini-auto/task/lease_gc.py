@@ -8,6 +8,7 @@ Enforces the invariant ``active_leases == running_workers + running_brains``:
 """
 
 import pathlib
+import re
 import time
 from typing import Callable, Optional
 
@@ -18,10 +19,13 @@ from task.service import cmd_rm
 from task.store import TaskError, TaskStore, parse_iso_ts
 
 DEFAULT_LEASE_GRACE_SEC = 60.0
+BLANK_TAB_ZOMBIE_SEC = 600.0
 TERMINAL_MISSION_STATES = frozenset({"DONE", "HALTED", "FAILED", "PARKED_NEEDS_DECISION", "PROMOTED", "AUTO_DROPPED"})
 NON_ACTIVE_MISSION_STATES = TERMINAL_MISSION_STATES | frozenset({"VERIFY_PENDING"})
 TERMINAL_TASK_STATES = frozenset({"DONE", "HALTED", "FAILED", "RELEASED"})
 TERMINAL_LIVE_LEASE_STATES = frozenset({"HALTED", "FAILED"})
+BLANK_TAB_ZOMBIE_STATES = frozenset({"STARTING", "RUNNING"})
+_APP_SID_RE = re.compile(r"/app/[0-9a-fA-F]{16}(?:[/?#]|$)")
 
 
 def release_task_lease_quietly(
@@ -153,7 +157,26 @@ def _build_lease_index(store: TaskStore, missions_doc: Optional[dict]) -> dict:
     }
 
 
-def _orphan_reason(acct_name: str, lid: str, lease: dict, index: dict) -> str:
+def _is_blank_tab_zombie(lease: dict, task_rec: Optional[dict], now_ts: float) -> bool:
+    live_status = str(lease.get("status") or "").upper()
+    if live_status not in BLANK_TAB_ZOMBIE_STATES:
+        return False
+    if bool(lease.get("is_generating")) or int(lease.get("active_streams") or 0) > 0:
+        return False
+    chat_url = str(lease.get("chat_url") or (task_rec or {}).get("chat_url") or "").strip()
+    if _APP_SID_RE.search(chat_url):
+        return False
+    created_ts = _lease_created_ts(lease, task_rec)
+    return created_ts is not None and (now_ts - created_ts) >= BLANK_TAB_ZOMBIE_SEC
+
+
+def _orphan_reason(
+    acct_name: str,
+    lid: str,
+    lease: dict,
+    index: dict,
+    now_ts: Optional[float] = None,
+) -> str:
     task_rec = index["task_by_key"].get((acct_name, lid))
     if task_rec is None:
         return "orphan_untracked_lease"
@@ -170,6 +193,8 @@ def _orphan_reason(acct_name: str, lid: str, lease: dict, index: dict) -> str:
     role = str(task_rec.get("role") or "").strip().lower()
     if role == "worker" and tid not in index["in_progress_tids"]:
         return "orphan_worker_not_in_progress"
+    if now_ts is not None and _is_blank_tab_zombie(lease, task_rec, now_ts):
+        return f"zombie_blank_tab_{live_status.lower()}"
     return ""
 
 
@@ -205,7 +230,7 @@ def _process_single_lease(
     if not lid:
         return None, None
     acct_name, index = ctx
-    reason = _orphan_reason(acct_name, lid, lease, index)
+    reason = _orphan_reason(acct_name, lid, lease, index, now_ts=opts["now_ts"])
     if not reason:
         return None, None
     task_rec = index["task_by_key"].get((acct_name, lid))

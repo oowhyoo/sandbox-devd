@@ -285,19 +285,41 @@ def _is_verify_pending_stalled(m: dict, hist: dict, active_ids: set, ts_now: flo
     return ref_ts > 0 and (ts_now - ref_ts) >= 900
 
 
+_APP_SID_RE = re.compile(r"/app/[0-9a-fA-F]{16}(?:[/?#]|$)")
+_ACTIVE_CRITIC_STATES = frozenset({"RUNNING", "SETTLING", "ACTIVE", "STARTING"})
+_BLANK_CRITIC_GRACE_SEC = 600.0
+
+
+def _is_active_critic_task(t: object, ts_now: float) -> bool:
+    if not isinstance(t, dict) or not str(t.get("task_id") or "").strip():
+        return False
+    eff_st = str(t.get("lease_status") or "").strip().upper() or str(t.get("status") or "").strip().upper()
+    if eff_st not in _ACTIVE_CRITIC_STATES:
+        return False
+    has_sid = bool(_APP_SID_RE.search(str(t.get("chat_url") or "")))
+    if has_sid:
+        return True
+    if eff_st == "STARTING":
+        return False
+    created_ts = parse_iso_ts(t.get("created_at"))
+    if created_ts is not None:
+        return (ts_now - created_ts) < _BLANK_CRITIC_GRACE_SEC
+    return eff_st == "ACTIVE" and "chat_url" not in t
+
+
 def detect_stalled_verify_pending(
     root: pathlib.Path,
     missions: list,
     tasks: list,
     now_ts: Optional[float] = None,
 ) -> Optional[dict]:
-    """Flag VERIFY_PENDING missions stalled >=15m without an ACTIVE Critic session."""
+    """Flag VERIFY_PENDING missions stalled >=15m without an active Critic session."""
     ts_now = time.time() if now_ts is None else float(now_ts)
     hist = _read_critic_history(root)
     active_ids = {
         str(t.get("task_id") or "").strip()
         for t in (tasks or ())
-        if isinstance(t, dict) and str(t.get("status") or "").strip().upper() == "ACTIVE"
+        if _is_active_critic_task(t, ts_now)
     }
     stalled = [
         str(m.get("id") or "").strip()
