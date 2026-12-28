@@ -401,6 +401,96 @@ class TestNorn49ReconcilerSlice1(unittest.TestCase):
             res2 = cmd_patrol(store, opts={"supervise": False}, client_factory=_FakeClient)
             self.assertEqual(res2.get("orphan_reconciled"), [])
 
+    def test_patrol_reconciler_clears_stale_meta_critic_history_lock_on_real_verify_pending(self):
+        import json
+        from task.critic import critic_dedup_key
+        from task.meta_audit import META_STATE_FILE, _critic_dedup_hit
+        from task.mission import DEFAULT_MISSIONS_FILE
+        from task.reconciler import run_patrol_orphan_reconciler
+        from task.store import TaskStore
+
+        now_ts = 1_700_000_600.0
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store = TaskStore(root=root)
+            store.create_task({"task_id": "t-dead-critic", "role": "critic", "status": "RELEASED"})
+            store.create_task({"task_id": "t-live-critic", "role": "critic", "status": "ACTIVE"})
+            m_stale = {"id": "M-VP-STALE", "status": "VERIFY_PENDING", "verified": False, "attempts": 1}
+            m_grace = {"id": "M-VP-GRACE", "status": "VERIFY_PENDING", "verified": False, "attempts": 1}
+            m_live = {"id": "M-VP-LIVE", "status": "VERIFY_PENDING", "verified": False, "attempts": 1}
+            m_exhausted = {"id": "M-VP-EXH", "status": "VERIFY_PENDING", "verified": False, "attempts": 1}
+            k_stale = critic_dedup_key(m_stale, "verify_pending")
+            k_grace = critic_dedup_key(m_grace, "verify_pending")
+            k_live = critic_dedup_key(m_live, "verify_pending")
+            k_exh = critic_dedup_key(m_exhausted, "verify_pending")
+            (root / DEFAULT_MISSIONS_FILE).write_text(
+                json.dumps({"version": 1, "missions": [m_stale, m_grace, m_live, m_exhausted]}),
+                encoding="utf-8",
+            )
+            spath = root / META_STATE_FILE
+            spath.write_text(
+                json.dumps({
+                    "critic_history": {
+                        k_stale: {"task_id": "t-dead-critic", "ts": now_ts - 300, "reason": "verify_pending", "dispatches": 1},
+                        k_grace: {"task_id": "t-dead-critic", "ts": now_ts - 60, "reason": "verify_pending", "dispatches": 1},
+                        k_live: {"task_id": "t-live-critic", "ts": now_ts - 300, "reason": "verify_pending", "dispatches": 1},
+                        k_exh: {"task_id": "t-dead-critic", "ts": now_ts - 300, "reason": "verify_pending", "dispatches": 3},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            actions = run_patrol_orphan_reconciler(store, [], lambda _s: None, now_ts=now_ts)
+            self.assertEqual(len(actions), 1)
+            self.assertEqual(actions[0]["mission_id"], "M-VP-STALE")
+            self.assertEqual(actions[0]["action"], "cleared_stale_critic_lock")
+            self.assertEqual(actions[0]["stale_task_id"], "t-dead-critic")
+            hist = json.loads(spath.read_text(encoding="utf-8")).get("critic_history", {})
+            self.assertNotIn(k_stale, hist)
+            self.assertIn(k_grace, hist)
+            self.assertIn(k_live, hist)
+            self.assertIn(k_exh, hist)
+            self.assertIsNone(_critic_dedup_hit(spath, k_stale, False, now_ts=now_ts))
+            actions_2 = run_patrol_orphan_reconciler(store, [], lambda _s: None, now_ts=now_ts + 5.0)
+            self.assertEqual(actions_2, [])
+
+    def test_build_active_leases_preserves_fresh_released_store_status_over_stale_patrol_tasks(self):
+        import json
+        from task.critic import critic_dedup_key
+        from task.meta_audit import META_STATE_FILE
+        from task.mission import DEFAULT_MISSIONS_FILE
+        from task.reconciler import _build_active_leases, run_patrol_orphan_reconciler
+        from task.store import TaskStore
+
+        now_ts = 1_700_000_600.0
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store = TaskStore(root=root)
+            store.create_task({"task_id": "t-reclaimed-critic", "role": "critic", "status": "RELEASED"})
+            store.create_task({"task_id": "t-reclaimed-worker", "role": "worker", "status": "RELEASED", "released_at": now_ts - 240})
+            store.create_task({"task_id": "t-still-active", "role": "worker", "status": "ACTIVE"})
+            stale_patrol_tasks = [
+                {"task_id": "t-reclaimed-critic", "status": "ACTIVE"},
+                {"task_id": "t-reclaimed-worker", "status": "ACTIVE"},
+                {"task_id": "t-still-active", "status": "TURN_COMPLETED"},
+            ]
+            leases = _build_active_leases(store, stale_patrol_tasks)
+            self.assertEqual(leases["t-reclaimed-critic"]["status"], "RELEASED")
+            self.assertEqual(leases["t-reclaimed-worker"]["status"], "RELEASED")
+            self.assertEqual(leases["t-still-active"]["status"], "TURN_COMPLETED")
+
+            m_vp = {"id": "M-VP-RECLAIMED", "status": "VERIFY_PENDING", "verified": False, "attempts": 1}
+            m_ip = {"id": "M-IP-RECLAIMED", "status": "IN_PROGRESS", "read_only": True, "last_task_id": "t-reclaimed-worker", "last_run_at": now_ts - 300}
+            k_vp = critic_dedup_key(m_vp, "verify_pending")
+            (root / DEFAULT_MISSIONS_FILE).write_text(json.dumps({"version": 1, "missions": [m_vp, m_ip]}), encoding="utf-8")
+            (root / META_STATE_FILE).write_text(
+                json.dumps({"critic_history": {k_vp: {"task_id": "t-reclaimed-critic", "ts": now_ts - 300, "reason": "verify_pending", "dispatches": 1}}}),
+                encoding="utf-8",
+            )
+            actions = run_patrol_orphan_reconciler(store, stale_patrol_tasks, lambda _s: None, now_ts=now_ts)
+            by_id = {a["mission_id"]: a for a in actions}
+            self.assertEqual(by_id["M-VP-RECLAIMED"]["action"], "cleared_stale_critic_lock")
+            self.assertEqual(by_id["M-IP-RECLAIMED"]["action"], "in_progress_to_verify_pending")
+
 
 if __name__ == "__main__":
     unittest.main()
