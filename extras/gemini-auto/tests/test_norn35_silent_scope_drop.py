@@ -164,6 +164,51 @@ class SilentScopeDropDetectorTest(unittest.TestCase):
             self.assertTrue(res2["skipped"])
             self.assertEqual(res2["reason"], "batch_threshold_not_met")
 
+    def test_clean_spec_axis_pass_without_colon_suppresses_skipped_en(self):
+        archived = [
+            {
+                "id": "DOC-CLEANUP-COORD-01",
+                "status": "DONE",
+                "completed_at": "2026-12-27T12:00:00Z",
+                "notes": (
+                    "L2 Critic PASS: STANDARDS_AXIS PASS, SPEC_AXIS PASS. "
+                    "Verified all 11 Wave A targets (7 DONE, 4 SKIPPED dirty)."
+                ),
+            },
+            {
+                "id": "DOC-FAIL-NO-COLON",
+                "status": "DONE",
+                "completed_at": "2026-12-27T12:05:00Z",
+                "notes": (
+                    "SPEC_AXIS PASS, STANDARDS_AXIS FAIL. "
+                    "Verified targets (7 DONE, 4 SKIPPED dirty)."
+                ),
+            },
+            {
+                "id": "DOC-FAIL-CROSS-FIELD",
+                "status": "DONE",
+                "completed_at": "2026-12-27T12:10:00Z",
+                "notes": "L2 Critic PASS: SPEC_AXIS PASS. 4 SKIPPED dirty.",
+                "verification_notes": "SPEC_AXIS: FAIL — unapproved skip.",
+            },
+            {
+                "id": "DOC-UNAPPROVED-SKIP",
+                "status": "DONE",
+                "completed_at": "2026-12-27T12:15:00Z",
+                "notes": "Patched docs; 4 SKIPPED dirty without critic pass.",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write_archive(root, archived)
+            res = detect_silent_scope_drops(root)
+            self.assertEqual(
+                res["mission_ids"],
+                ["DOC-UNAPPROVED-SKIP", "DOC-FAIL-CROSS-FIELD", "DOC-FAIL-NO-COLON"],
+            )
+            for sample in res["samples"]:
+                self.assertIn("skipped_en", sample["matched_patterns"])
+
 
 if __name__ == "__main__":
     unittest.main()

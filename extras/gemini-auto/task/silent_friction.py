@@ -608,23 +608,28 @@ def _collect_recent_done_missions_for_notes(root: pathlib.Path, exclude_ids: set
     return _dedup_ordered_by_mid(ordered, limit)
 
 
-_CLEAN_SPEC_AXIS_PASS_RE = re.compile(r"\bSPEC_AXIS\s*:\s*PASS\b", re.IGNORECASE)
-_AXIS_FAIL_RE = re.compile(r"\b(?:SPEC_AXIS|STANDARDS_AXIS)\s*:\s*FAIL\b", re.IGNORECASE)
+_CLEAN_SPEC_AXIS_PASS_RE = re.compile(r"\bSPEC_AXIS\s*:?\s*PASS\b", re.IGNORECASE)
+_AXIS_FAIL_RE = re.compile(r"\b(?:SPEC_AXIS|STANDARDS_AXIS)\s*:?\s*FAIL\b", re.IGNORECASE)
 
 
 def _is_clean_spec_axis_pass_note(text: str) -> bool:
     return bool(text and _CLEAN_SPEC_AXIS_PASS_RE.search(text) and not _AXIS_FAIL_RE.search(text))
 
 
+def _match_scope_drop_field(text: str, allow_suppress: bool) -> list:
+    hits = find_scope_drop_signals(text)
+    if allow_suppress and _is_clean_spec_axis_pass_note(text):
+        return [pat for pat in hits if pat != "skipped_en"]
+    return list(hits)
+
+
 def _build_scope_drop_sample(mission: dict) -> Optional[dict]:
     notes = str(mission.get("notes") or "").strip()
     vnotes = str(mission.get("verification_notes") or "").strip()
     note_text = "\n".join(p for p in (notes, vnotes) if p)
-    matched = list(find_scope_drop_signals(notes))
-    v_matched = find_scope_drop_signals(vnotes)
-    if _is_clean_spec_axis_pass_note(vnotes):
-        v_matched = [pat for pat in v_matched if pat != "skipped_en"]
-    for pat in v_matched:
+    allow_suppress = not _AXIS_FAIL_RE.search(note_text)
+    matched = _match_scope_drop_field(notes, allow_suppress)
+    for pat in _match_scope_drop_field(vnotes, allow_suppress):
         if pat not in matched:
             matched.append(pat)
     if not matched:
