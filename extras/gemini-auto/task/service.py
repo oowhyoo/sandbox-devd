@@ -30,11 +30,7 @@ _CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CHAT_PATH_RE = re.compile(r"^/app/([A-Za-z0-9_-]+)/?$")
 LATEST_RESPONSE_PREVIEW_CHARS = 500
 _HALT_LEASE_STATUSES = {"AUTH_REQUIRED", "CAPTCHA_HALT", "TAB_CLOSED"}
-_REUSE_FALLBACK_ERROR_CODES = frozenset({
-    "ERR_LEASE_NOT_FOUND",
-    "ERR_STEER_BUDGET_EXCEEDED",
-    "ERR_UNKNOWN_TASK",
-})
+_REUSE_FALLBACK_ERROR_CODES = frozenset({"ERR_LEASE_NOT_FOUND", "ERR_STEER_BUDGET_EXCEEDED", "ERR_UNKNOWN_TASK", "ERR_LEASE_URL_MISMATCH"})
 
 
 def _extract_error(doc: dict, fallback_code: str) -> tuple:
@@ -50,13 +46,11 @@ def _validate_new_opts(opts: dict) -> tuple:
         raise TaskError("ERR_INVALID_ARGS", "Prompt must not be empty", 2)
     model = str(opts.get("model") or "neon").strip().lower()
     if model not in VALID_MODELS:
-        allowed = ", ".join(VALID_MODELS)
-        raise TaskError("ERR_INVALID_ARGS", f"Invalid model {model!r} (expected {allowed})", 2)
+        raise TaskError("ERR_INVALID_ARGS", f"Invalid model {model!r} (expected {', '.join(VALID_MODELS)})", 2)
     max_steers = int(opts.get("max_steers") if opts.get("max_steers") is not None else DEFAULT_MAX_STEERS)
     if max_steers < 1:
         raise TaskError("ERR_INVALID_ARGS", "--max-steers must be >= 1", 2)
-    idle_sec = parse_duration(opts.get("idle") or DEFAULT_IDLE_SPEC)
-    return prompt, model, max_steers, idle_sec
+    return prompt, model, max_steers, parse_duration(opts.get("idle") or DEFAULT_IDLE_SPEC)
 
 
 def cmd_accounts(root=None, client_factory: Callable = UnixLeaseClient) -> dict:
@@ -85,14 +79,7 @@ def _create_remote_lease(client, state_dir, spec: dict) -> dict:
         raise TaskError(code, msg, 1)
     container_files, stage_dir = stage_upload_files(state_dir, spec["request_id"], spec["upload_paths"])
     try:
-        cr_st, cr_doc = client.create_lease(
-            spec["model"],
-            spec["prompt"],
-            title=spec["title"],
-            request_id=spec["request_id"],
-            idle_timeout_sec=spec["idle_sec"],
-            files=container_files or None,
-        )
+        cr_st, cr_doc = client.create_lease(spec["model"], spec["prompt"], title=spec["title"], request_id=spec["request_id"], idle_timeout_sec=spec["idle_sec"], files=container_files or None)
     finally:
         cleanup_staged_uploads(stage_dir)
     if cr_st >= 400 or not cr_doc.get("ok"):
@@ -104,23 +91,17 @@ def _create_remote_lease(client, state_dir, spec: dict) -> dict:
 def _try_reuse_session(store: TaskStore, opts: dict, title: str, client_factory: Callable) -> dict:
     if not opts.get("reuse") or not title:
         return {}
-    reusable = _find_reusable_task(
-        store,
-        title,
-        str(opts.get("account") or "").strip(),
-        role=str(opts.get("role") or "").strip().lower(),
-    )
+    reusable = _find_reusable_task(store, title, str(opts.get("account") or "").strip(), role=str(opts.get("role") or "").strip().lower())
     if not reusable:
         return {}
     try:
-        sent = cmd_send(
-            store,
-            reusable["task_id"],
-            {"message": opts["prompt"], "model": opts["model"], "files": opts.get("files") or []},
-            client_factory=client_factory,
-        )
+        sent = cmd_send(store, reusable["task_id"], {"message": opts["prompt"], "model": opts["model"], "files": opts.get("files") or []}, client_factory=client_factory)
         return dict(sent, reused=True)
     except TaskError as exc:
+        if exc.code == "ERR_LEASE_URL_MISMATCH":
+            from task.lease_gc import release_task_lease_quietly
+            release_task_lease_quietly(store, reusable["task_id"], client_factory)
+            return {}
         if exc.code in _REUSE_FALLBACK_ERROR_CODES:
             return {}
         raise

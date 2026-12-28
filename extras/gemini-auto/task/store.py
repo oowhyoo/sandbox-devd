@@ -300,8 +300,8 @@ def merge_chat_url(existing: str, candidate: str) -> str:
 
     cur = str(existing or "").strip()
     nxt = str(candidate or "").strip()
-    if extract_chat_id(nxt):
-        return nxt
     if extract_chat_id(cur):
         return cur
+    if extract_chat_id(nxt):
+        return nxt
     return nxt or cur

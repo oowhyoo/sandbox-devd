@@ -22,26 +22,17 @@
       'model-thoughts, .thoughts-container, remy-confirmation-card-v2, message-actions, thinking-dots-animation, .thinking-dots-animation, mat-icon, button, style, script'
     ).forEach((n) => n.remove());
     clone.querySelectorAll('p, div, li, pre, h1, h2, h3, h4, tr, br').forEach((n) => n.after('\n'));
-    return (clone.textContent || '')
-      .replace(/\r/g, '')
-      .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim()
-      .slice(0, limit);
+    return (clone.textContent || '').replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, limit);
   }
 
   function clickSynthetic(el) {
-    const core = window.__GeminiReflexCore;
-    if (core && typeof core.dispatchSyntheticClick === 'function') {
-      core.dispatchSyntheticClick(el);
-    } else if (el) {
-      el.click();
-    }
+    const c = window.__GeminiReflexCore;
+    if (c && typeof c.dispatchSyntheticClick === 'function') c.dispatchSyntheticClick(el);
+    else if (el) el.click();
   }
 
   function ensureTaskModeOnce() {
-    const seg = document.querySelector('gem-segmented-button[data-value="40"]');
-    const btn = seg ? seg.querySelector('button') : null;
+    const seg = document.querySelector('gem-segmented-button[data-value="40"]'), btn = seg?.querySelector('button');
     if (!btn) return { ok: true, present: false };
     const isOn = () => btn.getAttribute('aria-pressed') === 'true' || seg.classList.contains('gem-segmented-button-selected');
     if (!isOn()) clickSynthetic(btn);
@@ -62,18 +53,7 @@
     return false;
   }
 
-  const MODE_TRIGGER_SELS = [
-    'button[data-test-id="bard-mode-menu-button"]',
-    '[data-test-id="bard-mode-menu-button"] button',
-    '[data-test-id*="mode-menu"] button',
-    'button[data-test-id*="mode-menu"]',
-    'button[data-test-id*="mode-switcher"]',
-    'bard-mode-switcher button',
-    'input-area-v2 button.input-area-switch',
-    'input-area-v2 button[aria-haspopup="listbox"]',
-    'input-area-v2 button[aria-haspopup="true"]:not([data-test-id="upload-file-button"]):not(.upload-card-button)',
-    'input-area-v2 button[aria-haspopup="menu"]:not([data-test-id="upload-file-button"]):not(.upload-card-button)'
-  ];
+  const MODE_TRIGGER_SELS = ['button[data-test-id="bard-mode-menu-button"]', '[data-test-id="bard-mode-menu-button"] button', '[data-test-id*="mode-menu"] button', 'button[data-test-id*="mode-menu"]', 'button[data-test-id*="mode-switcher"]', 'bard-mode-switcher button', 'input-area-v2 button.input-area-switch', 'input-area-v2 button[aria-haspopup="listbox"]', 'input-area-v2 button[aria-haspopup="true"]:not([data-test-id="upload-file-button"]):not(.upload-card-button)', 'input-area-v2 button[aria-haspopup="menu"]:not([data-test-id="upload-file-button"]):not(.upload-card-button)'];
 
   function findModeTriggers() {
     const seen = new Set();
@@ -330,10 +310,11 @@
     return document.querySelector(sel);
   }
 
-  function isCanonicalChatUrl(rawUrl) {
-    const base = String(rawUrl || '').split('#')[0].split('?')[0];
-    return /\/app\/[A-Za-z0-9_-]+\/?$/.test(base);
+  function extractChatId(rawUrl) {
+    const m = /\/app\/([A-Za-z0-9_-]+)(?:\/?$|\?|#)/.exec(String(rawUrl || ''));
+    return m ? m[1] : '';
   }
+  function isCanonicalChatUrl(rawUrl) { return Boolean(extractChatId(rawUrl)); }
 
   function hasVisibleStopButton() {
     return Boolean(findVisibleStopButton());
@@ -349,11 +330,11 @@
   }
 
   async function waitSubmitConfirmed(baseline, timeoutMs = 2500, rpcDeadlineMs = 0) {
-    let deadline = Date.now() + (Number(timeoutMs) || 2500);
-    if (rpcDeadlineMs > 0) deadline = Math.min(deadline, Number(rpcDeadlineMs));
-    while (Date.now() < deadline) {
+    let end = Date.now() + (Number(timeoutMs) || 2500);
+    if (rpcDeadlineMs > 0) end = Math.min(end, Number(rpcDeadlineMs));
+    while (Date.now() < end) {
       if (isSubmitConfirmed(baseline)) return true;
-      await sleep(Math.min(100, Math.max(20, deadline - Date.now())));
+      await sleep(Math.min(100, Math.max(20, end - Date.now())));
     }
     return isSubmitConfirmed(baseline);
   }
@@ -364,9 +345,7 @@
     ce.focus();
     const Kev = typeof KeyboardEvent === 'function' ? KeyboardEvent : Event;
     const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-    ce.dispatchEvent(new Kev('keydown', init));
-    ce.dispatchEvent(new Kev('keypress', init));
-    ce.dispatchEvent(new Kev('keyup', init));
+    for (const t of ['keydown', 'keypress', 'keyup']) ce.dispatchEvent(new Kev(t, init));
   }
 
   async function retrySubmitAction(initialBtn, baseline, confirmMs, rpcDeadlineMs) {
@@ -396,6 +375,9 @@
       baselineModeId = picked.baselineModeId || '';
       await sleep(100);
     }
+    const curId = extractChatId(location.href || '');
+    if (spec.requireBareApp && curId) return { ok: false, code: 'ERR_LEASE_URL_MISMATCH', reason: `bare:${curId}` };
+    if (spec.expectedChatId && curId !== spec.expectedChatId) return { ok: false, code: 'ERR_LEASE_URL_MISMATCH', reason: `${spec.expectedChatId}!=${curId}` };
     const filled = fillComposerText(spec.prompt || '');
     if (!filled.ok) return { ok: false, code: 'ERR_COMPOSER_FILL_FAILED' };
     await sleep(110);
@@ -407,21 +389,13 @@
     const confirmMs = Number(spec.confirmTimeoutMs) || 2500;
     clickSynthetic(btn);
     let confirmed = await waitSubmitConfirmed(baseline, confirmMs, rpcDeadlineMs);
-    if (!confirmed) {
-      confirmed = await retrySubmitAction(btn, baseline, confirmMs, rpcDeadlineMs);
-    }
+    if (!confirmed) confirmed = await retrySubmitAction(btn, baseline, confirmMs, rpcDeadlineMs);
     if (!confirmed) return { ok: false, code: 'ERR_SUBMIT_NOT_CONFIRMED' };
     activeTurnSeq = Number(spec.turnSeq) || (activeTurnSeq + 1);
     baselineRespCount = filled.respCount;
     if (hooks && typeof hooks.resetPhase === 'function') hooks.resetPhase();
     if (hooks && typeof hooks.scheduleSync === 'function') hooks.scheduleSync(40);
-    return {
-      ok: true,
-      turnSeq: activeTurnSeq,
-      respCountBefore: baselineRespCount,
-      baselineModeId,
-      url: location.href || ''
-    };
+    return { ok: true, turnSeq: activeTurnSeq, respCountBefore: baselineRespCount, baselineModeId, url: location.href || '' };
   }
 
   async function renameChat(chatPath, newTitle) {

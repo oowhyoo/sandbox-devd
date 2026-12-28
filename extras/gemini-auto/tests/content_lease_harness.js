@@ -406,5 +406,21 @@ runHarnessTests([
   ['actuate_turn_retries_once_and_succeeds', testActuateTurnRetriesOnceAndSucceedsOnRetry],
   ['actuate_turn_fails_err_submit_not_confirmed', testActuateTurnFailsWithErrSubmitNotConfirmedWhenSilentNoop],
   ['stop_button_priority_fallback_and_excluded_ancestor', testStopButtonPriorityFallbackAndExcludedAncestor],
-  ['missing_composer_does_not_false_confirm_submit', testMissingComposerDoesNotFalseConfirmSubmit]
+  ['missing_composer_does_not_false_confirm_submit', testMissingComposerDoesNotFalseConfirmSubmit],
+  ['actuate_turn_blocks_mismatched_expected_chat_id', async function testActuateBlocksMismatchedExpectedChatId() {
+    const env = createContentLeaseEnv({ initialUrl: 'https://gemini.google.com/app/a642c47b6c156782' });
+    const res = await env.ctl.actuateTurn({ prompt: 'Do not inject', expectedChatId: '64c8a9d01bac9c2f', confirmTimeoutMs: 80 });
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.code, 'ERR_LEASE_URL_MISMATCH');
+    assert.strictEqual(env.state.submitClicks, 0, 'Must never click submit on wrong chat_id');
+    assert.strictEqual(env.ce.textContent, '', 'Must never fill composer on wrong chat_id');
+  }],
+  ['actuate_turn_blocks_require_bare_app_on_existing_chat', async function testActuateBlocksRequireBareAppOnExistingChat() {
+    const env = createContentLeaseEnv({ initialUrl: 'https://gemini.google.com/app/a642c47b6c156782' });
+    const res = await env.ctl.actuateTurn({ prompt: 'Do not inject', requireBareApp: true, confirmTimeoutMs: 80 });
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.code, 'ERR_LEASE_URL_MISMATCH');
+    assert.strictEqual(env.state.submitClicks, 0, 'Must never click submit when bare /app is required');
+    assert.strictEqual(env.ce.textContent, '', 'Must never fill composer when bare /app is required');
+  }]
 ]);

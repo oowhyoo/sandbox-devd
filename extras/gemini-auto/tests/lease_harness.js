@@ -103,7 +103,7 @@ function createLeaseHarness() {
     }
   };
 
-  const sandbox = loadSwModule('bg_lease.js', { clock, chrome });
+  const sandbox = loadSwModule(['bg_lease_guard.js', 'bg_lease.js'], { clock, chrome });
 
   const ui = { enqueue: (_prio, fn) => Promise.resolve().then(fn) };
   const ctx = {
@@ -558,10 +558,10 @@ async function testCanonicalUrlMonotonicAndReturnedOnSendAndRelease() {
   const sent = await h.leaseCtl.handleRpc('send_turn', { lease_id: lid, prompt: 'Follow-up' });
   assert.strictEqual(sent.data.chat_url, canon, 'send_turn must return preserved canonical chat_url');
 
-  const upgraded = 'https://gemini.google.com/app/upgraded999';
-  h.leaseCtl.onTabUrlChanged(tid, upgraded);
+  const hijacked = 'https://gemini.google.com/app/upgraded999';
+  h.leaseCtl.onTabUrlChanged(tid, hijacked);
   const rel = await h.leaseCtl.handleRpc('release_lease', { lease_id: lid });
-  assert.strictEqual(rel.data.chat_url, upgraded, 'release_lease must return latest canonical chat_url');
+  assert.strictEqual(rel.data.chat_url, canon, 'release_lease must preserve original canonical chat_url on drift');
 }
 
 runHarnessTests([
@@ -717,5 +717,57 @@ runHarnessTests([
     assert.strictEqual(err, null, 'Unexpected error on bare app while generating');
     assert(result && result.httpStatus === 201 && result.data.ok === true);
     assert.strictEqual(h.diags.filter((x) => x.kind === 'submit_not_confirmed').length, 0);
+  }],
+  ['canonical_lease_url_immutable_on_drift_and_emits_diag', async function testCanonicalLeaseUrlImmutableOnDrift() {
+    const h = createLeaseHarness();
+    const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'L3 audit', model: 'neon' });
+    const lid = created.data.lease_id;
+    const tid = Number(created.data.target_id);
+    const origUrl = created.data.chat_url;
+    const hijackedUrl = 'https://gemini.google.com/app/a642c47b6c156782';
+    const t = h.tabs.find((x) => x.id === tid);
+    t.url = hijackedUrl;
+    h.leaseCtl.onTabUrlChanged(tid, hijackedUrl);
+    h.leaseCtl.onLeaseReport(tid, { url: hijackedUrl, title: 'Human Personal Chat', activeStreams: new Set() });
+    assert.strictEqual(h.leaseCtl.getLeaseChatUrlForTab(tid), origUrl, 'Canonical lease.chatUrl must stay immutable on drift');
+    const driftDiag = h.diags.find((d) => d.kind === 'lease_tab_drifted');
+    assert(driftDiag && driftDiag.fields.expected_url === origUrl && driftDiag.fields.actual_url === hijackedUrl, 'Must emit lease_tab_drifted diag');
+  }],
+  ['send_turn_blocks_drifted_tab_with_409_and_never_actuates', async function testSendTurnBlocksDriftedTab() {
+    const h = createLeaseHarness();
+    const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Turn 1', model: 'neon' });
+    const lid = created.data.lease_id;
+    const tid = Number(created.data.target_id);
+    const t = h.tabs.find((x) => x.id === tid);
+    t.url = 'https://gemini.google.com/app/a642c47b6c156782';
+    const actBefore = h.sentTabMessages.filter((m) => m.type === 'LEASE_ACTUATE_TURN' || m.msg?.type === 'LEASE_ACTUATE_TURN').length;
+    let errCaught = null;
+    try {
+      await h.leaseCtl.handleRpc('send_turn', { lease_id: lid, prompt: 'Do not inject into human chat!' });
+    } catch (e) {
+      errCaught = e;
+    }
+    assert(errCaught && errCaught.httpStatus === 409 && errCaught.code === 'ERR_LEASE_URL_MISMATCH', 'Expected 409 ERR_LEASE_URL_MISMATCH');
+    const actAfter = h.sentTabMessages.filter((m) => m.type === 'LEASE_ACTUATE_TURN' || m.msg?.type === 'LEASE_ACTUATE_TURN').length;
+    assert.strictEqual(actAfter, actBefore, 'Must never send LEASE_ACTUATE_TURN to a drifted tab');
+    const blk = h.diags.find((d) => d.kind === 'wrong_session_inject_blocked');
+    assert(blk && blk.severity === 'error' && blk.fields.actual_url === t.url, 'Must emit wrong_session_inject_blocked error diag');
+  }],
+  ['create_lease_blocks_drifted_non_bare_tab_with_409', async function testCreateLeaseBlocksDriftedNonBareTab() {
+    const h = createLeaseHarness();
+    h.setWaitComposerBehavior((tabId) => {
+      const t = h.tabs.find((x) => x.id === tabId);
+      if (t) t.url = 'https://gemini.google.com/app/a642c47b6c156782';
+      return { ok: true };
+    });
+    let errCaught = null;
+    try {
+      await h.leaseCtl.handleRpc('create_lease', { prompt: 'Should not inject', model: 'neon' });
+    } catch (e) {
+      errCaught = e;
+    }
+    assert(errCaught && errCaught.httpStatus === 409 && errCaught.code === 'ERR_LEASE_URL_MISMATCH', 'Expected 409 ERR_LEASE_URL_MISMATCH on drifted new tab');
+    assert.strictEqual(h.sentTabMessages.filter((m) => m.msg?.type === 'LEASE_ACTUATE_TURN').length, 0, 'Must never actuate drifted create tab');
+    assert(h.diags.some((d) => d.kind === 'wrong_session_inject_blocked'), 'Must emit wrong_session_inject_blocked diag');
   }]
 ]);

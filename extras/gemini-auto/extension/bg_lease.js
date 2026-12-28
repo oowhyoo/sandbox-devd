@@ -4,7 +4,6 @@
   const MAX_WORKER_LEASES = 5;
   const DEFAULT_IDLE_TIMEOUT_SEC = 7200;
   const MODEL_MODE_IDS = { helium: '56fdd199312815e2', neon: 'e6fa609c3fa255c0', carbon: '95a4c0abcba24364' };
-  const UPLOAD_ROOT_PREFIX = '/data/state/uploads/';
   const FILE_INPUT_SELECTORS = [
     'input-area-v2 input[type="file"]',
     'input-container input[type="file"]',
@@ -125,9 +124,11 @@
       if (hub) await sendTabMsg(hub.id, { type: 'LEASE_RESTORE_MODE', modeId: baseline }, 2500).catch(() => {});
     }
 
-    function isCanonicalChatUrl(url) {
-      return /\/app\/[A-Za-z0-9_-]+(?:\/?$|\?|#)/.test(String(url || ''));
-    }
+    const guard = self.GautoLeaseGuard;
+    const isCanonicalChatUrl = (url) => guard.isCanonicalChatUrl(url);
+    const mergeChatUrl = (cur, next) => guard.mergeChatUrl(cur, next);
+    const noteLeaseDrift = (lid, lease, tabId, liveUrl) => guard.noteLeaseDrift(ctx, persistLeases, lid, lease, tabId, liveUrl);
+    const assertTabMatchesLease = (tabId, leaseId, mode, expectedUrl, title) => guard.assertTabMatchesLease(ctx, tabId, leaseId, mode, expectedUrl, title);
 
     function hasGenerationActivity(rec, poolRec) {
       return Boolean(rec?.sawTurnActivity || poolRec?.isGenerating || (poolRec?.activeStreams?.size > 0) ||
@@ -158,14 +159,16 @@
       else ctx.emitEvent(eventKind, { tab_id: tabId, role: 'LEASED', age_s: age, idle_s: idle, had_chat: Boolean(url.includes('/app/')), close_reason: eventKind, ...extraFields });
     }
 
-    async function dispatchTurnActuation(tabId, leaseId, url, title, files, modeId, spec, deadlineMs, unconfirmedReason) {
+    async function dispatchTurnActuation(tabId, leaseId, url, title, files, modeId, spec, deadlineMs, unconfirmedReason, mode = 'send') {
       const act = await ui.enqueue(1, async () => {
         checkDeadline(deadlineMs);
+        await assertTabMatchesLease(tabId, leaseId, mode, url, title);
         const hubBase = modeId ? await readHubBaselineMode().catch(() => '') : '';
         let res = null;
         try {
           await chrome.tabs.update(tabId, { active: true });
           if (files.length > 0) await attachFilesToTab(tabId, files, deadlineMs);
+          await assertTabMatchesLease(tabId, leaseId, mode, url, title);
           res = await sendTabMsg(tabId, { type: 'LEASE_ACTUATE_TURN', spec }, 15000);
           return res;
         } finally {
@@ -173,17 +176,14 @@
         }
       });
       if (!act?.ok) {
+        if (act?.code === 'ERR_LEASE_URL_MISMATCH') {
+          ctx.emitDiag?.('wrong_session_inject_blocked', 'error', { lease_id: leaseId, tab_id: tabId, mode, expected_url: String(url || ''), title: String(title || ''), reason: String(act?.reason || 'content_url_mismatch') });
+          throw makeRpcError(409, 'ERR_LEASE_URL_MISMATCH', String(act?.reason || 'content_url_mismatch'));
+        }
         if (act?.code === 'ERR_SUBMIT_NOT_CONFIRMED') throw failSubmitNotConfirmed(leaseId, url, title, unconfirmedReason);
         throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
       }
       return act;
-    }
-
-    function mergeChatUrl(cur, next) {
-      const a = String(cur || '').trim(), b = String(next || '').trim();
-      if (isCanonicalChatUrl(b)) return b;
-      if (isCanonicalChatUrl(a)) return a;
-      return b || a;
     }
 
     async function awaitChatUrl(tabId, isNewTab, rpcDeadlineMs = 0) {
@@ -235,23 +235,7 @@
       return val;
     }
 
-    function validateUploadFiles(raw) {
-      if (raw === undefined || raw === null) return [];
-      if (!Array.isArray(raw)) throw makeRpcError(400, 'ERR_INVALID_FILES', 'files must be an array');
-      const out = [];
-      for (const item of raw) {
-        if (typeof item !== 'string') throw makeRpcError(400, 'ERR_INVALID_FILES', 'file path must be a string');
-        const p = item.trim();
-        if (!p || p.includes('\0') || !p.startsWith(UPLOAD_ROOT_PREFIX) || p.split('/').includes('..')) {
-          throw makeRpcError(400, 'ERR_INVALID_FILES', `disallowed file path: ${p}`);
-        }
-        if (p.length <= UPLOAD_ROOT_PREFIX.length || p.endsWith('/')) {
-          throw makeRpcError(400, 'ERR_INVALID_FILES', `incomplete file path: ${p}`);
-        }
-        out.push(p);
-      }
-      return out;
-    }
+    const validateUploadFiles = (raw) => guard.validateUploadFiles(raw);
 
     async function injectFilesViaCdp(tabId, files) {
       if (!chrome.debugger || typeof chrome.debugger.attach !== 'function' || typeof chrome.debugger.sendCommand !== 'function') {
@@ -300,23 +284,7 @@
       }
     }
 
-    function normalizeChatUrl(raw) {
-      let parsed;
-      try {
-        parsed = new URL(String(raw || '').trim());
-      } catch (_) {
-        throw makeRpcError(400, 'ERR_INVALID_CHAT_URL', `invalid chat_url: ${raw}`);
-      }
-      const origin = ctx.getAppOrigin();
-      if (parsed.origin !== origin) {
-        throw makeRpcError(400, 'ERR_INVALID_CHAT_URL', `chat_url origin must be ${origin}`);
-      }
-      const m = /^\/app\/([A-Za-z0-9_-]+)\/?$/.exec(parsed.pathname);
-      if (!m) {
-        throw makeRpcError(400, 'ERR_INVALID_CHAT_URL', `chat_url path must be /app/<id>: ${parsed.pathname}`);
-      }
-      return `${origin}/app/${m[1]}`;
-    }
+    const normalizeChatUrl = (raw) => guard.normalizeChatUrl(raw, ctx.getAppOrigin());
 
     function findLeaseByChatUrl(normUrl) {
       for (const [lid, rec] of leases.entries()) {
@@ -332,6 +300,7 @@
       if (!lid) return;
       const lease = leases.get(lid);
       if (!lease || lease.dispatching) return;
+      if (rec.url && noteLeaseDrift(lid, lease, tabId, rec.url)) return;
       if (rec.url) lease.chatUrl = mergeChatUrl(lease.chatUrl, rec.url);
       if (rec.title) lease.title = rec.title;
       if (!rec.awaitingNewDocFrom && rec.turnSeq === 0 && lease.turnSeq > 0) {
@@ -456,7 +425,7 @@
         checkDeadline(deadlineMs);
 
         const modeId = MODEL_MODE_IDS[model];
-        const act = await dispatchTurnActuation(tab.id, leaseId, rec.chatUrl || hubUrl, rec.title || '', files, modeId, { turnSeq: 1, modeId, ensureTask: true, prompt, interrupt: false, deadlineMs }, deadlineMs, 'actuate_unconfirmed');
+        const act = await dispatchTurnActuation(tab.id, leaseId, rec.chatUrl || hubUrl, rec.title || '', files, modeId, { turnSeq: 1, modeId, ensureTask: true, prompt, interrupt: false, deadlineMs, requireBareApp: true }, deadlineMs, 'actuate_unconfirmed', 'create');
 
         rec.baselineRespCount = Number(act.respCountBefore) || 0; rec.pendingTurnSeq = 0; rec.turnStartedAt = Date.now(); rec.lastActivityAt = rec.turnStartedAt; rec.dispatching = false;
         let landedUrl = '', awaitErr = null;
@@ -570,10 +539,12 @@
         lease.pendingTurnSeq = nextSeq;
         await persistLeases();
         try {
+          await assertTabMatchesLease(lease.tabId, leaseId, 'send', lease.chatUrl || '', lease.title || '');
           const ready = await sendTabMsg(lease.tabId, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: false, timeoutMs: 12000 }, 13000);
           if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');
           checkDeadline(deadlineMs);
-          const act = await dispatchTurnActuation(lease.tabId, leaseId, lease.chatUrl || '', lease.title || '', files, modeId, { turnSeq: nextSeq, modeId, ensureTask: false, prompt, interrupt: Boolean(payload.interrupt), deadlineMs }, deadlineMs, 'send_turn_unconfirmed');
+          const expectedChatId = guard.extractChatId(lease.chatUrl);
+          const act = await dispatchTurnActuation(lease.tabId, leaseId, lease.chatUrl || '', lease.title || '', files, modeId, { turnSeq: nextSeq, modeId, ensureTask: false, prompt, interrupt: Boolean(payload.interrupt), deadlineMs, expectedChatId }, deadlineMs, 'send_turn_unconfirmed', 'send');
           const ts = Date.now();
           lease.model = newModel; lease.turnSeq = nextSeq; lease.baselineRespCount = Number(act.respCountBefore) || 0; lease.sawTurnActivity = false; lease.turnStartedAt = ts; lease.lastActivityAt = ts;
         } catch (err) {
@@ -665,7 +636,7 @@
       onTabUrlChanged: (tabId, url) => {
         const lid = tabToLease.get(tabId);
         const lease = lid ? leases.get(lid) : null;
-        if (!lease || !url) return;
+        if (!lease || !url || noteLeaseDrift(lid, lease, tabId, url)) return;
         const merged = mergeChatUrl(lease.chatUrl, url);
         if (merged && merged !== lease.chatUrl) { lease.chatUrl = merged; persistLeases(); ctx.markDirty(); }
       },

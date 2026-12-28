@@ -1,14 +1,9 @@
-importScripts('bg_ui.js', 'bg_tab_telemetry.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history.js', 'bg_usage.js');
-
+importScripts('bg_ui.js', 'bg_tab_telemetry.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease_guard.js', 'bg_lease.js', 'bg_history.js', 'bg_usage.js');
 (() => {
   'use strict';
-
-  const DEFAULT_SETTINGS = {
-    enabled: true, delayMs: 200, onlyCommandCards: false, useTrustedFallback: true,
-    preventDiscard: true, notifyOnComplete: true, notifyMinSec: 3
-  };
-  const CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_history.js', 'content_main.js', 'notifier.js'];
+  const DEFAULT_SETTINGS = { enabled: true, delayMs: 200, onlyCommandCards: false, useTrustedFallback: true, preventDiscard: true, notifyOnComplete: true, notifyMinSec: 3 };
   const SERVER_CONTENT_FILES = ['reflex_core.js', 'content_lease.js', 'content_history.js', 'content_main.js'];
+  const CONTENT_FILES = [...SERVER_CONTENT_FILES, 'notifier.js'];
   const MAX_LOGS = 30;
   const MAX_DESKTOP_DIAG_LOGS = 150;
   const DESKTOP_SETTLE_MS = 2000;
