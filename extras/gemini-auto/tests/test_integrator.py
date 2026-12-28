@@ -1,5 +1,8 @@
+import json
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -11,7 +14,7 @@ from task.dag_kernel import (
     plan_dispatch,
     resolve_ready_missions,
 )
-from task.integrator import requeue_integration_repair
+from task.integrator import integrate_verified_mission, requeue_integration_repair
 
 
 def _healthy_account(name: str = "acct-1") -> AccountBudget:
@@ -97,6 +100,117 @@ class TestIntegratorRepairRequeue(unittest.TestCase):
         res_budget = {"status": "NEEDS_MERGE", "reason": "fast_forward_failed", "error": "ff failed"}
         self.assertTrue(requeue_integration_repair(plenty_budget, res_budget, "", "2026-12-28T12:00:00Z"))
         self.assertEqual(plenty_budget["max_attempts"], 5)
+
+
+class TestIntegratorExtManifestAutoBump(unittest.TestCase):
+    _MANIFEST_REL = "extras/gemini-auto/extension/manifest.json"
+    _BG_REL = "extras/gemini-auto/extension/background.js"
+    _README_REL = "extras/gemini-auto/extension/README.md"
+
+    def _git(self, repo: pathlib.Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    def _write(self, repo: pathlib.Path, rel: str, content: str) -> None:
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def _init_repo(self, tmp: str) -> pathlib.Path:
+        repo = pathlib.Path(tmp) / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-b", "main")
+        self._git(repo, "config", "user.name", "test-user")
+        self._git(repo, "config", "user.email", "test@example.com")
+        self._write(repo, self._MANIFEST_REL, json.dumps({"name": "ext", "version": "4.0.36"}, indent=2) + "\n")
+        self._write(repo, self._BG_REL, "console.log('v1');\n")
+        self._write(repo, self._README_REL, "# Extension\n")
+        self._write(repo, "other.txt", "base\n")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", "chore: initial base")
+        return repo
+
+    def _read_manifest_version(self, repo: pathlib.Path) -> str:
+        return json.loads((repo / self._MANIFEST_REL).read_text(encoding="utf-8"))["version"]
+
+    def test_cherry_pick_auto_bumps_manifest_when_runtime_file_changes_without_version_advance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(tmp)
+            self._git(repo, "checkout", "-b", "mission/norn-76")
+            self._write(repo, self._BG_REL, "console.log('v2');\n")
+            self._git(repo, "add", self._BG_REL)
+            self._git(repo, "commit", "-m", "fix(norn-76): update background.js")
+
+            self._git(repo, "checkout", "main")
+            self._write(repo, "other.txt", "parallel main commit\n")
+            self._git(repo, "add", "other.txt")
+            self._git(repo, "commit", "-m", "chore: advance main")
+
+            res = integrate_verified_mission(
+                {"id": "NORN-76", "repo": str(repo), "worktree_branch": "mission/norn-76"},
+                auto_commit_primary=False,
+                push_opts={"auto_push_repos": []},
+            )
+
+            self.assertEqual(res["status"], "INTEGRATED")
+            self.assertEqual(res["method"], "cherry_pick")
+            self.assertEqual(self._read_manifest_version(repo), "4.0.37")
+            self.assertEqual(res.get("ext_version_bumped"), {"from": "4.0.36", "to": "4.0.37"})
+
+    def test_cherry_pick_skips_bump_when_manifest_already_advanced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(tmp)
+            self._git(repo, "checkout", "-b", "mission/norn-77")
+            self._write(repo, self._BG_REL, "console.log('v2');\n")
+            self._write(repo, self._MANIFEST_REL, json.dumps({"name": "ext", "version": "4.0.37"}, indent=2) + "\n")
+            self._git(repo, "add", self._BG_REL, self._MANIFEST_REL)
+            self._git(repo, "commit", "-m", "fix(norn-77): update bg and bump")
+
+            self._git(repo, "checkout", "main")
+            self._write(repo, "other.txt", "parallel main commit\n")
+            self._git(repo, "add", "other.txt")
+            self._git(repo, "commit", "-m", "chore: advance main")
+
+            res = integrate_verified_mission(
+                {"id": "NORN-77", "repo": str(repo), "worktree_branch": "mission/norn-77"},
+                auto_commit_primary=False,
+                push_opts={"auto_push_repos": []},
+            )
+
+            self.assertEqual(res["status"], "INTEGRATED")
+            self.assertEqual(res["method"], "cherry_pick")
+            self.assertEqual(self._read_manifest_version(repo), "4.0.37")
+            self.assertNotIn("ext_version_bumped", res)
+
+    def test_cherry_pick_skips_bump_when_only_readme_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(tmp)
+            self._git(repo, "checkout", "-b", "mission/norn-doc")
+            self._write(repo, self._README_REL, "# Extension updated\n")
+            self._git(repo, "add", self._README_REL)
+            self._git(repo, "commit", "-m", "docs: update extension readme")
+
+            self._git(repo, "checkout", "main")
+            self._write(repo, "other.txt", "parallel main commit\n")
+            self._git(repo, "add", "other.txt")
+            self._git(repo, "commit", "-m", "chore: advance main")
+
+            res = integrate_verified_mission(
+                {"id": "NORN-DOC", "repo": str(repo), "worktree_branch": "mission/norn-doc"},
+                auto_commit_primary=False,
+                push_opts={"auto_push_repos": []},
+            )
+
+            self.assertEqual(res["status"], "INTEGRATED")
+            self.assertEqual(res["method"], "cherry_pick")
+            self.assertEqual(self._read_manifest_version(repo), "4.0.36")
+            self.assertNotIn("ext_version_bumped", res)
 
 
 if __name__ == "__main__":

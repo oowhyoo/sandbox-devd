@@ -8,6 +8,7 @@ from typing import Optional
 
 from swarm.git_ops import SwarmGitError, ensure_git_identity_env, ensure_git_repo, prune_worktree, run_git
 from task.ci_watch import record_pending_push, record_push_failure
+from task.ext_bump import maybe_auto_bump_ext_manifest as _b_ext
 from task.repo_guard import GUARDRAIL_CONFIGS, cleanup_clean_worktree, ensure_epic_branch, inspect_repo_state
 from task.runtime_sync import maybe_sync_local_runtime
 from task.store import utc_now_iso
@@ -47,22 +48,13 @@ def _repair_metadata(target: dict, int_res: dict) -> tuple:
 
 
 def _apply_repair_requeue_fields(target: dict, int_res: dict, meta: dict, notes: str) -> None:
-    reason, next_round, limit = meta["reason"], meta["round"], meta["max_rounds"]
-    target_branch, conflicts = meta["target_branch"], meta["conflicts"]
-    target.update({
-        "status": "PENDING", "verified": False, "needs_verification": False,
-        "max_attempts": max(int(target.get("max_attempts") or 3), int(target.get("attempts") or 0) + 1),
-        "integration_repair_rounds": next_round, "merge_conflict_retries": next_round, "repair_context": meta,
-    })
+    reason, nr, lim, tb, cs = meta["reason"], meta["round"], meta["max_rounds"], meta["target_branch"], meta["conflicts"]
+    target.update({"status": "PENDING", "verified": False, "needs_verification": False, "max_attempts": max(int(target.get("max_attempts") or 3), int(target.get("attempts") or 0) + 1), "integration_repair_rounds": nr, "merge_conflict_retries": nr, "repair_context": meta})
     if reason in _REPAIRABLE_CONFLICT_REASONS:
-        target["conflict_context"] = {
-            "integration_branch": target_branch, "conflicts": conflicts,
-            "error": meta["error"], "retry": next_round, "recorded_at": meta["recorded_at"],
-        }
-    c_summary = ", ".join(conflicts[:4]) or reason
-    prefix = f"Requeued for autonomous repair #{next_round}/{limit} into {target_branch} ({c_summary})"
-    target["notes"] = f"{prefix}; {notes}" if notes else prefix
-    int_res.update({"requeued": True, "retry": next_round, "repair_round": next_round})
+        target["conflict_context"] = {"integration_branch": tb, "conflicts": cs, "error": meta["error"], "retry": nr, "recorded_at": meta["recorded_at"]}
+    p = f"Requeued for autonomous repair #{nr}/{lim} into {tb} ({', '.join(cs[:4]) or reason})"
+    target["notes"] = f"{p}; {notes}" if notes else p
+    int_res.update({"requeued": True, "retry": nr, "repair_round": nr})
 
 
 def requeue_integration_repair(
@@ -366,11 +358,10 @@ def _try_integrate_commits(
         return True, "no_changes", {"integrated_sha": primary_head[:7]}
     cp = run_git(git_root, ["cherry-pick", *commits], env=git_env, check=False)
     if cp.returncode == 0:
-        sha = run_git(git_root, ["rev-parse", "--short", "HEAD"], check=False).stdout.strip()
-        return True, "cherry_pick", {"integrated_sha": sha}
-    conflicts = _abort_cherry_pick(git_root, primary_head)
-    err = (cp.stderr or cp.stdout or "").strip()[-400:]
-    return False, "cherry_pick_conflict", {"conflicts": conflicts, "error": err, "primary_head": primary_head[:12]}
+        b = _b_ext(git_root, primary_head, git_env)
+        s = run_git(git_root, ["rev-parse", "--short", "HEAD"], check=False).stdout.strip()
+        return True, "cherry_pick", {"integrated_sha": s, **({"ext_version_bumped": b} if b else {})}
+    return False, "cherry_pick_conflict", {"conflicts": _abort_cherry_pick(git_root, primary_head), "error": (cp.stderr or cp.stdout or "").strip()[-400:], "primary_head": primary_head[:12]}
 
 
 def _check_primary_safety(primary_state: dict, changed_files: list) -> tuple:
