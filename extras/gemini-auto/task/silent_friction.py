@@ -149,18 +149,26 @@ def _bare_json_read_target(rec: dict) -> str:
     return low if low.endswith(".json") else ""
 
 
+def _rec_op_name(rec: dict) -> str:
+    return str(rec.get("op") or rec.get("tool") or rec.get("cmd") or "").strip().lower()
+
+
+def _extract_spool_inbox_basenames(rec: dict) -> set:
+    if _rec_op_name(rec) not in _SPOOL_INBOX_OPS:
+        return set()
+    blob = " ".join(str(rec.get(k) or "") for k in ("cwd", "cmd_head", "path")).replace("\\", "/").lower()
+    if not _SPOOL_INBOX_DIR_RE.search(blob):
+        return set()
+    return {m.group(1).lower() for m in _JSON_BASENAME_RE.finditer(blob)}
+
+
 def _collect_spool_poll_basenames(records: list) -> set:
     inbox_jobs = set()
     read_404_counts = {}
     for rec in records:
         if str(rec.get("record_kind") or "").strip() == "client_timing":
             continue
-        op = str(rec.get("op") or rec.get("tool") or rec.get("cmd") or "").strip().lower()
-        if op in _SPOOL_INBOX_OPS:
-            blob = " ".join(str(rec.get(k) or "") for k in ("cwd", "cmd_head", "path")).replace("\\", "/").lower()
-            if _SPOOL_INBOX_DIR_RE.search(blob):
-                for m in _JSON_BASENAME_RE.finditer(blob):
-                    inbox_jobs.add(m.group(1).lower())
+        inbox_jobs.update(_extract_spool_inbox_basenames(rec))
         bare = _bare_json_read_target(rec)
         if bare:
             read_404_counts[bare] = read_404_counts.get(bare, 0) + 1
@@ -168,22 +176,22 @@ def _collect_spool_poll_basenames(records: list) -> set:
     return inbox_jobs | repeated
 
 
+def _is_shell_spool_404(rec: dict) -> bool:
+    code = rec.get("exit_code")
+    is_exit_1 = isinstance(code, int) and not isinstance(code, bool) and code == 1
+    cmd_text = " ".join(str(rec.get(k) or "") for k in ("cmd_head", "cmd")).lower()
+    return is_exit_1 and bool(_SPOOL_POLL_CMD_RE.search(cmd_text))
+
+
 def _is_spool_outbox_404_poll(rec: dict, known_basenames: Optional[set] = None) -> bool:
-    op = str(rec.get("op") or rec.get("tool") or rec.get("cmd") or "").strip().lower()
+    op = _rec_op_name(rec)
     path_blob = " ".join(str(rec.get(k) or "") for k in ("cwd", "cmd_head", "path", "err")).replace("\\", "/").lower()
     if not _SPOOL_OUTBOX_DIR_RE.search(path_blob):
-        if known_basenames and op == "read_file":
-            bare = _bare_json_read_target(rec)
-            return bool(bare and bare in known_basenames)
-        return False
+        bare = _bare_json_read_target(rec) if (known_basenames and op == "read_file") else ""
+        return bool(bare and bare in known_basenames)
     if op == "read_file":
         return _is_not_found_status(rec)
-    if op in _SPOOL_POLL_SHELL_OPS:
-        code = rec.get("exit_code")
-        is_exit_1 = isinstance(code, int) and not isinstance(code, bool) and code == 1
-        cmd_text = " ".join(str(rec.get(k) or "") for k in ("cmd_head", "cmd")).lower()
-        return is_exit_1 and bool(_SPOOL_POLL_CMD_RE.search(cmd_text))
-    return False
+    return op in _SPOOL_POLL_SHELL_OPS and _is_shell_spool_404(rec)
 
 
 def _norm_sid(raw: object) -> str:

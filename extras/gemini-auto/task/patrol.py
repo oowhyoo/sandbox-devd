@@ -22,6 +22,7 @@ from task.exception_wake import (
     prepare_supervision_anomalies,
     wake_exception_handler,
 )
+from task.approval_health import collect_approval_diag_anomalies, detect_unmounted_flagged_chats
 from task.blocker_routing import collect_needs_human_action
 from task.ci_watch import poll_post_push_ci
 from task.dag_kernel import compute_pacing_state
@@ -82,12 +83,7 @@ def _account_quota_entry(acct, qstore: QuotaStore, refresh: bool, client_factory
     return summary
 
 
-def cmd_quota(
-    store: TaskStore,
-    action: str = "status",
-    opts: Optional[dict] = None,
-    client_factory: Callable = UnixLeaseClient,
-) -> dict:
+def cmd_quota(store: TaskStore, action: str = "status", opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
     cfg = opts if isinstance(opts, dict) else {}
     qstore = QuotaStore(root=store.root)
     act = str(action or "status").strip().lower()
@@ -178,6 +174,7 @@ def _collect_diag_health(acct_name: str, state_dir: pathlib.Path, now_ts: float,
     for kind, thresh in (("reload_budget_exhausted", 1), ("ws_disconnect", 1), ("sidenav_expand_failed", SIDENAV_FAIL_ALERT_THRESHOLD), ("stale_flag_orphaned_card", 1)):
         if counts[kind] >= thresh:
             anomalies.append({"account": acct_name, "kind": kind, "count": counts[kind], "window_sec": HEALTH_WINDOW_SEC})
+    anomalies.extend(collect_approval_diag_anomalies(acct_name, rows, HEALTH_WINDOW_SEC))
     return anomalies
 
 
@@ -204,6 +201,7 @@ def _check_sandbox_health(
         if orphans > 0:
             anomalies.append({"account": acct.name, "kind": "orphan_passive_app_tab", "count": orphans, "window_sec": 0})
         anomalies.extend(detect_dead_stream_stall_anomalies(acct.name, st_doc, task_index=task_index))
+        anomalies.extend(detect_unmounted_flagged_chats(acct.name, st_doc))
         anomalies.extend(_collect_diag_health(acct.name, acct.state_dir, ts_now, st_doc=st_doc))
     anomalies.extend(detect_ext_version_drift(ext_versions))
     return anomalies

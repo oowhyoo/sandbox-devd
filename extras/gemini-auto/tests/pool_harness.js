@@ -8,7 +8,7 @@ const {
   runHarnessTests
 } = require('./sw_vm_common');
 
-function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true, mode = 'guard', stopReason = null, passiveGuard = true, captchaGraceMs = 20000, captchaHealWaitMs = undefined, captchaHealMaxRetries = undefined, captchaHealHealthyResetMs = undefined, failTabCreate = false } = {}) {
+function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], wsConnected = true, mode = 'guard', stopReason = null, passiveGuard = true, captchaGraceMs = 20000, captchaHealWaitMs = undefined, captchaHealMaxRetries = undefined, captchaHealHealthyResetMs = undefined, failTabCreate = false, historyInIsLeased = true } = {}) {
   const clock = createVirtualClock(1_000_000);
   const tabFake = createFakeChromeTabs({ initialTabs, startId: 100, clock });
   const { tabs, sentMessages, closedTabIds, reloadedTabIds } = tabFake;
@@ -67,7 +67,7 @@ function createPoolHarness({ maxTabs = 4, tabStaggerSec = 1, initialTabs = [], w
     markDirty: () => {},
     emitEvent: (kind, fields = {}) => events.push({ kind, fields, ts: clock.now() }),
     emitDiag: (kind, severity = 'warn', fields = {}) => diags.push({ kind, severity, fields, ts: clock.now() }),
-    isLeased: (tabId) => leaseByTabId.has(tabId) || historyTabIds.has(tabId),
+    isLeased: (tabId) => leaseByTabId.has(tabId) || (historyInIsLeased && historyTabIds.has(tabId)),
     releaseTabLease: (tabId) => {
       const lid = leaseByTabId.get(tabId) || '';
       if (lid) {
@@ -1454,5 +1454,83 @@ runHarnessTests([
     assert.strictEqual(h.closedTabIds.length, 0, 'Must never remove last /sorry tab when chrome.tabs.create fails');
     assert.strictEqual(h.tabs.length, 1);
     assert.strictEqual(h.pool.getStandbyHealState().retryCount, 0);
+  }],
+  ['history_tabs_do_not_consume_passive_budget_slots', async function testHistoryTabsDoNotConsumePassiveBudgetSlots() {
+    const histUrl = 'https://gemini.google.com/app/hist000000000001';
+    const flagUrl = 'https://gemini.google.com/app/flag000000000001';
+    const h = createPoolHarness({
+      maxTabs: 2,
+      tabStaggerSec: 1,
+      historyInIsLeased: false,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: false },
+        { id: 2, url: histUrl, pinned: false }
+      ]
+    });
+    h.historyTabIds.add(2);
+    h.reportHub([{ url: flagUrl, label: 'Flagged Approval Chat', rank: 1, icons: ['flag'], priority: 2 }]);
+    h.reportTab(2, { url: histUrl, isGenerating: false, anyPendingCard: false });
+    h.advance(2000);
+    await h.pool.reconcile();
+
+    const opened = h.events.filter((e) => e.kind === 'tab_opened' && e.fields.url === flagUrl);
+    assert.strictEqual(opened.length, 1, 'History tab must not consume passiveBudget; flagged chat should open in free slot');
+    assert.strictEqual(h.tabs.find((t) => t.id === 2)?.url, histUrl, 'History tab must never be rotated');
+    const blocked = h.diags.filter((d) => d.kind === 'pool_open_blocked' && d.fields.reason === 'pool_full_no_victim');
+    assert.strictEqual(blocked.length, 0, 'Must not report pool_full_no_victim when only a history tab occupies slot');
+  }],
+  ['priority2_flagged_chat_bypasses_10s_stagger_cooldown', async function testPriority2FlaggedChatBypasses10sStaggerCooldown() {
+    const flag1 = 'https://gemini.google.com/app/flag111111111111';
+    const flag2 = 'https://gemini.google.com/app/flag222222222222';
+    const think1 = 'https://gemini.google.com/app/thnk111111111111';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      tabStaggerSec: 10,
+      initialTabs: [{ id: 1, url: 'https://gemini.google.com/app', pinned: false }]
+    });
+    h.reportHub([
+      { url: flag1, label: 'Flag 1', rank: 1, icons: ['flag'], priority: 2 },
+      { url: think1, label: 'Think 1', rank: 2, icons: ['progress_activity'], priority: 1 }
+    ]);
+    await h.pool.reconcile();
+    assert(h.tabs.some((t) => t.url === flag1), 'First flagged chat should open immediately');
+
+    // At +1s (< 2s FLAG_STAGGER_MS), even priority>=2 waits
+    h.advance(1000);
+    h.reportHub([
+      { url: flag1, label: 'Flag 1', rank: 1, icons: ['flag'], priority: 2 },
+      { url: flag2, label: 'Flag 2', rank: 2, icons: ['flag'], priority: 2 },
+      { url: think1, label: 'Think 1', rank: 3, icons: ['progress_activity'], priority: 1 }
+    ]);
+    await h.pool.reconcile();
+    assert(!h.tabs.some((t) => t.url === flag2), 'Flag 2 should still wait under 2s fast-path stagger');
+
+    // At +2.5s (>= 2s FLAG_STAGGER_MS, < 10s staggerMs), priority 1 stays blocked
+    h.advance(1500);
+    h.reportHub([
+      { url: flag1, label: 'Flag 1', rank: 1, icons: ['flag'], priority: 2 },
+      { url: think1, label: 'Think 1', rank: 2, icons: ['progress_activity'], priority: 1 }
+    ]);
+    await h.pool.reconcile();
+    assert(!h.tabs.some((t) => t.url === think1), 'Priority 1 chat must still obey full 10s staggerMs');
+
+    // With flag2 present at +2.5s, priority>=2 bypasses the 10s stagger cooldown
+    h.reportHub([
+      { url: flag1, label: 'Flag 1', rank: 1, icons: ['flag'], priority: 2 },
+      { url: flag2, label: 'Flag 2', rank: 2, icons: ['flag'], priority: 2 },
+      { url: think1, label: 'Think 1', rank: 3, icons: ['progress_activity'], priority: 1 }
+    ]);
+    await h.pool.reconcile();
+    assert(h.tabs.some((t) => t.url === flag2), 'Priority>=2 flagged chat must open within <=2s fast-path stagger');
+
+    // After full 10s from last open, priority 1 opens normally
+    h.advance(10000);
+    h.reportHub([
+      { url: flag1, label: 'Flag 1', rank: 1, icons: ['flag'], priority: 2 },
+      { url: flag2, label: 'Flag 2', rank: 2, icons: ['flag'], priority: 2 },
+      { url: think1, label: 'Think 1', rank: 3, icons: ['progress_activity'], priority: 1 }
+    ]);
+    await h.pool.reconcile();
+    assert(h.tabs.some((t) => t.url === think1), 'Priority 1 chat should open after full 10s staggerMs');
   }]
 ]);

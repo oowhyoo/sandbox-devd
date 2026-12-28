@@ -459,7 +459,7 @@
       const sidebarReady = Boolean(carrierRec && carrierRec.hasAppShell && !carrierRec.awaitingNewDocFrom);
       const links = sidebarReady ? carrierRec.sidebarLinks : [];
       const closedDupIds = await dedupePassiveTabs(nonLeased, hubNorm);
-      const activeNonLeased = closedDupIds.size ? nonLeased.filter((t) => !closedDupIds.has(t.id)) : nonLeased;
+      const activeNonLeased = nonLeased.filter((t) => !closedDupIds.has(t.id) && !(ctx.isHistoryTab && ctx.isHistoryTab(t.id)));
       const passive = activeNonLeased;
       const prioByUrl = new Map(links.map((l) => [normUrl(l.url), Number(l.priority) || 0]));
 
@@ -550,18 +550,16 @@
         }
       }
 
-      const staggerReady = (now - lastTabOpenTs) >= staggerMs;
-      if (!staggerReady) {
-        for (const item of desired) {
-          if (!mounted.has(normUrl(item.url))) {
-            const cid = chatIdOf(item.url);
-            emitDiagThrottled('pool_open_blocked', 'warn', { chat_id: cid, url: item.url, title: item.label || '', reason: 'stagger_cooldown' }, `block:${cid}:stagger_cooldown`, 30000);
-          }
+      const FLAG_STAGGER_MS = Math.min(staggerMs, 2000);
+      for (const item of desired) {
+        const nu = normUrl(item.url);
+        if (mounted.has(nu)) continue;
+        const itemStaggerMs = (Number(item.priority) || 0) >= 2 ? FLAG_STAGGER_MS : staggerMs;
+        if ((now - lastTabOpenTs) < itemStaggerMs) {
+          const cid = chatIdOf(item.url);
+          emitDiagThrottled('pool_open_blocked', 'warn', { chat_id: cid, url: item.url, title: item.label || '', reason: 'stagger_cooldown' }, `block:${cid}:stagger_cooldown`, 30000);
+          continue;
         }
-      } else {
-        for (const item of desired) {
-          const nu = normUrl(item.url);
-          if (mounted.has(nu)) continue;
           if (activeNonLeased.length < passiveBudget) {
             const created = await chrome.tabs.create({ url: item.url, active: false, pinned: false }).catch(() => null);
             if (created?.id) {
@@ -623,7 +621,6 @@
             chat_id: cid, url: item.url, title: item.label || '', reason: 'pool_full_no_victim',
             snapshot: buildIncidentSnapshot(now)
           }, `block:${cid}:pool_full_no_victim`, 30000);
-        }
       }
 
       for (const t of passive) {
@@ -701,7 +698,7 @@
           await challenge.maybeAutoResumeGuard(managed);
         }
         if (ctx.getMode() === 'guard' && !captchaHalt) {
-          const nonLeased = managed.filter((t) => !ctx.isLeased(t.id) && !(ctx.isWarmTab && ctx.isWarmTab(t.id)));
+          const nonLeased = managed.filter((t) => !ctx.isLeased(t.id) && !(ctx.isWarmTab && ctx.isWarmTab(t.id)) && !(ctx.isHistoryTab && ctx.isHistoryTab(t.id)));
           const leasedWorkers = managed.filter((t) => Boolean(ctx.getLeaseIdForTab(t.id)));
           const passiveBudget = Math.max(1, ctx.getMaxTabs() - leasedWorkers.length);
           const staggerMs = Math.max(200, ctx.getTabStaggerSec() * 1000);

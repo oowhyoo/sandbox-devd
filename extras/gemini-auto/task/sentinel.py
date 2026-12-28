@@ -7,6 +7,7 @@ import time
 from typing import Callable, Optional
 
 from swarm.lease_client import UnixLeaseClient
+from task.approval_health import detect_approval_queue_findings
 from task.critic import critic_dedup_key
 from task.mission import (
     DEFAULT_MISSIONS_ARCHIVE_FILE,
@@ -396,6 +397,7 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
         detect_stalled_verify_pending(root, missions, tasks, now_ts=data.get("now_ts")),
     )
     findings.extend(item for item in candidates if item is not None)
+    findings.extend(detect_approval_queue_findings(anomalies))
     reasons = [str(f.get("kind") or "") for f in findings if f.get("kind")]
     return {
         "triggered": bool(findings),
