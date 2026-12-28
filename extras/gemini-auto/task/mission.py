@@ -377,6 +377,8 @@ def check_worker_repo_readonly(doc: dict, mission: dict) -> tuple:
     if state.get("commit_blocked") and bool(mission.get("require_clean_commit")):
         return _skip_repo_outcome(mid, "repo_commit_blocked", state), state
     if should_use_worktree(state, cfg, mission):
+        if not state.get("head_sha"):
+            return _skip_repo_outcome(mid, "repo_unborn_head", state), state
         if state.get("dirty"):
             state["dirty_main_checkout"] = True
         return None, state

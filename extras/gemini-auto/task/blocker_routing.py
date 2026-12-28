@@ -46,6 +46,12 @@ _VOLATILE_FP_KEYS = frozenset({
 
 MAX_TRACKED_FINGERPRINTS = 64
 
+_NEEDS_MERGE_SUBSTRINGS = (
+    "guarded_harness_files_",
+    "secret_or_env_file_detected",
+    "plaintext_secret_detected",
+)
+
 
 def classify_human_authority_blocker(reason_or_kind: object, status: object = "") -> str:
     """Return canonical human-authority blocker type, or '' if Norn handles it autonomously."""
@@ -61,11 +67,7 @@ def classify_human_authority_blocker(reason_or_kind: object, status: object = ""
         return "NEEDS_MERGE"
     if st == "NEEDS_MERGE" or "needs_merge" in raw:
         return "NEEDS_MERGE"
-    if (
-        "guarded_harness_files_" in raw
-        or "secret_or_env_file_detected" in raw
-        or "plaintext_secret_detected" in raw
-    ):
+    if any(tok in raw for tok in _NEEDS_MERGE_SUBSTRINGS) or raw == "repo_unborn_head":
         return "NEEDS_MERGE"
     return ""
 

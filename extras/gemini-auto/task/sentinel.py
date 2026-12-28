@@ -243,20 +243,38 @@ def _dirty_repo_set(anomalies: list) -> set:
     }
 
 
+def _repo_blocked_mission_ids(raw_blocked: object) -> set:
+    ids = set()
+    for item in raw_blocked or ():
+        if isinstance(item, dict):
+            mid = str(item.get("mission_id") or item.get("id") or "").strip()
+        elif isinstance(item, str):
+            mid = item.strip()
+        else:
+            mid = ""
+        if mid:
+            ids.add(mid)
+    return ids
+
+
 def _effective_runnable_demand(
     missions: list,
     anomalies: list,
     raw_demand: int,
     now_ts: Optional[float] = None,
+    repo_blocked: object = None,
 ) -> int:
-    """Compute worker concurrency_starvation demand via classify_pipeline_progress (excluding VERIFY_PENDING)."""
+    """Compute unblocked worker demand via classify_pipeline_progress (excluding VERIFY_PENDING and repo_blocked)."""
     from task.invariants import classify_pipeline_progress
 
+    blocked_ids = _repo_blocked_mission_ids(repo_blocked)
     dict_missions = [m for m in (missions or []) if isinstance(m, dict)]
     if not dict_missions:
-        return raw_demand
+        return max(0, int(raw_demand) - len(blocked_ids))
     progress = classify_pipeline_progress(dict_missions, now_ts=now_ts, dirty_repos=_dirty_repo_set(anomalies))
-    return min(raw_demand, progress["worker_demand_count"])
+    runnable_ids = set(progress.get("active_workers") or ()) | set(progress.get("ready_pending") or ())
+    unblocked_count = len(runnable_ids - blocked_ids)
+    return min(max(0, int(raw_demand)), unblocked_count)
 
 
 def _read_critic_history(root: pathlib.Path) -> dict:
@@ -342,10 +360,14 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
     tasks, recent_rows, missions, cur_running = _resolve_sentinel_inputs(root, data)
     snaps = data.get("snaps") or []
     anomalies = data.get("health_anomalies") or []
-    findings = list(detect_idle_expiring_quota(data.get("acct_quota") or {}, snaps))
     eff_demand = _effective_runnable_demand(
-        missions, anomalies, int(data.get("runnable_demand") or 0), now_ts=data.get("now_ts"),
+        missions,
+        anomalies,
+        int(data.get("runnable_demand") or 0),
+        now_ts=data.get("now_ts"),
+        repo_blocked=data.get("repo_blocked"),
     )
+    findings = list(detect_idle_expiring_quota(data.get("acct_quota") or {}, snaps)) if eff_demand > 0 else []
     starvation = detect_concurrency_starvation(recent_rows, eff_demand, cur_running) if _has_healthy_online_account(snaps) else None
     candidates = (
         starvation,

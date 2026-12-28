@@ -351,6 +351,10 @@ class TestThreeTierEscalationLadder(unittest.TestCase):
                 json.dumps({"running": True, "auth_state": "OK", "active_leases": 0, "usage": {"current_pct": 15.0, "current_reset": "in 60m"}}),
                 encoding="utf-8",
             )
+            (root / "missions.json").write_text(
+                json.dumps({"config": {"enabled": False}, "missions": [{"id": "M-DEMAND", "status": "PENDING", "repo": str(root)}]}),
+                encoding="utf-8",
+            )
             (root / META_STATE_FILE).write_text(
                 json.dumps({"enabled": True, "max_runs": 10, "runs_completed": 0, "reactive_cooldown_sec": 0, "last_run_ts": 0}),
                 encoding="utf-8",
