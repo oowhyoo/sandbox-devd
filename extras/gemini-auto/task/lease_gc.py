@@ -7,6 +7,7 @@ Enforces the invariant ``active_leases == running_workers + running_brains``:
    outside the creation grace window (default 60s).
 """
 
+import json
 import pathlib
 import re
 import time
@@ -26,6 +27,8 @@ TERMINAL_TASK_STATES = frozenset({"DONE", "HALTED", "FAILED", "RELEASED"})
 TERMINAL_LIVE_LEASE_STATES = frozenset({"HALTED", "FAILED"})
 BLANK_TAB_ZOMBIE_STATES = frozenset({"STARTING", "RUNNING"})
 _APP_SID_RE = re.compile(r"/app/[0-9a-fA-F]{16}(?:[/?#]|$)")
+_CRITIC_TITLE_PREFIX = "GTask L2 Critic: "
+_META_STATE_FILE = "meta_audit_state.json"
 
 
 def release_task_lease_quietly(
@@ -133,6 +136,59 @@ def _load_all_missions(root: pathlib.Path, missions_doc: Optional[dict]) -> list
     return _append_unique_archived(active, archived)
 
 
+def _load_critic_mid_by_tid(root: pathlib.Path) -> dict:
+    path = root / _META_STATE_FILE
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    hist = doc.get("critic_history") if isinstance(doc, dict) else None
+    if not isinstance(hist, dict):
+        return {}
+    out = {}
+    for key, entry in hist.items():
+        if not isinstance(entry, dict):
+            continue
+        mid = str(key).split(":", 1)[0].strip()
+        tid = str(entry.get("task_id") or "").strip()
+        if mid and tid:
+            out.setdefault(tid, mid)
+    return out
+
+
+def _critic_orphan_reason(task_rec: dict, index: dict) -> str:
+    tid = str(task_rec.get("task_id") or "").strip()
+    mid = index["critic_mid_by_tid"].get(tid, "")
+    if not mid:
+        req_title = str(task_rec.get("requested_title") or "").strip()
+        if req_title.startswith(_CRITIC_TITLE_PREFIX):
+            mid = req_title[len(_CRITIC_TITLE_PREFIX):].strip()
+    if not mid:
+        return ""
+    cm_status = index["mission_status_by_id"].get(mid, "")
+    if cm_status and cm_status != "VERIFY_PENDING":
+        return f"critic_mission_{cm_status.lower()}"
+    return ""
+
+
+def _index_mission_statuses(missions: list) -> tuple:
+    mission_status_by_tid = {}
+    mission_status_by_id = {}
+    in_progress_tids = set()
+    for m in missions:
+        mid = str(m.get("id") or "").strip()
+        tid = str(m.get("last_task_id") or "").strip()
+        st = str(m.get("status") or "").upper()
+        if mid:
+            mission_status_by_id.setdefault(mid, st)
+        if not tid:
+            continue
+        mission_status_by_tid.setdefault(tid, st)
+        if st == "IN_PROGRESS":
+            in_progress_tids.add(tid)
+    return mission_status_by_tid, mission_status_by_id, in_progress_tids
+
+
 def _build_lease_index(store: TaskStore, missions_doc: Optional[dict]) -> dict:
     task_by_key = {}
     for rec in store.list_tasks():
@@ -140,20 +196,13 @@ def _build_lease_index(store: TaskStore, missions_doc: Optional[dict]) -> dict:
         lid = str(rec.get("lease_id") or "").strip()
         if acct and lid:
             task_by_key[(acct, lid)] = rec
-    mission_status_by_tid = {}
-    in_progress_tids = set()
-    for m in _load_all_missions(store.root, missions_doc):
-        tid = str(m.get("last_task_id") or "").strip()
-        st = str(m.get("status") or "").upper()
-        if not tid:
-            continue
-        mission_status_by_tid.setdefault(tid, st)
-        if st == "IN_PROGRESS":
-            in_progress_tids.add(tid)
+    by_tid, by_id, in_progress = _index_mission_statuses(_load_all_missions(store.root, missions_doc))
     return {
         "task_by_key": task_by_key,
-        "mission_status_by_tid": mission_status_by_tid,
-        "in_progress_tids": in_progress_tids,
+        "mission_status_by_tid": by_tid,
+        "mission_status_by_id": by_id,
+        "critic_mid_by_tid": _load_critic_mid_by_tid(store.root),
+        "in_progress_tids": in_progress,
     }
 
 
@@ -163,7 +212,8 @@ def _is_blank_tab_zombie(lease: dict, task_rec: Optional[dict], now_ts: float) -
         return False
     if bool(lease.get("is_generating")) or int(lease.get("active_streams") or 0) > 0:
         return False
-    chat_url = str(lease.get("chat_url") or (task_rec or {}).get("chat_url") or "").strip()
+    live_url = str(lease.get("url") or "").strip() or str(lease.get("chat_url") or "").strip()
+    chat_url = live_url or str((task_rec or {}).get("chat_url") or "").strip()
     if _APP_SID_RE.search(chat_url):
         return False
     created_ts = _lease_created_ts(lease, task_rec)
@@ -193,6 +243,10 @@ def _orphan_reason(
     role = str(task_rec.get("role") or "").strip().lower()
     if role == "worker" and tid not in index["in_progress_tids"]:
         return "orphan_worker_not_in_progress"
+    if role == "critic":
+        critic_reason = _critic_orphan_reason(task_rec, index)
+        if critic_reason:
+            return critic_reason
     if now_ts is not None and _is_blank_tab_zombie(lease, task_rec, now_ts):
         return f"zombie_blank_tab_{live_status.lower()}"
     return ""

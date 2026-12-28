@@ -7,7 +7,7 @@ import unittest
 
 from account_ctx import add_account
 from task.dispatcher import DispatcherConfig, dispatch_once, reconcile_running_missions
-from task.lease_gc import DEFAULT_LEASE_GRACE_SEC, reconcile_live_leases
+from task.lease_gc import BLANK_TAB_ZOMBIE_SEC, DEFAULT_LEASE_GRACE_SEC, reconcile_live_leases
 from task.mission import cmd_mission
 from task.patrol import cmd_patrol
 from task.service import cmd_new
@@ -270,6 +270,115 @@ class LeaseGCInvariantTest(unittest.TestCase):
             self.assertEqual(store.get_task(t_mhalt["task_id"])["status"], "RELEASED")
             # Active M_NEXT worker remains untouched
             self.assertEqual(len(state["leases"]["pro"]), 1)
+
+    def test_blank_tab_zombie_prefers_live_url_over_stale_task_chat_url(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_root(root)
+            now_ts = time.time()
+            old_iso = _iso_offset(BLANK_TAB_ZOMBIE_SEC + 60, now_ts)
+            young_iso = _iso_offset(180, now_ts)
+            stale_url = "https://gemini.google.com/app/0123456789abcdef"
+
+            # Live lease.url is blank /app while task_rec.chat_url has stale /app/<sid> -> reaped
+            t_live_url = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_VP1", "role": "critic", "prompt": "c"}, client_factory=factory)
+            store.update_task(t_live_url["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_live_url["lease_id"]].update({"status": "RUNNING", "url": "https://gemini.google.com/app", "chat_url": stale_url, "created_at": old_iso})
+
+            # Live lease.chat_url is blank /app (no lease.url) while task_rec.chat_url is stale -> reaped
+            t_live_chat = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_VP2", "role": "critic", "prompt": "c"}, client_factory=factory)
+            store.update_task(t_live_chat["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_live_chat["lease_id"]].update({"status": "STARTING", "chat_url": "https://gemini.google.com/app", "created_at": old_iso})
+
+            # Both live fields empty -> falls back to task_rec.chat_url (valid /app/<sid>) -> preserved
+            t_fallback = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_VP3", "role": "critic", "prompt": "c"}, client_factory=factory)
+            store.update_task(t_fallback["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_fallback["lease_id"]].update({"status": "RUNNING", "url": "", "chat_url": "", "created_at": old_iso})
+
+            # Blank /app tab younger than BLANK_TAB_ZOMBIE_SEC -> preserved
+            t_young = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_VP4", "role": "critic", "prompt": "c"}, client_factory=factory)
+            store.update_task(t_young["task_id"], lambda item: item.update({"created_at": young_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_young["lease_id"]].update({"status": "RUNNING", "url": "https://gemini.google.com/app", "chat_url": stale_url, "created_at": young_iso})
+
+            missions_doc = {
+                "config": {"enabled": True},
+                "missions": [
+                    {"id": "M_VP1", "status": "VERIFY_PENDING"},
+                    {"id": "M_VP2", "status": "VERIFY_PENDING"},
+                    {"id": "M_VP3", "status": "VERIFY_PENDING"},
+                    {"id": "M_VP4", "status": "VERIFY_PENDING"},
+                ],
+            }
+            write_json_atomic(root / "missions.json", missions_doc)
+            gc = reconcile_live_leases(store, client_factory=factory, missions_doc=missions_doc, now_ts=now_ts)
+            reasons = {r["lease_id"]: r["reason"] for r in gc["reaped"]}
+            self.assertEqual(
+                reasons,
+                {
+                    t_live_url["lease_id"]: "zombie_blank_tab_running",
+                    t_live_chat["lease_id"]: "zombie_blank_tab_starting",
+                },
+            )
+            self.assertEqual(set(state["leases"]["pro"].keys()), {t_fallback["lease_id"], t_young["lease_id"]})
+
+    def test_reconcile_live_leases_reaps_orphaned_critic_leases_for_non_verify_pending_missions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_root(root)
+            now_ts = time.time()
+            old_iso = _iso_offset(180, now_ts)
+            valid_url = "https://gemini.google.com/app/abcdef0123456789"
+
+            # Critic matched via meta_audit_state critic_history (title renamed) for DONE mission -> reaped
+            t_done = cmd_new(store, {"account": "pro", "model": "helium", "title": "Renamed Chat", "role": "critic", "prompt": "c"}, client_factory=factory)
+            store.update_task(t_done["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": valid_url}))
+            state["leases"]["pro"][t_done["lease_id"]].update({"url": valid_url, "created_at": old_iso})
+
+            # Critic matched via requested_title for NEEDS_MERGE mission -> reaped
+            t_merge = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_MERGE", "role": "critic", "prompt": "c"}, client_factory=factory)
+            store.update_task(t_merge["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": valid_url}))
+            state["leases"]["pro"][t_merge["lease_id"]].update({"url": valid_url, "created_at": old_iso})
+
+            # Critic matched via requested_title for IN_PROGRESS (non-VERIFY_PENDING) mission -> reaped
+            t_prog = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_PROG", "role": "critic", "prompt": "c"}, client_factory=factory)
+            store.update_task(t_prog["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": valid_url}))
+            state["leases"]["pro"][t_prog["lease_id"]].update({"url": valid_url, "created_at": old_iso})
+
+            # Active critic for VERIFY_PENDING mission with valid session URL -> preserved
+            t_vp = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_VP", "role": "critic", "prompt": "c"}, client_factory=factory)
+            store.update_task(t_vp["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": valid_url}))
+            state["leases"]["pro"][t_vp["lease_id"]].update({"url": valid_url, "created_at": old_iso})
+
+            write_json_atomic(
+                root / "meta_audit_state.json",
+                {
+                    "critic_history": {
+                        "LEIGOD-TEST-03:1:verify_pending": {"task_id": t_done["task_id"], "ts": int(now_ts - 180)},
+                        "M_VP:1:verify_pending": {"task_id": t_vp["task_id"], "ts": int(now_ts - 180)},
+                    }
+                },
+            )
+            missions_doc = {
+                "config": {"enabled": True},
+                "missions": [
+                    {"id": "LEIGOD-TEST-03", "status": "DONE"},
+                    {"id": "M_MERGE", "status": "NEEDS_MERGE"},
+                    {"id": "M_PROG", "status": "IN_PROGRESS"},
+                    {"id": "M_VP", "status": "VERIFY_PENDING"},
+                ],
+            }
+            write_json_atomic(root / "missions.json", missions_doc)
+            gc = reconcile_live_leases(store, client_factory=factory, missions_doc=missions_doc, now_ts=now_ts)
+            reasons = {r["lease_id"]: r["reason"] for r in gc["reaped"]}
+            self.assertEqual(
+                reasons,
+                {
+                    t_done["lease_id"]: "critic_mission_done",
+                    t_merge["lease_id"]: "critic_mission_needs_merge",
+                    t_prog["lease_id"]: "critic_mission_in_progress",
+                },
+            )
+            self.assertEqual(set(state["leases"]["pro"].keys()), {t_vp["lease_id"]})
 
 
 if __name__ == "__main__":
