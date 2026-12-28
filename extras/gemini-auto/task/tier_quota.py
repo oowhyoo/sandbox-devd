@@ -246,6 +246,12 @@ def _model_tier_affinity(model: str, tier_weight: float) -> int:
     return 0
 
 
+def _effective_tier_affinity(acct: AccountBudget, model: str, policy: BudgetPolicy) -> int:
+    if is_expiring_5h_elastic(acct, policy) and acct.mins_to_5h_reset is not None and acct.mins_to_5h_reset <= 30.0:
+        return 0
+    return _model_tier_affinity(model, acct.tier_weight)
+
+
 def account_rank_key(acct: AccountBudget, model: str, policy: BudgetPolicy) -> tuple:
     proj = compute_projected_5h_pct(acct, policy)
     cur = 0.0 if proj is None else proj
@@ -257,9 +263,7 @@ def account_rank_key(acct: AccountBudget, model: str, policy: BudgetPolicy) -> t
     prefer_exp_wk = 0 if (acct.weekly_reset_imminent and wk < policy.soft_weekly_pct) else 1
     exp_5h_mins = max(0.0, acct.mins_to_5h_reset) if (prefer_exp_5h == 0 and acct.mins_to_5h_reset is not None) else 0.0
     eff_wk = 0.0 if (acct.weekly_reset_imminent and wk < policy.hard_weekly_pct) else wk
-    affinity = _model_tier_affinity(model, acct.tier_weight)
-    if is_expiring_5h_elastic(acct, policy) and acct.mins_to_5h_reset is not None and acct.mins_to_5h_reset <= 30.0:
-        affinity = 0
+    affinity = _effective_tier_affinity(acct, model, policy)
     rem_units = compute_remaining_pro_units(acct, policy)
     return (over_soft, prefer_exp_5h, prefer_exp_wk, affinity, -rem_units, exp_5h_mins, acct.active_leases, eff_wk, acct.ext_lag, acct.turns_5h, acct.name)
 

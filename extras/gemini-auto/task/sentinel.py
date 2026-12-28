@@ -465,43 +465,52 @@ def resolve_logged_runnable_demand(entry: dict) -> int:
     return int(entry.get("runnable_demand") or 0)
 
 
-def _prune_after_supervision_item(
-    item: object,
-    fresh_ids: set,
-    has_worker_dispatch: bool,
-    blocked_ids: set,
-    dispatched_accounts: set,
-    demand_exhausted: bool,
-) -> Optional[object]:
+def _build_supervision_prune_ctx(sentinel_res: dict, supervised: dict) -> dict:
+    dispatches = _fresh_worker_dispatches(supervised)
+    dispatched_accounts = {acct for d in dispatches if (acct := str(d.get("account") or "").strip())}
+    blocked_ids = _repo_blocked_mission_ids(supervised.get("repo_blocked"))
+    eff_demand = sentinel_res.get("effective_runnable_demand")
+    demand_exhausted = eff_demand is not None and max(0, int(eff_demand) - len(blocked_ids) - len(dispatches)) == 0
+    return {
+        "fresh_ids": _freshly_dispatched_critic_ids(supervised),
+        "has_worker_dispatch": bool(dispatches),
+        "dispatched_accounts": dispatched_accounts,
+        "blocked_ids": blocked_ids,
+        "eff_demand": eff_demand,
+        "demand_exhausted": demand_exhausted,
+    }
+
+
+def _prune_after_supervision_item(item: object, ctx: dict) -> Optional[object]:
+    fresh_ids = ctx["fresh_ids"]
     pruned = _prune_deadlock_finding(item, fresh_ids) if fresh_ids else item
-    pruned = _prune_starvation_finding(pruned, has_worker_dispatch, blocked_ids)
-    return _prune_idle_expiring_finding(pruned, dispatched_accounts, demand_exhausted)
+    pruned = _prune_starvation_finding(pruned, ctx["has_worker_dispatch"], ctx["blocked_ids"])
+    return _prune_idle_expiring_finding(pruned, ctx["dispatched_accounts"], ctx["demand_exhausted"])
+
+
+def _format_filtered_sentinel(sentinel_res: dict, findings: list, ctx: dict) -> dict:
+    reasons = [str(f["kind"]) for f in findings if isinstance(f, dict) and f.get("kind")]
+    out = {
+        **sentinel_res,
+        "triggered": bool(findings),
+        "findings": findings,
+        "reasons": reasons,
+        "trigger_reason": f"l05_sentinel:{reasons[0]}" if reasons else "",
+    }
+    if ctx["blocked_ids"] and ctx["eff_demand"] is not None:
+        out["effective_runnable_demand"] = max(0, int(ctx["eff_demand"]) - len(ctx["blocked_ids"]))
+    return out
 
 
 def filter_sentinel_after_supervision(sentinel_res: Optional[dict], supervised: Optional[dict]) -> Optional[dict]:
     """Prune resolved deadlock, starvation, and idle_expiring_quota findings after supervision."""
     if not isinstance(sentinel_res, dict) or not isinstance(supervised, dict):
         return sentinel_res
-    fresh_ids = _freshly_dispatched_critic_ids(supervised)
-    dispatches = _fresh_worker_dispatches(supervised)
-    has_worker_dispatch = bool(dispatches)
-    dispatched_accounts = {str(d.get("account") or "").strip() for d in dispatches if str(d.get("account") or "").strip()}
-    blocked_ids = _repo_blocked_mission_ids(supervised.get("repo_blocked"))
-    eff_demand = sentinel_res.get("effective_runnable_demand")
-    demand_exhausted = eff_demand is not None and max(0, int(eff_demand) - len(blocked_ids) - len(dispatches)) == 0
-    if not (fresh_ids or has_worker_dispatch or blocked_ids or demand_exhausted):
+    ctx = _build_supervision_prune_ctx(sentinel_res, supervised)
+    if not (ctx["fresh_ids"] or ctx["has_worker_dispatch"] or ctx["blocked_ids"] or ctx["demand_exhausted"]):
         return sentinel_res
-    raw_findings = sentinel_res.get("findings") or ()
-    findings = [
-        p
-        for item in raw_findings
-        if (p := _prune_after_supervision_item(item, fresh_ids, has_worker_dispatch, blocked_ids, dispatched_accounts, demand_exhausted)) is not None
-    ]
-    reasons = [str(f["kind"]) for f in findings if isinstance(f, dict) and f.get("kind")]
-    out = {**sentinel_res, "triggered": bool(findings), "findings": findings, "reasons": reasons, "trigger_reason": f"l05_sentinel:{reasons[0]}" if reasons else ""}
-    if blocked_ids and eff_demand is not None:
-        out["effective_runnable_demand"] = max(0, int(eff_demand) - len(blocked_ids))
-    return out
+    findings = [p for item in (sentinel_res.get("findings") or ()) if (p := _prune_after_supervision_item(item, ctx)) is not None]
+    return _format_filtered_sentinel(sentinel_res, findings, ctx)
 
 
 def _tally_done_records(records, done_ids: set, skip_ids: set) -> int:
