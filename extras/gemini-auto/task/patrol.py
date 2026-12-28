@@ -36,6 +36,7 @@ from task.policy_recovery import handle_patrol_policy_taint
 from task.portfolio_patrol import run_portfolio_patrol
 from task.quota import QuotaStore, detect_quota_signal
 from task.invariants import can_reclaim_lease, load_recent_devd_sid_ts
+from task.reconciler import run_patrol_orphan_reconciler
 from task.reclamation import (
     collect_in_progress_worker_ids,
     reclaim_mission_leases, reclaim_saturated_sandbox_leases,
@@ -733,6 +734,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     _append_dispatcher_stale(store.root, health_anomalies)
     routine_pool_yield = append_routine_yield_anomaly(store.root, health_anomalies)
     spool_summary = process_spool_inbox(store.root)
+    orphan_reconciled = run_patrol_orphan_reconciler(store, tasks, client_factory)
     readiness_map = build_parity_readiness_map(snaps)
     parity = run_idle_parity_gate(store.root, snaps, opts=_resolve_parity_opts(cfg, client_factory))
     skills_sync = auto_sync_idle_sandboxes(store, snaps, opts=cfg.get("skills_sync_opts"), client_factory=client_factory)
@@ -787,6 +789,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
         "epic_gate": epic_gate,
         "primary_commit": primary_commit,
         "ci_watch": ci_watch,
+        "orphan_reconciled": orphan_reconciled,
         "spool": spool_summary,
     }
     _append_patrol_log(store.root, entry)
