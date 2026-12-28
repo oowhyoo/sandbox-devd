@@ -333,5 +333,40 @@ class TestNorn27PrimaryCommit(unittest.TestCase):
             self.assertTrue(_should_reclaim_completed_control(role, rec, {}))
 
 
+    def test_gate_failure_dispatches_commit_worker_with_cooldown(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            root.mkdir(parents=True, exist_ok=True)
+            repo = pathlib.Path(td) / "repo"
+            _init_repo(repo, with_harness=True, harness_rc=2)
+            store = TaskStore(root=root)
+            (repo / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+            wt = prepare_mission_worktree(str(repo), "N27-GATE", root / "worktrees")
+            (root / "missions.json").write_text(
+                json.dumps({
+                    "config": {"enabled": True},
+                    "missions": [{
+                        "id": "N27-GATE",
+                        "status": "NEEDS_MERGE",
+                        "repo": str(repo),
+                        "worktree_path": wt["worktree_path"],
+                        "worktree_branch": wt["branch"],
+                        "integration": {"status": "NEEDS_MERGE", "reason": "primary_commit_harness_gate_failed"},
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            with patch("task.service.cmd_new", return_value={"ok": True, "task_id": "t_cw_gate"}) as m_new:
+                r1 = reconcile_needs_merge_missions(store)
+                r2 = reconcile_needs_merge_missions(store)
+            m_new.assert_called_once()
+            spec = m_new.call_args.args[1]
+            self.assertEqual(spec["role"], "commit_worker")
+            self.assertIn("N27-GATE", spec["prompt"])
+            self.assertEqual(len(r1["halted"]), 1)
+            self.assertEqual(r1["halted"][0]["status"], "DISPATCHED_GATE_REPAIR")
+            self.assertEqual(len(r2["skipped_cooldown"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
