@@ -8,6 +8,7 @@ from app.diag_store import extract_chat_id
 STAGGER_COOLDOWN_ALERT_THRESHOLD = 5
 STAGGER_COOLDOWN_RECENCY_SEC = 900
 CARD_SKIPPED_ALERT_THRESHOLD = 5
+UNMOUNTED_FLAGGED_GRACE_SEC = 45
 APPROVAL_QUEUE_SENTINEL_KINDS = frozenset({
     "unmounted_flagged_chat",
     "stale_flag_orphaned_card",
@@ -54,9 +55,28 @@ def _mounted_tab_keys(tabs: list) -> set:
     return mounted
 
 
-def detect_unmounted_flagged_chats(acct_name: str, st_doc: Optional[dict]) -> list:
+def _in_startup_grace(st_doc: dict, now_ts: Optional[float], grace_sec: int) -> bool:
+    if now_ts is None:
+        return False
+    raw_started = st_doc.get("started_at")
+    if isinstance(raw_started, bool) or raw_started is None:
+        return False
+    try:
+        started_at = float(raw_started)
+    except (TypeError, ValueError):
+        return False
+    if started_at <= 0:
+        return False
+    return (float(now_ts) - started_at) < grace_sec
+
+
+def detect_unmounted_flagged_chats(
+    acct_name: str,
+    st_doc: Optional[dict],
+    now_ts: Optional[float] = None,
+) -> list:
     """Detect priority>=2 flagged sidebar_hot chats missing from live tabs."""
-    if not isinstance(st_doc, dict):
+    if not isinstance(st_doc, dict) or _in_startup_grace(st_doc, now_ts, UNMOUNTED_FLAGGED_GRACE_SEC):
         return []
     hot = st_doc.get("sidebar_hot") if isinstance(st_doc.get("sidebar_hot"), list) else []
     if not hot:

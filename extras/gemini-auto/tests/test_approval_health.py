@@ -8,6 +8,7 @@ from task.approval_health import (
     CARD_SKIPPED_ALERT_THRESHOLD,
     STAGGER_COOLDOWN_ALERT_THRESHOLD,
     STAGGER_COOLDOWN_RECENCY_SEC,
+    UNMOUNTED_FLAGGED_GRACE_SEC,
     collect_approval_diag_anomalies,
     detect_approval_queue_findings,
     detect_unmounted_flagged_chats,
@@ -61,6 +62,46 @@ class UnmountedFlaggedChatTests(unittest.TestCase):
         self.assertEqual(len(anoms), 1)
         self.assertEqual(anoms[0]["count"], 1)
         self.assertEqual(anoms[0]["chat_ids"], ["deadbeef00001111"])
+
+    def test_suppresses_within_startup_grace_window(self):
+        now_ts = 1_700_000_000.0
+        self.assertEqual(UNMOUNTED_FLAGGED_GRACE_SEC, 45)
+        for age_sec in (0.0, 13.0, UNMOUNTED_FLAGGED_GRACE_SEC - 0.1):
+            st_doc = {
+                "started_at": now_ts - age_sec,
+                "sidebar_hot": [{"chat_id": "ea9937614884af7b", "priority": 2}],
+                "tabs": [{"url": "https://gemini.google.com/app", "role": "PASSIVE"}],
+            }
+            self.assertEqual(detect_unmounted_flagged_chats("pro01", st_doc, now_ts=now_ts), [])
+
+    def test_detects_after_startup_grace_window(self):
+        now_ts = 1_700_000_000.0
+        for age_sec in (UNMOUNTED_FLAGGED_GRACE_SEC, 60.0):
+            st_doc = {
+                "started_at": now_ts - age_sec,
+                "sidebar_hot": [{"chat_id": "ea9937614884af7b", "priority": 2}],
+                "tabs": [{"url": "https://gemini.google.com/app", "role": "PASSIVE"}],
+            }
+            anoms = detect_unmounted_flagged_chats("pro01", st_doc, now_ts=now_ts)
+            self.assertEqual(len(anoms), 1)
+            self.assertEqual(anoms[0]["chat_ids"], ["ea9937614884af7b"])
+
+    def test_preserves_detection_when_started_at_or_now_ts_missing(self):
+        now_ts = 1_700_000_000.0
+        base = {
+            "sidebar_hot": [{"chat_id": "ea9937614884af7b", "priority": 2}],
+            "tabs": [],
+        }
+        for st_doc, ts_arg in (
+            (dict(base), now_ts),
+            ({**base, "started_at": None}, now_ts),
+            ({**base, "started_at": "invalid"}, now_ts),
+            ({**base, "started_at": True}, now_ts),
+            ({**base, "started_at": now_ts - 5}, None),
+        ):
+            anoms = detect_unmounted_flagged_chats("pro01", st_doc, now_ts=ts_arg)
+            self.assertEqual(len(anoms), 1)
+            self.assertEqual(anoms[0]["kind"], "unmounted_flagged_chat")
 
 
 class StaleFlagDiagFilterTests(unittest.TestCase):
