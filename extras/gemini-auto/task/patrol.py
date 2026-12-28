@@ -742,7 +742,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     portfolio_patrol = _maybe_run_portfolio(store, snaps, cfg)
     runnable_demand = _count_mission_demand(store.root)[2]
     dormant_woken = wake_dormant_sandboxes(store.root, snaps, runnable_demand, opts=_resolve_dormant_wake_opts(cfg, client_factory))
-    sentinel_ctx = {"snaps": snaps, "acct_quota": acct_quota, "health_anomalies": health_anomalies, "tasks": tasks, "runnable_demand": runnable_demand}
+    sentinel_ctx = {"snaps": snaps, "acct_quota": acct_quota, "health_anomalies": health_anomalies, "tasks": tasks, "runnable_demand": runnable_demand, "submit_events": lease_gc.get("reaped")}
     sentinel_res = evaluate_l05_sentinel(store.root, sentinel_ctx)
     supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit, sentinel_res = _run_patrol_supervision(
         store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res), client_factory,

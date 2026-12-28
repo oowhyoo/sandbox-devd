@@ -47,7 +47,7 @@ class _FakeClient:
             "title": title,
             "prompt": prompt,
             "status": "RUNNING",
-            "chat_url": f"https://gemini.google.com/app/{lid}",
+            "chat_url": f"https://gemini.google.com/app/{self.state['seq']:016x}",
             "turn_seq": 1,
             "created_at": now_iso,
             "last_activity_at": now_iso,
@@ -277,7 +277,7 @@ class LeaseGCInvariantTest(unittest.TestCase):
             store, state, factory = _setup_root(root)
             now_ts = time.time()
             old_iso = _iso_offset(BLANK_TAB_ZOMBIE_SEC + 60, now_ts)
-            young_iso = _iso_offset(180, now_ts)
+            young_iso = _iso_offset(BLANK_TAB_ZOMBIE_SEC / 2, now_ts)
             stale_url = "https://gemini.google.com/app/0123456789abcdef"
 
             # Live lease.url is blank /app while task_rec.chat_url has stale /app/<sid> -> reaped

@@ -316,6 +316,56 @@
     return document.querySelector(sel);
   }
 
+  function isCanonicalChatUrl(rawUrl) {
+    const base = String(rawUrl || '').split('#')[0].split('?')[0];
+    return /\/app\/[A-Za-z0-9_-]+\/?$/.test(base);
+  }
+
+  function hasVisibleStopButton() {
+    const stopBtn = document.querySelector('gem-icon-button.send-button.stop button:not([disabled]), button.stop-button:not([disabled])');
+    return Boolean(stopBtn && !stopBtn.closest('model-response, message-actions, user-query, conversations-list'));
+  }
+
+  function isSubmitConfirmed(baseline) {
+    const ce = document.querySelector('rich-textarea [contenteditable="true"]');
+    if (!ce || _compactText(ce.textContent) === '') return true;
+    if (hasVisibleStopButton()) return true;
+    if (baseline.startedBare && isCanonicalChatUrl(location.href || '')) return true;
+    if (document.querySelectorAll('model-response').length > baseline.respCount) return true;
+    return false;
+  }
+
+  async function waitSubmitConfirmed(baseline, timeoutMs = 2500, rpcDeadlineMs = 0) {
+    let deadline = Date.now() + (Number(timeoutMs) || 2500);
+    if (rpcDeadlineMs > 0) deadline = Math.min(deadline, Number(rpcDeadlineMs));
+    while (Date.now() < deadline) {
+      if (isSubmitConfirmed(baseline)) return true;
+      await sleep(Math.min(100, Math.max(20, deadline - Date.now())));
+    }
+    return isSubmitConfirmed(baseline);
+  }
+
+  function dispatchComposerEnter() {
+    const ce = document.querySelector('rich-textarea [contenteditable="true"]');
+    if (!ce) return;
+    ce.focus();
+    const Kev = typeof KeyboardEvent === 'function' ? KeyboardEvent : Event;
+    const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+    ce.dispatchEvent(new Kev('keydown', init));
+    ce.dispatchEvent(new Kev('keypress', init));
+    ce.dispatchEvent(new Kev('keyup', init));
+  }
+
+  async function retrySubmitAction(initialBtn, baseline, confirmMs, rpcDeadlineMs) {
+    dispatchComposerEnter();
+    await sleep(60);
+    if (!isSubmitConfirmed(baseline)) {
+      const retryBtn = (await waitSubmitButton(200)) || initialBtn;
+      if (retryBtn) clickSynthetic(retryBtn);
+    }
+    return waitSubmitConfirmed(baseline, confirmMs, rpcDeadlineMs);
+  }
+
   async function actuateTurn(spec, hooks) {
     if (spec.interrupt) {
       stopGeneration();
@@ -338,8 +388,16 @@
     await sleep(110);
     const btn = await waitSubmitButton(1500);
     if (!btn) return { ok: false, code: 'ERR_SUBMIT_BUTTON_NOT_READY' };
-    if (spec.deadlineMs && Date.now() >= Number(spec.deadlineMs)) return { ok: false, code: 'ERR_RPC_DEADLINE_EXCEEDED' };
+    const rpcDeadlineMs = Number(spec.deadlineMs) || 0;
+    if (rpcDeadlineMs && Date.now() >= rpcDeadlineMs) return { ok: false, code: 'ERR_RPC_DEADLINE_EXCEEDED' };
+    const baseline = { respCount: filled.respCount, startedBare: !isCanonicalChatUrl(location.href || '') };
+    const confirmMs = Number(spec.confirmTimeoutMs) || 2500;
     clickSynthetic(btn);
+    let confirmed = await waitSubmitConfirmed(baseline, confirmMs, rpcDeadlineMs);
+    if (!confirmed) {
+      confirmed = await retrySubmitAction(btn, baseline, confirmMs, rpcDeadlineMs);
+    }
+    if (!confirmed) return { ok: false, code: 'ERR_SUBMIT_NOT_CONFIRMED' };
     activeTurnSeq = Number(spec.turnSeq) || (activeTurnSeq + 1);
     baselineRespCount = filled.respCount;
     if (hooks && typeof hooks.resetPhase === 'function') hooks.resetPhase();

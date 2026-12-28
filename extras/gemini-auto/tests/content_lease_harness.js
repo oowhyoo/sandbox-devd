@@ -53,14 +53,24 @@ function createFakeElement(tagName) {
   return el;
 }
 
-function createContentLeaseEnv({ hasComposer = true, respCount = 2, execCommandImpl = null } = {}) {
+function createContentLeaseEnv({
+  hasComposer = true,
+  respCount = 2,
+  execCommandImpl = null,
+  initialUrl = 'https://gemini.google.com/app',
+  onSubmitClick = null,
+  onComposerKeydown = null,
+  hasStopButton = false
+} = {}) {
   const ce = hasComposer ? createFakeElement('div') : null;
   const execCalls = [];
+  const state = { respCount, hasStopButton, submitClicks: 0, enterKeydowns: 0 };
 
   class FakeEvent {
     constructor(type, init = {}) {
       this.type = type;
       this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
     }
   }
   class FakeInputEvent extends FakeEvent {
@@ -70,14 +80,50 @@ function createContentLeaseEnv({ hasComposer = true, respCount = 2, execCommandI
       this.inputType = init.inputType;
     }
   }
+  class FakeKeyboardEvent extends FakeEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.key = init.key || '';
+      this.code = init.code || '';
+      this.keyCode = init.keyCode || 0;
+      this.which = init.which || 0;
+    }
+  }
+
+  if (ce) {
+    const origDispatch = ce.dispatchEvent.bind(ce);
+    ce.dispatchEvent = (ev) => {
+      origDispatch(ev);
+      if (ev && ev.type === 'keydown' && ev.key === 'Enter') {
+        state.enterKeydowns += 1;
+        if (onComposerKeydown) onComposerKeydown(ev, { ce, state, location: windowObj.location });
+      }
+      return true;
+    };
+  }
+
+  const submitBtn = {
+    tagName: 'BUTTON',
+    click() {
+      state.submitClicks += 1;
+      if (onSubmitClick) onSubmitClick(state.submitClicks, { ce, state, location: windowObj.location });
+    },
+    closest() { return null; }
+  };
+  const stopBtn = {
+    tagName: 'BUTTON',
+    closest() { return null; }
+  };
 
   const document = {
     querySelector(sel) {
       if (sel === 'rich-textarea [contenteditable="true"]') return ce;
+      if (sel.includes('send-button.submit')) return submitBtn;
+      if (sel.includes('send-button.stop')) return state.hasStopButton ? stopBtn : null;
       return null;
     },
     querySelectorAll(sel) {
-      if (sel === 'model-response') return new Array(respCount).fill({});
+      if (sel === 'model-response') return new Array(state.respCount).fill({});
       return [];
     },
     createDocumentFragment() {
@@ -108,7 +154,7 @@ function createContentLeaseEnv({ hasComposer = true, respCount = 2, execCommandI
   };
 
   const windowObj = {
-    location: { href: 'https://gemini.google.com/app' }
+    location: { href: initialUrl }
   };
   windowObj.top = windowObj;
   windowObj.window = windowObj;
@@ -120,6 +166,7 @@ function createContentLeaseEnv({ hasComposer = true, respCount = 2, execCommandI
     location: windowObj.location,
     Event: FakeEvent,
     InputEvent: FakeInputEvent,
+    KeyboardEvent: FakeKeyboardEvent,
     setTimeout,
     clearTimeout,
     Date,
@@ -141,7 +188,9 @@ function createContentLeaseEnv({ hasComposer = true, respCount = 2, execCommandI
   return {
     ctl: windowObj.__gautoLeaseCtl,
     ce,
-    execCalls
+    execCalls,
+    state,
+    location: windowObj.location
   };
 }
 
@@ -226,10 +275,66 @@ async function testEmptyAndMissingComposerRejected() {
   assert.strictEqual(missingRes.respCount, 0);
 }
 
+async function testActuateTurnConfirmsOnComposerClear() {
+  const env = createContentLeaseEnv({
+    onSubmitClick: (_n, ctx) => { ctx.ce.textContent = ''; }
+  });
+  const res = await env.ctl.actuateTurn({ prompt: 'Hello Gemini', confirmTimeoutMs: 120 });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(env.state.submitClicks, 1);
+  assert.strictEqual(env.state.enterKeydowns, 0);
+}
+
+async function testActuateTurnConfirmsOnUrlOrStopOrRespCount() {
+  // 1. Bare /app?google_abuse=... -> /app/<sid> confirms
+  const envUrl = createContentLeaseEnv({
+    initialUrl: 'https://gemini.google.com/app?google_abuse=GOOGLE_ABUSE_EXEMPTION',
+    onSubmitClick: (_n, ctx) => { ctx.location.href = 'https://gemini.google.com/app/0123456789abcdef'; }
+  });
+  assert.strictEqual((await envUrl.ctl.actuateTurn({ prompt: 'Nav test', confirmTimeoutMs: 120 })).ok, true);
+
+  // 2. Stop button visible confirms
+  const envStop = createContentLeaseEnv({
+    onSubmitClick: (_n, ctx) => { ctx.state.hasStopButton = true; }
+  });
+  assert.strictEqual((await envStop.ctl.actuateTurn({ prompt: 'Stop test', confirmTimeoutMs: 120 })).ok, true);
+
+  // 3. respCount increase confirms
+  const envResp = createContentLeaseEnv({
+    respCount: 1,
+    onSubmitClick: (_n, ctx) => { ctx.state.respCount = 2; }
+  });
+  assert.strictEqual((await envResp.ctl.actuateTurn({ prompt: 'Resp test', confirmTimeoutMs: 120 })).ok, true);
+}
+
+async function testActuateTurnRetriesOnceAndSucceedsOnRetry() {
+  const env = createContentLeaseEnv({
+    onComposerKeydown: (_ev, ctx) => { ctx.ce.textContent = ''; }
+  });
+  const res = await env.ctl.actuateTurn({ prompt: 'Retry me', confirmTimeoutMs: 80 });
+  assert.strictEqual(res.ok, true, 'Retry via Enter/secondary click should confirm submission');
+  assert.strictEqual(env.state.enterKeydowns >= 1, true, 'Should dispatch Enter key retry');
+}
+
+async function testActuateTurnFailsWithErrSubmitNotConfirmedWhenSilentNoop() {
+  const env = createContentLeaseEnv({
+    initialUrl: 'https://gemini.google.com/app?google_abuse=ABC'
+  });
+  const res = await env.ctl.actuateTurn({ prompt: 'Stuck prompt', confirmTimeoutMs: 80 });
+  assert.strictEqual(res.ok, false, 'Unconfirmed submit must fail');
+  assert.strictEqual(res.code, 'ERR_SUBMIT_NOT_CONFIRMED');
+  assert.strictEqual(env.state.submitClicks >= 2, true, 'Should retry click once before failing');
+  assert.strictEqual(env.state.enterKeydowns >= 1, true, 'Should try Enter key before failing');
+}
+
 runHarnessTests([
   ['multiline_paragraph_insertion_without_truncation', testMultilineParagraphInsertionWithoutTruncation],
   ['crlf_multiline_prompt', testCrlfMultilinePrompt],
   ['single_line_exec_command_success', testSingleLineExecCommandSuccess],
   ['single_line_silent_truncation_fallback', testSingleLineSilentTruncationFallsBackToParagraphs],
-  ['empty_and_missing_composer_rejected', testEmptyAndMissingComposerRejected]
+  ['empty_and_missing_composer_rejected', testEmptyAndMissingComposerRejected],
+  ['actuate_turn_confirms_on_composer_clear', testActuateTurnConfirmsOnComposerClear],
+  ['actuate_turn_confirms_on_url_or_stop_or_resp_count', testActuateTurnConfirmsOnUrlOrStopOrRespCount],
+  ['actuate_turn_retries_once_and_succeeds', testActuateTurnRetriesOnceAndSucceedsOnRetry],
+  ['actuate_turn_fails_err_submit_not_confirmed', testActuateTurnFailsWithErrSubmitNotConfirmedWhenSilentNoop]
 ]);

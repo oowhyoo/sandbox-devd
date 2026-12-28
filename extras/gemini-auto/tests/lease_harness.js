@@ -16,6 +16,8 @@ function createLeaseHarness() {
   const poolRecs = new Map();
   const sessionStore = { gautoLeases: {} };
   const events = [];
+  const diags = [];
+  let autoNavigateOnActuate = true;
   let actuateBehavior = () => ({ ok: true, respCountBefore: 0, baselineModeId: '797f3d0293f288ad' });
   let hubBaselineModeId = '797f3d0293f288ad';
   let waitAttachmentsBehavior = (_tabId, payload) => ({ ok: true, count: (payload.baselineCount || 0) + (payload.expectedCount || 0) });
@@ -40,7 +42,7 @@ function createLeaseHarness() {
       if (payload.type === 'LEASE_ACTUATE_TURN') {
         const res = await actuateBehavior(tabId, payload.spec);
         const t = tabFake.tabs.find((x) => x.id === tabId);
-        if (t && res?.ok && t.url.endsWith('/app')) {
+        if (autoNavigateOnActuate && t && res?.ok && t.url.endsWith('/app')) {
           t.url = `https://gemini.google.com/app/chat_for_${tabId}`;
         }
         return res;
@@ -118,6 +120,7 @@ function createLeaseHarness() {
     claimWarmTab: () => claimWarmBehavior(),
     scheduleWarmReplenish: () => { warmReplenishCalls += 1; },
     emitEvent: (kind, fields = {}) => events.push({ kind, fields }),
+    emitDiag: (kind, severity = 'warn', fields = {}) => diags.push({ kind, severity, fields }),
     markDirty: () => {},
     ensureTabInjected: async () => {}
   };
@@ -129,12 +132,14 @@ function createLeaseHarness() {
     poolRecs,
     sessionStore,
     events,
+    diags,
     cdpCalls,
     opLog,
     sentTabMessages: tabFake.sentMessages,
     advance: clock.advance,
     now: clock.now,
     setTabCaptchaConfirmed: (fn) => { tabCaptchaConfirmedFn = typeof fn === 'function' ? fn : () => Boolean(fn); },
+    setAutoNavigateOnActuate: (v) => { autoNavigateOnActuate = Boolean(v); },
     setActuateBehavior: (fn) => { actuateBehavior = fn; },
     setWaitAttachmentsBehavior: (fn) => { waitAttachmentsBehavior = fn; },
     setFileInputNodeId: (id) => { fileInputNodeId = id; },
@@ -644,5 +649,73 @@ runHarnessTests([
     h.setTabCaptchaConfirmed(true);
     const haltView = await h.leaseCtl.handleRpc('get_lease', { lease_id: lid });
     assert.strictEqual(haltView.data.lease.status, 'CAPTCHA_HALT', 'Leased tab must escalate to CAPTCHA_HALT after grace');
+  }],
+  ['create_lease_rejects_bare_app_google_abuse_idle_with_502_and_diag', async function testCreateLeaseRejectsBareAppIdle() {
+    const h = createLeaseHarness();
+    h.setAutoNavigateOnActuate(false);
+    h.setActuateBehavior((tabId) => {
+      const t = h.tabs.find((x) => x.id === tabId);
+      if (t) t.url = 'https://gemini.google.com/app?google_abuse=GOOGLE_ABUSE_EXEMPTION';
+      return { ok: true, respCountBefore: 0, baselineModeId: '797f3d0293f288ad' };
+    });
+    const timer = setInterval(() => h.advance(20000), 20);
+    let errCaught = null;
+    try {
+      await h.leaseCtl.handleRpc('create_lease', { prompt: 'Silent drop test', model: 'neon' });
+    } catch (e) {
+      errCaught = e;
+    } finally {
+      clearInterval(timer);
+    }
+    assert(errCaught && errCaught.httpStatus === 502 && errCaught.code === 'ERR_SUBMIT_NOT_CONFIRMED', 'Expected 502 ERR_SUBMIT_NOT_CONFIRMED');
+    assert.strictEqual(h.leaseCtl.getActiveCount(), 0, 'Empty tab lease must be cleaned up');
+    assert.strictEqual(h.tabs.length, 1, 'Empty tab must be closed (only hub tab remains)');
+    const d = h.diags.find((x) => x.kind === 'submit_not_confirmed');
+    assert(d && d.severity === 'warn' && d.fields.lease_id, 'Must emit submit_not_confirmed warn diag');
+  }],
+  ['create_lease_propagates_actuate_err_submit_not_confirmed_with_diag', async function testCreateLeasePropagatesActuateUnconfirmed() {
+    const h = createLeaseHarness();
+    h.setActuateBehavior(() => ({ ok: false, code: 'ERR_SUBMIT_NOT_CONFIRMED' }));
+    let errCaught = null;
+    try {
+      await h.leaseCtl.handleRpc('create_lease', { prompt: 'Actuate unconfirmed', model: 'neon' });
+    } catch (e) {
+      errCaught = e;
+    }
+    assert(errCaught && errCaught.httpStatus === 502 && errCaught.code === 'ERR_SUBMIT_NOT_CONFIRMED', 'Expected 502 ERR_SUBMIT_NOT_CONFIRMED');
+    assert.strictEqual(h.leaseCtl.getActiveCount(), 0);
+    assert.strictEqual(h.tabs.length, 1);
+    const d = h.diags.find((x) => x.kind === 'submit_not_confirmed');
+    assert(d && d.severity === 'warn', 'Must emit submit_not_confirmed diag on actuate failure');
+  }],
+  ['create_lease_allows_bare_app_when_actively_generating', async function testCreateLeaseAllowsBareAppWhenGenerating() {
+    const h = createLeaseHarness();
+    h.setAutoNavigateOnActuate(false);
+    h.setActuateBehavior((tabId) => {
+      h.poolRecs.set(tabId, {
+        url: 'https://gemini.google.com/app',
+        title: 'Gemini',
+        turnSeq: 1,
+        phase: 'RUNNING',
+        respCount: 0,
+        isGenerating: true,
+        anyPendingCard: false,
+        activeStreams: new Set(['s1'])
+      });
+      return { ok: true, respCountBefore: 0, baselineModeId: '797f3d0293f288ad' };
+    });
+    const timer = setInterval(() => h.advance(20000), 20);
+    let result = null;
+    let err = null;
+    try {
+      result = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Slow URL nav', model: 'neon' });
+    } catch (e) {
+      err = e;
+    } finally {
+      clearInterval(timer);
+    }
+    assert.strictEqual(err, null, 'Unexpected error on bare app while generating');
+    assert(result && result.httpStatus === 201 && result.data.ok === true);
+    assert.strictEqual(h.diags.filter((x) => x.kind === 'submit_not_confirmed').length, 0);
   }]
 ]);

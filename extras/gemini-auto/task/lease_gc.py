@@ -14,13 +14,14 @@ import time
 from typing import Callable, Optional
 
 from account_ctx import list_accounts
+from app.diag_store import append_diag
 from swarm.lease_client import UnixLeaseClient
 from task.mission import DEFAULT_MISSIONS_ARCHIVE_FILE, DEFAULT_MISSIONS_FILE, read_archived_missions_tail, read_missions
 from task.service import cmd_rm
 from task.store import TaskError, TaskStore, parse_iso_ts
 
 DEFAULT_LEASE_GRACE_SEC = 60.0
-BLANK_TAB_ZOMBIE_SEC = 600.0
+BLANK_TAB_ZOMBIE_SEC = 120.0
 TERMINAL_MISSION_STATES = frozenset({"DONE", "HALTED", "FAILED", "PARKED_NEEDS_DECISION", "PROMOTED", "AUTO_DROPPED"})
 NON_ACTIVE_MISSION_STATES = TERMINAL_MISSION_STATES | frozenset({"VERIFY_PENDING"})
 TERMINAL_TASK_STATES = frozenset({"DONE", "HALTED", "FAILED", "RELEASED"})
@@ -214,7 +215,8 @@ def _is_blank_tab_zombie(lease: dict, task_rec: Optional[dict], now_ts: float) -
         return False
     live_url = str(lease.get("url") or "").strip() or str(lease.get("chat_url") or "").strip()
     chat_url = live_url or str((task_rec or {}).get("chat_url") or "").strip()
-    if _APP_SID_RE.search(chat_url):
+    base_url = chat_url.split("#", 1)[0].split("?", 1)[0]
+    if _APP_SID_RE.search(base_url):
         return False
     created_ts = _lease_created_ts(lease, task_rec)
     return created_ts is not None and (now_ts - created_ts) >= BLANK_TAB_ZOMBIE_SEC
@@ -316,6 +318,8 @@ def _reconcile_account_leases(
     for lease in doc.get("leases") or []:
         reap_item, skip_item = _process_single_lease(store, client, ctx, lease, opts)
         if reap_item is not None:
+            if str(reap_item.get("reason") or "").startswith("zombie_blank_tab_"):
+                append_diag(acct.state_dir, reap_item["reason"], "warn", {"lease_id": reap_item["lease_id"], "task_id": reap_item.get("task_id", "")}, now=opts["now_ts"])
             reaped.append(reap_item)
         elif skip_item is not None:
             grace_skipped.append(skip_item)

@@ -95,7 +95,7 @@ class Norn53FixesTest(unittest.TestCase):
             store, state, factory = _setup_root(root)
             now_ts = time.time()
             old_iso = _iso_offset(650, now_ts)
-            fresh_iso = _iso_offset(120, now_ts)
+            fresh_iso = _iso_offset(60, now_ts)
             real_url = "https://gemini.google.com/app/0123456789abcdef"
 
             # 1. Critic stuck STARTING on blank /app for >=600s -> REAP

@@ -129,6 +129,28 @@
       return /\/app\/[A-Za-z0-9_-]+(?:\/?$|\?|#)/.test(String(url || ''));
     }
 
+    function hasGenerationActivity(rec, poolRec) {
+      return Boolean(
+        rec?.sawTurnActivity ||
+        poolRec?.isGenerating ||
+        (poolRec?.activeStreams && poolRec.activeStreams.size > 0) ||
+        (poolRec?.phase && poolRec.phase !== 'IDLE' && poolRec.phase !== 'STARTING') ||
+        (Number(poolRec?.respCount || 0) > Number(rec?.baselineRespCount || 0))
+      );
+    }
+
+    function failSubmitNotConfirmed(leaseId, url, title, reason) {
+      if (ctx.emitDiag) {
+        ctx.emitDiag('submit_not_confirmed', 'warn', {
+          lease_id: leaseId,
+          url: String(url || ''),
+          title: String(title || ''),
+          reason: String(reason || 'submit_not_confirmed')
+        });
+      }
+      return makeRpcError(502, 'ERR_SUBMIT_NOT_CONFIRMED', String(reason || 'prompt submit not confirmed'));
+    }
+
     function mergeChatUrl(cur, next) {
       const a = String(cur || '').trim(), b = String(next || '').trim();
       if (isCanonicalChatUrl(b)) return b;
@@ -419,17 +441,33 @@
             res = await sendTabMsg(tab.id, {
               type: 'LEASE_ACTUATE_TURN',
               spec: { turnSeq: 1, modeId, ensureTask: true, prompt, interrupt: false, deadlineMs }
-            }, 8000);
+            }, 15000);
             return res;
           } finally {
             await restoreHubMode(hubBase || res?.baselineModeId || '', modeId).catch(() => {});
           }
         });
-        if (!act?.ok) throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
+        if (!act?.ok) {
+          if (act?.code === 'ERR_SUBMIT_NOT_CONFIRMED') {
+            throw failSubmitNotConfirmed(leaseId, rec.chatUrl || hubUrl, rec.title || '', 'actuate_unconfirmed');
+          }
+          throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
+        }
 
         rec.baselineRespCount = Number(act.respCountBefore) || 0; rec.pendingTurnSeq = 0; rec.turnStartedAt = Date.now(); rec.lastActivityAt = rec.turnStartedAt; rec.dispatching = false;
-        const landedUrl = await awaitChatUrl(tab.id, true, deadlineMs).catch(() => '');
+        let landedUrl = '';
+        let awaitErr = null;
+        try {
+          landedUrl = await awaitChatUrl(tab.id, true, deadlineMs);
+        } catch (e) {
+          awaitErr = e;
+        }
         if (landedUrl) rec.chatUrl = mergeChatUrl(rec.chatUrl, landedUrl);
+        const poolRec = ctx.getPoolRec ? ctx.getPoolRec(tab.id) : null;
+        if (!isCanonicalChatUrl(rec.chatUrl) && !hasGenerationActivity(rec, poolRec)) {
+          const reason = awaitErr ? `await_chat_url_error:${String(awaitErr?.message || awaitErr)}` : 'bare_app_idle_zero_streams';
+          throw failSubmitNotConfirmed(leaseId, rec.chatUrl || landedUrl || hubUrl, rec.title || poolRec?.title || '', reason);
+        }
         if (payload.title) scheduleAsyncRename(leaseId, payload.title);
         await persistLeases();
         if (ctx.scheduleWarmReplenish) ctx.scheduleWarmReplenish();
@@ -551,13 +589,18 @@
               res = await sendTabMsg(lease.tabId, {
                 type: 'LEASE_ACTUATE_TURN',
                 spec: { turnSeq: nextSeq, modeId, ensureTask: false, prompt, interrupt: Boolean(payload.interrupt), deadlineMs }
-              }, 8000);
+              }, 15000);
               return res;
             } finally {
               if (modeId) await restoreHubMode(hubBase || res?.baselineModeId || '', modeId).catch(() => {});
             }
           });
-          if (!act?.ok) throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
+          if (!act?.ok) {
+            if (act?.code === 'ERR_SUBMIT_NOT_CONFIRMED') {
+              throw failSubmitNotConfirmed(leaseId, lease.chatUrl || '', lease.title || '', 'send_turn_unconfirmed');
+            }
+            throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
+          }
           const ts = Date.now();
           lease.model = newModel; lease.turnSeq = nextSeq; lease.baselineRespCount = Number(act.respCountBefore) || 0; lease.sawTurnActivity = false; lease.turnStartedAt = ts; lease.lastActivityAt = ts;
         } catch (err) {
