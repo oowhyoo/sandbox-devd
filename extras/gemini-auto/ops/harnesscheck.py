@@ -14,8 +14,10 @@ PIXEL_THRESHOLD_RE = re.compile(
     r"|(?:\b(?!0(?:\.0+)?\b)\d+(?:\.\d+)?\s*(?:[<>]=?|[!=]==?)\s*[a-zA-Z0-9_$.()]+\.(?:width|height|left|top|right|bottom|clientWidth|clientHeight|offsetWidth|offsetHeight)\b)"
 )
 
-MAX_PY_FILE_LINES = 800
-MAX_JS_FILE_LINES = 800
+MAX_FILE_TOKENS = 5000
+BYTES_PER_TOKEN = 4
+MAX_FILE_BYTES = MAX_FILE_TOKENS * BYTES_PER_TOKEN
+TOKEN_RATCHET_REL = "ops/file_token_ratchet.json"
 MAX_OOB_PROBE_LINES = 150
 OOB_PROBE_REL = "ops/norn_oob_probe.py"
 FORBIDDEN_OOB_IMPORT_ROOTS = frozenset({"task", "app", "swarm", "history"})
@@ -23,6 +25,7 @@ GUARDED_FILES = (
     "ops/verify-harness.sh",
     "ops/harnesscheck.py",
     "ops/norn_oob_probe.py",
+    "ops/file_token_ratchet.json",
 )
 MAX_SKILL_MD_LINES = 150
 MAX_SKILL_MD_BYTES = 12288
@@ -84,12 +87,28 @@ def calc_complexity(fn: ast.AST) -> tuple:
     return cyclo, cog, max_nest
 
 
+def _load_token_ratchet() -> dict:
+    p = REPO / TOKEN_RATCHET_REL
+    if not p.is_file():
+        return {}
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    return {k: int(v) for k, v in raw.items() if isinstance(v, int)}
+
+
+def _check_file_token_cap(rel_str: str, size_bytes: int, errs: list) -> None:
+    cap = _load_token_ratchet().get(rel_str, MAX_FILE_BYTES)
+    if size_bytes > cap:
+        errs.append(
+            f"{rel_str}: {size_bytes} B (~{size_bytes // BYTES_PER_TOKEN} tok) > cap {cap} B "
+            f"(~{cap // BYTES_PER_TOKEN} tok; standard <= {MAX_FILE_TOKENS} tok / {MAX_FILE_BYTES} B)"
+        )
+
+
 def check_python_file(path: pathlib.Path, errs: list) -> None:
-    src = path.read_text(encoding="utf-8")
-    lines = src.splitlines()
+    raw_bytes = path.read_bytes()
+    src = raw_bytes.decode("utf-8")
     rel = path.relative_to(REPO)
-    if len(lines) > MAX_PY_FILE_LINES:
-        errs.append(f"{rel}: {len(lines)} lines > {MAX_PY_FILE_LINES}")
+    _check_file_token_cap(str(rel), len(raw_bytes), errs)
     tree = ast.parse(src, filename=str(rel))
     for node in ast.walk(tree):
         if isinstance(node, ast.Global):
@@ -108,11 +127,10 @@ def check_python_file(path: pathlib.Path, errs: list) -> None:
 
 
 def check_js_file(path: pathlib.Path, require_structural: bool, errs: list) -> None:
-    src = path.read_text(encoding="utf-8")
-    lines = src.splitlines()
+    raw_bytes = path.read_bytes()
+    src = raw_bytes.decode("utf-8")
     rel = path.relative_to(REPO) if path.is_relative_to(REPO) else path.name
-    if len(lines) > MAX_JS_FILE_LINES:
-        errs.append(f"{rel}: {len(lines)} lines > {MAX_JS_FILE_LINES}")
+    _check_file_token_cap(str(rel), len(raw_bytes), errs)
     if BANNED_REGEX_RE.search(src):
         errs.append(f"{rel}: forbidden text-regex button heuristic detected (see ADR-001)")
     if PIXEL_THRESHOLD_RE.search(src):
