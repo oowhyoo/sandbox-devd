@@ -23,7 +23,7 @@ from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_wit
 from task.service import cmd_read, cmd_rm, cmd_stop
 from task.store import TaskError, TaskStore, parse_iso_ts
 
-TERMINAL_MISSION_STATUSES = frozenset({"DONE", "HALTED", "PARKED_NEEDS_DECISION", "PROMOTED", "VERIFY_PENDING", "FAILED"})
+TERMINAL_MISSION_STATUSES = frozenset({"DONE", "HALTED", "PARKED_NEEDS_DECISION", "PROMOTED", "VERIFY_PENDING", "FAILED", "PAUSED", "CANCELLED"})
 _RECLAIMABLE_SUPERSEDED_STATUSES = frozenset({"TURN_COMPLETED", "HALTED"})
 WORKER_SUBAGENT_PARK_GRACE_SEC = 480
 WORKER_ACTIVE_WORKTREE_GRACE_SEC = 300

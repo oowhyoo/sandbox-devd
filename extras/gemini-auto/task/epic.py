@@ -531,6 +531,22 @@ def _record_materialized_epic(epath: pathlib.Path, eid: str, new_ids: list, note
     return updated
 
 
+_INACTIVE_EPIC_STATUSES = frozenset({"PAUSED", "CANCELLED", "DONE", "HALTED"})
+
+
+def _assert_epic_active(store: TaskStore, eid: str, epic_snap: dict) -> None:
+    st = _s(epic_snap, "status").upper()
+    if st in _INACTIVE_EPIC_STATUSES:
+        raise TaskError("ERR_EPIC_INACTIVE", f"Epic {eid!r} is inactive (status={st})", 2)
+    source_mid = _s(epic_snap, "source_mission_id")
+    if not source_mid:
+        return
+    src = next((m for m in (read_missions_with_archive(store.root) or []) if isinstance(m, dict) and _s(m, "id") == source_mid), None)
+    src_st = _s(src, "status").upper() if src else ""
+    if src_st in _INACTIVE_EPIC_STATUSES:
+        raise TaskError("ERR_EPIC_INACTIVE", f"Epic {eid!r} source mission {source_mid!r} is inactive (status={src_st})", 2)
+
+
 def materialize_epic_plan(store: TaskStore, epic_id: str, plan: dict) -> dict:
     eid = str(epic_id or "").strip()
     if not eid:
@@ -540,6 +556,7 @@ def materialize_epic_plan(store: TaskStore, epic_id: str, plan: dict) -> dict:
     epic_snap = find_epic(read_epics(epath), eid)
     if epic_snap is None:
         raise TaskError("ERR_UNKNOWN_EPIC", f"Unknown epic {eid!r}", 2)
+    _assert_epic_active(store, eid, epic_snap)
     cards, policy = _insert_epic_children(mpath, epic_snap, plan)
     new_ids = [c["id"] for c in cards]
     updated_epic = _record_materialized_epic(epath, eid, new_ids, _s(plan, "notes"), policy=policy)

@@ -153,10 +153,11 @@ def detect_repeated_policy_tainted(
     tasks: Optional[list] = None,
     threshold: int = SENTINEL_REPEAT_THRESHOLD,
 ) -> Optional[dict]:
-    """Detect repeated POLICY_TAINTED incidents across non-DONE missions, anomalies, or active tasks."""
+    """Detect repeated POLICY_TAINTED incidents across active missions, anomalies, or active tasks."""
+    excluded = ("DONE", "PAUSED", "CANCELLED", "AUTO_DROPPED", "PARKED_NEEDS_DECISION")
     active_missions = [
         m for m in (missions or [])
-        if isinstance(m, dict) and str(m.get("status") or "").strip().upper() != "DONE"
+        if isinstance(m, dict) and str(m.get("status") or "").strip().upper() not in excluded
     ]
     hits = _collect_tainted_ids(active_missions, ("status", "notes", "verification_notes", "halt_reason", "last_halt_reason", "tags"), ("id",), "mission")
     hits.extend(_collect_tainted_ids(anomalies, ("kind", "reason", "detail"), ("task_id", "account"), "anomaly"))
@@ -186,11 +187,12 @@ def detect_repeated_zero_commit_reopens(
     missions: list,
     threshold: int = SENTINEL_REPEAT_THRESHOLD,
 ) -> Optional[dict]:
-    """Detect repeated 0-commit mission reopens across non-DONE/non-VERIFY_PENDING missions."""
+    """Detect repeated 0-commit mission reopens across active missions."""
+    excluded = ("DONE", "VERIFY_PENDING", "PAUSED", "CANCELLED", "AUTO_DROPPED", "PARKED_NEEDS_DECISION")
     total = 0
     ids = []
     for m in missions or []:
-        if not isinstance(m, dict) or str(m.get("status") or "").strip().upper() in ("DONE", "VERIFY_PENDING"):
+        if not isinstance(m, dict) or str(m.get("status") or "").strip().upper() in excluded:
             continue
         cnt = _mission_zero_commit_count(m)
         if cnt > 0:
