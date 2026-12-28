@@ -15,6 +15,7 @@ from task.sentinel import (
     filter_sentinel_after_supervision,
 )
 from task.snapshot import _build_snapshot_summary, _inspect_snapshot_sandbox
+from task.tier_quota import AccountBudget, BudgetPolicy, account_rank_key
 
 
 def _starvation_sentinel(demand: int = 2, running: int = 0, extra_findings=None) -> dict:
@@ -182,6 +183,84 @@ class Norn61SnapshotFreeSlotsTests(unittest.TestCase):
         missions = {"total": 0, "counts": {"DONE": 0, "IN_PROGRESS": 0, "PENDING": 0}}
         summary = _build_snapshot_summary(sandboxes, [], [], missions, [])
         self.assertEqual(summary["free_slots_total"], 4)
+
+
+def _idle_expiring_sentinel(account: str = "ultra", eff_demand: int = 1, extra_findings=None) -> dict:
+    findings = [
+        {"kind": "idle_expiring_quota", "account": account, "mins_to_5h_reset": 18.9, "current_pct": 11.0, "active_leases": 0},
+    ]
+    if extra_findings:
+        findings.extend(extra_findings)
+    reasons = [f["kind"] for f in findings]
+    return {
+        "triggered": True,
+        "findings": findings,
+        "reasons": reasons,
+        "trigger_reason": f"l05_sentinel:{reasons[0]}",
+        "effective_runnable_demand": eff_demand,
+    }
+
+
+class Norn63IdleExpiringAndAffinityTests(unittest.TestCase):
+    def test_prunes_idle_expiring_when_flagged_account_received_dispatch(self):
+        sentinel = _idle_expiring_sentinel(account="ultra", eff_demand=3)
+        supervised = {
+            "dispatched": [{"mission_id": "M1", "account": "ultra", "model": "helium"}],
+            "repo_blocked": [],
+        }
+        filtered = filter_sentinel_after_supervision(sentinel, supervised)
+        self.assertFalse(filtered["triggered"])
+        self.assertNotIn("idle_expiring_quota", filtered["reasons"])
+
+    def test_prunes_idle_expiring_when_remaining_unblocked_demand_is_zero(self):
+        sentinel = _idle_expiring_sentinel(account="ultra", eff_demand=2)
+        supervised = {
+            "dispatched": [{"mission_id": "M1", "account": "pro", "model": "helium"}],
+            "repo_blocked": [{"mission_id": "M2", "reason": "repo_unborn_head"}],
+        }
+        filtered = filter_sentinel_after_supervision(sentinel, supervised)
+        self.assertFalse(filtered["triggered"])
+        self.assertNotIn("idle_expiring_quota", filtered["reasons"])
+
+    def test_keeps_idle_expiring_when_other_account_dispatched_and_demand_remains(self):
+        sentinel = _idle_expiring_sentinel(account="ultra", eff_demand=3)
+        supervised = {
+            "dispatched": [{"mission_id": "M1", "account": "pro", "model": "helium"}],
+            "repo_blocked": [],
+        }
+        filtered = filter_sentinel_after_supervision(sentinel, supervised)
+        self.assertTrue(filtered["triggered"])
+        self.assertIn("idle_expiring_quota", filtered["reasons"])
+
+    def test_does_not_prune_idle_expiring_for_skipped_dry_run_or_failed_dispatch(self):
+        sentinel = _idle_expiring_sentinel(account="ultra", eff_demand=1)
+        supervised = {
+            "dispatched": [
+                {"mission_id": "M1", "account": "ultra", "dry_run": True},
+                {"mission_id": "M2", "account": "ultra", "skipped": True},
+                {"mission_id": "M3", "account": "ultra", "ok": False},
+            ],
+            "repo_blocked": [],
+        }
+        filtered = filter_sentinel_after_supervision(sentinel, supervised)
+        self.assertTrue(filtered["triggered"])
+        self.assertIn("idle_expiring_quota", filtered["reasons"])
+
+    def test_account_rank_key_routes_helium_to_urgent_30m_elastic_ultra_ahead_of_pro(self):
+        pol = BudgetPolicy()
+        ultra_urgent = AccountBudget(name="ultra", current_pct=11.0, mins_to_5h_reset=18.9, tier_weight=5.0)
+        pro_later = AccountBudget(name="pro", current_pct=54.0, mins_to_5h_reset=80.9, tier_weight=1.0)
+        ranked = sorted([pro_later, ultra_urgent], key=lambda a: account_rank_key(a, "helium", pol))
+        self.assertEqual([a.name for a in ranked], ["ultra", "pro"])
+        self.assertEqual(account_rank_key(ultra_urgent, "helium", pol)[3], 0)
+
+    def test_account_rank_key_keeps_pro_affinity_when_elastic_ultra_over_30m(self):
+        pol = BudgetPolicy()
+        ultra_non_urgent = AccountBudget(name="ultra", current_pct=11.0, mins_to_5h_reset=45.0, tier_weight=5.0)
+        pro_later = AccountBudget(name="pro", current_pct=54.0, mins_to_5h_reset=80.9, tier_weight=1.0)
+        ranked = sorted([ultra_non_urgent, pro_later], key=lambda a: account_rank_key(a, "helium", pol))
+        self.assertEqual([a.name for a in ranked], ["pro", "ultra"])
+        self.assertEqual(account_rank_key(ultra_non_urgent, "helium", pol)[3], 1)
 
 
 if __name__ == "__main__":

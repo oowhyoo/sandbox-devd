@@ -386,16 +386,30 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
     }
 
 
-def _has_fresh_worker_dispatch(supervised: Optional[dict]) -> bool:
+def _fresh_worker_dispatches(supervised: Optional[dict]) -> list:
     if not isinstance(supervised, dict):
-        return False
+        return []
+    out = []
     for d in supervised.get("dispatched") or ():
         if not isinstance(d, dict) or d.get("skipped") or d.get("dry_run"):
             continue
         if d.get("ok") is False or d.get("triggered") is False:
             continue
-        return True
-    return False
+        out.append(d)
+    return out
+
+
+def _has_fresh_worker_dispatch(supervised: Optional[dict]) -> bool:
+    return bool(_fresh_worker_dispatches(supervised))
+
+
+def _prune_idle_expiring_finding(item: object, dispatched_accounts: set, demand_exhausted: bool) -> Optional[object]:
+    if not isinstance(item, dict) or item.get("kind") != "idle_expiring_quota":
+        return item
+    acct = str(item.get("account") or "").strip()
+    if (acct and acct in dispatched_accounts) or demand_exhausted:
+        return None
+    return item
 
 
 def _prune_starvation_finding(item: object, has_worker_dispatch: bool, blocked_ids: set) -> Optional[object]:
@@ -451,26 +465,42 @@ def resolve_logged_runnable_demand(entry: dict) -> int:
     return int(entry.get("runnable_demand") or 0)
 
 
-def _prune_after_supervision_item(item: object, fresh_ids: set, has_worker_dispatch: bool, blocked_ids: set) -> Optional[object]:
+def _prune_after_supervision_item(
+    item: object,
+    fresh_ids: set,
+    has_worker_dispatch: bool,
+    blocked_ids: set,
+    dispatched_accounts: set,
+    demand_exhausted: bool,
+) -> Optional[object]:
     pruned = _prune_deadlock_finding(item, fresh_ids) if fresh_ids else item
-    return _prune_starvation_finding(pruned, has_worker_dispatch, blocked_ids)
+    pruned = _prune_starvation_finding(pruned, has_worker_dispatch, blocked_ids)
+    return _prune_idle_expiring_finding(pruned, dispatched_accounts, demand_exhausted)
 
 
 def filter_sentinel_after_supervision(sentinel_res: Optional[dict], supervised: Optional[dict]) -> Optional[dict]:
-    """Prune resolved verify_pending_critic_deadlock and concurrency_starvation findings after supervision."""
+    """Prune resolved deadlock, starvation, and idle_expiring_quota findings after supervision."""
     if not isinstance(sentinel_res, dict) or not isinstance(supervised, dict):
         return sentinel_res
     fresh_ids = _freshly_dispatched_critic_ids(supervised)
-    has_worker_dispatch = _has_fresh_worker_dispatch(supervised)
+    dispatches = _fresh_worker_dispatches(supervised)
+    has_worker_dispatch = bool(dispatches)
+    dispatched_accounts = {str(d.get("account") or "").strip() for d in dispatches if str(d.get("account") or "").strip()}
     blocked_ids = _repo_blocked_mission_ids(supervised.get("repo_blocked"))
-    if not (fresh_ids or has_worker_dispatch or blocked_ids):
+    eff_demand = sentinel_res.get("effective_runnable_demand")
+    demand_exhausted = eff_demand is not None and max(0, int(eff_demand) - len(blocked_ids) - len(dispatches)) == 0
+    if not (fresh_ids or has_worker_dispatch or blocked_ids or demand_exhausted):
         return sentinel_res
     raw_findings = sentinel_res.get("findings") or ()
-    findings = [p for item in raw_findings if (p := _prune_after_supervision_item(item, fresh_ids, has_worker_dispatch, blocked_ids)) is not None]
+    findings = [
+        p
+        for item in raw_findings
+        if (p := _prune_after_supervision_item(item, fresh_ids, has_worker_dispatch, blocked_ids, dispatched_accounts, demand_exhausted)) is not None
+    ]
     reasons = [str(f["kind"]) for f in findings if isinstance(f, dict) and f.get("kind")]
     out = {**sentinel_res, "triggered": bool(findings), "findings": findings, "reasons": reasons, "trigger_reason": f"l05_sentinel:{reasons[0]}" if reasons else ""}
-    if blocked_ids and sentinel_res.get("effective_runnable_demand") is not None:
-        out["effective_runnable_demand"] = max(0, int(sentinel_res["effective_runnable_demand"]) - len(blocked_ids))
+    if blocked_ids and eff_demand is not None:
+        out["effective_runnable_demand"] = max(0, int(eff_demand) - len(blocked_ids))
     return out
 
 
