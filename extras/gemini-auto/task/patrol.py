@@ -652,9 +652,9 @@ def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_fa
     if not cfg.get("supervise"):
         return None, None, None, None, None, None, sentinel_res
     from task.epic_gate import reconcile_epics_final_gate
-    from task.primary_commit import prune_resolved_dirty_anomalies, reconcile_needs_merge_missions
+    from task.merge_queue import drain_merge_queue, prune_resolved_dirty_anomalies
 
-    primary_commit = reconcile_needs_merge_missions(store, opts=cfg.get("primary_commit_opts"), client_factory=client_factory)
+    primary_commit = drain_merge_queue(store, opts=cfg.get("primary_commit_opts"), client_factory=client_factory)
     prune_resolved_dirty_anomalies(health_anomalies, primary_commit.get("committed_repos") or [])
     rot_stalls, wake_anoms = prepare_supervision_anomalies(store, health_anomalies, stuck_worker_tabs, acct_quota, client_factory)
     all_reclaimed.extend(rot_stalls)
