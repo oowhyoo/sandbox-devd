@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import ast
+import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -20,11 +22,18 @@ MAX_FILE_BYTES = MAX_FILE_TOKENS * BYTES_PER_TOKEN
 TOKEN_RATCHET_REL = "ops/file_token_ratchet.json"
 MAX_OOB_PROBE_LINES = 150
 OOB_PROBE_REL = "ops/norn_oob_probe.py"
+IMMUTABLE_EVALUATORS_REL = "ops/immutable_evaluators.sha256"
+IMMUTABLE_EVALUATOR_FILES = (
+    "ops/norn_oob_probe.py",
+    "task/meta_efficacy.py",
+)
 FORBIDDEN_OOB_IMPORT_ROOTS = frozenset({"task", "app", "swarm", "history"})
 GUARDED_FILES = (
     "ops/verify-harness.sh",
     "ops/harnesscheck.py",
     "ops/norn_oob_probe.py",
+    "ops/immutable_evaluators.sha256",
+    "task/meta_efficacy.py",
     "ops/file_token_ratchet.json",
 )
 MAX_SKILL_MD_LINES = 150
@@ -277,11 +286,62 @@ def check_oob_probe(errs: list) -> None:
             errs.append(f"task/repo_guard.py: {OOB_PROBE_REL} missing from GUARDRAIL_CONFIGS")
 
 
+def file_sha256(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_immutable_evaluators(repo: pathlib.Path, manifest_rel: str = IMMUTABLE_EVALUATORS_REL) -> list:
+    errs = []
+    manifest = repo / manifest_rel
+    if not manifest.is_file():
+        return [f"missing {manifest_rel} (update requires human-authorized guarded flow)"]
+    entries = {}
+    for idx, raw in enumerate(manifest.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0].lower()):
+            errs.append(f"{manifest_rel}:{idx}: malformed sha256 entry")
+            continue
+        entries[parts[1].strip()] = parts[0].lower()
+    for rel in IMMUTABLE_EVALUATOR_FILES:
+        if rel not in entries:
+            errs.append(f"{manifest_rel}: missing required evaluator entry {rel}")
+            continue
+        target = repo / rel
+        if not target.is_file():
+            errs.append(f"{manifest_rel}: target file missing {rel}")
+            continue
+        actual = file_sha256(target)
+        if actual != entries[rel]:
+            errs.append(
+                f"{rel}: SHA-256 mismatch (actual {actual[:12]} != manifest {entries[rel][:12]}); "
+                f"unapproved edit requires human-authorized update of {manifest_rel}"
+            )
+    return errs
+
+
+def write_immutable_evaluators_manifest(repo: pathlib.Path, manifest_rel: str = IMMUTABLE_EVALUATORS_REL) -> pathlib.Path:
+    lines = [f"{file_sha256(repo / rel)}  {rel}" for rel in IMMUTABLE_EVALUATOR_FILES]
+    manifest = repo / manifest_rel
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return manifest
+
+
 def main() -> None:
+    if "--update-evaluator-hashes" in sys.argv[1:]:
+        if os.environ.get("ALLOW_HARNESS_CONFIG_EDIT") != "1":
+            print("FAIL: --update-evaluator-hashes requires human-authorized ALLOW_HARNESS_CONFIG_EDIT=1")
+            sys.exit(2)
+        out = write_immutable_evaluators_manifest(REPO)
+        print(f"OK: updated {out.relative_to(REPO)}")
+        return
     errs = []
     check_agents_md(errs)
     check_skill_docs(errs)
     check_oob_probe(errs)
+    errs.extend(verify_immutable_evaluators(REPO))
     for p in discover_py_targets():
         check_python_file(p, errs)
     check_all_js(errs)
@@ -290,7 +350,7 @@ def main() -> None:
         for e in errs:
             print("FAIL:", e)
         sys.exit(2)
-    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, <=5000-token/20KB cap + ratchet, extension JS syntax, AGENTS.md & SKILL.md gates).")
+    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, <=5000-token/20KB cap + ratchet, immutable evaluator SHA-256, extension JS syntax, AGENTS.md & SKILL.md gates).")
 
 
 if __name__ == "__main__":

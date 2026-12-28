@@ -10,6 +10,10 @@ GUARDRAIL_CONFIGS = (
     "ops/harnesscheck",
     "ops/norn_oob_probe.py",
     "extras/gemini-auto/ops/norn_oob_probe.py",
+    "ops/immutable_evaluators.sha256",
+    "extras/gemini-auto/ops/immutable_evaluators.sha256",
+    "task/meta_efficacy.py",
+    "extras/gemini-auto/task/meta_efficacy.py",
     ".claude/settings.json",
     ".github/workflows/harness.yml",
 )
