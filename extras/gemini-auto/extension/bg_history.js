@@ -36,6 +36,8 @@
       if (!tab) {
         tab = await chrome.tabs.create({ url: targetUrl, active: false });
         historyTabId = tab.id;
+        if (ctx.tabTelemetry) ctx.tabTelemetry.noteCreated(tab.id, { eventKind: 'history_tab_created', role: 'HISTORY', origin: 'history_export', url: targetUrl, extraFields: { url: targetUrl } });
+        else if (ctx.emitEvent) ctx.emitEvent('history_tab_created', { tab_id: tab.id, role: 'HISTORY', origin: 'history_export', url_kind: targetUrl.includes('/app/') ? 'chat' : 'hub', url: targetUrl });
         await waitTabComplete(historyTabId, 18000);
       } else if ((tab.url || '').split('?')[0].replace(/\/+$/, '') !== targetUrl.replace(/\/+$/, '')) {
         await chrome.tabs.update(historyTabId, { url: targetUrl });

@@ -388,6 +388,10 @@
         }
         if (!tab) {
           tab = await chrome.tabs.create({ url: hubUrl, active: false, pinned: false });
+          if (ctx.tabTelemetry) ctx.tabTelemetry.noteCreated(tab.id, { eventKind: 'lease_tab_created', role: 'LEASED', origin: 'lease_create', url: hubUrl, extraFields: { lease_id: leaseId, url: hubUrl } });
+          else if (ctx.emitEvent) ctx.emitEvent('lease_tab_created', { tab_id: tab.id, role: 'LEASED', origin: 'lease_create', url_kind: 'hub', lease_id: leaseId, url: hubUrl });
+        } else if (ctx.tabTelemetry) {
+          ctx.tabTelemetry.noteTransition(tab.id, { role: 'LEASED', origin: 'lease_create', url: hubUrl, active: true });
         }
         const now = Date.now();
         const rec = {
@@ -475,6 +479,8 @@
         tab = await findPassiveTabByUrl(chatUrl);
         if (!tab) {
           tab = await chrome.tabs.create({ url: chatUrl, active: false, pinned: false });
+          if (ctx.tabTelemetry) ctx.tabTelemetry.noteCreated(tab.id, { eventKind: 'lease_tab_created', role: 'LEASED', origin: 'lease_attach', url: chatUrl, extraFields: { lease_id: leaseId, url: chatUrl } });
+          else if (ctx.emitEvent) ctx.emitEvent('lease_tab_created', { tab_id: tab.id, role: 'LEASED', origin: 'lease_attach', url_kind: 'chat', lease_id: leaseId, url: chatUrl });
           createdTab = true;
         }
         const now = Date.now();
@@ -580,9 +586,13 @@
         const lease = leases.get(leaseId);
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${leaseId}`);
         leases.delete(leaseId); tabToLease.delete(lease.tabId); perLeaseChain.delete(leaseId);
+        const relAge = Math.max(0, Math.round((Date.now() - (lease.createdAt || Date.now())) / 1000));
+        const relIdle = Math.max(0, Math.round((Date.now() - (lease.lastActivityAt || lease.createdAt || Date.now())) / 1000));
+        if (ctx.tabTelemetry) ctx.tabTelemetry.noteClosed(lease.tabId, { eventKind: 'lease_released', closeReason: 'lease_released', role: 'LEASED', url: lease.chatUrl || '', idleSec: relIdle, extraFields: { lease_id: leaseId, url: lease.chatUrl || '' } });
+        else ctx.emitEvent('lease_released', { tab_id: lease.tabId, role: 'LEASED', age_s: relAge, idle_s: relIdle, had_chat: Boolean((lease.chatUrl || '').includes('/app/')), close_reason: 'lease_released', lease_id: leaseId, url: lease.chatUrl || '' });
         await chrome.tabs.remove(lease.tabId).catch(() => {}); await persistLeases();
         if (ctx.scheduleWarmReplenish) ctx.scheduleWarmReplenish();
-        ctx.emitEvent('lease_released', { lease_id: leaseId, url: lease.chatUrl || '' }); ctx.markDirty();
+        ctx.markDirty();
         return { httpStatus: 200, data: { ok: true, lease_id: leaseId, chat_url: lease.chatUrl || '' } };
       });
     }
@@ -599,8 +609,11 @@
         const lastTs = Number(lease.lastActivityAt) || Number(lease.turnStartedAt) || Number(lease.createdAt) || now;
         if ((now - lastTs) < idleSec * 1000) continue;
         leases.delete(lid); tabToLease.delete(lease.tabId); perLeaseChain.delete(lid);
+        const recAge = Math.max(0, Math.round((now - (lease.createdAt || now)) / 1000));
+        const recIdle = Math.max(0, Math.round((now - lastTs) / 1000));
+        if (ctx.tabTelemetry) ctx.tabTelemetry.noteClosed(lease.tabId, { eventKind: 'lease_reclaimed', closeReason: 'lease_reclaimed', role: 'LEASED', url: lease.chatUrl || '', idleSec: recIdle, extraFields: { lease_id: lid, url: lease.chatUrl || '', idle_timeout_sec: idleSec, reason: 'idle_timeout' } });
+        else ctx.emitEvent('lease_reclaimed', { tab_id: lease.tabId, role: 'LEASED', age_s: recAge, idle_s: recIdle, had_chat: Boolean((lease.chatUrl || '').includes('/app/')), close_reason: 'lease_reclaimed', lease_id: lid, url: lease.chatUrl || '', idle_timeout_sec: idleSec, reason: 'idle_timeout' });
         await chrome.tabs.remove(lease.tabId).catch(() => {});
-        ctx.emitEvent('lease_reclaimed', { lease_id: lid, url: lease.chatUrl || '', idle_timeout_sec: idleSec, reason: 'idle_timeout' });
         reclaimed.push(lid);
       }
       if (reclaimed.length > 0) { await persistLeases(); ctx.markDirty(); }

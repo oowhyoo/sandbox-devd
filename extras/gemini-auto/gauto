@@ -17,6 +17,7 @@ for _p in (str(REPO_DIR), str(REPO_DIR / "app")):
 import account_ctx
 import gauto_ops
 from diag_store import LogQuery, format_anomaly_line, format_log_line, query_logs, recent_anomalies
+from tab_telemetry import build_tab_report, format_multi_account_report_text, format_tab_report_text
 from task.cli_ux import (
     SelfGuidingArgumentParser,
     build_capabilities_manifest,
@@ -496,6 +497,27 @@ def cmd_tabs(args) -> None:
         print(format_tabs_text(doc))
 
 
+def cmd_tab_report(args) -> None:
+    since_sec = int(args.since if args.since is not None else 86400)
+    acct_arg = str(getattr(args, "account", None) or "").strip()
+    if acct_arg.lower() == "all":
+        accounts = account_ctx.list_accounts()
+        if not accounts:
+            _fail("ERR_NO_ACCOUNT: No account sandboxes registered. Run `gauto account add <name>` first.")
+        reports = [build_tab_report(c.state_dir, since_sec=since_sec, account=c.name) for c in accounts]
+        if args.json:
+            print(json.dumps({"since_sec": since_sec, "accounts": reports}, ensure_ascii=False, indent=2))
+        else:
+            print(format_multi_account_report_text(reports))
+        return
+    ctx = _resolve_target(args)
+    rep = build_tab_report(ctx.state_dir, since_sec=since_sec, account=ctx.name)
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    else:
+        print(format_tab_report_text(rep))
+
+
 def cmd_capabilities(args, parser: argparse.ArgumentParser) -> None:
     manifest = build_capabilities_manifest(parser, "gauto", _GAUTO_CAPABILITIES_META)
     if args.json:
@@ -558,6 +580,11 @@ def build_parser():
     _add_account_flag(p_stats)
     p_stats.add_argument("--json", action="store_true", help="Output raw JSON")
 
+    p_trep = sub.add_parser("tab-report", help="Show quantitative tab telemetry, memory attribution, and churn report")
+    p_trep.add_argument("-a", "--account", default=None, help="Target Account Sandbox name or 'all'")
+    p_trep.add_argument("--since", type=parse_duration, default=86400, help="Lookback duration (default: 24h)")
+    p_trep.add_argument("--json", action="store_true", help="Output raw JSON")
+
     p_logs = sub.add_parser("logs", help="Show merged guard events and diagnostic traces")
     _add_account_flag(p_logs)
     p_logs.add_argument("-n", "--lines", type=int, default=25, help="Number of recent events")
@@ -604,6 +631,7 @@ def main(argv=None):
         "capabilities": lambda a: cmd_capabilities(a, parser),
         "stats": cmd_stats,
         "logs": cmd_logs,
+        "tab-report": cmd_tab_report,
         "shot": cmd_shot,
         "account": cmd_account,
     }

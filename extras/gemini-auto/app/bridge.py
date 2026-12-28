@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from diag_store import append_diag, prune_diag_if_needed
+from tab_telemetry import prune_telemetry_if_needed, record_bridge_telemetry
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 DEFAULT_VNC_CTL_PATH = pathlib.Path("/opt/gauto/vnc-ctl.sh")
@@ -259,6 +260,9 @@ class ExtensionBridge:
     def log_diag(self, kind: str, severity: str = "warn", **fields) -> None:
         append_diag(self.cfg.state_dir, kind, severity=severity, fields=fields)
 
+    def record_tab_telemetry(self, frame: dict, now: Optional[float] = None) -> dict:
+        return record_bridge_telemetry(self.cfg.state_dir, frame, {"mode": self.mode, "passive_guard": self.passive_guard, "ext_version": self.summary.get("ext_version")}, now=now)
+
     def write_status(self, running: bool = True) -> None:
         self.dirty, now = False, time.time()
         dto = {
@@ -449,6 +453,8 @@ class ExtensionBridge:
             self.log_event(str(msg["kind"]), **(msg.get("fields") or {}))
         elif mtype == "DIAG" and msg.get("kind"):
             self.log_diag(str(msg["kind"]), severity=str(msg.get("severity") or "warn"), **(msg.get("fields") or {}))
+        elif mtype == "TAB_TELEMETRY":
+            self.record_tab_telemetry(msg)
 
     def _fail_pending_rpcs(self) -> None:
         for fut in list(self.pending_rpcs.values()):
@@ -647,12 +653,7 @@ class ExtensionBridge:
             return await self._call_ext_rpc("warm_status", {})
         if (method, path) == ("POST", "/v1/warm/replenish"):
             if not body.get("ignore_quota") and not _is_warm_quota_routable(self.summary.get("usage")):
-                return 200, {
-                    "ok": True,
-                    "skipped": True,
-                    "reason": "quota_hot",
-                    "warm_pool": self.summary.get("warm_pool"),
-                }
+                return 200, {"ok": True, "skipped": True, "reason": "quota_hot", "warm_pool": self.summary.get("warm_pool")}
             await self._require_ws_and_env(wake=True)
             return await self._call_ext_rpc("replenish_warm", body)
         return None
@@ -724,33 +725,37 @@ class ExtensionBridge:
         finally:
             writer.close()
 
+    async def _tick_periodic_jobs(self, now: float, mono: float, timers: dict) -> None:
+        if self.ws_writer and (mono - timers["ping"]) >= self.cfg.ping_sec:
+            timers["ping"] = mono
+            try:
+                self.ws_writer.write(_encode_ws_frame(0x9, b"ping"))
+                await self.ws_writer.drain()
+            except OSError:
+                pass
+        if not self.ws_writer and (mono - timers["no_ext"]) >= 60.0:
+            timers["no_ext"] = mono
+            self.record_tab_telemetry({"sample_reason": "periodic_no_ext", "tabs": None}, now=now)
+        if (mono - timers["prune"]) >= 3600.0:
+            timers["prune"] = mono
+            prune_diag_if_needed(self.cfg.state_dir, now=now)
+            prune_telemetry_if_needed(self.cfg.state_dir, now=now)
+
     async def _housekeeping_loop(self) -> None:
-        last_ping = time.monotonic()
-        last_diag_prune = last_ping
+        m0 = time.monotonic()
+        timers = {"ping": m0, "prune": m0, "no_ext": m0}
         while not self.stopping:
-            now = time.time()
-            if self._check_control_file(now, push=True):
-                await self._send_ws_json(self._mode_frame())
+            now, mono = time.time(), time.monotonic()
+            if self._check_control_file(now, push=True): await self._send_ws_json(self._mode_frame())
             reason = self._evaluate_breaker_reason(now)
-            if reason:
-                await self._enter_standby(reason)
-            elif self.dirty:
-                self.write_status(running=True)
-            if self.ws_writer and (time.monotonic() - last_ping) >= self.cfg.ping_sec:
-                last_ping = time.monotonic()
-                try:
-                    self.ws_writer.write(_encode_ws_frame(0x9, b"ping"))
-                    await self.ws_writer.drain()
-                except OSError:
-                    pass
-            if (time.monotonic() - last_diag_prune) >= 3600.0:
-                last_diag_prune = time.monotonic()
-                prune_diag_if_needed(self.cfg.state_dir, now=now)
+            await self._enter_standby(reason) if reason else (self.write_status(running=True) if self.dirty else None)
+            await self._tick_periodic_jobs(now, mono, timers)
             await asyncio.sleep(0.35)
 
     async def serve(self) -> None:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
         prune_diag_if_needed(self.cfg.state_dir)
+        prune_telemetry_if_needed(self.cfg.state_dir)
         if self.cfg.sock_path.exists():
             self.cfg.sock_path.unlink()
         ws_srv = await asyncio.start_server(self._handle_ws_client, self.cfg.ws_host, self.cfg.ws_port)

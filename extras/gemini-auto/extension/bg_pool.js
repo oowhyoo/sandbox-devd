@@ -366,6 +366,14 @@
       }
     }
 
+    function emitTabCreated(tabId, eventKind, role, origin, url, extraFields = {}) {
+      if (ctx.tabTelemetry) ctx.tabTelemetry.noteCreated(tabId, { eventKind, role, origin, url, extraFields });
+      else ctx.emitEvent(eventKind, { ...extraFields, tab_id: tabId, role, origin, url_kind: chatIdOf(url) ? 'chat' : (isAuthUrl(url) ? 'auth' : 'hub') });
+    }
+    function emitTabClosed(tabId, eventKind, closeReason, role, url, extraFields = {}, idleSec) {
+      if (ctx.tabTelemetry) ctx.tabTelemetry.noteClosed(tabId, { eventKind, closeReason, role, url, extraFields, idleSec });
+      else ctx.emitEvent(eventKind, { ...extraFields, tab_id: tabId, role, age_s: 0, idle_s: idleSec ?? 0, had_chat: Boolean(chatIdOf(url)), close_reason: closeReason });
+    }
     async function ensureStaticFallbackTab(managed, hubUrl, staggerMs, now) {
       if (managed.length > 0 || authState === 'AUTH_REQUIRED') return null;
       if ((now - lastTabOpenTs) < staggerMs) return null;
@@ -373,7 +381,7 @@
       if (created?.id) {
         lastTabOpenTs = now;
         ensureRec(created.id, hubUrl);
-        ctx.emitEvent('fallback_tab_opened', { url: hubUrl, target_id: String(created.id) });
+        emitTabCreated(created.id, 'fallback_tab_opened', 'ORPHAN', 'fallback_hub', hubUrl, { url: hubUrl, target_id: String(created.id) });
       }
       return created;
     }
@@ -444,10 +452,10 @@
           return (pb - pa) || (gb - ga) || (hb - ha) || (ra.attachedTs - rb.attachedTs);
         });
         for (const dup of group.slice(1)) {
+          emitTabClosed(dup.id, 'duplicate_tab_closed', 'duplicate', 'PASSIVE', dup.url || '', { url: dup.url || '' });
           await chrome.tabs.remove(dup.id).catch(() => {});
           byTabId.delete(dup.id);
           closedIds.add(dup.id);
-          ctx.emitEvent('duplicate_tab_closed', { url: dup.url || '', tab_id: dup.id });
         }
       }
       return closedIds;
@@ -565,7 +573,7 @@
             if (created?.id) {
               lastTabOpenTs = now;
               ensureRec(created.id, item.url, item.label);
-              ctx.emitEvent('tab_opened', { url: item.url, label: item.label || '' });
+              emitTabCreated(created.id, 'tab_opened', 'PASSIVE', 'pool_open', item.url, { url: item.url, label: item.label || '' });
             }
             return;
           }
@@ -626,9 +634,9 @@
       for (const t of passive) {
         const r = ensureRec(t.id, t.url);
         if ((r.authRequired || isAuthUrl(t.url)) && authOkSince > 0 && (now - authOkSince) >= NON_TASK_GRACE_MS) {
+          emitTabClosed(t.id, 'stale_auth_tab_closed', 'stale_auth', 'AUTH', r.url, { url: r.url, title: r.title });
           await chrome.tabs.remove(t.id).catch(() => {});
           byTabId.delete(t.id);
-          ctx.emitEvent('stale_auth_tab_closed', { url: r.url, title: r.title });
           return;
         }
         const tabAgeMs = now - Math.max(r.attachedTs, r.navTs || 0);
@@ -637,22 +645,23 @@
         const oldestAppTabId = nonWarmLive.find((mt) => normUrl(mt.url) === hubNorm)?.id ?? null;
         const canCloseOrphanApp = nonWarmLive.length > 1 && (hasChatTab || t.id !== oldestAppTabId);
         if (canCloseOrphanApp && normUrl(r.url) === hubNorm && (!r.intendedUrl || normUrl(r.intendedUrl) === hubNorm) && !r.isGenerating && !r.anyPendingCard && r.activeStreams.size === 0 && tabAgeMs >= NON_TASK_GRACE_MS) {
+          emitTabClosed(t.id, 'orphan_hub_tab_closed', 'orphan_hub', 'ORPHAN', r.url, { url: r.url, title: r.title });
           await chrome.tabs.remove(t.id).catch(() => {});
           byTabId.delete(t.id);
-          ctx.emitEvent('orphan_hub_tab_closed', { url: r.url, title: r.title });
           return;
         }
         if (nonWarmLive.length > 1 && r.isTaskChat === false && !r.wasTaskChat && r.hasAppShell && !r.isGenerating && !r.anyPendingCard && r.sidebarPrio === 0 && normUrl(r.url) !== hubNorm && !desiredSet.has(normUrl(r.url)) && tabAgeMs >= NON_TASK_GRACE_MS) {
+          emitTabClosed(t.id, 'non_task_tab_closed', 'non_task', 'PASSIVE', r.url, { url: r.url, title: r.title });
           await chrome.tabs.remove(t.id).catch(() => {});
           byTabId.delete(t.id);
-          ctx.emitEvent('non_task_tab_closed', { url: r.url, title: r.title });
           return;
         }
         const idleBaseTs = Math.max(r.attachedTs || 0, r.navTs || 0, r.lastMutTs || 0, r.lastClickTs || 0, r.lastHotTs || 0);
         if (nonWarmLive.length > 1 && t.id !== sidebarCarrierTabId && r.hasAppShell && !r.isGenerating && !r.anyPendingCard && r.activeStreams.size === 0 && !r.captchaChallenge && r.sidebarPrio === 0 && normUrl(r.url) !== hubNorm && !desiredSet.has(normUrl(r.url)) && !desiredSet.has(normUrl(r.intendedUrl)) && (now - idleBaseTs) >= PASSIVE_IDLE_CLOSE_MS) {
+          const idleSec = Math.round((now - idleBaseTs) / 1000);
+          emitTabClosed(t.id, 'idle_passive_tab_closed', 'idle_passive', 'PASSIVE', r.url, { url: r.url, title: r.title, idle_sec: idleSec }, idleSec);
           await chrome.tabs.remove(t.id).catch(() => {});
           byTabId.delete(t.id);
-          ctx.emitEvent('idle_passive_tab_closed', { url: r.url, title: r.title, idle_sec: Math.round((now - idleBaseTs) / 1000) });
           return;
         }
       }
@@ -718,9 +727,9 @@
               for (const t of nonLeased) {
                 const r = ensureRec(t.id, t.url);
                 if ((r.authRequired || isAuthUrl(t.url)) && authOkSince > 0 && (now - authOkSince) >= NON_TASK_GRACE_MS && managed.length > 1) {
+                  emitTabClosed(t.id, 'stale_auth_tab_closed', 'stale_auth', 'AUTH', r.url, { url: r.url, title: r.title });
                   await chrome.tabs.remove(t.id).catch(() => {});
                   byTabId.delete(t.id);
-                  ctx.emitEvent('stale_auth_tab_closed', { url: r.url, title: r.title });
                   break;
                 }
               }

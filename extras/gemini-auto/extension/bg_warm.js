@@ -128,18 +128,24 @@
       stats.lastRecycleReason = reason;
       const hubId = ctx.getHubTabId ? ctx.getHubTabId() : 0;
       const canClose = prev.tabId && prev.tabId !== hubId && !ctx.isLeased(prev.tabId);
+      const ageSec = Math.max(0, Math.round((Date.now() - prev.createdAt) / 1000));
+      if (ctx.tabTelemetry) {
+        ctx.tabTelemetry.noteClosed(prev.tabId, {
+          eventKind: 'warm_tab_recycled', closeReason: 'warm_recycled', role: 'WARM', origin: 'warm_pool',
+          idleSec: ageSec, extraFields: { reason, was_ready: Boolean(prev.ready) }
+        });
+      } else {
+        ctx.emitEvent('warm_tab_recycled', {
+          tab_id: prev.tabId, role: 'WARM', origin: 'warm_pool', reason,
+          was_ready: Boolean(prev.ready), age_s: ageSec, idle_s: ageSec, had_chat: false, close_reason: 'warm_recycled'
+        });
+      }
       if (canClose) {
         const live = await chrome.tabs.get(prev.tabId).catch(() => null);
         if (live && !live.pinned) {
           await chrome.tabs.remove(prev.tabId).catch(() => {});
         }
       }
-      ctx.emitEvent('warm_tab_recycled', {
-        tab_id: prev.tabId,
-        reason,
-        was_ready: Boolean(prev.ready),
-        age_s: Math.max(0, Math.round((Date.now() - prev.createdAt) / 1000))
-      });
       await persist();
       ctx.markDirty();
     }
@@ -355,7 +361,8 @@
               lastProbeTs: 0
             };
             stats.replenishes += 1;
-            ctx.emitEvent('warm_tab_created', { tab_id: tab.id, url: targetUrl });
+            if (ctx.tabTelemetry) ctx.tabTelemetry.noteCreated(tab.id, { eventKind: 'warm_tab_created', role: 'WARM', origin: 'warm_pool', url: targetUrl, extraFields: { url: targetUrl } });
+            else ctx.emitEvent('warm_tab_created', { tab_id: tab.id, role: 'WARM', origin: 'warm_pool', url_kind: 'hub', url: targetUrl });
             await persist();
             ctx.markDirty();
           }

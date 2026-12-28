@@ -1717,7 +1717,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
                 json.dumps({
                     "running": True,
                     "auth_state": "OK",
-                    "ext_version": "4.0.31",
+                    "ext_version": "4.0.32",
                     "active_leases": 0,
                     "warm_pool": {"ready": True, "hits": 2, "misses": 0},
                 }),
@@ -1760,7 +1760,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
 
             snaps_busy = [
                 {"name": "pro", "running": True, "auth_state": "OK", "ext_version": "", "active_leases": 2, "warm_pool": None},
-                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.31", "active_leases": 0, "warm_pool": {"ready": True}},
+                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.32", "active_leases": 0, "warm_pool": {"ready": True}},
             ]
             gate_busy = run_idle_parity_gate(
                 root, snaps_busy, opts={"auto_reload": True, "self_account": "pro01", "restart_fn": fake_restart, "now_ts": 1000}
@@ -1772,7 +1772,7 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             # 4. PB-04: self-container strictly blocks parity reload trigger even when active_leases == 0
             snaps_idle = [
                 {"name": "pro", "running": True, "auth_state": "OK", "ext_version": "", "active_leases": 0, "warm_pool": None},
-                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.31", "active_leases": 0, "warm_pool": {"ready": True}},
+                {"name": "pro01", "running": True, "auth_state": "OK", "ext_version": "4.0.32", "active_leases": 0, "warm_pool": {"ready": True}},
             ]
             gate_self = run_idle_parity_gate(
                 root, snaps_idle, opts={"auto_reload": True, "self_account": "pro", "restart_fn": fake_restart, "now_ts": 1000}

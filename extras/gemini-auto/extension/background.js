@@ -1,4 +1,4 @@
-importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history.js', 'bg_usage.js');
+importScripts('bg_ui.js', 'bg_tab_telemetry.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'bg_lease.js', 'bg_history.js', 'bg_usage.js');
 
 (() => {
   'use strict';
@@ -39,11 +39,7 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
 
   const ui = self.GautoUI.createForegroundUI();
   const sidenavBackoff = self.GautoUI.createSidenavBackoff();
-  let pool = null;
-  let warmCtl = null;
-  let leaseCtl = null;
-  let historyCtl = null;
-  let usageCtl = null;
+  let pool = null, warmCtl = null, leaseCtl = null, historyCtl = null, usageCtl = null, tabTelemetry = null;
 
   const ctx = {
     getMode: () => serverMode,
@@ -80,6 +76,10 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
     scheduleWarmReplenish: () => { if (warmCtl) warmCtl.scheduleReplenish(); },
     getWarmPoolStatus: () => (warmCtl ? warmCtl.getStatus() : null),
     isHistoryTab: (tabId) => Boolean((historyCtl && historyCtl.isHistoryTab(tabId)) || (usageCtl && usageCtl.isUsageTab(tabId))),
+    isHistoryOnlyTab: (tabId) => Boolean(historyCtl && historyCtl.isHistoryTab(tabId)),
+    isUsageTab: (tabId) => Boolean(usageCtl && usageCtl.isUsageTab(tabId)),
+    getExtVersion: () => EXT_VERSION,
+    sendTabTelemetry: (frame) => sendBridgeFrame(frame),
     getCachedUsage: () => (usageCtl ? usageCtl.getCachedUsage() : null),
     getLeaseIdForTab: (tabId) => (leaseCtl ? leaseCtl.getLeaseIdForTab(tabId) : ''),
     getLeaseChatUrlForTab: (tabId) => (leaseCtl ? leaseCtl.getLeaseChatUrlForTab(tabId) : ''),
@@ -103,10 +103,9 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
     }
   };
 
-  pool = self.GautoPool.createPoolController(ctx);
-  warmCtl = self.GautoWarm ? self.GautoWarm.createWarmController(ctx) : null;
-  leaseCtl = self.GautoLease.createLeaseController(ctx, ui);
-  historyCtl = self.GautoHistory.createHistoryController(ctx, ui);
+  tabTelemetry = ctx.tabTelemetry = self.GautoTabTelemetry ? self.GautoTabTelemetry.createTabTelemetry(ctx) : null;
+  pool = self.GautoPool.createPoolController(ctx); warmCtl = self.GautoWarm ? self.GautoWarm.createWarmController(ctx) : null;
+  leaseCtl = self.GautoLease.createLeaseController(ctx, ui); historyCtl = self.GautoHistory.createHistoryController(ctx, ui);
   usageCtl = self.GautoUsage ? self.GautoUsage.createUsageController(ctx) : null;
 
   function sendBridgeFrame(doc) {
@@ -582,8 +581,9 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
     if (settings.enabled && changeInfo.status === 'complete') chrome.tabs.sendMessage(tabId, { type: 'GAA_SCAN', reason: 'tabUpdated' }).catch(() => {});
   });
 
+  if (chrome.tabs.onCreated) chrome.tabs.onCreated.addListener((t) => { if (serverRole && tabTelemetry && t?.id) tabTelemetry.noteTransition(t.id, { url: t.pendingUrl || t.url || '' }); });
   chrome.tabs.onRemoved.addListener((tabId) => {
-    if (serverRole) { leaseCtl.onTabRemoved(tabId); historyCtl.onTabRemoved(tabId); if (warmCtl) warmCtl.onTabRemoved(tabId); pool.reconcile(); ctx.markDirty(); }
+    if (serverRole) { leaseCtl.onTabRemoved(tabId); historyCtl.onTabRemoved(tabId); if (warmCtl) warmCtl.onTabRemoved(tabId); if (tabTelemetry) tabTelemetry.onTabRemoved(tabId); pool.reconcile(); ctx.markDirty(); }
     else resetDesktopTab(tabId, true);
   });
 
@@ -759,7 +759,7 @@ importScripts('bg_ui.js', 'bg_pool_challenge.js', 'bg_pool.js', 'bg_warm.js', 'b
       setInterval(() => {
         sendBridgeFrame({ type: 'ping', ts: Date.now() });
         leaseCtl.sweepIdleLeases().catch(() => {});
-        pool.reconcile().then(() => (warmCtl ? warmCtl.reconcile() : null)).then(() => scheduleStatusPush()).catch(() => {});
+        pool.reconcile().then(() => (warmCtl ? warmCtl.reconcile() : null)).then(() => (tabTelemetry ? tabTelemetry.maybeSample() : null)).then(() => scheduleStatusPush()).catch(() => {});
       }, 1500);
     }
     connectBridge();

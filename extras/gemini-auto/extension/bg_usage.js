@@ -79,9 +79,12 @@
       let tabId = 0;
       try {
         const origin = ctx.getAppOrigin();
-        const tab = await chrome.tabs.create({ url: `${origin}/usage`, active: false });
+        const usageUrl = `${origin}/usage`;
+        const tab = await chrome.tabs.create({ url: usageUrl, active: false });
         tabId = tab.id;
         usageTabId = tabId;
+        if (ctx.tabTelemetry) ctx.tabTelemetry.noteCreated(tabId, { eventKind: 'usage_tab_created', role: 'USAGE', origin: 'usage_probe', url: usageUrl, extraFields: { url: usageUrl } });
+        else if (ctx.emitEvent) ctx.emitEvent('usage_tab_created', { tab_id: tabId, role: 'USAGE', origin: 'usage_probe', url_kind: 'other', url: usageUrl });
         await waitTabComplete(tabId, 18000);
         await ctx.ensureTabInjected(tabId);
         const res = await pollUsageSnapshot(tabId, 12000);
@@ -103,7 +106,12 @@
         ctx.markDirty();
         return { httpStatus: 200, data: { ok: true, cached: false, usage: cachedUsage } };
       } finally {
-        if (tabId) await chrome.tabs.remove(tabId).catch(() => {});
+        if (tabId) {
+          const uUrl = `${ctx.getAppOrigin()}/usage`;
+          if (ctx.tabTelemetry) ctx.tabTelemetry.noteClosed(tabId, { eventKind: 'usage_tab_closed', closeReason: 'usage_done', role: 'USAGE', origin: 'usage_probe', url: uUrl, extraFields: { url: uUrl } });
+          else if (ctx.emitEvent) ctx.emitEvent('usage_tab_closed', { tab_id: tabId, role: 'USAGE', origin: 'usage_probe', age_s: 0, idle_s: 0, had_chat: false, close_reason: 'usage_done', url: uUrl });
+          await chrome.tabs.remove(tabId).catch(() => {});
+        }
         usageTabId = 0;
         busy = false;
       }
