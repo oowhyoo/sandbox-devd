@@ -129,14 +129,52 @@ def _is_not_found_status(rec: dict) -> bool:
 
 
 _SPOOL_POLL_SHELL_OPS = frozenset({"run-shell", "run-argv"})
+_SPOOL_INBOX_OPS = frozenset({"write_file", "push"})
 _SPOOL_POLL_CMD_RE = re.compile(r"(?:^|[\s;&|])(?:test\s+-[a-z]|stat|ls)\b", re.IGNORECASE)
+_SPOOL_OUTBOX_DIR_RE = re.compile(r"spool/outbox(?:/|\s|$)", re.IGNORECASE)
+_SPOOL_INBOX_DIR_RE = re.compile(r"spool/inbox(?:/|\s|$)", re.IGNORECASE)
+_JSON_BASENAME_RE = re.compile(r"([^\s/\\]+\.json)\b", re.IGNORECASE)
+_SPOOL_REPEAT_POLL_MIN = 3
 _HEX_16_SID_RE = re.compile(r"^[0-9a-f]{16}$", re.IGNORECASE)
 
 
-def _is_spool_outbox_404_poll(rec: dict) -> bool:
+def _bare_json_read_target(rec: dict) -> str:
     op = str(rec.get("op") or rec.get("tool") or rec.get("cmd") or "").strip().lower()
-    path_blob = " ".join(str(rec.get(k) or "") for k in ("cmd_head", "path", "err")).replace("\\", "/").lower()
-    if "spool/outbox/" not in path_blob and not path_blob.endswith("spool/outbox"):
+    if op != "read_file" or not _is_not_found_status(rec):
+        return ""
+    raw = str(rec.get("cmd_head") or rec.get("path") or "").strip()
+    if not raw or any(ch in raw for ch in ("/", "\\", " ", "\t")):
+        return ""
+    low = raw.lower()
+    return low if low.endswith(".json") else ""
+
+
+def _collect_spool_poll_basenames(records: list) -> set:
+    inbox_jobs = set()
+    read_404_counts = {}
+    for rec in records:
+        if str(rec.get("record_kind") or "").strip() == "client_timing":
+            continue
+        op = str(rec.get("op") or rec.get("tool") or rec.get("cmd") or "").strip().lower()
+        if op in _SPOOL_INBOX_OPS:
+            blob = " ".join(str(rec.get(k) or "") for k in ("cwd", "cmd_head", "path")).replace("\\", "/").lower()
+            if _SPOOL_INBOX_DIR_RE.search(blob):
+                for m in _JSON_BASENAME_RE.finditer(blob):
+                    inbox_jobs.add(m.group(1).lower())
+        bare = _bare_json_read_target(rec)
+        if bare:
+            read_404_counts[bare] = read_404_counts.get(bare, 0) + 1
+    repeated = {name for name, cnt in read_404_counts.items() if cnt >= _SPOOL_REPEAT_POLL_MIN}
+    return inbox_jobs | repeated
+
+
+def _is_spool_outbox_404_poll(rec: dict, known_basenames: Optional[set] = None) -> bool:
+    op = str(rec.get("op") or rec.get("tool") or rec.get("cmd") or "").strip().lower()
+    path_blob = " ".join(str(rec.get(k) or "") for k in ("cwd", "cmd_head", "path", "err")).replace("\\", "/").lower()
+    if not _SPOOL_OUTBOX_DIR_RE.search(path_blob):
+        if known_basenames and op == "read_file":
+            bare = _bare_json_read_target(rec)
+            return bool(bare and bare in known_basenames)
         return False
     if op == "read_file":
         return _is_not_found_status(rec)
@@ -186,11 +224,16 @@ def collect_known_norn_sids(root: pathlib.Path) -> set:
     return sids
 
 
-def _accumulate_audit_record(summary: dict, rec: dict, allowed_sids: Optional[set] = None) -> None:
+def _accumulate_audit_record(
+    summary: dict,
+    rec: dict,
+    allowed_sids: Optional[set] = None,
+    spool_basenames: Optional[set] = None,
+) -> None:
     if str(rec.get("record_kind") or "").strip() == "client_timing":
         summary["excluded_client_timing"] += 1
         return
-    if _is_spool_outbox_404_poll(rec):
+    if _is_spool_outbox_404_poll(rec, known_basenames=spool_basenames):
         summary["spool_poll_404_count"] += 1
         return
     if allowed_sids is not None and _norm_sid(rec.get("sid")) not in allowed_sids:
@@ -234,10 +277,10 @@ def summarize_devd_audit(
     except OSError:
         return summary
     allowed = {_norm_sid(s) for s in norn_sids if _norm_sid(s)} if norn_sids is not None else None
-    for line in lines:
-        rec = _parse_audit_line(line)
-        if rec is not None:
-            _accumulate_audit_record(summary, rec, allowed_sids=allowed)
+    records = [r for r in (_parse_audit_line(line) for line in lines) if r is not None]
+    spool_basenames = _collect_spool_poll_basenames(records)
+    for rec in records:
+        _accumulate_audit_record(summary, rec, allowed_sids=allowed, spool_basenames=spool_basenames)
     analyzed = summary["records_analyzed"]
     summary["devd_error_rate"] = round(summary["nonzero_exits"] / analyzed, 4) if analyzed > 0 else 0.0
     return summary

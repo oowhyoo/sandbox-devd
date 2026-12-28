@@ -109,6 +109,118 @@ class SilentFrictionSidAndSpoolTest(unittest.TestCase):
             self.assertEqual(parsed["records_analyzed"], 3)
             self.assertEqual(parsed["nonzero_exits"], 3)
 
+    def test_bare_filename_read_file_404_spool_outbox_polls_excluded(self):
+        rows = [
+            # Explicit cwd=spool/outbox with bare cmd_head
+            {
+                "op": "read_file",
+                "cwd": "/home/u/.local/share/gemini-auto/spool/outbox",
+                "cmd_head": "cwd-only-job.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+            # spool/inbox write_file + single matching bare read_file 404
+            {
+                "op": "write_file",
+                "cwd": "~/.local/share/gemini-auto/spool/inbox",
+                "cmd_head": "overwrite inbox-job-1.json (120B)",
+                "http_status": 200,
+                "exit_code": 0,
+            },
+            {
+                "op": "read_file",
+                "cmd_head": "inbox-job-1.json",
+                "http_status": 404,
+                "exit_code": 1,
+                "err": "file not found: inbox-job-1.json",
+            },
+            # spool/inbox push + matching bare read_file 404
+            {
+                "op": "push",
+                "path": "/home/u/.local/share/gemini-auto/spool/inbox/push-job-2.json",
+                "http_status": 200,
+                "exit_code": 0,
+            },
+            {
+                "op": "read_file",
+                "cmd_head": "push-job-2.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+            # >=3 repeated bare .json read_file 404s without inbox write_file
+            {
+                "op": "read_file",
+                "cmd_head": "repeat-poll.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+            {
+                "op": "read_file",
+                "cmd_head": "repeat-poll.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+            {
+                "op": "read_file",
+                "cmd_head": "repeat-poll.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+            # Genuine single missing-file read_file 404 must still count
+            {
+                "op": "read_file",
+                "cmd_head": "package.json",
+                "http_status": 404,
+                "exit_code": 1,
+                "err": "file not found: package.json",
+            },
+            # 2 repeated bare .json 404s (<3) without inbox match must still count
+            {
+                "op": "read_file",
+                "cmd_head": "two-only.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+            {
+                "op": "read_file",
+                "cmd_head": "two-only.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+            # Non-bare path with slash must NOT match repeated bare rule even if >=3
+            {
+                "op": "read_file",
+                "cmd_head": "src/missing.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+            {
+                "op": "read_file",
+                "cmd_head": "src/missing.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+            {
+                "op": "read_file",
+                "cmd_head": "src/missing.json",
+                "http_status": 404,
+                "exit_code": 1,
+            },
+        ]
+        self.assertTrue(_is_spool_outbox_404_poll(rows[0]))
+        self.assertFalse(_is_spool_outbox_404_poll(rows[8]))
+
+        with tempfile.TemporaryDirectory() as td:
+            audit_path = pathlib.Path(td) / "audit.jsonl"
+            audit_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            parsed = summarize_devd_audit(audit_path)
+            # Excluded: cwd-only (1) + inbox write_file match (1) + push match (1) + repeat-poll (3) = 6
+            self.assertEqual(parsed["spool_poll_404_count"], 6)
+            # Analyzed: write_file (1) + push (1) + package.json (1) + two-only (2) + src/missing (3) = 8
+            self.assertEqual(parsed["records_analyzed"], 8)
+            # Nonzero exits: package.json (1) + two-only (2) + src/missing (3) = 6
+            self.assertEqual(parsed["nonzero_exits"], 6)
+
 
 class QuotaMissionStartsTtlTest(unittest.TestCase):
     def test_prune_expires_stale_mission_starts_and_prevents_overlap_dilution(self):
