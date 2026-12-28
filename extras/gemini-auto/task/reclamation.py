@@ -178,15 +178,48 @@ def looks_like_subagent_park(text: object, turn_seq: int = 1) -> bool:
     return bool(_SUBAGENT_PARK_RE.search(raw))
 
 
+def _worker_dom_liveness_reason(snap: dict) -> str:
+    if snap.get("is_generating"):
+        return "dom_is_generating"
+    if snap.get("has_pending_card"):
+        return "dom_has_pending_card"
+    if int(snap.get("active_streams") or 0) > 0:
+        return "dom_active_streams"
+    if str(snap.get("dom_state") or "").strip().upper() in ("THINKING", "TOOL_RUNNING"):
+        return "dom_active_state"
+    return ""
+
+
+def _worker_devd_liveness_reason(snap: dict, rec: dict, ref_now: float, recent_devd_sids: Optional[dict]) -> str:
+    from history.client import extract_chat_id_from_url
+
+    sid = str(rec.get("sid") or snap.get("sid") or extract_chat_id_from_url(str(snap.get("chat_url") or rec.get("chat_url") or ""))).strip().lower()
+    if not sid:
+        return ""
+    devd_sids = load_recent_devd_sid_ts(now_ts=ref_now, window_sec=WORKER_ACTIVE_WORKTREE_GRACE_SEC) if recent_devd_sids is None else recent_devd_sids
+    last_devd = devd_sids.get(sid) if isinstance(devd_sids, dict) else None
+    if last_devd is not None and (ref_now - float(last_devd)) < WORKER_ACTIVE_WORKTREE_GRACE_SEC:
+        return "recent_devd_activity"
+    return ""
+
+
+def _worker_liveness_reason(snap: dict, rec: dict, ref_now: float, recent_devd_sids: Optional[dict]) -> str:
+    return _worker_dom_liveness_reason(snap) or _worker_devd_liveness_reason(snap, rec, ref_now, recent_devd_sids)
+
+
 def worker_turn_completed_grace_reason(
     mission: dict,
     snap: dict,
     task_rec: Optional[dict] = None,
     now_ts: Optional[float] = None,
+    recent_devd_sids: Optional[dict] = None,
 ) -> str:
-    """Return a non-empty grace reason when a worker TURN_COMPLETED may be a subagent park or active worktree."""
+    """Return a non-empty grace reason when a worker TURN_COMPLETED is still live or in grace."""
     ref_now = time.time() if now_ts is None else float(now_ts)
     rec = task_rec if isinstance(task_rec, dict) else {}
+    live_reason = _worker_liveness_reason(snap, rec, ref_now, recent_devd_sids)
+    if live_reason:
+        return live_reason
     completed_ts = (
         parse_iso_ts(snap.get("turn_completed_at"))
         or parse_iso_ts(rec.get("turn_completed_at"))

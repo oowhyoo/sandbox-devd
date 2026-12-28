@@ -46,9 +46,11 @@ from task.watchers import evaluate_due_watchers
 from task.portfolio_patrol import maybe_wake_quota_harvester
 from task.protocols import build_worker_protocol_block
 from task.quota import QuotaStore
+from task.invariants import load_recent_devd_sid_ts
 from task.reclamation import (
-    build_worktree_busy_skip, reclaim_completed_mission_leases, record_mission_attempt,
-    release_superseded_task_quietly, stop_superseded_worktree_workers, worker_turn_completed_grace_reason,
+    WORKER_ACTIVE_WORKTREE_GRACE_SEC, build_worktree_busy_skip, reclaim_completed_mission_leases,
+    record_mission_attempt, release_superseded_task_quietly, stop_superseded_worktree_workers,
+    worker_turn_completed_grace_reason,
 )
 from task.router import (
     build_account_budget, build_budget_policy, collect_in_flight_leases,
@@ -233,7 +235,7 @@ def _transition_completed_mission(store: TaskStore, mission: dict, task_id: str,
     gate_res = gate_zero_commit_worktree_turn(store, mission, task_id, cfg, client_factory)
     if gate_res is not None:
         return gate_res
-    mission.update({"status": "VERIFY_PENDING", "needs_verification": True, "completed_at": utc_now_iso()})
+    mission.update({"status": "VERIFY_PENDING", "needs_verification": True, "completed_at": utc_now_iso(), "zero_commit_reopens": 0})
     clear_critic_exhausted_state(mission)
     if not cfg.dry_run and cfg.auto_release_completed:
         _release_completed_leases(store, mission, task_id, client_factory)
@@ -260,23 +262,22 @@ def _reconcile_completed_turn(store: TaskStore, doc: dict, mission: dict, cfg: D
     taint = detect_policy_tainted(ctx["latest_resp"])
     if taint:
         return recover_policy_tainted_mission(store, doc, mission, taint, ctx)
-    if worker_turn_completed_grace_reason(mission, ctx.get("snap") or {}, store.get_task(ctx["task_id"])):
+    if worker_turn_completed_grace_reason(mission, ctx.get("snap") or {}, store.get_task(ctx["task_id"]), recent_devd_sids=ctx.get("recent_devd_sids")):
         return None
     return _transition_completed_mission(store, mission, ctx["task_id"], cfg, ctx["client_factory"])
 
 
-def _reconcile_single_mission(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, client_factory: Callable) -> Optional[dict]:
-    mid = str(mission.get("id") or "")
-    task_id = str(mission.get("last_task_id") or "")
+def _reconcile_single_mission(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, runtime: dict) -> Optional[dict]:
+    mid, task_id, cf = str(mission.get("id") or ""), str(mission.get("last_task_id") or ""), runtime["client_factory"]
     if not task_id:
         return None
-    status, halt_reason, snap = _read_lease_status(store, task_id, client_factory)
+    status, halt_reason, snap = _read_lease_status(store, task_id, cf)
     if status in _RUNNING_TASK_STATES:
         return None
     if status == "TURN_COMPLETED":
-        ctx = {"client_factory": client_factory, "dry_run": cfg.dry_run, "task_id": task_id, "snap": snap, "latest_resp": str(snap.get("latest_response") or "")}
+        ctx = {"client_factory": cf, "dry_run": cfg.dry_run, "task_id": task_id, "snap": snap, "latest_resp": str(snap.get("latest_response") or ""), "recent_devd_sids": runtime.get("recent_devd_sids")}
         return _reconcile_completed_turn(store, doc, mission, cfg, ctx)
-    return _transition_non_running_mission(store, mission, (mid, task_id, status, halt_reason), cfg, client_factory)
+    return _transition_non_running_mission(store, mission, (mid, task_id, status, halt_reason), cfg, cf)
 
 
 def _reconcile_terminal_memory_outcomes(doc: dict, root: pathlib.Path, dry_run: bool) -> bool:
@@ -302,10 +303,10 @@ def reconcile_running_missions(
     client_factory: Callable = UnixLeaseClient,
 ) -> list:
     transitions = []
-    for mission in doc.get("missions") or []:
-        if not isinstance(mission, dict) or str(mission.get("status") or "").upper() != "IN_PROGRESS":
-            continue
-        tr = _reconcile_single_mission(store, doc, mission, cfg, client_factory)
+    in_prog = [m for m in doc.get("missions") or [] if isinstance(m, dict) and str(m.get("status") or "").upper() == "IN_PROGRESS"]
+    runtime = {"client_factory": client_factory, "recent_devd_sids": load_recent_devd_sid_ts(window_sec=WORKER_ACTIVE_WORKTREE_GRACE_SEC) if in_prog else {}}
+    for mission in in_prog:
+        tr = _reconcile_single_mission(store, doc, mission, cfg, runtime)
         if tr is not None:
             transitions.append(tr)
     transitions.extend(reconcile_terminal_mission_leases(store, doc, dry_run=cfg.dry_run, client_factory=client_factory))
