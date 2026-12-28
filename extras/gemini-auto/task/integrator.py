@@ -474,6 +474,25 @@ def _resolve_epic_diff(git_root: pathlib.Path, target_head: str, branch: str) ->
     return branch_head, merge_base, summary, changed
 
 
+def _find_branch_worktree(git_root: pathlib.Path, branch: str) -> Optional[pathlib.Path]:
+    proc = run_git(git_root, ["worktree", "list", "--porcelain"], check=False)
+    if proc.returncode != 0:
+        return None
+    target_ref = f"refs/heads/{branch}"
+    root_resolved = git_root.resolve()
+    cur_path: Optional[pathlib.Path] = None
+    for raw in proc.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("worktree "):
+            cur_path = pathlib.Path(line[len("worktree "):].strip())
+        elif line == f"branch {target_ref}" and cur_path is not None:
+            if cur_path.resolve() != root_resolved:
+                return cur_path
+        elif not line:
+            cur_path = None
+    return None
+
+
 def _integrate_in_ephemeral_worktree(
     git_root: pathlib.Path,
     integration_branch: str,
@@ -481,6 +500,14 @@ def _integrate_in_ephemeral_worktree(
     branch_spec: tuple,
 ) -> tuple:
     branch, merge_base, allow_guarded = branch_spec
+    holder = _find_branch_worktree(git_root, integration_branch)
+    if holder is not None:
+        if holder.is_dir():
+            st = run_git(holder, ["status", "--porcelain"], check=False)
+            if st.returncode != 0 or st.stdout.strip():
+                return False, "integration_branch_worktree_dirty", {"worktree_path": str(holder)}
+            return _try_integrate_commits(holder, target_head, branch, merge_base, allow_guarded=allow_guarded)
+        run_git(git_root, ["worktree", "prune"], check=False)
     tmp_parent = pathlib.Path(tempfile.mkdtemp(prefix="norn-epic-int-"))
     tmp_wt = tmp_parent / "wt"
     try:
