@@ -723,15 +723,14 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     pruned = cmd_prune(store, idle_spec=str(cfg.get("idle") or DEFAULT_PATROL_IDLE), client_factory=client_factory)
     pruned_ids = list(pruned.get("reclaimed_ids") or [])
     stuck_worker_ids = {str(a.get("task_id") or "") for a in stuck_worker_tabs if a.get("task_id")}
-    mission_reclaimed = _reclaim_finished_mission_leases(store, tasks, set(control_reclaimed) | set(pruned_ids), client_factory, stuck_worker_ids=stuck_worker_ids)
+    base_reclaimed = set(control_reclaimed) | set(pruned_ids)
+    mission_reclaimed = _reclaim_finished_mission_leases(store, tasks, base_reclaimed, client_factory, stuck_worker_ids=stuck_worker_ids)
     _refresh_snap_quotas(snaps, qstore, quota_hits)
-    saturated_reclaimed = reclaim_saturated_sandbox_leases(store, snaps, tasks, set(pruned_ids) | set(mission_reclaimed) | set(control_reclaimed), client_factory)
+    saturated_reclaimed = reclaim_saturated_sandbox_leases(store, snaps, tasks, base_reclaimed | set(mission_reclaimed), client_factory)
     health_anomalies.extend(halted_anomalies)
     worktrees_cleaned = _cleanup_terminal_worktrees(store.root)
-    mem_maint = run_memory_maintenance(root=store.root)
-    mem_summary = get_memory_summary(root=store.root)
-    gc_tids = list(lease_gc.get("reaped_task_ids") or [])
-    all_reclaimed = list(dict.fromkeys(gc_tids + pruned_ids + mission_reclaimed + control_reclaimed + saturated_reclaimed))
+    mem_maint, mem_summary = run_memory_maintenance(root=store.root), get_memory_summary(root=store.root)
+    all_reclaimed = list(dict.fromkeys(list(lease_gc.get("reaped_task_ids") or []) + pruned_ids + mission_reclaimed + control_reclaimed + saturated_reclaimed))
     routine_pool_yield = append_routine_yield_anomaly(store.root, health_anomalies)
     spool_summary = process_spool_inbox(store.root)
     orphan_reconciled = run_patrol_orphan_reconciler(store, tasks, client_factory)
@@ -739,11 +738,9 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     parity = run_idle_parity_gate(store.root, snaps, opts=_resolve_parity_opts(cfg, client_factory))
     skills_sync = auto_sync_idle_sandboxes(store, snaps, opts=cfg.get("skills_sync_opts"), client_factory=client_factory)
     acct_quota, pacing_summary, routing_deferrals = _build_patrol_quota_view(store.root, snaps, active_tasks=tasks)
-    portfolio_patrol = _maybe_run_portfolio(store, snaps, cfg)
-    runnable_demand = _count_mission_demand(store.root)[2]
+    portfolio_patrol, runnable_demand = _maybe_run_portfolio(store, snaps, cfg), _count_mission_demand(store.root)[2]
     dormant_woken = wake_dormant_sandboxes(store.root, snaps, runnable_demand, opts=_resolve_dormant_wake_opts(cfg, client_factory))
-    sentinel_ctx = {"snaps": snaps, "acct_quota": acct_quota, "health_anomalies": health_anomalies, "tasks": tasks, "runnable_demand": runnable_demand, "submit_events": lease_gc.get("reaped")}
-    sentinel_res = evaluate_l05_sentinel(store.root, sentinel_ctx)
+    sentinel_res = evaluate_l05_sentinel(store.root, {"snaps": snaps, "acct_quota": acct_quota, "health_anomalies": health_anomalies, "tasks": tasks, "runnable_demand": runnable_demand, "submit_events": lease_gc.get("reaped")})
     supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit, sentinel_res = _run_patrol_supervision(
         store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res), client_factory,
     )

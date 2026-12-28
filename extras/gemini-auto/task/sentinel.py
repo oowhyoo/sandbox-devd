@@ -7,17 +7,13 @@ import time
 from typing import Callable, Optional
 
 from swarm.lease_client import UnixLeaseClient
-from task.anomalies import detect_repeated_submit_unconfirmed
 from task.approval_health import detect_approval_queue_findings
 from task.critic import critic_dedup_key
 from task.mission import (
-    DEFAULT_MISSIONS_ARCHIVE_FILE,
-    DEFAULT_MISSIONS_FILE,
-    iter_archived_missions,
-    read_done_ids,
-    read_missions,
-    read_missions_with_archive,
+    DEFAULT_MISSIONS_ARCHIVE_FILE, DEFAULT_MISSIONS_FILE,
+    iter_archived_missions, read_done_ids, read_missions, read_missions_with_archive,
 )
+from task.submit_anomalies import detect_repeated_submit_unconfirmed
 from task.schedule import is_time_deferred
 from task.service import cmd_new, cmd_read
 from task.store import TaskError, TaskStore, _FileLock, find_active_task_by_role, parse_iso_ts, write_json_atomic
@@ -42,13 +38,12 @@ _ALL_CLEAR_RE = re.compile(r"\bALL_CLEAR\b", re.IGNORECASE)
 
 
 def _row_running_count(row: dict) -> int:
-    if isinstance(row.get("running"), int) and not isinstance(row.get("running"), bool):
-        return int(row["running"])
-    tasks = row.get("active_tasks") or []
-    active = sum(1 for t in tasks if isinstance(t, dict) and str(t.get("status") or "") in _RUNNING_STATES)
-    raw_disp = row.get("dispatched_count")
-    dispatched = int(raw_disp) if isinstance(raw_disp, int) and not isinstance(raw_disp, bool) and raw_disp > 0 else 0
-    return active + dispatched
+    run = row.get("running")
+    if isinstance(run, int) and not isinstance(run, bool):
+        return run
+    active = sum(1 for t in (row.get("active_tasks") or ()) if isinstance(t, dict) and str(t.get("status") or "") in _RUNNING_STATES)
+    disp = row.get("dispatched_count")
+    return active + (disp if isinstance(disp, int) and not isinstance(disp, bool) and disp > 0 else 0)
 
 
 def _load_tail_patrol_rows(root: pathlib.Path, limit: int = 10) -> list:
@@ -378,38 +373,29 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
     """Run all 0-token L0.5 deterministic efficiency sentinel checks."""
     data = ctx if isinstance(ctx, dict) else {}
     tasks, recent_rows, missions, cur_running = _resolve_sentinel_inputs(root, data)
-    snaps = data.get("snaps") or []
-    anomalies = data.get("health_anomalies") or []
+    snaps, anomalies, now_ts = data.get("snaps") or [], data.get("health_anomalies") or [], data.get("now_ts")
     eff_demand, pending_demand = _effective_demand_counts(
-        missions,
-        anomalies,
-        int(data.get("runnable_demand") or 0),
-        now_ts=data.get("now_ts"),
-        repo_blocked=data.get("repo_blocked"),
+        missions, anomalies, int(data.get("runnable_demand") or 0), now_ts=now_ts, repo_blocked=data.get("repo_blocked"),
     )
-    findings = []
-    starvation = None
+    findings, starvation = [], None
     if pending_demand > 0:
         findings.extend(detect_idle_expiring_quota(data.get("acct_quota") or {}, snaps))
         if _has_healthy_online_account(snaps):
             starvation = detect_concurrency_starvation(recent_rows, eff_demand, cur_running)
     candidates = (
         starvation,
-        detect_repeated_policy_tainted(missions, anomalies=data.get("health_anomalies") or [], tasks=tasks),
+        detect_repeated_policy_tainted(missions, anomalies=anomalies, tasks=tasks),
         detect_repeated_zero_commit_reopens(missions),
-        detect_stalled_verify_pending(root, missions, tasks, now_ts=data.get("now_ts")),
-        detect_repeated_submit_unconfirmed(root, now_ts=data.get("now_ts"), extra_events=data.get("submit_events")),
+        detect_stalled_verify_pending(root, missions, tasks, now_ts=now_ts),
+        detect_repeated_submit_unconfirmed(root, now_ts=now_ts, extra_events=data.get("submit_events")),
     )
     findings.extend(item for item in candidates if item is not None)
     findings.extend(detect_approval_queue_findings(anomalies))
     reasons = [str(f.get("kind") or "") for f in findings if f.get("kind")]
     return {
-        "triggered": bool(findings),
-        "findings": findings,
-        "reasons": reasons,
+        "triggered": bool(findings), "findings": findings, "reasons": reasons,
         "trigger_reason": f"l05_sentinel:{reasons[0]}" if reasons else "",
-        "effective_runnable_demand": int(eff_demand),
-        "effective_pending_demand": int(pending_demand),
+        "effective_runnable_demand": int(eff_demand), "effective_pending_demand": int(pending_demand),
     }
 
 

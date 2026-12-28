@@ -130,25 +130,53 @@
     }
 
     function hasGenerationActivity(rec, poolRec) {
-      return Boolean(
-        rec?.sawTurnActivity ||
-        poolRec?.isGenerating ||
-        (poolRec?.activeStreams && poolRec.activeStreams.size > 0) ||
+      return Boolean(rec?.sawTurnActivity || poolRec?.isGenerating || (poolRec?.activeStreams?.size > 0) ||
         (poolRec?.phase && poolRec.phase !== 'IDLE' && poolRec.phase !== 'STARTING') ||
-        (Number(poolRec?.respCount || 0) > Number(rec?.baselineRespCount || 0))
-      );
+        Number(poolRec?.respCount || 0) > Number(rec?.baselineRespCount || 0));
     }
 
     function failSubmitNotConfirmed(leaseId, url, title, reason) {
-      if (ctx.emitDiag) {
-        ctx.emitDiag('submit_not_confirmed', 'warn', {
-          lease_id: leaseId,
-          url: String(url || ''),
-          title: String(title || ''),
-          reason: String(reason || 'submit_not_confirmed')
-        });
-      }
+      ctx.emitDiag?.('submit_not_confirmed', 'warn', { lease_id: leaseId, url: String(url || ''), title: String(title || ''), reason: String(reason || 'submit_not_confirmed') });
       return makeRpcError(502, 'ERR_SUBMIT_NOT_CONFIRMED', String(reason || 'prompt submit not confirmed'));
+    }
+
+    function assertLeaseReady(checkCap) {
+      if (ctx.isCaptchaHalt()) throw makeRpcError(503, 'ERR_CAPTCHA_HALT', 'captcha challenge active');
+      if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(503, 'ERR_AUTH_REQUIRED', 'Google session signed out');
+      if (checkCap && (leases.size + pendingCreates.size) >= MAX_WORKER_LEASES) throw makeRpcError(429, 'ERR_LEASE_CAPACITY', 'max 5 concurrent worker leases reached');
+    }
+
+    function noteLeaseTabCreated(tabId, origin, urlKind, leaseId, url) {
+      if (ctx.tabTelemetry) ctx.tabTelemetry.noteCreated(tabId, { eventKind: 'lease_tab_created', role: 'LEASED', origin, url, extraFields: { lease_id: leaseId, url } });
+      else ctx.emitEvent?.('lease_tab_created', { tab_id: tabId, role: 'LEASED', origin, url_kind: urlKind, lease_id: leaseId, url });
+    }
+
+    function noteLeaseTabClosed(tabId, eventKind, lease, leaseId, now, lastTs, extra) {
+      const url = lease.chatUrl || '', age = Math.max(0, Math.round((now - (lease.createdAt || now)) / 1000)), idle = Math.max(0, Math.round((now - lastTs) / 1000));
+      const extraFields = { lease_id: leaseId, url, ...extra };
+      if (ctx.tabTelemetry) ctx.tabTelemetry.noteClosed(tabId, { eventKind, closeReason: eventKind, role: 'LEASED', url, idleSec: idle, extraFields });
+      else ctx.emitEvent(eventKind, { tab_id: tabId, role: 'LEASED', age_s: age, idle_s: idle, had_chat: Boolean(url.includes('/app/')), close_reason: eventKind, ...extraFields });
+    }
+
+    async function dispatchTurnActuation(tabId, leaseId, url, title, files, modeId, spec, deadlineMs, unconfirmedReason) {
+      const act = await ui.enqueue(1, async () => {
+        checkDeadline(deadlineMs);
+        const hubBase = modeId ? await readHubBaselineMode().catch(() => '') : '';
+        let res = null;
+        try {
+          await chrome.tabs.update(tabId, { active: true });
+          if (files.length > 0) await attachFilesToTab(tabId, files, deadlineMs);
+          res = await sendTabMsg(tabId, { type: 'LEASE_ACTUATE_TURN', spec }, 15000);
+          return res;
+        } finally {
+          if (modeId) await restoreHubMode(hubBase || res?.baselineModeId || '', modeId).catch(() => {});
+        }
+      });
+      if (!act?.ok) {
+        if (act?.code === 'ERR_SUBMIT_NOT_CONFIRMED') throw failSubmitNotConfirmed(leaseId, url, title, unconfirmedReason);
+        throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
+      }
+      return act;
     }
 
     function mergeChatUrl(cur, next) {
@@ -375,9 +403,7 @@
       const prompt = requirePrompt(payload.prompt);
       const files = validateUploadFiles(payload.files);
       const deadlineMs = Number(opts.deadlineMs) || 0;
-      if (ctx.isCaptchaHalt()) throw makeRpcError(503, 'ERR_CAPTCHA_HALT', 'captcha challenge active');
-      if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(503, 'ERR_AUTH_REQUIRED', 'Google session signed out');
-      if ((leases.size + pendingCreates.size) >= MAX_WORKER_LEASES) throw makeRpcError(429, 'ERR_LEASE_CAPACITY', 'max 5 concurrent worker leases reached');
+      assertLeaseReady(true);
       const leaseId = randomLeaseId();
       pendingCreates.add(leaseId);
       const hubUrl = `${ctx.getAppOrigin()}/app`;
@@ -410,8 +436,7 @@
         }
         if (!tab) {
           tab = await chrome.tabs.create({ url: hubUrl, active: false, pinned: false });
-          if (ctx.tabTelemetry) ctx.tabTelemetry.noteCreated(tab.id, { eventKind: 'lease_tab_created', role: 'LEASED', origin: 'lease_create', url: hubUrl, extraFields: { lease_id: leaseId, url: hubUrl } });
-          else if (ctx.emitEvent) ctx.emitEvent('lease_tab_created', { tab_id: tab.id, role: 'LEASED', origin: 'lease_create', url_kind: 'hub', lease_id: leaseId, url: hubUrl });
+          noteLeaseTabCreated(tab.id, 'lease_create', 'hub', leaseId, hubUrl);
         } else if (ctx.tabTelemetry) {
           ctx.tabTelemetry.noteTransition(tab.id, { role: 'LEASED', origin: 'lease_create', url: hubUrl, active: true });
         }
@@ -431,37 +456,11 @@
         checkDeadline(deadlineMs);
 
         const modeId = MODEL_MODE_IDS[model];
-        const act = await ui.enqueue(1, async () => {
-          checkDeadline(deadlineMs);
-          const hubBase = await readHubBaselineMode().catch(() => '');
-          let res = null;
-          try {
-            await chrome.tabs.update(tab.id, { active: true });
-            if (files.length > 0) await attachFilesToTab(tab.id, files, deadlineMs);
-            res = await sendTabMsg(tab.id, {
-              type: 'LEASE_ACTUATE_TURN',
-              spec: { turnSeq: 1, modeId, ensureTask: true, prompt, interrupt: false, deadlineMs }
-            }, 15000);
-            return res;
-          } finally {
-            await restoreHubMode(hubBase || res?.baselineModeId || '', modeId).catch(() => {});
-          }
-        });
-        if (!act?.ok) {
-          if (act?.code === 'ERR_SUBMIT_NOT_CONFIRMED') {
-            throw failSubmitNotConfirmed(leaseId, rec.chatUrl || hubUrl, rec.title || '', 'actuate_unconfirmed');
-          }
-          throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
-        }
+        const act = await dispatchTurnActuation(tab.id, leaseId, rec.chatUrl || hubUrl, rec.title || '', files, modeId, { turnSeq: 1, modeId, ensureTask: true, prompt, interrupt: false, deadlineMs }, deadlineMs, 'actuate_unconfirmed');
 
         rec.baselineRespCount = Number(act.respCountBefore) || 0; rec.pendingTurnSeq = 0; rec.turnStartedAt = Date.now(); rec.lastActivityAt = rec.turnStartedAt; rec.dispatching = false;
-        let landedUrl = '';
-        let awaitErr = null;
-        try {
-          landedUrl = await awaitChatUrl(tab.id, true, deadlineMs);
-        } catch (e) {
-          awaitErr = e;
-        }
+        let landedUrl = '', awaitErr = null;
+        try { landedUrl = await awaitChatUrl(tab.id, true, deadlineMs); } catch (e) { awaitErr = e; }
         if (landedUrl) rec.chatUrl = mergeChatUrl(rec.chatUrl, landedUrl);
         const poolRec = ctx.getPoolRec ? ctx.getPoolRec(tab.id) : null;
         if (!isCanonicalChatUrl(rec.chatUrl) && !hasGenerationActivity(rec, poolRec)) {
@@ -498,17 +497,14 @@
     async function attachLease(payload, opts = {}) {
       const chatUrl = normalizeChatUrl(payload.chat_url);
       const deadlineMs = Number(opts.deadlineMs) || 0;
-      if (ctx.isCaptchaHalt()) throw makeRpcError(503, 'ERR_CAPTCHA_HALT', 'captcha challenge active');
-      if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(503, 'ERR_AUTH_REQUIRED', 'Google session signed out');
+      assertLeaseReady(false);
       const existingLid = findLeaseByChatUrl(chatUrl);
       if (existingLid) {
         const dup = makeRpcError(409, 'ERR_ALREADY_LEASED', `chat_url already leased by ${existingLid}`);
         dup.existingLeaseId = existingLid;
         throw dup;
       }
-      if ((leases.size + pendingCreates.size) >= MAX_WORKER_LEASES) {
-        throw makeRpcError(429, 'ERR_LEASE_CAPACITY', 'max 5 concurrent worker leases reached');
-      }
+      assertLeaseReady(true);
       const leaseId = randomLeaseId();
       pendingCreates.add(leaseId);
       let tab = null;
@@ -517,8 +513,7 @@
         tab = await findPassiveTabByUrl(chatUrl);
         if (!tab) {
           tab = await chrome.tabs.create({ url: chatUrl, active: false, pinned: false });
-          if (ctx.tabTelemetry) ctx.tabTelemetry.noteCreated(tab.id, { eventKind: 'lease_tab_created', role: 'LEASED', origin: 'lease_attach', url: chatUrl, extraFields: { lease_id: leaseId, url: chatUrl } });
-          else if (ctx.emitEvent) ctx.emitEvent('lease_tab_created', { tab_id: tab.id, role: 'LEASED', origin: 'lease_attach', url_kind: 'chat', lease_id: leaseId, url: chatUrl });
+          noteLeaseTabCreated(tab.id, 'lease_attach', 'chat', leaseId, chatUrl);
           createdTab = true;
         }
         const now = Date.now();
@@ -567,8 +562,7 @@
       return withLeaseLock(leaseId, async () => {
         const lease = leases.get(leaseId);
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${leaseId}`);
-        if (ctx.isCaptchaHalt()) throw makeRpcError(503, 'ERR_CAPTCHA_HALT', 'captcha challenge active');
-        if (ctx.getAuthState() === 'AUTH_REQUIRED') throw makeRpcError(503, 'ERR_AUTH_REQUIRED', 'Google session signed out');
+        assertLeaseReady(false);
         const newModel = payload.model ? validateModel(payload.model) : lease.model;
         const modeId = newModel !== lease.model ? MODEL_MODE_IDS[newModel] : '';
         const nextSeq = lease.turnSeq + 1;
@@ -579,28 +573,7 @@
           const ready = await sendTabMsg(lease.tabId, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: false, timeoutMs: 12000 }, 13000);
           if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');
           checkDeadline(deadlineMs);
-          const act = await ui.enqueue(1, async () => {
-            checkDeadline(deadlineMs);
-            const hubBase = modeId ? await readHubBaselineMode().catch(() => '') : '';
-            let res = null;
-            try {
-              await chrome.tabs.update(lease.tabId, { active: true });
-              if (files.length > 0) await attachFilesToTab(lease.tabId, files, deadlineMs);
-              res = await sendTabMsg(lease.tabId, {
-                type: 'LEASE_ACTUATE_TURN',
-                spec: { turnSeq: nextSeq, modeId, ensureTask: false, prompt, interrupt: Boolean(payload.interrupt), deadlineMs }
-              }, 15000);
-              return res;
-            } finally {
-              if (modeId) await restoreHubMode(hubBase || res?.baselineModeId || '', modeId).catch(() => {});
-            }
-          });
-          if (!act?.ok) {
-            if (act?.code === 'ERR_SUBMIT_NOT_CONFIRMED') {
-              throw failSubmitNotConfirmed(leaseId, lease.chatUrl || '', lease.title || '', 'send_turn_unconfirmed');
-            }
-            throw new Error(act?.code || 'ERR_ACTUATION_FAILED');
-          }
+          const act = await dispatchTurnActuation(lease.tabId, leaseId, lease.chatUrl || '', lease.title || '', files, modeId, { turnSeq: nextSeq, modeId, ensureTask: false, prompt, interrupt: Boolean(payload.interrupt), deadlineMs }, deadlineMs, 'send_turn_unconfirmed');
           const ts = Date.now();
           lease.model = newModel; lease.turnSeq = nextSeq; lease.baselineRespCount = Number(act.respCountBefore) || 0; lease.sawTurnActivity = false; lease.turnStartedAt = ts; lease.lastActivityAt = ts;
         } catch (err) {
@@ -629,10 +602,8 @@
         const lease = leases.get(leaseId);
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${leaseId}`);
         leases.delete(leaseId); tabToLease.delete(lease.tabId); perLeaseChain.delete(leaseId);
-        const relAge = Math.max(0, Math.round((Date.now() - (lease.createdAt || Date.now())) / 1000));
-        const relIdle = Math.max(0, Math.round((Date.now() - (lease.lastActivityAt || lease.createdAt || Date.now())) / 1000));
-        if (ctx.tabTelemetry) ctx.tabTelemetry.noteClosed(lease.tabId, { eventKind: 'lease_released', closeReason: 'lease_released', role: 'LEASED', url: lease.chatUrl || '', idleSec: relIdle, extraFields: { lease_id: leaseId, url: lease.chatUrl || '' } });
-        else ctx.emitEvent('lease_released', { tab_id: lease.tabId, role: 'LEASED', age_s: relAge, idle_s: relIdle, had_chat: Boolean((lease.chatUrl || '').includes('/app/')), close_reason: 'lease_released', lease_id: leaseId, url: lease.chatUrl || '' });
+        const now = Date.now();
+        noteLeaseTabClosed(lease.tabId, 'lease_released', lease, leaseId, now, lease.lastActivityAt || lease.createdAt || now, {});
         await chrome.tabs.remove(lease.tabId).catch(() => {}); await persistLeases();
         if (ctx.scheduleWarmReplenish) ctx.scheduleWarmReplenish();
         ctx.markDirty();
@@ -652,10 +623,7 @@
         const lastTs = Number(lease.lastActivityAt) || Number(lease.turnStartedAt) || Number(lease.createdAt) || now;
         if ((now - lastTs) < idleSec * 1000) continue;
         leases.delete(lid); tabToLease.delete(lease.tabId); perLeaseChain.delete(lid);
-        const recAge = Math.max(0, Math.round((now - (lease.createdAt || now)) / 1000));
-        const recIdle = Math.max(0, Math.round((now - lastTs) / 1000));
-        if (ctx.tabTelemetry) ctx.tabTelemetry.noteClosed(lease.tabId, { eventKind: 'lease_reclaimed', closeReason: 'lease_reclaimed', role: 'LEASED', url: lease.chatUrl || '', idleSec: recIdle, extraFields: { lease_id: lid, url: lease.chatUrl || '', idle_timeout_sec: idleSec, reason: 'idle_timeout' } });
-        else ctx.emitEvent('lease_reclaimed', { tab_id: lease.tabId, role: 'LEASED', age_s: recAge, idle_s: recIdle, had_chat: Boolean((lease.chatUrl || '').includes('/app/')), close_reason: 'lease_reclaimed', lease_id: lid, url: lease.chatUrl || '', idle_timeout_sec: idleSec, reason: 'idle_timeout' });
+        noteLeaseTabClosed(lease.tabId, 'lease_reclaimed', lease, lid, now, lastTs, { idle_timeout_sec: idleSec, reason: 'idle_timeout' });
         await chrome.tabs.remove(lease.tabId).catch(() => {});
         reclaimed.push(lid);
       }
