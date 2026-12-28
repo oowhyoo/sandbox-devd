@@ -345,129 +345,6 @@ def _run_verification_gates(git_root: pathlib.Path, target_dir: pathlib.Path, cf
     return True, "", results
 
 
-def _read_commit_state(root: pathlib.Path) -> dict:
-    path = root / PRIMARY_COMMIT_STATE_FILE
-    if not path.is_file():
-        return {"repos": {}}
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(doc, dict) and isinstance(doc.get("repos"), dict):
-            return doc
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {"repos": {}}
-
-
-def _record_commit_state(root: pathlib.Path, repo_key: str, entry: dict) -> None:
-    with _FileLock(root / PRIMARY_COMMIT_LOCK_FILE):
-        state = _read_commit_state(root)
-        repos = state.setdefault("repos", {})
-        repos[repo_key] = entry
-        if len(repos) > _MAX_STATE_ENTRIES:
-            ordered = sorted(repos.items(), key=lambda kv: float(kv[1].get("ts") or 0))
-            state["repos"] = dict(ordered[-_MAX_STATE_ENTRIES:])
-        write_json_atomic(root / PRIMARY_COMMIT_STATE_FILE, state)
-
-
-def _maybe_dispatch_split_worker(
-    repo_raw: str,
-    git_root: pathlib.Path,
-    fingerprint: str,
-    metrics: dict,
-    cfg: dict,
-) -> dict:
-    store = cfg.get("store")
-    if store is None or not cfg.get("allow_split_dispatch", True):
-        return {
-            "ok": False,
-            "status": "HALTED",
-            "reason": "diff_too_large_for_auto_commit",
-            "git_root": str(git_root),
-            "fingerprint": fingerprint,
-            **metrics,
-        }
-    from task.service import cmd_new
-
-    client_factory = cfg.get("client_factory") or UnixLeaseClient
-    model = str(cfg.get("split_model") or "neon")
-    prompt = (
-        f"Analyze and split dirty primary checkout changes in {repo_raw} ({git_root}) "
-        f"into clean, logical conventional commits ({metrics['file_count']} files, "
-        f"{metrics['total_lines']} changed lines). Verify no guarded harness files or secrets "
-        "are committed, run repo tests + ./ops/verify-harness.sh, and never use --no-verify."
-    )
-    res = cmd_new(
-        store,
-        {"auto": True, "model": model, "title": f"Commit split: {git_root.name}", "role": "commit_worker", "idle": "30m", "auto_release": True, "prompt": prompt},
-        client_factory=client_factory,
-    )
-    return {
-        "ok": False,
-        "status": "DISPATCHED_SPLIT",
-        "reason": "diff_requires_split",
-        "git_root": str(git_root),
-        "fingerprint": fingerprint,
-        "task_id": str(res.get("task_id") or ""),
-        **metrics,
-    }
-
-
-def _failed_gate_tail(gates: list) -> str:
-    for g in reversed(gates or []):
-        if isinstance(g, dict) and int(g.get("returncode") or 0) != 0:
-            return str(g.get("output_tail") or "")[-300:].strip()
-    return ""
-
-
-def _maybe_dispatch_gate_repair_worker(
-    repo_raw: str,
-    git_root: pathlib.Path,
-    branch: str,
-    gate_info: dict,
-    cfg: dict,
-) -> dict:
-    reason, gates, fp = gate_info["reason"], gate_info["gates"], gate_info["fingerprint"]
-    store = cfg.get("store")
-    if store is None or not cfg.get("allow_gate_dispatch", True):
-        return _halt_result(git_root, branch, reason, {"gates": gates, "fingerprint": fp})
-    from task.service import cmd_new
-    from task.store import TaskError
-
-    blocked_ids = [str(x).strip() for x in (cfg.get("blocked_mission_ids") or []) if str(x).strip()]
-    ids_label = ", ".join(blocked_ids) if blocked_ids else "(none)"
-    tail = _failed_gate_tail(gates) or reason
-    model = str(cfg.get("gate_model") or cfg.get("split_model") or "neon")
-    prompt = (
-        f"Unblock primary checkout integration in {repo_raw} ({git_root}, branch {branch}) after {reason}. "
-        f"Blocked NEEDS_MERGE missions: {ids_label}. Gate output tail: {tail}. "
-        "Two safe options (never drop uncommitted WIP, never commit secrets/guarded harness files, never use --no-verify): "
-        "(1) If dirty files in primary checkout are unfinished WIP disjoint from the blocked mission branch(es), "
-        "run `git stash push -u -m \"norn-merge-hold\"`, integrate each blocked mission via `gtask mission integrate <id>`, "
-        "then `git stash pop` to restore WIP untouched; "
-        "(2) Otherwise fix the failing gate cleanly in primary checkout, verify tests + ./ops/verify-harness.sh, "
-        "commit cleanly, and run `gtask mission integrate <id>`."
-    )
-    try:
-        res = cmd_new(
-            store,
-            {"auto": True, "model": model, "title": f"Commit unblock: {git_root.name}", "role": "commit_worker", "idle": "30m", "auto_release": True, "prompt": prompt},
-            client_factory=cfg.get("client_factory") or UnixLeaseClient,
-        )
-    except TaskError:
-        return _halt_result(git_root, branch, reason, {"gates": gates, "fingerprint": fp})
-    return {
-        "ok": False,
-        "status": "DISPATCHED_GATE_REPAIR",
-        "reason": reason,
-        "git_root": str(git_root),
-        "branch": branch,
-        "gates": gates,
-        "fingerprint": fp,
-        "task_id": str(res.get("task_id") or ""),
-        "checked_at": utc_now_iso(),
-    }
-
-
 def _halt_result(git_root: pathlib.Path, branch: str, reason: str, extra: Optional[dict] = None) -> dict:
     out = {
         "ok": False,
@@ -571,11 +448,10 @@ def _check_size_or_gates_and_commit(
     max_lines = int(cfg.get("max_lines") or DEFAULT_MAX_AUTO_COMMIT_LINES)
     if len(candidate_files) > max_files or total_lines > max_lines:
         metrics = {"file_count": len(candidate_files), "total_lines": total_lines, "dirty_files": candidate_files[:_MAX_REPORTED_FILES]}
-        return _maybe_dispatch_split_worker(str(target_dir), git_root, fp, metrics, cfg)
+        return _halt_result(git_root, branch, "diff_too_large_for_auto_commit", {"fingerprint": fp, **metrics})
     gates_ok, gate_reason, gate_results = _run_verification_gates(git_root, target_dir, cfg)
     if not gates_ok:
-        gate_info = {"reason": gate_reason, "gates": gate_results, "fingerprint": fp}
-        return _maybe_dispatch_gate_repair_worker(str(target_dir), git_root, branch, gate_info, cfg)
+        return _halt_result(git_root, branch, gate_reason, {"gates": gate_results, "fingerprint": fp})
     cfg["_fp"] = fp
     return _execute_verified_commit(git_root, branch, candidate_files, gate_results, cfg)
 
@@ -604,134 +480,15 @@ def commit_primary_checkout(repo_raw: str, opts: Optional[dict] = None) -> dict:
     return _check_size_or_gates_and_commit(git_root, target_dir, branch, candidate_files, cfg)
 
 
-def _resolve_blocked_mission_repo(m: object, filter_repo: Optional[pathlib.Path]) -> Optional[tuple]:
-    if not isinstance(m, dict) or str(m.get("status") or "").upper() != "NEEDS_MERGE":
-        return None
-    integ = m.get("integration") if isinstance(m.get("integration"), dict) else {}
-    reason = str(integ.get("reason") or "")
-    if reason != "primary_checkout_dirty" and not reason.startswith("primary_commit_"):
-        return None
-    repo_raw = str(m.get("repo") or "").strip()
-    if not repo_raw:
-        return None
-    try:
-        git_root = ensure_git_repo(pathlib.Path(repo_raw))
-    except SwarmGitError:
-        return None
-    if filter_repo is not None and git_root.resolve() != filter_repo.resolve():
-        return None
-    return repo_raw, git_root
-
-
-def _collect_blocked_needs_merge_by_repo(missions: list, filter_repo: Optional[pathlib.Path] = None) -> dict:
-    by_repo: dict = {}
-    for m in missions or []:
-        resolved = _resolve_blocked_mission_repo(m, filter_repo)
-        if resolved is None:
-            continue
-        repo_raw, git_root = resolved
-        by_repo.setdefault(str(git_root), {"repo_raw": repo_raw, "git_root": git_root, "missions": []})["missions"].append(m)
-    return by_repo
-
-
-def _should_skip_halted_fingerprint(root: pathlib.Path, repo_key: str, fp: str, cooldown_sec: int) -> bool:
-    with _FileLock(root / PRIMARY_COMMIT_LOCK_FILE):
-        prev = _read_commit_state(root).get("repos", {}).get(repo_key)
-    if not isinstance(prev, dict):
-        return False
-    if prev.get("fingerprint") != fp or prev.get("status") not in ("HALTED", "DISPATCHED_SPLIT", "DISPATCHED_GATE_REPAIR"):
-        return False
-    return (time.time() - float(prev.get("ts") or 0)) < cooldown_sec
-
-
-def _apply_halt_to_missions_list(missions: list, id_set: set, commit_res: dict) -> bool:
-    changed = False
-    for m in missions or []:
-        if not isinstance(m, dict) or str(m.get("id") or "") not in id_set:
-            continue
-        if str(m.get("status") or "").upper() != "NEEDS_MERGE":
-            continue
-        integ = dict(m.get("integration") or {})
-        integ["primary_commit"] = commit_res
-        if commit_res.get("status") == "HALTED":
-            integ["primary_commit_halt_reason"] = str(commit_res.get("reason") or "")
-        else:
-            integ.pop("primary_commit_halt_reason", None)
-        m["integration"] = integ
-        changed = True
-    return changed
-
-
-def _annotate_missions_primary_commit_halt(root: pathlib.Path, mission_ids: list, commit_res: dict) -> None:
-    from task.mission import DEFAULT_MISSIONS_FILE, read_missions, write_missions_compacted
-
-    mpath = root / DEFAULT_MISSIONS_FILE
-    if not mpath.is_file() or not mission_ids:
-        return
-    id_set = set(mission_ids)
-    with _FileLock(mpath.with_name(".missions.lock")):
-        fresh = read_missions(mpath)
-        if fresh and _apply_halt_to_missions_list(fresh.get("missions") or [], id_set, commit_res):
-            write_missions_compacted(mpath, fresh)
-
-
-def _retry_unblocked_missions(
-    store: TaskStore,
-    missions: list,
-    commit_res: dict,
-    client_factory: Callable,
-) -> tuple:
-    from task.mission import cmd_mission
-
-    integrated_ids, still_blocked_ids = [], []
-    sha = str(commit_res.get("commit_sha") or "")
-    note = f"Auto-retried integration after primary checkout commit {sha}".strip()
-    for m in missions:
-        mid = str(m.get("id") or "").strip()
-        if not mid:
-            continue
-        res = cmd_mission(store, action="integrate", opts={"id": mid, "notes": note}, client_factory=client_factory)
-        if res.get("status") == "DONE":
-            integrated_ids.append(mid)
-        else:
-            still_blocked_ids.append({"id": mid, "reason": str((res.get("integration") or {}).get("reason") or res.get("status") or "")})
-    return integrated_ids, still_blocked_ids
-
-
 def reconcile_needs_merge_missions(
     store: TaskStore,
     opts: Optional[dict] = None,
     client_factory: Callable = UnixLeaseClient,
 ) -> dict:
-    """Auto-commit safe dirty primary checkouts blocking NEEDS_MERGE and retry integration."""
-    from task.mission import DEFAULT_MISSIONS_FILE, read_missions
+    """Backward-compatible wrapper delegating to the ADR-011 Autonomous Merge Queue."""
+    from task.merge_queue import drain_merge_queue
 
-    cfg = dict(opts) if isinstance(opts, dict) else {}
-    if cfg.get("enabled") is False:
-        return {"checked": 0, "committed_repos": [], "integrated_ids": [], "halted": [], "skipped_cooldown": []}
-    mdoc = read_missions(store.root / DEFAULT_MISSIONS_FILE) or {}
-    filter_repo = pathlib.Path(cfg["filter_repo"]) if cfg.get("filter_repo") else None
-    by_repo = _collect_blocked_needs_merge_by_repo(mdoc.get("missions") or [], filter_repo=filter_repo)
-    cooldown = int(cfg.get("cooldown_sec") if cfg.get("cooldown_sec") is not None else DEFAULT_HALT_COOLDOWN_SEC)
-    out = {"checked": len(by_repo), "committed_repos": [], "integrated_ids": [], "still_blocked": [], "halted": [], "skipped_cooldown": []}
-    for repo_key, group in by_repo.items():
-        fp = compute_dirty_tree_fingerprint(group["git_root"])
-        if cooldown > 0 and _should_skip_halted_fingerprint(store.root, repo_key, fp, cooldown):
-            out["skipped_cooldown"].append({"repo": repo_key, "fingerprint": fp})
-            continue
-        mids = [str(m["id"]) for m in group["missions"] if m.get("id")]
-        commit_opts = {**cfg, "store": store, "client_factory": client_factory, "blocked_mission_ids": mids}
-        commit_res = commit_primary_checkout(group["repo_raw"], opts=commit_opts)
-        _record_commit_state(store.root, repo_key, {"ts": time.time(), "fingerprint": fp, "status": commit_res.get("status"), "reason": commit_res.get("reason")})
-        if commit_res.get("status") in ("COMMITTED", "CLEAN"):
-            out["committed_repos"].append(repo_key)
-            ok_ids, blocked_ids = _retry_unblocked_missions(store, group["missions"], commit_res, client_factory)
-            out["integrated_ids"].extend(ok_ids)
-            out["still_blocked"].extend(blocked_ids)
-        else:
-            _annotate_missions_primary_commit_halt(store.root, mids, commit_res)
-            out["halted"].append({"repo": repo_key, "reason": commit_res.get("reason"), "status": commit_res.get("status"), "mission_ids": mids})
-    return out
+    return drain_merge_queue(store, opts=opts, client_factory=client_factory)
 
 
 def _is_resolved_dirty_anomaly(item: object, resolved: set) -> bool:

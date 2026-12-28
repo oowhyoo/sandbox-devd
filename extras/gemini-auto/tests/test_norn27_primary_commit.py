@@ -156,8 +156,12 @@ class TestNorn27PrimaryCommit(unittest.TestCase):
             self.assertEqual(res2["reason"], "harness_gate_failed")
             self.assertTrue(inspect_repo_state(str(repo2))["dirty"])
 
-            # Verify patrol reconcile annotates halt + cooldown skips duplicate run
+            # Verify patrol reconcile dispatches merge_agent + single-flight/cooldown skips duplicate run
             wt = prepare_mission_worktree(str(repo), "N27-FAIL", root / "worktrees")
+            wt_dir = pathlib.Path(wt["worktree_path"])
+            (wt_dir / "feat_fail.py").write_text("X = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "feat_fail.py"], cwd=str(wt_dir), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: fail branch"], cwd=str(wt_dir), check=True, capture_output=True)
             (root / "missions.json").write_text(
                 json.dumps({
                     "config": {"enabled": True},
@@ -172,15 +176,13 @@ class TestNorn27PrimaryCommit(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            r1 = reconcile_needs_merge_missions(store)
-            self.assertEqual(len(r1["halted"]), 1)
-            self.assertEqual(r1["halted"][0]["reason"], "test_suite_failed")
-            r2 = reconcile_needs_merge_missions(store)
-            self.assertEqual(len(r2["skipped_cooldown"]), 1)
-            mdoc = read_missions(root / "missions.json") or {}
-            nha = collect_needs_human_action({"missions": mdoc.get("missions") or []})
-            self.assertEqual(len(nha), 1)
-            self.assertEqual(nha[0]["blocker_type"], "NEEDS_MERGE")
+            with patch("task.service.cmd_new", return_value={"ok": True, "task_id": "t_mq_fail"}) as m_new:
+                r1 = reconcile_needs_merge_missions(store)
+                self.assertEqual(len(r1["dispatched_agents"]), 1)
+                self.assertEqual(r1["dispatched_agents"][0]["reason"], "primary_commit_test_suite_failed")
+                r2 = reconcile_needs_merge_missions(store)
+                self.assertTrue(r2["active_agents"] or r2["skipped_cooldown"])
+            m_new.assert_called_once()
 
     def test_halt_on_guarded_harness_file_and_secrets_and_git_hook(self):
         with tempfile.TemporaryDirectory() as td:
@@ -245,13 +247,13 @@ class TestNorn27PrimaryCommit(unittest.TestCase):
             self.assertEqual(res["reason"], "cherry_pick_conflict")
             self.assertEqual(res["primary_commit"]["status"], "COMMITTED")
 
-            # Oversized diff dispatches split commit-worker
+            # Oversized diff halts in pure Tier 0 (delegated to MergeQueueController Tier 1)
             (repo / "app.py").write_text("VALUE = 201\n", encoding="utf-8")
             with patch("task.service.cmd_new", return_value={"ok": True, "task_id": "t_split_1"}) as m_new:
                 split_res = commit_primary_checkout(str(repo), opts={"max_files": 0, "max_lines": 1, "store": store, "allow_split_dispatch": True})
-            self.assertEqual(split_res["status"], "DISPATCHED_SPLIT")
-            self.assertEqual(split_res["task_id"], "t_split_1")
-            m_new.assert_called_once()
+            self.assertEqual(split_res["status"], "HALTED")
+            self.assertEqual(split_res["reason"], "diff_too_large_for_auto_commit")
+            m_new.assert_not_called()
 
             # CLI `gtask repo commit <repo>` smoke test
             repo_str = str(repo)
@@ -342,6 +344,10 @@ class TestNorn27PrimaryCommit(unittest.TestCase):
             store = TaskStore(root=root)
             (repo / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
             wt = prepare_mission_worktree(str(repo), "N27-GATE", root / "worktrees")
+            wt_dir = pathlib.Path(wt["worktree_path"])
+            (wt_dir / "feat_gate.py").write_text("G = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "feat_gate.py"], cwd=str(wt_dir), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: gate branch"], cwd=str(wt_dir), check=True, capture_output=True)
             (root / "missions.json").write_text(
                 json.dumps({
                     "config": {"enabled": True},
@@ -361,11 +367,10 @@ class TestNorn27PrimaryCommit(unittest.TestCase):
                 r2 = reconcile_needs_merge_missions(store)
             m_new.assert_called_once()
             spec = m_new.call_args.args[1]
-            self.assertEqual(spec["role"], "commit_worker")
+            self.assertEqual(spec["role"], "merge_agent")
             self.assertIn("N27-GATE", spec["prompt"])
-            self.assertEqual(len(r1["halted"]), 1)
-            self.assertEqual(r1["halted"][0]["status"], "DISPATCHED_GATE_REPAIR")
-            self.assertEqual(len(r2["skipped_cooldown"]), 1)
+            self.assertEqual(len(r1["dispatched_agents"]), 1)
+            self.assertTrue(r2["active_agents"] or r2["skipped_cooldown"])
 
 
 if __name__ == "__main__":

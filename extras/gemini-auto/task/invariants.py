@@ -208,7 +208,7 @@ def _expand_human_blocked_once(pending: list, human_blocked: set[str]) -> bool:
 
 
 def _partition_missions(missions: Sequence[Mapping]) -> tuple:
-    buckets = {"IN_PROGRESS": [], "VERIFY_PENDING": [], "DONE": [], "PENDING": []}
+    buckets = {"IN_PROGRESS": [], "VERIFY_PENDING": [], "READY_TO_MERGE": [], "DONE": [], "PENDING": []}
     human_blocked, status_by_id = set(), {}
     for m in missions or ():
         mid = str(_mget(m, "id") or "").strip()
@@ -221,7 +221,7 @@ def _partition_missions(missions: Sequence[Mapping]) -> tuple:
             human_blocked.add(mid)
         if st in buckets:
             buckets[st].append((mid, m) if st == "PENDING" else mid)
-    return buckets["IN_PROGRESS"], buckets["VERIFY_PENDING"], buckets["PENDING"], set(buckets["DONE"]), human_blocked, status_by_id
+    return buckets["IN_PROGRESS"], buckets["VERIFY_PENDING"], buckets["READY_TO_MERGE"], buckets["PENDING"], set(buckets["DONE"]), human_blocked, status_by_id
 
 
 def _classify_pending(pending: list, sched: set[str], done_ids: set[str], human_blocked: set[str], dirty_repos: Optional[set]) -> tuple[list[str], list[str]]:
@@ -245,7 +245,7 @@ def classify_pipeline_progress(
     seed_scheduled_ids: Optional[set] = None,
 ) -> dict:
     """Sole authority partitioning missions into active workers, verifications, ready pending, and scheduled wait."""
-    workers, verifs, pending, done_ids, human_blocked, status_by_id = _partition_missions(missions)
+    workers, verifs, merges, pending, done_ids, human_blocked, status_by_id = _partition_missions(missions)
     sched = {str(s).strip() for s in (seed_scheduled_ids or ()) if str(s).strip()}
     sched.update(mid for mid, m in pending if is_time_deferred(_mget(m, "run_at"), now_ts))
     while _expand_sched_once(pending, status_by_id, sched):
@@ -254,8 +254,8 @@ def classify_pipeline_progress(
         pass
     ready, actionable = _classify_pending(pending, sched, done_ids, human_blocked, dirty_repos)
     return {
-        "active_workers": workers, "active_verifications": verifs, "ready_pending": ready,
+        "active_workers": workers, "active_verifications": verifs, "active_merges": merges, "ready_pending": ready,
         "scheduled_wait": [mid for mid, _ in pending if mid in sched],
         "actionable_pending": actionable, "human_blocked": sorted(human_blocked),
-        "active_progress_count": len(workers) + len(verifs), "worker_demand_count": len(workers) + len(ready),
+        "active_progress_count": len(workers) + len(verifs) + len(merges), "worker_demand_count": len(workers) + len(ready),
     }

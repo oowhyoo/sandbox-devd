@@ -10,7 +10,7 @@ from task.snapshot import cmd_snapshot
 from task.store import TaskStore
 
 DEFAULT_RECENT_DONE = 5
-_ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "VERIFY_PENDING", "NEEDS_MERGE", "HALTED", "PARKED_NEEDS_DECISION"})
+_ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "VERIFY_PENDING", "READY_TO_MERGE", "NEEDS_MERGE", "HALTED", "PARKED_NEEDS_DECISION"})
 _BAR_WIDTH = 10
 
 
@@ -66,10 +66,14 @@ def _wait_reason(mission: dict, done_ids: set, active_locks: dict) -> str:
 
 def _build_active_entry(m: dict, task_by_id: dict) -> dict:
     tid = str(m.get("last_task_id") or "").strip()
+    st = str(m.get("status") or "IN_PROGRESS").upper()
+    mq = m.get("merge_queue") if isinstance(m.get("merge_queue"), dict) else {}
+    phase = _task_phase_label(task_by_id.get(tid) or {})
+    if st in ("READY_TO_MERGE", "NEEDS_MERGE") and mq.get("phase") and not phase:
+        phase = str(mq["phase"]).lower()
     return {
         "id": str(m.get("id") or ""), "title": str(m.get("title") or ""),
-        "status": str(m.get("status") or "IN_PROGRESS").upper(),
-        "phase": _task_phase_label(task_by_id.get(tid) or {}),
+        "status": st, "phase": phase,
         "account": str(m.get("last_account") or ""),
         "model": str(m.get("last_model") or m.get("model") or ""), "task_id": tid,
     }

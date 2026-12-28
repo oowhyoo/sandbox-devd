@@ -10,6 +10,7 @@ from typing import Mapping, Optional, Sequence
 HUMAN_AUTHORITY_BLOCKERS = frozenset({
     "AUTH_REQUIRED",
     "NEEDS_MERGE",
+    "PARKED_NEEDS_DECISION",
     "CI_FAILURE_ESCALATED",
 })
 
@@ -27,6 +28,7 @@ _AUTO_HANDLED_TECHNICAL_REASONS = frozenset({
 _ACTION_HINTS = {
     "AUTH_REQUIRED": "Sign in to the sandbox via VNC; never automate login.",
     "NEEDS_MERGE": "Review and resolve the human-gated merge blocker in the target repo.",
+    "PARKED_NEEDS_DECISION": "Review and decide on the parked mission blocker or merge redline.",
     "CI_FAILURE_ESCALATED": "Investigate repeated post-push GitHub Actions CI failures in target repo.",
 }
 
@@ -53,6 +55,16 @@ _NEEDS_MERGE_SUBSTRINGS = (
 )
 
 
+def _is_needs_merge_human_reason(raw: str, st: str) -> bool:
+    if raw in _AUTO_HANDLED_TECHNICAL_REASONS:
+        return False
+    if st == "NEEDS_MERGE" or raw == "repo_unborn_head":
+        return True
+    if "repair_budget_exhausted" in raw or "needs_merge" in raw:
+        return True
+    return any(tok in raw for tok in _NEEDS_MERGE_SUBSTRINGS)
+
+
 def classify_human_authority_blocker(reason_or_kind: object, status: object = "") -> str:
     """Return canonical human-authority blocker type, or '' if Norn handles it autonomously."""
     st = str(status or "").strip().upper()
@@ -61,15 +73,11 @@ def classify_human_authority_blocker(reason_or_kind: object, status: object = ""
         return "AUTH_REQUIRED"
     if st == "CI_FAILURE_ESCALATED" or raw == "ci_failure_escalated":
         return "CI_FAILURE_ESCALATED"
-    if raw in _AUTO_HANDLED_TECHNICAL_REASONS:
+    if st == "READY_TO_MERGE":
         return ""
-    if "repair_budget_exhausted" in raw:
-        return "NEEDS_MERGE"
-    if st == "NEEDS_MERGE" or "needs_merge" in raw:
-        return "NEEDS_MERGE"
-    if any(tok in raw for tok in _NEEDS_MERGE_SUBSTRINGS) or raw == "repo_unborn_head":
-        return "NEEDS_MERGE"
-    return ""
+    if st == "PARKED_NEEDS_DECISION" or raw.startswith(("merge_redline:", "merge_queue_exhausted:")):
+        return "PARKED_NEEDS_DECISION"
+    return "NEEDS_MERGE" if _is_needs_merge_human_reason(raw, st) else ""
 
 
 def is_human_authority_blocker(reason_or_kind: object, status: object = "") -> bool:
@@ -243,21 +251,36 @@ def _collect_from_repo_blocked(bucket: dict, items: Sequence) -> None:
         _merge_human_action(bucket, btype, target, item)
 
 
+def _is_autonomous_merge_queue_active(item: Mapping, reason: str) -> bool:
+    mq = item.get("merge_queue")
+    if not isinstance(mq, Mapping):
+        return False
+    low = str(reason or "").strip().lower()
+    if any(tok in low for tok in _NEEDS_MERGE_SUBSTRINGS) or "primary_harness_tampered" in low or "secret" in low:
+        return False
+    attempts = int(mq.get("attempts") or 0)
+    max_attempts = int(mq.get("max_attempts") or 2)
+    return attempts < max_attempts
+
+
 def _needs_merge_context(item: Mapping, status: str) -> tuple:
     if status != "NEEDS_MERGE":
         return False, ""
     integ = item.get("integration")
     if not isinstance(integ, Mapping):
-        return False, ""
+        return _is_autonomous_merge_queue_active(item, ""), ""
     pc = integ.get("primary_commit")
     if isinstance(pc, Mapping) and str(pc.get("status") or "").upper() == "DISPATCHED_SPLIT":
         return True, ""
     if bool(integ.get("repair_budget_exhausted")):
         return False, "repair_budget_exhausted"
-    return False, str(integ.get("primary_commit_halt_reason") or integ.get("reason") or "").strip()
+    reason = str(integ.get("primary_commit_halt_reason") or integ.get("reason") or "").strip()
+    if _is_autonomous_merge_queue_active(item, reason):
+        return True, ""
+    return False, reason
 
 
-_ACTIVE_MISSION_BLOCKER_STATES = frozenset({"HALTED", "BLOCKED", "NEEDS_MERGE"})
+_ACTIVE_MISSION_BLOCKER_STATES = frozenset({"HALTED", "BLOCKED", "NEEDS_MERGE", "PARKED_NEEDS_DECISION"})
 ROUTINE_AUTO_MIN_PRIORITY = 15
 ROUTINE_AUTO_ORIGINS = frozenset({
     "patrol",
@@ -330,7 +353,7 @@ def _mission_human_action(item: Mapping) -> Optional[tuple]:
     if status == "NEEDS_MERGE" and merge_reason:
         reason = merge_reason
     else:
-        reason = str(item.get("last_halt_reason") or item.get("halt_reason") or merge_reason).strip()
+        reason = str(item.get("blocker_reason") or item.get("last_halt_reason") or item.get("halt_reason") or merge_reason).strip()
     btype = classify_human_authority_blocker(reason, status=status)
     if not btype:
         return None

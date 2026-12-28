@@ -205,7 +205,7 @@ def _reconcile_in_progress(mission: dict, ctx: Mapping) -> Optional[dict]:
 
 def _reconcile_one_mission(mission: dict, ctx: Mapping) -> Optional[dict]:
     status = str(mission.get("status") or "").strip().upper()
-    if status == "NEEDS_MERGE":
+    if status in ("READY_TO_MERGE", "NEEDS_MERGE"):
         return _reconcile_needs_merge(mission, (ctx["worktree_probe"](mission) if callable(ctx["worktree_probe"]) else {}) or {}, ctx["now_iso"], ctx["salvage_commit_fn"])
     return _reconcile_verify_pending(mission, ctx) if status == "VERIFY_PENDING" else (_reconcile_in_progress(mission, ctx) if status == "IN_PROGRESS" else None)
 

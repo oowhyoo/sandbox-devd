@@ -28,7 +28,7 @@ from task.mission import (
     read_missions_with_archive,
     write_missions_compacted,
 )
-from task.repo_guard import ensure_epic_branch
+from task.repo_guard import ensure_epic_branch, release_epic_initializer_worktree
 from task.service import cmd_new
 from task.store import (
     TaskError,
@@ -557,30 +557,27 @@ def materialize_epic_plan(store: TaskStore, epic_id: str, plan: dict) -> dict:
     if epic_snap is None:
         raise TaskError("ERR_UNKNOWN_EPIC", f"Unknown epic {eid!r}", 2)
     _assert_epic_active(store, eid, epic_snap)
+    was_planning = _s(epic_snap, "status").upper() == EPIC_STATE_PLANNING
     cards, policy = _insert_epic_children(mpath, epic_snap, plan)
     new_ids = [c["id"] for c in cards]
     updated_epic = _record_materialized_epic(epath, eid, new_ids, _s(plan, "notes"), policy=policy)
-    repo_raw = _s(updated_epic, "repo")
-    int_branch = _s(updated_epic, "integration_branch")
+    repo_raw, int_branch = _s(updated_epic, "repo"), _s(updated_epic, "integration_branch")
     if repo_raw and int_branch:
         try:
             ensure_epic_branch(repo_raw, int_branch)
         except SwarmGitError:
             pass
+    init_wt = _s(updated_epic, "initializer_worktree_path") or _s(updated_epic, "worktree_path")
+    wt_cleaned = release_epic_initializer_worktree(repo_raw, int_branch, init_wt) if (was_planning and _s(updated_epic, "status").upper() == EPIC_STATE_RUNNING and repo_raw) else False
     all_missions = read_missions_with_archive(store.root)
     done_ids = read_done_ids(read_missions(mpath))
     status = compute_epic_status(updated_epic, all_missions, done_ids)
     progress_path = write_progress_ledger(updated_epic, status["children"])
     return {
-        "ok": True,
-        "action": "materialize",
-        "id": eid,
-        "epic": updated_epic,
-        "execution_tier": policy["tier"],
-        "verification_policy": policy,
-        "created_mission_ids": new_ids,
-        "created_count": len(new_ids),
-        "progress_file": str(progress_path),
+        "ok": True, "action": "materialize", "id": eid, "epic": updated_epic,
+        "execution_tier": policy["tier"], "verification_policy": policy,
+        "created_mission_ids": new_ids, "created_count": len(new_ids),
+        "progress_file": str(progress_path), "initializer_worktree_cleaned": wt_cleaned,
     }
 
 
@@ -690,23 +687,23 @@ def add_epic_parser(sub) -> None:
     p.add_argument("target_id", nargs="?", default="", help="Epic ID for status, materialize, verify, or verdict")
     p.add_argument("--id", dest="epic_id", default="", help="Epic ID for add")
     p.add_argument("--title", default="", help="Epic title for add")
-    p.add_argument("--goal", default="", help="High-level Epic goal for add")
-    p.add_argument("--goal-file", default="", help="Read Epic goal text from file")
-    p.add_argument("--repo", default="", help="Target repository path")
-    p.add_argument("--model", default="neon", help="Default model (helium | neon | carbon)")
-    p.add_argument("--priority", type=int, default=30, help="Default priority for child missions")
-    p.add_argument("--integration-branch", default="", help="Override integration branch (default epic/<slug>)")
-    p.add_argument("--spec-file", default="", help="Override design spec path")
-    p.add_argument("--progress-file", default="", help="Override progress.md handoff ledger path")
-    p.add_argument("--plan-file", default="", help="JSON DAG plan file to materialize immediately")
-    p.add_argument("--tickets-dir", default="", help="Directory of to-tickets Markdown files (01..NN.md) to compile deterministically")
-    p.add_argument("--spawn", action="store_true", help="Spawn read-only Initializer planning session on add")
-    p.add_argument("--verdict", default="", help="Final E2E Critic verdict (PASS | REJECT | PARK)")
-    p.add_argument("--fix-title", default="", help="Targeted fix child title on REJECT verdict")
-    p.add_argument("--fix-objective", default="", help="Targeted fix child objective on REJECT verdict")
-    p.add_argument("--fix-criteria", default="", help="Targeted fix child done_criteria on REJECT verdict")
-    p.add_argument("--notes", default="", help="Optional notes or verdict rationale")
-    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p.add_argument("--goal", default="", help="Epic goal")
+    p.add_argument("--goal-file", default="", help="Epic goal file")
+    p.add_argument("--repo", default="", help="Target repo")
+    p.add_argument("--model", default="neon", help="Default model")
+    p.add_argument("--priority", type=int, default=30, help="Child priority")
+    p.add_argument("--integration-branch", default="", help="Integration branch")
+    p.add_argument("--spec-file", default="", help="Spec path")
+    p.add_argument("--progress-file", default="", help="progress.md path")
+    p.add_argument("--plan-file", default="", help="JSON DAG plan")
+    p.add_argument("--tickets-dir", default="", help="to-tickets Markdown dir")
+    p.add_argument("--spawn", action="store_true", help="Spawn Initializer session")
+    p.add_argument("--verdict", default="", help="Critic verdict (PASS|REJECT|PARK)")
+    p.add_argument("--fix-title", default="", help="Fix child title")
+    p.add_argument("--fix-objective", default="", help="Fix child objective")
+    p.add_argument("--fix-criteria", default="", help="Fix child criteria")
+    p.add_argument("--notes", default="", help="Notes or rationale")
+    p.add_argument("--json", action="store_true", help="Emit JSON")
 
 
 def extract_epic_cli_opts(args) -> dict:

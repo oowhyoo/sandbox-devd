@@ -327,15 +327,13 @@ class Norn30AllowGuardedAndAutonomousRepairTest(unittest.TestCase):
             self.assertIn("app.py", prompt_c1)
             self.assertEqual(collect_needs_human_action({"missions": [saved_c1]}), [])
 
-            # Retry #2 still requeues; Retry #3 exhausts repair budget -> NEEDS_MERGE & needs_human_action
+            # Retry #2 still requeues; Retry #3 exhausts repair budget -> READY_TO_MERGE (active queue, not human blocker)
             r_c2 = cmd_mission(store, action="done", opts={"id": "N30-CONF", "verified": True, "notes": "try 2"})
             self.assertEqual(r_c2["status"], "PENDING")
             r_c3 = cmd_mission(store, action="done", opts={"id": "N30-CONF", "verified": True, "notes": "try 3"})
-            self.assertEqual(r_c3["status"], "NEEDS_MERGE")
+            self.assertEqual(r_c3["status"], "READY_TO_MERGE")
             saved_c3 = read_missions(root / "missions.json")["missions"][0]
-            nha_c3 = collect_needs_human_action({"missions": [saved_c3]})
-            self.assertEqual(len(nha_c3), 1)
-            self.assertEqual(nha_c3[0]["blocker_type"], "NEEDS_MERGE")
+            self.assertEqual(collect_needs_human_action({"missions": [saved_c3]}), [])
 
             # 3. Harness gate failure on dirty primary checkout routes directly to NEEDS_MERGE (NORN-65)
             (repo / "ops" / "verify-harness.sh").write_text("#!/usr/bin/env bash\necho gate-boom >&2\nexit 1\n", encoding="utf-8")
@@ -359,7 +357,7 @@ class Norn30AllowGuardedAndAutonomousRepairTest(unittest.TestCase):
                 }],
             })
             r_h1 = cmd_mission(store, action="done", opts={"id": "N30-HARN", "verified": True, "notes": "try 1"})
-            self.assertEqual(r_h1["status"], "NEEDS_MERGE")
+            self.assertEqual(r_h1["status"], "READY_TO_MERGE")
             self.assertFalse(r_h1["integration"].get("requeued"))
             self.assertEqual(r_h1["integration"].get("reason"), "primary_commit_harness_gate_failed")
             gates = (r_h1["integration"].get("primary_commit") or {}).get("gates") or []

@@ -37,6 +37,31 @@ def _is_unrecoverable_missing_branch(mission: dict, integration: Optional[dict])
     return not wt_exists and commits == 0
 
 
+def _first_nonempty(*vals) -> str:
+    for v in vals:
+        s = str(v).strip() if v is not None else ""
+        if s:
+            return s
+    return ""
+
+
+def init_merge_queue_meta(mission: dict, int_res: dict, now: str) -> dict:
+    """Build or update mission["merge_queue"] metadata on READY_TO_MERGE entry."""
+    m = mission if isinstance(mission, dict) else {}
+    prev = dict(m.get("merge_queue") or {})
+    integ = int_res if isinstance(int_res, dict) else {}
+    return {
+        **prev,
+        "target_branch": _first_nonempty(m.get("integration_branch"), integ.get("primary_branch"), prev.get("target_branch"), "main"),
+        "source_branch": _first_nonempty(m.get("worktree_branch"), integ.get("branch"), prev.get("source_branch")),
+        "phase": _first_nonempty(prev.get("phase"), "TIER0"),
+        "attempts": int(prev.get("attempts") or 0),
+        "max_attempts": int(prev.get("max_attempts") or DEFAULT_MAX_MERGE_ATTEMPTS),
+        "last_tier0_reason": _first_nonempty(integ.get("reason"), prev.get("last_tier0_reason")),
+        "updated_at": now,
+    }
+
+
 def classify_merge_redline(mission: dict, reason: str, integration: Optional[dict] = None) -> str:
     """Return canonical redline class if failure must bypass Tier 1, else empty string."""
     raw = str(reason or "").strip().lower()

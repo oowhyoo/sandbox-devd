@@ -47,14 +47,7 @@ _read_missions = read_missions
 def read_done_ids(doc: Optional[dict]) -> list:
     if not isinstance(doc, dict):
         return []
-    seen = set()
-    out = []
-    for raw in doc.get("done_ids") or []:
-        mid = str(raw or "").strip()
-        if mid and mid not in seen:
-            seen.add(mid)
-            out.append(mid)
-    return out
+    return list(dict.fromkeys(str(r or "").strip() for r in (doc.get("done_ids") or []) if str(r or "").strip()))
 
 
 def build_done_id_stubs(doc: Optional[dict]) -> list:
@@ -386,26 +379,20 @@ def check_worker_repo_readonly(doc: dict, mission: dict) -> tuple:
 
 
 def guard_worker_repo(doc: dict, mission: dict, root: pathlib.Path) -> tuple:
-    skip_out, state = check_worker_repo_readonly(doc, mission)
-    if skip_out is not None or not state.get("is_git"):
-        return skip_out, None, state
-    cfg = doc.get("config") or {}
-    mid = str(mission.get("id") or "M00")
+    skip, state = check_worker_repo_readonly(doc, mission)
+    if skip is not None or not state.get("is_git"):
+        return skip, None, state
+    cfg, mid = doc.get("config") or {}, str(mission.get("id") or "M00")
     if should_use_worktree(state, cfg, mission):
         try:
-            base_branch = str(mission.get("integration_branch") or "").strip()
-            wt = prepare_mission_worktree(str(mission.get("repo") or ""), mid, root / "worktrees", base_branch=base_branch)
+            wt = prepare_mission_worktree(str(mission.get("repo") or ""), mid, root / "worktrees", base_branch=str(mission.get("integration_branch") or "").strip())
             return None, wt, state
         except SwarmGitError as exc:
             return _skip_repo_outcome(mid, "repo_worktree_failed", state, {"error": exc.message}), None, state
     return None, None, state
 
 
-def run_mission_tick(
-    store: TaskStore,
-    force: bool = False,
-    client_factory: Callable = UnixLeaseClient,
-) -> Optional[dict]:
+def run_mission_tick(store: TaskStore, force: bool = False, client_factory: Callable = UnixLeaseClient) -> Optional[dict]:
     doc = read_missions(store.root / DEFAULT_MISSIONS_FILE)
     if not doc:
         return None
@@ -494,6 +481,7 @@ def _record_merge_efficacy_baseline(root: Optional[pathlib.Path], target: dict, 
 def _apply_needs_merge_state(target: dict, int_res: dict, notes: str, now: str) -> dict:
     from task.blocker_routing import is_routine_auto_mission
     from task.integrator import apply_routine_auto_drop
+    from task.merge_queue import init_merge_queue_meta
     from task.meta_efficacy import apply_p0_failure_circuit_breaker
     reason = str(int_res.get("reason") or "needs_merge")
     if is_routine_auto_mission(target):
@@ -503,7 +491,7 @@ def _apply_needs_merge_state(target: dict, int_res: dict, notes: str, now: str) 
     elif requeue_epic_conflict(target, int_res, notes, now) or requeue_integration_repair(target, int_res, notes, now):
         return int_res
     else:
-        target.update({"status": "NEEDS_MERGE", "verified": True, "verified_at": now, "needs_verification": False})
+        target.update({"status": "READY_TO_MERGE", "verified": True, "verified_at": now, "needs_verification": False, "merge_queue": init_merge_queue_meta(target, int_res, now)})
     if notes:
         target["notes"] = notes
     return int_res

@@ -230,11 +230,11 @@ class TestEpicWaveMergeAndProgressHandoff(unittest.TestCase):
             self.assertIn("shared.py", prompt_c2)
             self.assertIn("epic/epic-c", prompt_c2)
 
-            # Retry #2 still requeues, retry #3 hits cap and parks at NEEDS_MERGE
+            # Retry #2 still requeues, retry #3 hits cap and hands off to READY_TO_MERGE queue (ADR-011)
             r2_2 = cmd_mission(store, action="done", opts={"id": "EPIC-C-02", "verified": True, "notes": "c2 try 2"})
             self.assertEqual(r2_2["status"], "PENDING")
             r2_3 = cmd_mission(store, action="done", opts={"id": "EPIC-C-02", "verified": True, "notes": "c2 try 3"})
-            self.assertEqual(r2_3["status"], "NEEDS_MERGE")
+            self.assertEqual(r2_3["status"], "READY_TO_MERGE")
 
             # Guarded harness file touch on epic child -> immediately NEEDS_MERGE (never requeued)
             wt_h = prepare_mission_worktree(str(repo), "EPIC-C-HARN", root / "worktrees", base_branch="epic/epic-c")

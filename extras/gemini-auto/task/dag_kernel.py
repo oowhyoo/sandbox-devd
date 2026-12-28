@@ -1,7 +1,4 @@
-"""Pure deterministic DAG scheduler, mutex lock table, and quota budgeter (ADR-009).
-
-Zero I/O, zero network, zero subprocesses, and zero global mutable state.
-"""
+"""Pure deterministic DAG scheduler, mutex lock table, and quota budgeter (ADR-009)."""
 
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -55,7 +52,7 @@ MAX_HEALTHY_IDLE_RATIO = 0.25
 
 _FAILED_UPSTREAM_STATES = frozenset({"FAILED", "BLOCKED", "HALTED", "DEADLOCKED", "PARKED_NEEDS_DECISION", "NEEDS_MERGE"})
 _EXCEPTION_STATES = frozenset({"HALTED", "DEADLOCKED", "FAILED"})
-_DEMAND_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING"})
+_DEMAND_STATES = frozenset({"PENDING", "IN_PROGRESS", "VERIFY_PENDING", "READY_TO_MERGE"})
 _MERGE_STEP_KINDS = frozenset({"merge", "integrate", "shared_checkout"})
 _NON_BURNING_LEASE_STATUSES = frozenset({"TURN_COMPLETED", "COMPLETED", "RELEASED", "HALTED", "ERROR", "POLICY_TAINTED"})
 _BURNING_TASK_STATUSES = frozenset({"ACTIVE", "RUNNING", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL"})
@@ -534,7 +531,7 @@ def _has_unhandled_halt_or_deadlock(missions: Sequence[MissionNode], sig: Mappin
     progress = classify_pipeline_progress(
         missions, now_ts=now_ts, seed_scheduled_ids={s.mission_id for s in skipped if s.reason == "scheduled_wait"}
     )
-    in_flight = active + len(progress["active_verifications"])
+    in_flight = progress["active_progress_count"]
     stalled = in_flight == 0 and bool(progress["actionable_pending"]) and (not ready or bool(sig.get("repo_blocked_all")))
     return bool(_deadlock_mission_ids(missions, cycles, missing, stalled, now_ts=now_ts))
 
@@ -681,7 +678,7 @@ def _is_queue_stalled(missions: Sequence[MissionNode], ready: Sequence[MissionNo
 
     sched_seeds = {s.mission_id for s in skipped if s.reason == "scheduled_wait"}
     progress = classify_pipeline_progress(missions, now_ts=now_ts, seed_scheduled_ids=sched_seeds)
-    if active_count + len(progress["active_verifications"]) > 0 or not progress["actionable_pending"]:
+    if active_count + len(progress["active_verifications"]) + len(progress["active_merges"]) > 0 or not progress["actionable_pending"]:
         return False
     non_stalled = {"DEFERRED_QUOTA_WAIT", "attention_firewall_repo_busy", "attention_firewall_single_flight"}
     deferred_ids = {s.mission_id for s in skipped if s.reason in non_stalled}

@@ -286,3 +286,37 @@ def cleanup_clean_worktree(repo_raw: str, worktree_path: str) -> bool:
         return False
     prune_worktree(git_root, wt)
     return True
+
+
+def _find_secondary_branch_worktree(git_root: pathlib.Path, branch: str) -> Optional[pathlib.Path]:
+    proc = run_git(git_root, ["worktree", "list", "--porcelain"], check=False)
+    if proc.returncode != 0:
+        return None
+    target_ref = f"refs/heads/{branch}"
+    root_resolved = git_root.resolve()
+    cur: Optional[pathlib.Path] = None
+    for raw in proc.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("worktree "):
+            cur = pathlib.Path(line[len("worktree "):].strip())
+        elif line == f"branch {target_ref}" and cur is not None and cur.resolve() != root_resolved:
+            return cur
+        elif not line:
+            cur = None
+    return None
+
+
+def release_epic_initializer_worktree(repo_raw: str, integration_branch: str, init_wt_path: str = "") -> bool:
+    """Cleanly release a finished Epic initializer worktree on PLANNING -> RUNNING."""
+    if not repo_raw:
+        return False
+    if init_wt_path and cleanup_clean_worktree(repo_raw, init_wt_path):
+        return True
+    if not integration_branch:
+        return False
+    try:
+        git_root = ensure_git_repo(pathlib.Path(repo_raw))
+    except SwarmGitError:
+        return False
+    holder = _find_secondary_branch_worktree(git_root, integration_branch)
+    return cleanup_clean_worktree(repo_raw, str(holder)) if holder is not None else False
