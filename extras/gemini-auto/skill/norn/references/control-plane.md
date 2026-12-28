@@ -20,3 +20,4 @@ Load this reference when operating or inspecting the autonomous DAG dispatcher, 
 
 - `gtask-patrol.timer` (2 min) -> `gtask-patrol.service` (`gtask patrol --idle 90m --supervise`) — Standby recovery, dead-lease reaper, quota/memory hygiene, idle parity reload, inline DAG dispatch, and stateless exception wake.
 - `gtask-spool.path` -> `gtask-spool.service` — Watches `spool/inbox/` and executes queued host commands into `spool/outbox/`.
+- `norn-oob-watchdog.timer` (15 min) -> `norn-oob-watchdog.service` (`ops/norn_oob_probe.py`) — Read-only out-of-band shadow watchdog probe (Track B / E4).

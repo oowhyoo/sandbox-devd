@@ -257,6 +257,28 @@ def _repo_blocked_mission_ids(raw_blocked: object) -> set:
     return ids
 
 
+def _effective_demand_counts(
+    missions: list,
+    anomalies: list,
+    raw_demand: int,
+    now_ts: Optional[float] = None,
+    repo_blocked: object = None,
+) -> tuple[int, int]:
+    """Return (unblocked_worker_demand, unblocked_pending_demand) via classify_pipeline_progress."""
+    from task.invariants import classify_pipeline_progress
+
+    blocked_ids = _repo_blocked_mission_ids(repo_blocked)
+    dict_missions = [m for m in (missions or []) if isinstance(m, dict)]
+    if not dict_missions:
+        fallback = max(0, int(raw_demand) - len(blocked_ids))
+        return fallback, fallback
+    progress = classify_pipeline_progress(dict_missions, now_ts=now_ts, dirty_repos=_dirty_repo_set(anomalies))
+    pending_ids = set(progress.get("ready_pending") or ())
+    runnable_ids = set(progress.get("active_workers") or ()) | pending_ids
+    capped_raw = max(0, int(raw_demand))
+    return min(capped_raw, len(runnable_ids - blocked_ids)), min(capped_raw, len(pending_ids - blocked_ids))
+
+
 def _effective_runnable_demand(
     missions: list,
     anomalies: list,
@@ -265,16 +287,7 @@ def _effective_runnable_demand(
     repo_blocked: object = None,
 ) -> int:
     """Compute unblocked worker demand via classify_pipeline_progress (excluding VERIFY_PENDING and repo_blocked)."""
-    from task.invariants import classify_pipeline_progress
-
-    blocked_ids = _repo_blocked_mission_ids(repo_blocked)
-    dict_missions = [m for m in (missions or []) if isinstance(m, dict)]
-    if not dict_missions:
-        return max(0, int(raw_demand) - len(blocked_ids))
-    progress = classify_pipeline_progress(dict_missions, now_ts=now_ts, dirty_repos=_dirty_repo_set(anomalies))
-    runnable_ids = set(progress.get("active_workers") or ()) | set(progress.get("ready_pending") or ())
-    unblocked_count = len(runnable_ids - blocked_ids)
-    return min(max(0, int(raw_demand)), unblocked_count)
+    return _effective_demand_counts(missions, anomalies, raw_demand, now_ts=now_ts, repo_blocked=repo_blocked)[0]
 
 
 def _read_critic_history(root: pathlib.Path) -> dict:
@@ -360,14 +373,14 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
     tasks, recent_rows, missions, cur_running = _resolve_sentinel_inputs(root, data)
     snaps = data.get("snaps") or []
     anomalies = data.get("health_anomalies") or []
-    eff_demand = _effective_runnable_demand(
+    eff_demand, pending_demand = _effective_demand_counts(
         missions,
         anomalies,
         int(data.get("runnable_demand") or 0),
         now_ts=data.get("now_ts"),
         repo_blocked=data.get("repo_blocked"),
     )
-    findings = list(detect_idle_expiring_quota(data.get("acct_quota") or {}, snaps)) if eff_demand > 0 else []
+    findings = list(detect_idle_expiring_quota(data.get("acct_quota") or {}, snaps)) if pending_demand > 0 else []
     starvation = detect_concurrency_starvation(recent_rows, eff_demand, cur_running) if _has_healthy_online_account(snaps) else None
     candidates = (
         starvation,
@@ -383,6 +396,7 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
         "reasons": reasons,
         "trigger_reason": f"l05_sentinel:{reasons[0]}" if reasons else "",
         "effective_runnable_demand": int(eff_demand),
+        "effective_pending_demand": int(pending_demand),
     }
 
 
@@ -470,7 +484,10 @@ def _build_supervision_prune_ctx(sentinel_res: dict, supervised: dict) -> dict:
     dispatched_accounts = {acct for d in dispatches if (acct := str(d.get("account") or "").strip())}
     blocked_ids = _repo_blocked_mission_ids(supervised.get("repo_blocked"))
     eff_demand = sentinel_res.get("effective_runnable_demand")
-    demand_exhausted = eff_demand is not None and max(0, int(eff_demand) - len(blocked_ids) - len(dispatches)) == 0
+    idle_demand = sentinel_res.get("effective_pending_demand")
+    if idle_demand is None:
+        idle_demand = eff_demand
+    demand_exhausted = idle_demand is not None and max(0, int(idle_demand) - len(blocked_ids) - len(dispatches)) == 0
     return {
         "fresh_ids": _freshly_dispatched_critic_ids(supervised),
         "has_worker_dispatch": bool(dispatches),
