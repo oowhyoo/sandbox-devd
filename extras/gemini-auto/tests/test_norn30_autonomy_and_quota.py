@@ -337,8 +337,8 @@ class Norn30AllowGuardedAndAutonomousRepairTest(unittest.TestCase):
             self.assertEqual(len(nha_c3), 1)
             self.assertEqual(nha_c3[0]["blocker_type"], "NEEDS_MERGE")
 
-            # 3. Harness gate failure on dirty primary checkout transitions mission to PENDING with harness-fix instructions
-            (repo / "ops" / "verify-harness.sh").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            # 3. Harness gate failure on dirty primary checkout routes directly to NEEDS_MERGE (NORN-65)
+            (repo / "ops" / "verify-harness.sh").write_text("#!/usr/bin/env bash\necho gate-boom >&2\nexit 1\n", encoding="utf-8")
             subprocess.run(["git", "add", "ops/verify-harness.sh"], cwd=str(repo), check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "test: failing harness"], cwd=str(repo), check=True, capture_output=True)
             wt3 = prepare_mission_worktree(str(repo), "N30-HARN", root / "worktrees")
@@ -359,11 +359,11 @@ class Norn30AllowGuardedAndAutonomousRepairTest(unittest.TestCase):
                 }],
             })
             r_h1 = cmd_mission(store, action="done", opts={"id": "N30-HARN", "verified": True, "notes": "try 1"})
-            self.assertEqual(r_h1["status"], "PENDING")
-            self.assertTrue(r_h1["integration"].get("requeued"))
-            saved_h1 = read_missions(root / "missions.json")["missions"][0]
-            prompt_h1 = _build_worker_prompt(saved_h1, root)
-            self.assertIn("harness", prompt_h1.lower())
+            self.assertEqual(r_h1["status"], "NEEDS_MERGE")
+            self.assertFalse(r_h1["integration"].get("requeued"))
+            self.assertEqual(r_h1["integration"].get("reason"), "primary_commit_harness_gate_failed")
+            gates = (r_h1["integration"].get("primary_commit") or {}).get("gates") or []
+            self.assertIn("gate-boom", (gates[-1].get("output_tail") if gates else ""))
 
     def test_needs_human_action_strict_boundaries(self):
         from task.blocker_routing import classify_human_authority_blocker, collect_needs_human_action

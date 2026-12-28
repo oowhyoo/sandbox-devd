@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shlex
@@ -292,8 +293,36 @@ def _detect_verification_gates(git_root: pathlib.Path, target_dir: pathlib.Path,
     return gates
 
 
-def _default_cmd_runner(cmd: list, cwd: pathlib.Path, timeout: int) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout, check=False)
+def _build_gate_env(cwd: pathlib.Path, git_root: Optional[pathlib.Path] = None) -> dict:
+    env = dict(os.environ)
+    cwd_path = pathlib.Path(cwd).resolve()
+    root_path = pathlib.Path(git_root).resolve() if git_root is not None else None
+    if root_path is None:
+        root_path = next((p for p in (cwd_path, *cwd_path.parents) if (p / ".git").exists()), None)
+    candidates = [cwd_path / ".venv" / "bin"]
+    if root_path is not None and root_path != cwd_path:
+        candidates.append(root_path / ".venv" / "bin")
+    candidates.append(pathlib.Path.home() / ".local" / "bin")
+    existing = []
+    for path in candidates:
+        pstr = str(path)
+        if path.is_dir() and pstr not in existing:
+            existing.append(pstr)
+    cur_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    merged = existing + [p for p in cur_parts if p not in existing]
+    if merged:
+        env["PATH"] = os.pathsep.join(merged)
+    return env
+
+
+def _default_cmd_runner(
+    cmd: list,
+    cwd: pathlib.Path,
+    timeout: int,
+    git_root: Optional[pathlib.Path] = None,
+) -> subprocess.CompletedProcess:
+    env = _build_gate_env(cwd, git_root=git_root)
+    return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def _run_verification_gates(git_root: pathlib.Path, target_dir: pathlib.Path, cfg: dict) -> tuple:

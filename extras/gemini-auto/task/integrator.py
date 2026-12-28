@@ -15,7 +15,7 @@ from task.store import utc_now_iso
 _MAX_REPORTED_FILES = 50
 DEFAULT_MAX_REPAIR_ROUNDS = 2
 _REPAIRABLE_CONFLICT_REASONS = frozenset({"cherry_pick_conflict", "fast_forward_failed"})
-_REPAIRABLE_HARNESS_REASONS = frozenset({"harness_gate_failed", "primary_commit_harness_gate_failed"})
+_REPAIRABLE_HARNESS_REASONS = frozenset({"harness_gate_failed"})
 REPAIRABLE_INTEGRATION_REASONS = _REPAIRABLE_CONFLICT_REASONS | _REPAIRABLE_HARNESS_REASONS
 
 
