@@ -387,9 +387,10 @@
     }
 
     function resolveEffectiveUrl(t, r, hubNorm) {
-      if (r.intendedUrl && normUrl(r.intendedUrl) !== hubNorm) return r.intendedUrl;
+      if (r.intendedUrl && !isCaptchaUrl(r.intendedUrl) && chatIdOf(r.intendedUrl)) return r.intendedUrl;
       const leaseUrl = ctx.getLeaseChatUrlForTab ? ctx.getLeaseChatUrlForTab(t.id) : '';
-      if (leaseUrl && normUrl(leaseUrl) !== hubNorm) return leaseUrl;
+      const leaseCid = chatIdOf(leaseUrl);
+      if (leaseCid) return `${ctx.getAppOrigin()}/app/${leaseCid}`;
       return r.url;
     }
 

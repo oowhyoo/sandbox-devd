@@ -1532,5 +1532,63 @@ runHarnessTests([
     ]);
     await h.pool.reconcile();
     assert(h.tabs.some((t) => t.url === think1), 'Priority 1 chat should open after full 10s staggerMs');
+  }],
+  ['leased_tab_with_sorry_intended_url_and_abuse_query_recovers_flagged_chat', async function testLeasedTabWithSorryIntendedUrlAndAbuseQueryRecoversFlaggedChat() {
+    const hubUrl = 'https://gemini.google.com/app';
+    const abuseHubUrl = 'https://gemini.google.com/app?google_abuse=GOOGLE_ABUSE_EXEMPTION_123';
+    const sorryUrl = 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app/sorrychat0001';
+    const canonicalChatUrl = 'https://gemini.google.com/app/sorrychat0001';
+    const dirtyLeaseUrl = 'https://gemini.google.com/app/sorrychat0001?google_abuse=TRANSIENT_456';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      passiveGuard: true,
+      initialTabs: [
+        { id: 1, url: hubUrl, pinned: false },
+        { id: 2, url: abuseHubUrl, pinned: false }
+      ]
+    });
+    h.leaseByTabId.set(2, 'ls_sorry_01');
+    h.leaseChatUrlByTabId.set(2, dirtyLeaseUrl);
+    h.pool.markNavigating(2, sorryUrl);
+    h.reportHub([{ url: canonicalChatUrl, label: 'Flagged After Captcha', rank: 1, icons: ['flag'], priority: 2 }]);
+    h.reportTab(2, { url: abuseHubUrl, hasAppShell: true, isGenerating: false, anyPendingCard: false });
+
+    h.advance(30000);
+    await h.pool.reconcile();
+    const t2 = h.tabs.find((t) => t.id === 2);
+    assert.strictEqual(t2.url, canonicalChatUrl, 'Leased tab with /sorry intendedUrl must remount to canonical lease chatUrl (stripping ?google_abuse=)');
+    assert.ok(
+      h.events.some((e) => e.kind === 'sidebar_flag_hard_reloaded' && e.fields.url === canonicalChatUrl),
+      'Must emit sidebar_flag_hard_reloaded targeting canonical lease chatUrl'
+    );
+  }],
+  ['leased_tab_with_non_chat_intended_url_falls_back_to_canonical_lease_url', async function testLeasedTabWithNonChatIntendedUrlFallsBackToCanonicalLeaseUrl() {
+    const hubUrl = 'https://gemini.google.com/app';
+    const abuseHubUrl = 'https://gemini.google.com/app?google_abuse=GOOGLE_ABUSE_789';
+    const nonChatIntendedUrl = 'https://gemini.google.com/settings';
+    const canonicalChatUrl = 'https://gemini.google.com/app/nonchatlease1';
+    const dirtyLeaseUrl = 'https://gemini.google.com/app/nonchatlease1?google_abuse=DROP_ME';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      passiveGuard: true,
+      initialTabs: [
+        { id: 1, url: hubUrl, pinned: false },
+        { id: 2, url: abuseHubUrl, pinned: false }
+      ]
+    });
+    h.leaseByTabId.set(2, 'ls_nonchat_01');
+    h.leaseChatUrlByTabId.set(2, dirtyLeaseUrl);
+    h.pool.markNavigating(2, nonChatIntendedUrl);
+    h.reportHub([{ url: canonicalChatUrl, label: 'Flagged Non-Chat Drift', rank: 1, icons: ['flag'], priority: 2 }]);
+    h.reportTab(2, { url: abuseHubUrl, hasAppShell: true, isGenerating: false, anyPendingCard: false });
+
+    h.advance(30000);
+    await h.pool.reconcile();
+    const t2 = h.tabs.find((t) => t.id === 2);
+    assert.strictEqual(t2.url, canonicalChatUrl, 'Leased tab with non-chat intendedUrl must remount to canonical lease chatUrl');
+    assert.ok(
+      h.events.some((e) => e.kind === 'sidebar_flag_hard_reloaded' && e.fields.url === canonicalChatUrl),
+      'Must emit sidebar_flag_hard_reloaded targeting canonical lease chatUrl'
+    );
   }]
 ]);
