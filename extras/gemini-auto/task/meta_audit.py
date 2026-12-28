@@ -277,7 +277,6 @@ def compute_system_efficiency_metrics(
     }
 
 
-# Critic eligibility, prompt synthesis, and agent-doc diff audit live in task.critic.
 
 
 def _is_dead_critic_retryable(spath: pathlib.Path, entry: dict, now_ts: Optional[float]) -> bool:
@@ -294,15 +293,15 @@ def _is_dead_critic_retryable(spath: pathlib.Path, entry: dict, now_ts: Optional
 def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: Optional[float] = None, cooldown_sec: int = 0) -> Optional[dict]:
     if force:
         return None
-    history = _read_state(spath).get("critic_history")
-    entry = history.get(dedup_key) if isinstance(history, dict) else None
+    hist = _read_state(spath).get("critic_history")
+    entry = hist.get(dedup_key) if isinstance(hist, dict) else None
     if not isinstance(entry, dict):
         return None
-    if cooldown_sec > 0 and now_ts is not None and (now_ts - float(entry.get("ts") or 0)) >= cooldown_sec:
+    if is_critic_exhausted(spath, entry):
+        return {**entry, "exhausted": True}
+    if not str(entry.get("task_id") or "").strip() or (cooldown_sec > 0 and now_ts is not None and (now_ts - float(entry.get("ts") or 0)) >= cooldown_sec):
         return None
-    if _is_dead_critic_retryable(spath, entry, now_ts):
-        return None
-    return {**entry, "exhausted": True} if is_critic_exhausted(spath, entry) else entry
+    return None if _is_dead_critic_retryable(spath, entry, now_ts) else entry
 
 
 def _record_critic_dispatch(spath: pathlib.Path, dedup_key: str, entry: dict) -> None:

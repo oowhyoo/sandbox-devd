@@ -151,13 +151,18 @@ def _beyond_grace(now_ts: float, *candidates: object) -> bool:
     anchor = next((ts for ts in (_parse_ts(c) for c in candidates) if ts > 0.0), 0.0)
     return anchor == 0.0 or (float(now_ts) - anchor) >= ORPHAN_RECONCILE_GRACE_SEC
 
+def _release_critic_lock_entry(hist: object, key: str) -> None:
+    if key and isinstance(hist, dict) and isinstance(hist.get(key), dict):
+        hist[key] = {**hist[key], "task_id": "", "ts": 0}
+
 def _find_stale_critic_entry(mission: Mapping, critic_history: Optional[Mapping]) -> tuple[str, Optional[Mapping]]:
     if not isinstance(critic_history, Mapping):
         return "", None
     from task.critic import CRITIC_MAX_DISPATCHES, critic_dedup_key
     key = critic_dedup_key(mission, "verify_pending")
     entry = critic_history.get(key)
-    return (key, entry) if isinstance(entry, Mapping) and int(entry.get("dispatches") or 1) < CRITIC_MAX_DISPATCHES else ("", None)
+    has_lock = isinstance(entry, Mapping) and bool(str(entry.get("task_id") or "").strip() or entry.get("ts"))
+    return (key, entry) if has_lock and int(entry.get("dispatches") or 1) < CRITIC_MAX_DISPATCHES else ("", None)
 
 def _has_live_critic(mission: Mapping, leases: Mapping[str, dict], entry_tid: str) -> bool:
     return (bool(entry_tid) and _is_live_lease(leases.get(entry_tid))) or _has_live_lease_for_mission(mission, leases, role_filter="critic")
@@ -165,8 +170,7 @@ def _has_live_critic(mission: Mapping, leases: Mapping[str, dict], entry_tid: st
 def _clear_verify_lock(mission: dict, hist: object, dedup_key: str, now_iso: str) -> None:
     for key in ("critic_already_dispatched", "critic_task_id", "critic_dispatched_at"):
         mission.pop(key, None)
-    if dedup_key and isinstance(hist, dict):
-        hist.pop(dedup_key, None)
+    _release_critic_lock_entry(hist, dedup_key)
     mission["critic_lock_cleared_at"] = now_iso
 
 def _reconcile_verify_pending(mission: dict, ctx: Mapping) -> Optional[dict]:
@@ -229,7 +233,7 @@ def _clear_meta_critic_history(root: pathlib.Path, missions_by_id: dict, actions
     from task.meta_audit import META_STATE_FILE, _update_meta_state
     keys = {str(a.get("dedup_key") or critic_dedup_key(missions_by_id[a["mission_id"]], "verify_pending")) for a in actions if a.get("action") == "cleared_stale_critic_lock" and (a.get("dedup_key") or a.get("mission_id") in missions_by_id)}
     if keys and (root / META_STATE_FILE).is_file():
-        _update_meta_state(root / META_STATE_FILE, lambda st: [st.get("critic_history", {}).pop(k, None) for k in keys if isinstance(st.get("critic_history"), dict)])
+        _update_meta_state(root / META_STATE_FILE, lambda st: [_release_critic_lock_entry(st.get("critic_history"), k) for k in keys])
 
 def _integrate_salvaged_actions(store, actions: list[dict], client_factory: Callable) -> None:
     from task.mission import cmd_mission

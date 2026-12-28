@@ -445,7 +445,10 @@ class TestNorn49ReconcilerSlice1(unittest.TestCase):
             self.assertEqual(actions[0]["action"], "cleared_stale_critic_lock")
             self.assertEqual(actions[0]["stale_task_id"], "t-dead-critic")
             hist = json.loads(spath.read_text(encoding="utf-8")).get("critic_history", {})
-            self.assertNotIn(k_stale, hist)
+            self.assertIn(k_stale, hist)
+            self.assertEqual(hist[k_stale]["dispatches"], 1)
+            self.assertEqual(hist[k_stale]["task_id"], "")
+            self.assertEqual(hist[k_stale]["ts"], 0)
             self.assertIn(k_grace, hist)
             self.assertIn(k_live, hist)
             self.assertIn(k_exh, hist)
@@ -490,6 +493,46 @@ class TestNorn49ReconcilerSlice1(unittest.TestCase):
             by_id = {a["mission_id"]: a for a in actions}
             self.assertEqual(by_id["M-VP-RECLAIMED"]["action"], "cleared_stale_critic_lock")
             self.assertEqual(by_id["M-IP-RECLAIMED"]["action"], "in_progress_to_verify_pending")
+
+    def test_stale_critic_lock_clears_preserve_dispatches_and_stop_at_max(self):
+        import json
+        from task.critic import CRITIC_MAX_DISPATCHES, critic_dedup_key
+        from task.meta_audit import META_STATE_FILE, _critic_dedup_hit, _record_critic_dispatch
+        from task.mission import DEFAULT_MISSIONS_FILE
+        from task.reconciler import run_patrol_orphan_reconciler
+        from task.store import TaskStore
+
+        now_ts = 1_700_000_600.0
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store = TaskStore(root=root)
+            mission = {"id": "NORN-75", "status": "VERIFY_PENDING", "verified": False, "attempts": 1}
+            dedup_key = critic_dedup_key(mission, "verify_pending")
+            (root / DEFAULT_MISSIONS_FILE).write_text(
+                json.dumps({"version": 1, "missions": [mission]}), encoding="utf-8"
+            )
+            spath = root / META_STATE_FILE
+            for step in range(1, CRITIC_MAX_DISPATCHES + 1):
+                tid = f"t-dead-critic-{step}"
+                store.create_task({"task_id": tid, "role": "critic", "status": "RELEASED"})
+                _record_critic_dispatch(spath, dedup_key, {"task_id": tid, "ts": now_ts - 300, "reason": "verify_pending"})
+                hist = json.loads(spath.read_text(encoding="utf-8"))["critic_history"]
+                self.assertEqual(hist[dedup_key]["dispatches"], step)
+                actions = run_patrol_orphan_reconciler(store, [], lambda _s: None, now_ts=now_ts + step * 400)
+                if step < CRITIC_MAX_DISPATCHES:
+                    self.assertEqual(len(actions), 1)
+                    self.assertEqual(actions[0]["action"], "cleared_stale_critic_lock")
+                    hist = json.loads(spath.read_text(encoding="utf-8"))["critic_history"]
+                    self.assertEqual(hist[dedup_key]["dispatches"], step)
+                    self.assertEqual(hist[dedup_key]["task_id"], "")
+                    self.assertEqual(hist[dedup_key]["ts"], 0)
+                    self.assertIsNone(_critic_dedup_hit(spath, dedup_key, False, now_ts=now_ts + step * 400))
+                else:
+                    self.assertEqual(actions, [])
+                    hit = _critic_dedup_hit(spath, dedup_key, False, now_ts=now_ts + step * 400, cooldown_sec=60)
+                    self.assertIsNotNone(hit)
+                    self.assertTrue(hit.get("exhausted"))
+                    self.assertEqual(hit["dispatches"], CRITIC_MAX_DISPATCHES)
 
 
 if __name__ == "__main__":
