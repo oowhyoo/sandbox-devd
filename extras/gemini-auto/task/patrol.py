@@ -204,7 +204,7 @@ def _check_sandbox_health(
             anomalies.append({"account": acct.name, "kind": "orphan_passive_app_tab", "count": orphans, "window_sec": 0})
         anomalies.extend(detect_dead_stream_stall_anomalies(acct.name, st_doc, task_index=task_index))
         anomalies.extend(_ah.detect_unmounted_flagged_chats(acct.name, st_doc, now_ts=ts_now))
-        anomalies.extend(_collect_diag_health(acct.name, acct.state_dir, ts_now, st_doc, _ah.collect_active_chat_ids(acct.name, st_doc, task_index) if store else None))
+        anomalies.extend(_collect_diag_health(acct.name, acct.state_dir, ts_now, st_doc, _ah.collect_active_chat_ids(acct.name, st_doc, task_index)))
     anomalies.extend(detect_ext_version_drift(ext_versions))
     return anomalies
 

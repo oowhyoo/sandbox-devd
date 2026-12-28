@@ -109,18 +109,17 @@ def _tab_is_leased(tab: dict) -> bool:
     return role in ("LEASE", "LEASED") or bool(str(tab.get("lease_id") or "").strip())
 
 
-def collect_active_chat_ids(
-    acct_name: str,
-    st_doc: Optional[dict] = None,
-    task_index: Optional[dict] = None,
-) -> set:
-    """Return normalized chat IDs for ACTIVE tasks and LEASED tabs on acct_name."""
+def _leased_tab_keys(st_doc: Optional[dict]) -> set:
+    tabs = st_doc.get("tabs") if isinstance(st_doc, dict) else None
+    leased = [t for t in (tabs if isinstance(tabs, list) else ()) if isinstance(t, dict) and _tab_is_leased(t)]
+    return _mounted_tab_keys(leased)
+
+
+def _active_task_keys(acct_name: str, task_index: Optional[dict]) -> set:
+    by_url = task_index.get("by_url") if isinstance(task_index, dict) else None
+    if not isinstance(by_url, dict):
+        return set()
     active = set()
-    tabs = st_doc.get("tabs") if isinstance(st_doc, dict) and isinstance(st_doc.get("tabs"), list) else ()
-    for tab in tabs:
-        if isinstance(tab, dict) and _tab_is_leased(tab):
-            active.update(_mounted_tab_keys([tab]))
-    by_url = task_index.get("by_url") if isinstance(task_index, dict) and isinstance(task_index.get("by_url"), dict) else {}
     for (acct, url), rec in by_url.items():
         if acct != acct_name or not isinstance(rec, dict):
             continue
@@ -130,6 +129,15 @@ def collect_active_chat_ids(
         if key:
             active.add(key)
     return active
+
+
+def collect_active_chat_ids(
+    acct_name: str,
+    st_doc: Optional[dict] = None,
+    task_index: Optional[dict] = None,
+) -> set:
+    """Return normalized chat IDs for ACTIVE tasks and LEASED tabs on acct_name."""
+    return _leased_tab_keys(st_doc) | _active_task_keys(acct_name, task_index)
 
 
 def is_active_stale_flag_diag(
