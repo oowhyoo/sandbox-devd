@@ -1590,5 +1590,32 @@ runHarnessTests([
       h.events.some((e) => e.kind === 'sidebar_flag_hard_reloaded' && e.fields.url === canonicalChatUrl),
       'Must emit sidebar_flag_hard_reloaded targeting canonical lease chatUrl'
     );
+  }],
+  ['stagger_cooldown_diag_only_emitted_for_priority2_with_priority_field', async function testStaggerCooldownDiagOnlyForPriority2() {
+    const flag1 = 'https://gemini.google.com/app/flga111111111111';
+    const flag2 = 'https://gemini.google.com/app/flgb222222222222';
+    const think1 = 'https://gemini.google.com/app/thka111111111111';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      tabStaggerSec: 10,
+      initialTabs: [{ id: 1, url: 'https://gemini.google.com/app', pinned: false }]
+    });
+    h.reportHub([
+      { url: flag1, label: 'Flag 1', rank: 1, icons: ['flag'], priority: 2 },
+      { url: think1, label: 'Think 1', rank: 2, icons: ['progress_activity'], priority: 1 }
+    ]);
+    await h.pool.reconcile();
+    h.advance(1000);
+    h.reportHub([
+      { url: flag1, label: 'Flag 1', rank: 1, icons: ['flag'], priority: 2 },
+      { url: flag2, label: 'Flag 2', rank: 2, icons: ['flag'], priority: 2 },
+      { url: think1, label: 'Think 1', rank: 3, icons: ['progress_activity'], priority: 1 }
+    ]);
+    await h.pool.reconcile();
+    const staggerDiags = h.diags.filter((d) => d.kind === 'pool_open_blocked' && d.fields.reason === 'stagger_cooldown');
+    assert.strictEqual(staggerDiags.filter((d) => d.fields.url === think1).length, 0, 'priority=1 must not emit stagger_cooldown diag');
+    const flag2Diags = staggerDiags.filter((d) => d.fields.url === flag2);
+    assert.strictEqual(flag2Diags.length, 1, 'priority>=2 must emit stagger_cooldown diag when throttled');
+    assert.strictEqual(flag2Diags[0].fields.priority, 2, 'stagger_cooldown diag must include priority field');
   }]
 ]);

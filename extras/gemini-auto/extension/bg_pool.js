@@ -534,7 +534,7 @@
       for (const l of links) {
         if ((Number(l.priority) || 0) > 0 && bouncedUrls.has(normUrl(l.url))) {
           const cid = chatIdOf(l.url);
-          emitDiagThrottled('pool_open_blocked', 'warn', { chat_id: cid, url: l.url, title: l.label || '', reason: 'bounce_cooled' }, `block:${cid}:bounce_cooled`, 30000);
+          emitDiagThrottled('pool_open_blocked', 'warn', { chat_id: cid, url: l.url, title: l.label || '', reason: 'bounce_cooled', priority: Number(l.priority) || 0 }, `block:${cid}:bounce_cooled`, 30000);
         }
       }
       const skip = new Set([hubNorm, ...ctx.getLeasedNormUrls(), ...bouncedUrls.keys()]);
@@ -563,73 +563,74 @@
       for (const item of desired) {
         const nu = normUrl(item.url);
         if (mounted.has(nu)) continue;
-        const itemStaggerMs = (Number(item.priority) || 0) >= 2 ? FLAG_STAGGER_MS : staggerMs;
+        const itemPrio = Number(item.priority) || 0;
+        const itemStaggerMs = itemPrio >= 2 ? FLAG_STAGGER_MS : staggerMs;
         if ((now - lastTabOpenTs) < itemStaggerMs) {
-          const cid = chatIdOf(item.url);
-          emitDiagThrottled('pool_open_blocked', 'warn', { chat_id: cid, url: item.url, title: item.label || '', reason: 'stagger_cooldown' }, `block:${cid}:stagger_cooldown`, 30000);
+          if (itemPrio >= 2) {
+            const cid = chatIdOf(item.url);
+            emitDiagThrottled('pool_open_blocked', 'warn', { chat_id: cid, url: item.url, title: item.label || '', reason: 'stagger_cooldown', priority: itemPrio }, `block:${cid}:stagger_cooldown`, 30000);
+          }
           continue;
         }
-          if (activeNonLeased.length < passiveBudget) {
-            const created = await chrome.tabs.create({ url: item.url, active: false, pinned: false }).catch(() => null);
-            if (created?.id) {
-              lastTabOpenTs = now;
-              ensureRec(created.id, item.url, item.label);
-              emitTabCreated(created.id, 'tab_opened', 'PASSIVE', 'pool_open', item.url, { url: item.url, label: item.label || '' });
-            }
-            return;
-          }
-          const candidates = passive.filter((t) => {
-            const r = ensureRec(t.id, t.url);
-            if (r.isGenerating || r.anyPendingCard || r.activeStreams.size > 0 || r.captchaChallenge) return false;
-            if ((now - r.lastClickTs) < 3000) return false;
-            return !desiredSet.has(normUrl(r.url)) && !desiredSet.has(normUrl(r.intendedUrl));
-          });
-          candidates.sort((a, b) => {
-            const ra = ensureRec(a.id), rb = ensureRec(b.id);
-            const sa = isStaleFlag(ra) ? 0 : 1;
-            const sb = isStaleFlag(rb) ? 0 : 1;
-            const ha = (ra.lastHotTs > 0 && (now - ra.lastHotTs) < HOT_PIN_MS) ? 1 : 0;
-            const hb = (rb.lastHotTs > 0 && (now - rb.lastHotTs) < HOT_PIN_MS) ? 1 : 0;
-            return (sa - sb) || (ha - hb) || (ra.lastHotTs - rb.lastHotTs) || (ra.lastActiveTs - rb.lastActiveTs);
-          });
-          let victim = candidates[0] || null;
-          let preemptedThinking = false;
-          if (!victim && (Number(item.priority) || 0) >= 2) {
-            const preemptCandidates = passive.filter((t) => {
-              if (ctx.isLeased(t.id)) return false;
-              const r = ensureRec(t.id, t.url);
-              if (!r.isGenerating || r.anyPendingCard || r.captchaChallenge || r.sidebarPrio >= 2) return false;
-              return (now - r.lastClickTs) >= 3000;
-            });
-            preemptCandidates.sort((a, b) => {
-              const ra = ensureRec(a.id), rb = ensureRec(b.id);
-              const da = (desiredSet.has(normUrl(ra.url)) || desiredSet.has(normUrl(ra.intendedUrl))) ? 1 : 0;
-              const db = (desiredSet.has(normUrl(rb.url)) || desiredSet.has(normUrl(rb.intendedUrl))) ? 1 : 0;
-              const sa = ra.activeStreams.size > 0 ? 1 : 0;
-              const sb = rb.activeStreams.size > 0 ? 1 : 0;
-              return (da - db) || (sa - sb) || (ra.lastMutTs - rb.lastMutTs) || (ra.lastActiveTs - rb.lastActiveTs);
-            });
-            if (preemptCandidates[0]) {
-              victim = preemptCandidates[0];
-              preemptedThinking = true;
-            }
-          }
-          if (victim) {
-            const vr = ensureRec(victim.id, victim.url), oldUrl = vr.url;
-            markNavigating(victim.id, item.url);
-            await chrome.tabs.update(victim.id, { url: item.url }).catch(() => {});
+        if (activeNonLeased.length < passiveBudget) {
+          const created = await chrome.tabs.create({ url: item.url, active: false, pinned: false }).catch(() => null);
+          if (created?.id) {
             lastTabOpenTs = now;
-            ctx.emitEvent('tab_rotated', {
-              old_url: oldUrl, new_url: item.url, label: item.label || '',
-              ...(preemptedThinking ? { preempted_thinking: true } : {})
-            });
-            return;
+            ensureRec(created.id, item.url, item.label);
+            emitTabCreated(created.id, 'tab_opened', 'PASSIVE', 'pool_open', item.url, { url: item.url, label: item.label || '' });
           }
-          const cid = chatIdOf(item.url);
-          emitDiagThrottled('pool_open_blocked', 'warn', {
-            chat_id: cid, url: item.url, title: item.label || '', reason: 'pool_full_no_victim',
-            snapshot: buildIncidentSnapshot(now)
-          }, `block:${cid}:pool_full_no_victim`, 30000);
+          return;
+        }
+        const candidates = passive.filter((t) => {
+          const r = ensureRec(t.id, t.url);
+          if (r.isGenerating || r.anyPendingCard || r.activeStreams.size > 0 || r.captchaChallenge) return false;
+          if ((now - r.lastClickTs) < 3000) return false;
+          return !desiredSet.has(normUrl(r.url)) && !desiredSet.has(normUrl(r.intendedUrl));
+        });
+        candidates.sort((a, b) => {
+          const ra = ensureRec(a.id), rb = ensureRec(b.id);
+          const sa = isStaleFlag(ra) ? 0 : 1, sb = isStaleFlag(rb) ? 0 : 1;
+          const ha = (ra.lastHotTs > 0 && (now - ra.lastHotTs) < HOT_PIN_MS) ? 1 : 0;
+          const hb = (rb.lastHotTs > 0 && (now - rb.lastHotTs) < HOT_PIN_MS) ? 1 : 0;
+          return (sa - sb) || (ha - hb) || (ra.lastHotTs - rb.lastHotTs) || (ra.lastActiveTs - rb.lastActiveTs);
+        });
+        let victim = candidates[0] || null;
+        let preemptedThinking = false;
+        if (!victim && itemPrio >= 2) {
+          const preemptCandidates = passive.filter((t) => {
+            if (ctx.isLeased(t.id)) return false;
+            const r = ensureRec(t.id, t.url);
+            if (!r.isGenerating || r.anyPendingCard || r.captchaChallenge || r.sidebarPrio >= 2) return false;
+            return (now - r.lastClickTs) >= 3000;
+          });
+          preemptCandidates.sort((a, b) => {
+            const ra = ensureRec(a.id), rb = ensureRec(b.id);
+            const da = (desiredSet.has(normUrl(ra.url)) || desiredSet.has(normUrl(ra.intendedUrl))) ? 1 : 0;
+            const db = (desiredSet.has(normUrl(rb.url)) || desiredSet.has(normUrl(rb.intendedUrl))) ? 1 : 0;
+            const sa = ra.activeStreams.size > 0 ? 1 : 0, sb = rb.activeStreams.size > 0 ? 1 : 0;
+            return (da - db) || (sa - sb) || (ra.lastMutTs - rb.lastMutTs) || (ra.lastActiveTs - rb.lastActiveTs);
+          });
+          if (preemptCandidates[0]) {
+            victim = preemptCandidates[0];
+            preemptedThinking = true;
+          }
+        }
+        if (victim) {
+          const vr = ensureRec(victim.id, victim.url), oldUrl = vr.url;
+          markNavigating(victim.id, item.url);
+          await chrome.tabs.update(victim.id, { url: item.url }).catch(() => {});
+          lastTabOpenTs = now;
+          ctx.emitEvent('tab_rotated', {
+            old_url: oldUrl, new_url: item.url, label: item.label || '',
+            ...(preemptedThinking ? { preempted_thinking: true } : {})
+          });
+          return;
+        }
+        const cid = chatIdOf(item.url);
+        emitDiagThrottled('pool_open_blocked', 'warn', {
+          chat_id: cid, url: item.url, title: item.label || '', reason: 'pool_full_no_victim', priority: itemPrio,
+          snapshot: buildIncidentSnapshot(now)
+        }, `block:${cid}:pool_full_no_victim`, 30000);
       }
 
       for (const t of passive) {

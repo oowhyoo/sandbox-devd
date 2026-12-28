@@ -173,6 +173,51 @@ class ApprovalDiagAggregationTests(unittest.TestCase):
             anoms = _collect_diag_health("acct1", state_dir, now_ts)
             self.assertNotIn("pool_open_blocked", {a["kind"] for a in anoms})
 
+    def test_stagger_cooldown_filters_priority_below_2_when_present(self):
+        now_ts = 1_700_000_000.0
+        low_prio = [
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "priority": p % 2, "epoch": now_ts - 10 - p}
+            for p in range(STAGGER_COOLDOWN_ALERT_THRESHOLD + 2)
+        ]
+        self.assertEqual(collect_approval_diag_anomalies("acct1", low_prio, window_sec=3600, now_ts=now_ts), [])
+
+        high_prio = [
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "priority": 2, "epoch": now_ts - 10 - i}
+            for i in range(STAGGER_COOLDOWN_ALERT_THRESHOLD)
+        ]
+        anoms = collect_approval_diag_anomalies("acct1", high_prio, window_sec=3600, now_ts=now_ts)
+        self.assertEqual(len(anoms), 1)
+        self.assertEqual(anoms[0]["stagger_cooldown"], STAGGER_COOLDOWN_ALERT_THRESHOLD)
+
+        mixed_legacy = [
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "priority": 1, "epoch": now_ts - 10},
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "epoch": now_ts - 20},
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "priority": 2, "epoch": now_ts - 30},
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "priority": 3, "epoch": now_ts - 40},
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "epoch": now_ts - 50},
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "epoch": now_ts - 60},
+        ]
+        anoms_mixed = collect_approval_diag_anomalies("acct1", mixed_legacy, window_sec=3600, now_ts=now_ts)
+        self.assertEqual(len(anoms_mixed), 1)
+        self.assertEqual(anoms_mixed[0]["stagger_cooldown"], 5)
+
+    def test_stagger_cooldown_deduplicates_same_second_bursts(self):
+        base_sec = 1_700_000_000
+        now_ts = float(base_sec + 30)
+        same_sec_burst = [
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "priority": 2, "epoch": base_sec + 0.1 * i}
+            for i in range(STAGGER_COOLDOWN_ALERT_THRESHOLD)
+        ]
+        self.assertEqual(collect_approval_diag_anomalies("acct1", same_sec_burst, window_sec=3600, now_ts=now_ts), [])
+
+        distinct_secs = [
+            {"kind": "pool_open_blocked", "reason": "stagger_cooldown", "priority": 2, "epoch": base_sec + i + 0.2}
+            for i in range(STAGGER_COOLDOWN_ALERT_THRESHOLD)
+        ]
+        anoms = collect_approval_diag_anomalies("acct1", distinct_secs, window_sec=3600, now_ts=now_ts)
+        self.assertEqual(len(anoms), 1)
+        self.assertEqual(anoms[0]["stagger_cooldown"], STAGGER_COOLDOWN_ALERT_THRESHOLD)
+
 
 class ApprovalSentinelEscalationTests(unittest.TestCase):
     def test_all_four_approval_queue_anomalies_trigger_l05_sentinel_and_l3(self):

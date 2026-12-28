@@ -1,5 +1,6 @@
 """Approval-queue observability and L0.5 sentinel helpers."""
 
+import math
 from typing import Optional
 
 from app.diag_store import extract_chat_id
@@ -112,6 +113,16 @@ def _is_within_recency(rec: dict, now_ts: Optional[float], recency_sec: int) -> 
     return (float(now_ts) - epoch) <= recency_sec
 
 
+def _stagger_epoch_sec(rec: dict) -> Optional[int]:
+    raw_epoch = rec.get("epoch")
+    if raw_epoch is None:
+        return None
+    try:
+        return int(math.floor(float(raw_epoch)))
+    except (TypeError, ValueError):
+        return None
+
+
 def _classify_approval_diag(rec: object, now_ts: Optional[float]) -> str:
     if not isinstance(rec, dict):
         return ""
@@ -124,16 +135,26 @@ def _classify_approval_diag(rec: object, now_ts: Optional[float]) -> str:
     if reason == "pool_full_no_victim":
         return "pool_full"
     if reason == "stagger_cooldown" and _is_within_recency(rec, now_ts, STAGGER_COOLDOWN_RECENCY_SEC):
+        if "priority" in rec and rec.get("priority") is not None and _coerce_priority(rec.get("priority")) < 2:
+            return ""
         return "stagger"
     return ""
 
 
 def _tally_approval_diags(rows: list, now_ts: Optional[float] = None) -> tuple:
     counts = {"pool_full": 0, "stagger": 0, "card_skipped": 0}
+    seen_stagger_secs = set()
     for rec in rows or ():
         bucket = _classify_approval_diag(rec, now_ts)
-        if bucket:
-            counts[bucket] += 1
+        if not bucket:
+            continue
+        if bucket == "stagger":
+            sec = _stagger_epoch_sec(rec)
+            if sec is not None:
+                if sec in seen_stagger_secs:
+                    continue
+                seen_stagger_secs.add(sec)
+        counts[bucket] += 1
     return counts["pool_full"], counts["stagger"], counts["card_skipped"]
 
 
