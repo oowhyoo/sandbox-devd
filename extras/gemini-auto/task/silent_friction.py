@@ -128,17 +128,42 @@ def _is_not_found_status(rec: dict) -> bool:
     return any(tok in err_text for tok in _SPOOL_404_ERR_TOKENS)
 
 
+_SPOOL_POLL_SHELL_OPS = frozenset({"run-shell", "run-argv"})
+_SPOOL_POLL_CMD_RE = re.compile(r"(?:^|[\s;&|])(?:test\s+-[a-z]|stat|ls)\b", re.IGNORECASE)
+_HEX_16_SID_RE = re.compile(r"^[0-9a-f]{16}$", re.IGNORECASE)
+
+
 def _is_spool_outbox_404_poll(rec: dict) -> bool:
     op = str(rec.get("op") or rec.get("tool") or rec.get("cmd") or "").strip().lower()
-    if op != "read_file" or not _is_not_found_status(rec):
-        return False
     path_blob = " ".join(str(rec.get(k) or "") for k in ("cmd_head", "path", "err")).replace("\\", "/").lower()
-    return "spool/outbox/" in path_blob or path_blob.endswith("spool/outbox")
+    if "spool/outbox/" not in path_blob and not path_blob.endswith("spool/outbox"):
+        return False
+    if op == "read_file":
+        return _is_not_found_status(rec)
+    if op in _SPOOL_POLL_SHELL_OPS:
+        code = rec.get("exit_code")
+        is_exit_1 = isinstance(code, int) and not isinstance(code, bool) and code == 1
+        cmd_text = " ".join(str(rec.get(k) or "") for k in ("cmd_head", "cmd")).lower()
+        return is_exit_1 and bool(_SPOOL_POLL_CMD_RE.search(cmd_text))
+    return False
 
 
 def _norm_sid(raw: object) -> str:
     s = str(raw or "").strip().lower()
     return s[2:] if s.startswith("c_") and len(s) > 2 else s
+
+
+def _task_record_sids(rec: object) -> set:
+    if not isinstance(rec, dict):
+        return set()
+    found = set()
+    sid = _norm_sid(rec.get("sid"))
+    if sid:
+        found.add(sid)
+    url_sid = _norm_sid(extract_chat_id_from_url(str(rec.get("chat_url") or "")))
+    if url_sid and _HEX_16_SID_RE.match(url_sid):
+        found.add(url_sid)
+    return found
 
 
 def collect_known_norn_sids(root: pathlib.Path) -> set:
@@ -150,9 +175,7 @@ def collect_known_norn_sids(root: pathlib.Path) -> set:
     except Exception:
         tasks = []
     for rec in tasks:
-        sid = _norm_sid(rec.get("sid")) if isinstance(rec, dict) else ""
-        if sid:
-            sids.add(sid)
+        sids.update(_task_record_sids(rec))
     for mission in read_missions_with_archive(base):
         if not isinstance(mission, dict):
             continue

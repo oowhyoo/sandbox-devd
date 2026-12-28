@@ -371,14 +371,9 @@ def _read_quota_doc(path: pathlib.Path) -> dict:
 
 def _prune_doc(doc: dict, now_ts: float) -> None:
     cutoff = now_ts - WINDOW_5H_SEC
-    doc["dispatches"] = [
-        d for d in doc["dispatches"]
-        if isinstance(d, dict) and float(d.get("ts") or 0) >= cutoff
-    ]
-    doc["cooldowns"] = {
-        k: v for k, v in doc["cooldowns"].items()
-        if isinstance(v, dict) and float(v.get("until_ts") or 0) > now_ts
-    }
+    doc["dispatches"] = [d for d in doc["dispatches"] if isinstance(d, dict) and float(d.get("ts") or 0) >= cutoff]
+    doc["cooldowns"] = {k: v for k, v in doc["cooldowns"].items() if isinstance(v, dict) and float(v.get("until_ts") or 0) > now_ts}
+    doc["mission_starts"] = {k: v for k, v in doc["mission_starts"].items() if isinstance(v, dict) and float(v.get("start_ts") or 0) >= cutoff}
     doc["mission_roi"] = [r for r in doc["mission_roi"] if isinstance(r, dict)][-MAX_MISSION_ROI_RECORDS:]
 
 

@@ -80,7 +80,11 @@ def _invoke_salvage_commit(mission: Mapping, wt_state: Mapping, salvage_commit_f
     return bool(res), "committed" if res else "salvage_failed"
 
 def _resolve_commit_count(mission: Mapping, wt_state: Mapping) -> Optional[int]:
-    vals = (wt_state.get("commit_count"), wt_state.get("ahead_count"), (mission.get("integration") or {}).get("commit_count"))
+    integ = mission.get("integration") if isinstance(mission.get("integration"), Mapping) else {}
+    integ_count = integ.get("commit_count")
+    if str(integ.get("reason") or "").strip() == "worktree_uncommitted_changes" and integ_count is not None:
+        return int(integ_count)
+    vals = (wt_state.get("commit_count"), wt_state.get("ahead_count"), integ_count)
     return next((int(v) for v in vals if v is not None), None)
 
 def _drop_or_requeue_failed_mission(mission: dict, from_status: str, reason: str, now_iso: str) -> dict:
