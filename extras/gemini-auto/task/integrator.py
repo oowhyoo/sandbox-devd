@@ -9,6 +9,7 @@ from typing import Optional
 from swarm.git_ops import SwarmGitError, ensure_git_identity_env, ensure_git_repo, prune_worktree, run_git
 from task.ci_watch import record_pending_push, record_push_failure
 from task.repo_guard import GUARDRAIL_CONFIGS, cleanup_clean_worktree, ensure_epic_branch, inspect_repo_state
+from task.runtime_sync import maybe_sync_local_runtime
 from task.store import utc_now_iso
 
 _MAX_REPORTED_FILES = 50
@@ -562,8 +563,23 @@ def _retry_after_primary_commit(
     ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base, allow_guarded=bool(mission.get("allow_guarded")))
     if not ok:
         return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
-    res = _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
+    return _finalize_primary_integration(
+        git_root, repo_raw, mission, (primary_branch, changed, push_ctx), {"method": method, **base_meta, **extra}
+    )
+
+
+def _finalize_primary_integration(
+    git_root: pathlib.Path,
+    repo_raw: str,
+    mission: dict,
+    primary_ctx: tuple,
+    payload: dict,
+) -> dict:
+    primary_branch, changed, push_ctx = primary_ctx
+    res = _finalize_integrated(repo_raw, mission, primary_branch, payload)
     res["push"] = maybe_auto_push(git_root, repo_raw, mission, primary_branch, opts=push_ctx)
+    sync_opts = push_ctx.get("runtime_sync_opts") if isinstance(push_ctx, dict) else None
+    res["runtime_sync"] = maybe_sync_local_runtime(git_root, repo_raw, mission, changed, opts=sync_opts)
     return res
 
 
@@ -611,9 +627,10 @@ def integrate_verified_mission(
     ok, method, extra = _try_integrate_commits(git_root, primary_head, branch, merge_base, allow_guarded=bool(mission.get("allow_guarded")))
     if not ok:
         return _needs_merge_result(mission, primary_branch, method, {**base_meta, **extra})
-    res = _finalize_integrated(repo_raw, mission, primary_branch, {"method": method, **base_meta, **extra})
-    res["push"] = maybe_auto_push(git_root, repo_raw, mission, primary_branch, opts=push_ctx)
-    return res
+    return _finalize_primary_integration(
+        git_root, repo_raw, mission, (primary_branch, changed, push_ctx), {"method": method, **base_meta, **extra}
+    )
+
 
 def cleanup_dropped_mission_worktree(repo_raw: str, worktree_path: str, branch: str) -> dict:
     """Force-remove a dropped mission's worktree and delete its mission/<id> branch."""
