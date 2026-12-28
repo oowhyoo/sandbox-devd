@@ -8,6 +8,8 @@ GUARDRAIL_CONFIGS = (
     "ops/verify-harness.sh",
     "ops/hooks",
     "ops/harnesscheck",
+    "ops/norn_oob_probe.py",
+    "extras/gemini-auto/ops/norn_oob_probe.py",
     ".claude/settings.json",
     ".github/workflows/harness.yml",
 )

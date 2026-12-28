@@ -16,6 +16,14 @@ PIXEL_THRESHOLD_RE = re.compile(
 
 MAX_PY_FILE_LINES = 800
 MAX_JS_FILE_LINES = 800
+MAX_OOB_PROBE_LINES = 150
+OOB_PROBE_REL = "ops/norn_oob_probe.py"
+FORBIDDEN_OOB_IMPORT_ROOTS = frozenset({"task", "app", "swarm", "history"})
+GUARDED_FILES = (
+    "ops/verify-harness.sh",
+    "ops/harnesscheck.py",
+    "ops/norn_oob_probe.py",
+)
 MAX_SKILL_MD_LINES = 150
 MAX_SKILL_MD_BYTES = 12288
 SKILL_SEDIMENT_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?:changelog|history|version\s+history)\b", re.IGNORECASE)
@@ -215,10 +223,47 @@ def check_extension_version_bump(errs: list) -> None:
         errs.append(msg)
 
 
+def verify_oob_probe_content(rel: str, text: str) -> list:
+    errs = []
+    lines = text.splitlines()
+    if len(lines) > MAX_OOB_PROBE_LINES:
+        errs.append(f"{rel}: {len(lines)} lines > {MAX_OOB_PROBE_LINES}")
+    tree = ast.parse(text, filename=rel)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in FORBIDDEN_OOB_IMPORT_ROOTS:
+                    errs.append(f"{rel}:{node.lineno}: forbidden non-stdlib import {alias.name!r}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".", 1)[0]
+            if root in FORBIDDEN_OOB_IMPORT_ROOTS:
+                errs.append(f"{rel}:{node.lineno}: forbidden non-stdlib import from {node.module!r}")
+    return errs
+
+
+def check_oob_probe(errs: list) -> None:
+    probe = REPO / OOB_PROBE_REL
+    if not probe.is_file():
+        errs.append(f"missing {OOB_PROBE_REL}")
+        return
+    text = probe.read_text(encoding="utf-8")
+    errs.extend(verify_oob_probe_content(OOB_PROBE_REL, text))
+    check_python_file(probe, errs)
+    if OOB_PROBE_REL not in GUARDED_FILES:
+        errs.append(f"ops/harnesscheck.py: {OOB_PROBE_REL} missing from GUARDED_FILES")
+    rg_path = REPO / "task" / "repo_guard.py"
+    if rg_path.is_file():
+        rg_txt = rg_path.read_text(encoding="utf-8")
+        if f"\"{OOB_PROBE_REL}\"" not in rg_txt:
+            errs.append(f"task/repo_guard.py: {OOB_PROBE_REL} missing from GUARDRAIL_CONFIGS")
+
+
 def main() -> None:
     errs = []
     check_agents_md(errs)
     check_skill_docs(errs)
+    check_oob_probe(errs)
     for p in discover_py_targets():
         check_python_file(p, errs)
     check_all_js(errs)

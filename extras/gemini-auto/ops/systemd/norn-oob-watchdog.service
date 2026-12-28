@@ -1,0 +1,8 @@
+[Unit]
+Description=Norn Out-of-Band Read-Only Shadow Watchdog Probe (Track B / E4)
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/projects/sandbox-devd/extras/gemini-auto/ops/norn_oob_probe.py
+Environment=PYTHONUNBUFFERED=1
