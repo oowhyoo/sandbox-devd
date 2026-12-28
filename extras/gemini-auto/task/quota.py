@@ -574,25 +574,9 @@ class QuotaStore:
             doc["dispatches"].append({"ts": int(ts), "account": str(account), "model": str(model or "neon")})
             write_json_atomic(self.path, doc)
 
-    def record_mission_start(
-        self,
-        mission_id: str,
-        account: str,
-        model: str,
-        usage: Optional[dict] = None,
-        now_ts: Optional[float] = None,
-    ) -> dict:
-        ts = time.time() if now_ts is None else float(now_ts)
-        mid = str(mission_id or "").strip()
-        entry = {
-            "mission_id": mid,
-            "account": str(account or ""),
-            "model": str(model or "helium"),
-            "started_at": _iso_from_ts(ts),
-            "start_ts": int(ts),
-            "start_5h_pct": extract_usage_pct(usage, "current_pct"),
-            "start_weekly_pct": extract_usage_pct(usage, "weekly_pct"),
-        }
+    def record_mission_start(self, mission_id: str, account: str, model: str, usage: Optional[dict] = None, now_ts: Optional[float] = None) -> dict:
+        ts, mid = (time.time() if now_ts is None else float(now_ts)), str(mission_id or "").strip()
+        entry = {"mission_id": mid, "account": str(account or ""), "model": str(model or "helium"), "started_at": _iso_from_ts(ts), "start_ts": int(ts), "start_5h_pct": extract_usage_pct(usage, "current_pct"), "start_weekly_pct": extract_usage_pct(usage, "weekly_pct")}
         if not mid:
             return entry
         with _FileLock(self.lock_path):
@@ -602,17 +586,20 @@ class QuotaStore:
             write_json_atomic(self.path, doc)
         return entry
 
-    def record_mission_done(
-        self,
-        mission_id: str,
-        account: str,
-        end_usage: Optional[dict] = None,
-        opts: Optional[dict] = None,
-    ) -> Optional[dict]:
+    def prune_inactive_mission_starts(self, active_mission_ids) -> list:
+        keep = {str(x).strip() for x in (active_mission_ids or ()) if str(x).strip()}
+        with _FileLock(self.lock_path):
+            doc = _read_quota_doc(self.path)
+            starts = doc["mission_starts"]
+            rm = [k for k in list(starts) if k not in keep]
+            if rm:
+                doc["mission_starts"] = {k: v for k, v in starts.items() if k in keep}
+                write_json_atomic(self.path, doc)
+            return rm
+
+    def record_mission_done(self, mission_id: str, account: str, end_usage: Optional[dict] = None, opts: Optional[dict] = None) -> Optional[dict]:
         cfg = opts if isinstance(opts, dict) else {}
-        ts = time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"])
-        mid = str(mission_id or "").strip()
-        attempt = int(cfg.get("attempt") or 1)
+        ts, mid, attempt = (time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"])), str(mission_id or "").strip(), int(cfg.get("attempt") or 1)
         if not mid:
             return None
         with _FileLock(self.lock_path):
@@ -624,13 +611,7 @@ class QuotaStore:
                 return None
             started = _resolve_started_entry(doc["mission_starts"].pop(mid, None), cfg)
             eff_acct = str(account or started.get("account") or "")
-            meta = {
-                "attempt": attempt,
-                "model": cfg.get("model"),
-                "tier_weight": resolve_account_tier_weight(self.root, eff_acct),
-                "ts": ts,
-                "overlap_ids": _collect_active_overlap_ids(doc["mission_starts"], eff_acct),
-            }
+            meta = {"attempt": attempt, "model": cfg.get("model"), "tier_weight": resolve_account_tier_weight(self.root, eff_acct), "ts": ts, "overlap_ids": _collect_active_overlap_ids(doc["mission_starts"], eff_acct)}
             rec = _build_mission_roi_record(mid, eff_acct, started, end_usage, meta)
             doc["mission_roi"].append(rec)
             _normalize_account_roi_overlaps(doc, eff_acct)
@@ -638,13 +619,7 @@ class QuotaStore:
             write_json_atomic(self.path, doc)
             return rec
 
-    def record_mission_roi(
-        self,
-        mission_id: str,
-        account: str,
-        end_usage: Optional[dict] = None,
-        opts: Optional[dict] = None,
-    ) -> Optional[dict]:
+    def record_mission_roi(self, mission_id: str, account: str, end_usage: Optional[dict] = None, opts: Optional[dict] = None) -> Optional[dict]:
         return self.record_mission_done(mission_id, account, end_usage=end_usage, opts=opts)
 
     def estimate_model_5h_costs(self, now_ts: Optional[float] = None) -> dict:
@@ -679,13 +654,7 @@ class QuotaStore:
         mins = max(1, int(minutes))
         until_ts = ts + mins * 60
         key = f"{account}:{eff_model}"
-        entry = {
-            "account": str(account),
-            "model": eff_model,
-            "reason": eff_reason,
-            "until_ts": int(until_ts),
-            "until_iso": _iso_from_ts(until_ts),
-        }
+        entry = {"account": str(account), "model": eff_model, "reason": eff_reason, "until_ts": int(until_ts), "until_iso": _iso_from_ts(until_ts)}
         with _FileLock(self.lock_path):
             doc = _read_quota_doc(self.path)
             _prune_doc(doc, ts)
@@ -694,21 +663,16 @@ class QuotaStore:
         return dict(entry, key=key)
 
     def clear_captcha_cooldowns(self, account: str = "") -> list:
-        ts = time.time()
-        removed = []
-        prefix = f"{account}:" if account else ""
+        ts, prefix = time.time(), (f"{account}:" if account else "")
         with _FileLock(self.lock_path):
             doc = _read_quota_doc(self.path)
             _prune_doc(doc, ts)
-            for key, entry in list(doc["cooldowns"].items()):
-                if prefix and not key.startswith(prefix):
-                    continue
-                if isinstance(entry, dict) and is_captcha_cooldown_reason(entry.get("reason")):
-                    doc["cooldowns"].pop(key, None)
-                    removed.append(key)
-            if removed:
+            rm = [k for k, v in list(doc["cooldowns"].items()) if (not prefix or k.startswith(prefix)) and isinstance(v, dict) and is_captcha_cooldown_reason(v.get("reason"))]
+            if rm:
+                for k in rm:
+                    doc["cooldowns"].pop(k, None)
                 write_json_atomic(self.path, doc)
-        return removed
+        return rm
 
     def clear_cooldown(self, account: str, model: str = "") -> list:
         ts = time.time()

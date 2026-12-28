@@ -212,19 +212,27 @@ def _mission_done_start_rec(item: object, starts: dict) -> tuple:
     return (mid, raw) if isinstance(raw, dict) else ("", None)
 
 
+_ACTIVE_START_STATES = frozenset({"IN_PROGRESS", "VERIFY_PENDING", "READY_TO_MERGE", "NEEDS_MERGE"})
+
+
+def _roi_keep_and_pending(missions: list, starts: dict) -> tuple:
+    keep = {m["id"].strip() for m in missions if isinstance(m, dict) and m.get("status") in _ACTIVE_START_STATES and isinstance(m.get("id"), str) and m["id"].strip()}
+    pending = [(item, mid, sr) for item in missions for mid, sr in (_mission_done_start_rec(item, starts),) if mid]
+    keep.update(mid for _, mid, _ in pending)
+    return keep, pending
+
+
 def _reconcile_completed_mission_roi(root: pathlib.Path, snaps: list, qstore: QuotaStore) -> list:
     missions = read_missions_with_archive(root)
     if not missions:
         return []
     usage_by_acct = {s["name"]: s.get("usage") for s in snaps if isinstance(s, dict) and s.get("name")}
-    starts = qstore.load().get("mission_starts") or {}
+    keep_ids, pending = _roi_keep_and_pending(missions, qstore.load().get("mission_starts") or {})
+    qstore.prune_inactive_mission_starts(keep_ids)
     recorded = []
-    for item in missions:
-        mid, start_rec = _mission_done_start_rec(item, starts)
-        if not mid:
-            continue
-        acct = str(start_rec.get("account") or "").strip()
-        opts = {"model": start_rec.get("model") or item.get("model"), "start_usage": start_rec, "attempt": int(item.get("attempts") or 1)}
+    for item, mid, sr in pending:
+        acct = str(sr.get("account") or "").strip()
+        opts = {"model": sr.get("model") or item.get("model"), "start_usage": sr, "attempt": int(item.get("attempts") or 1)}
         rec = qstore.record_mission_done(mid, acct, end_usage=usage_by_acct.get(acct), opts=opts)
         if rec:
             recorded.append(rec)
