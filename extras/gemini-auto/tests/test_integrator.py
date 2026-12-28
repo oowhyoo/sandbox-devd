@@ -213,5 +213,120 @@ class TestIntegratorExtManifestAutoBump(unittest.TestCase):
             self.assertNotIn("ext_version_bumped", res)
 
 
+class TestIntegratorPostCherryPickHarness(unittest.TestCase):
+    def _git(self, repo: pathlib.Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    def _write(self, repo: pathlib.Path, rel: str, content: str) -> None:
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def _init_diverged_repo(self, tmp: str, harness_rel: str, harness_code: str) -> tuple:
+        repo = pathlib.Path(tmp) / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-b", "main")
+        self._git(repo, "config", "user.name", "test-user")
+        self._git(repo, "config", "user.email", "test@example.com")
+        self._write(repo, harness_rel, harness_code)
+        self._write(repo, "patrol.py", "base\n")
+        self._write(repo, "other.txt", "base\n")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", "chore: initial base")
+
+        self._git(repo, "checkout", "-b", "mission/norn-86")
+        self._write(repo, "patrol.py", "base\nmission_line\n")
+        self._git(repo, "add", "patrol.py")
+        self._git(repo, "commit", "-m", "feat(norn-86): update patrol")
+
+        self._git(repo, "checkout", "main")
+        self._write(repo, "other.txt", "parallel main commit\n")
+        self._git(repo, "add", "other.txt")
+        self._git(repo, "commit", "-m", "chore: advance main")
+        primary_head = self._git(repo, "rev-parse", "HEAD")
+        return repo, primary_head
+
+    def test_cherry_pick_harness_failure_resets_head_and_requeues(self):
+        harness_code = (
+            "import sys\n"
+            "sys.stderr.write(\"patrol.py: 38668 B > cap 38500 B\\n\")\n"
+            "sys.exit(1)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, primary_head = self._init_diverged_repo(
+                tmp, "extras/gemini-auto/ops/harnesscheck.py", harness_code
+            )
+            res = integrate_verified_mission(
+                {"id": "NORN-86-FAIL", "repo": str(repo), "worktree_branch": "mission/norn-86"},
+                auto_commit_primary=False,
+                push_opts={"auto_push_repos": []},
+            )
+
+            self.assertEqual(res["status"], "NEEDS_MERGE")
+            self.assertEqual(res["reason"], "cherry_pick_harness_failed")
+            self.assertEqual(res["primary_head"], primary_head[:12])
+            self.assertIn("38668 B > cap 38500 B", res["error"])
+            self.assertEqual(self._git(repo, "rev-parse", "HEAD"), primary_head)
+
+            target = {
+                "id": "NORN-86-FAIL",
+                "status": "VERIFY_PENDING",
+                "repo": str(repo),
+                "attempts": 1,
+                "max_attempts": 3,
+                "integration_branch": "main",
+                "worktree_branch": "mission/norn-86",
+            }
+            self.assertTrue(requeue_integration_repair(target, res, "retry", "2026-12-28T12:00:00Z"))
+            self.assertEqual(target["status"], "PENDING")
+            self.assertEqual(target["repair_context"]["kind"], "harness_gate")
+            self.assertEqual(target["repair_context"]["primary_head"], primary_head[:12])
+
+    def test_cherry_pick_harness_root_ops_failure_resets_head(self):
+        harness_code = (
+            "import sys\n"
+            "sys.stdout.write(\"root harness violation\\n\")\n"
+            "sys.exit(1)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, primary_head = self._init_diverged_repo(
+                tmp, "ops/harnesscheck.py", harness_code
+            )
+            res = integrate_verified_mission(
+                {"id": "NORN-86-ROOT", "repo": str(repo), "worktree_branch": "mission/norn-86"},
+                auto_commit_primary=False,
+                push_opts={"auto_push_repos": []},
+            )
+
+            self.assertEqual(res["status"], "NEEDS_MERGE")
+            self.assertEqual(res["reason"], "cherry_pick_harness_failed")
+            self.assertEqual(res["primary_head"], primary_head[:12])
+            self.assertIn("root harness violation", res["error"])
+            self.assertEqual(self._git(repo, "rev-parse", "HEAD"), primary_head)
+
+    def test_cherry_pick_harness_pass_completes_integration(self):
+        harness_code = "import sys\nsys.exit(0)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, primary_head = self._init_diverged_repo(
+                tmp, "extras/gemini-auto/ops/harnesscheck.py", harness_code
+            )
+            res = integrate_verified_mission(
+                {"id": "NORN-86-PASS", "repo": str(repo), "worktree_branch": "mission/norn-86"},
+                auto_commit_primary=False,
+                push_opts={"auto_push_repos": []},
+            )
+
+            self.assertEqual(res["status"], "INTEGRATED")
+            self.assertEqual(res["method"], "cherry_pick")
+            self.assertNotEqual(self._git(repo, "rev-parse", "HEAD"), primary_head)
+
+
 if __name__ == "__main__":
     unittest.main()

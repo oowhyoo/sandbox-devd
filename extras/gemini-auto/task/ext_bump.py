@@ -2,6 +2,8 @@
 
 import json
 import pathlib
+import subprocess
+import sys
 from typing import Optional
 
 from swarm.git_ops import run_git
@@ -65,3 +67,29 @@ def maybe_auto_bump_ext_manifest(git_root: pathlib.Path, primary_head: str, git_
     if commit.returncode != 0:
         return None
     return {"from": cur_raw, "to": bumped_raw}
+
+
+def post_cp_harness(git_root: pathlib.Path, primary_head: str) -> Optional[dict]:
+    """Run ops/harnesscheck.py after cherry-pick; reset --hard primary_head on failure."""
+    script = next(
+        (git_root / r for r in ("ops/harnesscheck.py", "extras/gemini-auto/ops/harnesscheck.py") if (git_root / r).is_file()),
+        None,
+    )
+    if script is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=str(git_root),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        run_git(git_root, ["reset", "--hard", primary_head], check=False)
+        return {"error": str(exc)[-400:], "primary_head": primary_head[:12]}
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        run_git(git_root, ["reset", "--hard", primary_head], check=False)
+        return {"error": tail, "primary_head": primary_head[:12]}
+    return None

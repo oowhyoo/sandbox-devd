@@ -8,7 +8,7 @@ from typing import Optional
 
 from swarm.git_ops import SwarmGitError, ensure_git_identity_env, ensure_git_repo, prune_worktree, run_git
 from task.ci_watch import record_pending_push, record_push_failure
-from task.ext_bump import maybe_auto_bump_ext_manifest as _b_ext
+from task.ext_bump import maybe_auto_bump_ext_manifest as _b_ext, post_cp_harness as _hc
 from task.repo_guard import GUARDRAIL_CONFIGS, cleanup_clean_worktree, ensure_epic_branch, inspect_repo_state
 from task.runtime_sync import maybe_sync_local_runtime
 from task.store import utc_now_iso
@@ -16,7 +16,7 @@ from task.store import utc_now_iso
 _MAX_REPORTED_FILES = 50
 DEFAULT_MAX_REPAIR_ROUNDS = 2
 _REPAIRABLE_CONFLICT_REASONS = frozenset({"cherry_pick_conflict", "fast_forward_failed"})
-_REPAIRABLE_HARNESS_REASONS = frozenset({"harness_gate_failed"})
+_REPAIRABLE_HARNESS_REASONS = frozenset({"harness_gate_failed", "cherry_pick_harness_failed"})
 REPAIRABLE_INTEGRATION_REASONS = _REPAIRABLE_CONFLICT_REASONS | _REPAIRABLE_HARNESS_REASONS
 
 
@@ -301,12 +301,7 @@ def _clean_worktree_or_dirty(wt_path: str, committed_files: list, base_meta: dic
     return _worktree_is_dirty(wt_path)
 
 
-def _needs_merge_result(
-    mission: dict,
-    primary_branch: str,
-    reason: str,
-    details: Optional[dict] = None,
-) -> dict:
+def _needs_merge_result(mission: dict, primary_branch: str, reason: str, details: Optional[dict] = None) -> dict:
     out = {
         "status": "NEEDS_MERGE",
         "reason": reason,
@@ -337,13 +332,7 @@ def _git_integration_env(allow_guarded: bool) -> dict:
     return env
 
 
-def _try_integrate_commits(
-    git_root: pathlib.Path,
-    primary_head: str,
-    branch: str,
-    merge_base: str,
-    allow_guarded: bool = False,
-) -> tuple:
+def _try_integrate_commits(git_root: pathlib.Path, primary_head: str, branch: str, merge_base: str, allow_guarded: bool = False) -> tuple:
     git_env = _git_integration_env(allow_guarded)
     anc = run_git(git_root, ["merge-base", "--is-ancestor", primary_head, branch], check=False)
     if anc.returncode == 0:
@@ -359,6 +348,8 @@ def _try_integrate_commits(
     cp = run_git(git_root, ["cherry-pick", *commits], env=git_env, check=False)
     if cp.returncode == 0:
         b = _b_ext(git_root, primary_head, git_env)
+        if h := _hc(git_root, primary_head):
+            return False, "cherry_pick_harness_failed", h
         s = run_git(git_root, ["rev-parse", "--short", "HEAD"], check=False).stdout.strip()
         return True, "cherry_pick", {"integrated_sha": s, **({"ext_version_bumped": b} if b else {})}
     return False, "cherry_pick_conflict", {"conflicts": _abort_cherry_pick(git_root, primary_head), "error": (cp.stderr or cp.stdout or "").strip()[-400:], "primary_head": primary_head[:12]}
