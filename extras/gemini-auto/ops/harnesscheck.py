@@ -290,7 +290,7 @@ def main() -> None:
         for e in errs:
             print("FAIL:", e)
         sys.exit(2)
-    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, single-source extension JS <=800L + syntax, AGENTS.md & SKILL.md gates).")
+    print("OK: harnesscheck passed (AST complexity, nesting, zero-global, <=5000-token/20KB cap + ratchet, extension JS syntax, AGENTS.md & SKILL.md gates).")
 
 
 if __name__ == "__main__":
