@@ -382,7 +382,33 @@ def evaluate_l05_sentinel(root: pathlib.Path, ctx: Optional[dict] = None) -> dic
         "findings": findings,
         "reasons": reasons,
         "trigger_reason": f"l05_sentinel:{reasons[0]}" if reasons else "",
+        "effective_runnable_demand": int(eff_demand),
     }
+
+
+def _has_fresh_worker_dispatch(supervised: Optional[dict]) -> bool:
+    if not isinstance(supervised, dict):
+        return False
+    for d in supervised.get("dispatched") or ():
+        if not isinstance(d, dict) or d.get("skipped") or d.get("dry_run"):
+            continue
+        if d.get("ok") is False or d.get("triggered") is False:
+            continue
+        return True
+    return False
+
+
+def _prune_starvation_finding(item: object, has_worker_dispatch: bool, blocked_ids: set) -> Optional[object]:
+    if not isinstance(item, dict) or item.get("kind") != "concurrency_starvation":
+        return item
+    if has_worker_dispatch:
+        return None
+    if blocked_ids:
+        eff_after = max(0, int(item.get("runnable_demand") or 0) - len(blocked_ids))
+        if eff_after < SENTINEL_STARVATION_DEMAND:
+            return None
+        return {**item, "runnable_demand": eff_after}
+    return item
 
 
 def _freshly_dispatched_critic_ids(supervised: Optional[dict]) -> set:
@@ -415,22 +441,37 @@ def _prune_deadlock_finding(item: object, fresh_ids: set) -> Optional[object]:
     }
 
 
+def resolve_logged_runnable_demand(entry: dict) -> int:
+    """Return effective unblocked worker demand for patrol_log.jsonl consistency."""
+    if entry.get("effective_runnable_demand") is not None:
+        return int(entry["effective_runnable_demand"])
+    sent = entry.get("sentinel")
+    if isinstance(sent, dict) and sent.get("effective_runnable_demand") is not None:
+        return int(sent["effective_runnable_demand"])
+    return int(entry.get("runnable_demand") or 0)
+
+
+def _prune_after_supervision_item(item: object, fresh_ids: set, has_worker_dispatch: bool, blocked_ids: set) -> Optional[object]:
+    pruned = _prune_deadlock_finding(item, fresh_ids) if fresh_ids else item
+    return _prune_starvation_finding(pruned, has_worker_dispatch, blocked_ids)
+
+
 def filter_sentinel_after_supervision(sentinel_res: Optional[dict], supervised: Optional[dict]) -> Optional[dict]:
-    """Drop verify_pending_critic_deadlock entries for missions that just received a fresh Critic."""
-    if not isinstance(sentinel_res, dict):
+    """Prune resolved verify_pending_critic_deadlock and concurrency_starvation findings after supervision."""
+    if not isinstance(sentinel_res, dict) or not isinstance(supervised, dict):
         return sentinel_res
     fresh_ids = _freshly_dispatched_critic_ids(supervised)
-    if not fresh_ids:
+    has_worker_dispatch = _has_fresh_worker_dispatch(supervised)
+    blocked_ids = _repo_blocked_mission_ids(supervised.get("repo_blocked"))
+    if not (fresh_ids or has_worker_dispatch or blocked_ids):
         return sentinel_res
-    findings = [pruned for item in (sentinel_res.get("findings") or ()) if (pruned := _prune_deadlock_finding(item, fresh_ids)) is not None]
-    reasons = [str(f.get("kind") or "") for f in findings if isinstance(f, dict) and f.get("kind")]
-    return {
-        **sentinel_res,
-        "triggered": bool(findings),
-        "findings": findings,
-        "reasons": reasons,
-        "trigger_reason": f"l05_sentinel:{reasons[0]}" if reasons else "",
-    }
+    raw_findings = sentinel_res.get("findings") or ()
+    findings = [p for item in raw_findings if (p := _prune_after_supervision_item(item, fresh_ids, has_worker_dispatch, blocked_ids)) is not None]
+    reasons = [str(f["kind"]) for f in findings if isinstance(f, dict) and f.get("kind")]
+    out = {**sentinel_res, "triggered": bool(findings), "findings": findings, "reasons": reasons, "trigger_reason": f"l05_sentinel:{reasons[0]}" if reasons else ""}
+    if blocked_ids and sentinel_res.get("effective_runnable_demand") is not None:
+        out["effective_runnable_demand"] = max(0, int(sentinel_res["effective_runnable_demand"]) - len(blocked_ids))
+    return out
 
 
 def _tally_done_records(records, done_ids: set, skip_ids: set) -> int:

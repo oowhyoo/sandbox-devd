@@ -133,6 +133,12 @@ def _compact_quota(raw) -> dict:
     return out
 
 
+def _effective_free_slots(snap: dict, running: bool) -> int:
+    if not running or str(snap.get("auth_state") or "").upper() != "OK":
+        return 0
+    return int(snap.get("free_slots") or 0)
+
+
 def _inspect_snapshot_sandbox(ctx: AccountContext, refresh_usage: bool, client_factory=UnixLeaseClient, vnc_state: dict = None) -> tuple:
     snap = inspect_account(ctx, client_factory=client_factory)
     st = read_account_status(ctx)
@@ -157,7 +163,7 @@ def _inspect_snapshot_sandbox(ctx: AccountContext, refresh_usage: bool, client_f
         "signed_in_account": snap.get("signed_in_account") or "",
         "ext_version": snap.get("ext_version") or st.get("ext_version"),
         "active_leases": int(snap.get("active_leases") or 0),
-        "free_slots": int(snap.get("free_slots") or 0) if running else 0,
+        "free_slots": _effective_free_slots(snap, running),
         "recent_halt_reason": snap.get("recent_halt_reason") or "",
         "usage": _compact_usage(usage),
         "quota": _compact_quota(snap.get("quota")),
@@ -387,7 +393,7 @@ def _build_snapshot_summary(sandboxes: list, flat_tabs: list, active_tasks: list
         "needs_human_action_count": len(needs_human),
         "tabs_total": len(flat_tabs),
         "leases_active": sum(s["active_leases"] for s in sandboxes),
-        "free_slots_total": sum(s["free_slots"] for s in sandboxes if s["running"]),
+        "free_slots_total": sum(s["free_slots"] for s in sandboxes if s["running"] and str(s.get("auth_state") or "").upper() == "OK"),
         "active_tasks": len(active_tasks),
         "missions_total": missions["total"],
         "missions_done": missions["counts"]["DONE"],

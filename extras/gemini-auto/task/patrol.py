@@ -29,7 +29,7 @@ from task.dispatcher import DISPATCHER_STATE_FILE, detect_dispatcher_stale_anoma
 from task.lease_gc import TERMINAL_MISSION_STATES, reclaim_halted_terminal_tasks, reconcile_live_leases, release_task_lease_quietly
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_audit import META_STATE_FILE, META_TITLE, _count_mission_demand, maybe_trigger_reactive_meta_audit
-from task.sentinel import MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, evaluate_l05_sentinel, filter_sentinel_after_supervision, run_escalation_ladder
+from task.sentinel import MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE, evaluate_l05_sentinel, filter_sentinel_after_supervision, resolve_logged_runnable_demand, run_escalation_ladder
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_with_archive, run_mission_tick
 from task.parity import build_parity_readiness_map, format_patrol_account_row, is_dormant_sandbox, run_idle_parity_gate, wake_dormant_sandboxes
 from task.policy_recovery import handle_patrol_policy_taint
@@ -565,7 +565,7 @@ def _compact_patrol_log_entry(entry: dict) -> dict:
     comp = {
         "ok": bool(entry.get("ok", True)),
         "ts": str(entry.get("ts") or ""),
-        "runnable_demand": int(entry.get("runnable_demand") or 0),
+        "runnable_demand": resolve_logged_runnable_demand(entry),
         "reclaimed_count": int(entry.get("reclaimed_count") or 0),
     }
     if isinstance(entry.get("accounts"), list):
