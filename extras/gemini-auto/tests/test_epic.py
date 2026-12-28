@@ -27,6 +27,7 @@ from task.epic import (
     read_epics,
     validate_epic_transition,
 )
+from task.integrator import _integrate_into_epic_branch
 from task.mission import DEFAULT_MISSIONS_FILE, _build_worker_prompt, cmd_mission, read_missions
 from task.store import TaskError, TaskStore
 
@@ -334,6 +335,114 @@ class EpicCliTest(unittest.TestCase):
             self.assertEqual(p_bad.returncode, 2)
             bad_doc = json.loads(p_bad.stdout)
             self.assertIn("gtask epic status", bad_doc["error"]["message"])
+
+
+class EpicWorktreeIntegrationTest(unittest.TestCase):
+    def _git(self, cwd: pathlib.Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    def _init_repo(self, root: pathlib.Path) -> None:
+        self._git(root, "init", "-b", "main")
+        self._git(root, "config", "user.name", "Test")
+        self._git(root, "config", "user.email", "test@example.com")
+        (root / "base.txt").write_text("base\n", encoding="utf-8")
+        self._git(root, "add", "base.txt")
+        self._git(root, "commit", "-m", "init")
+
+    def test_reuses_clean_existing_epic_worktree_without_removing_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            self._init_repo(repo)
+
+            epic_branch = "epic/norn-72-clean"
+            epic_wt = base / "epic-wt"
+            self._git(repo, "worktree", "add", "-b", epic_branch, str(epic_wt), "main")
+
+            child_branch = "mission/norn-72-child-1"
+            child_wt = base / "child-wt"
+            self._git(repo, "worktree", "add", "-b", child_branch, str(child_wt), epic_branch)
+            (child_wt / "feature.txt").write_text("child change\n", encoding="utf-8")
+            self._git(child_wt, "add", "feature.txt")
+            self._git(child_wt, "commit", "-m", "feat: add feature")
+
+            mission = {
+                "id": "NORN-72-01",
+                "worktree_branch": child_branch,
+                "worktree_path": str(child_wt),
+            }
+            res = _integrate_into_epic_branch(repo, str(repo), mission, epic_branch)
+            self.assertEqual(res["status"], "INTEGRATED", msg=res)
+            self.assertTrue(epic_wt.is_dir())
+            self.assertEqual((epic_wt / "feature.txt").read_text(encoding="utf-8"), "child change\n")
+            self.assertEqual(self._git(epic_wt, "status", "--porcelain"), "")
+
+    def test_rejects_dirty_existing_epic_worktree_with_epic_worktree_dirty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            self._init_repo(repo)
+
+            epic_branch = "epic/norn-72-dirty"
+            epic_wt = base / "epic-wt"
+            self._git(repo, "worktree", "add", "-b", epic_branch, str(epic_wt), "main")
+            (epic_wt / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
+
+            child_branch = "mission/norn-72-child-2"
+            child_wt = base / "child-wt"
+            self._git(repo, "worktree", "add", "-b", child_branch, str(child_wt), epic_branch)
+            (child_wt / "feature.txt").write_text("child change\n", encoding="utf-8")
+            self._git(child_wt, "add", "feature.txt")
+            self._git(child_wt, "commit", "-m", "feat: add feature")
+
+            mission = {
+                "id": "NORN-72-02",
+                "worktree_branch": child_branch,
+                "worktree_path": str(child_wt),
+            }
+            res = _integrate_into_epic_branch(repo, str(repo), mission, epic_branch)
+            self.assertEqual(res["status"], "NEEDS_MERGE", msg=res)
+            self.assertEqual(res["reason"], "epic_worktree_dirty")
+            self.assertEqual(res["worktree"], str(epic_wt))
+            self.assertTrue(epic_wt.is_dir())
+            self.assertTrue((epic_wt / "wip.txt").is_file())
+
+    def test_preserves_ephemeral_worktree_when_epic_branch_not_checked_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            self._init_repo(repo)
+
+            epic_branch = "epic/norn-72-ephemeral"
+            self._git(repo, "branch", epic_branch, "main")
+
+            child_branch = "mission/norn-72-child-3"
+            child_wt = base / "child-wt"
+            self._git(repo, "worktree", "add", "-b", child_branch, str(child_wt), epic_branch)
+            (child_wt / "ephemeral.txt").write_text("ephemeral change\n", encoding="utf-8")
+            self._git(child_wt, "add", "ephemeral.txt")
+            self._git(child_wt, "commit", "-m", "feat: ephemeral test")
+
+            mission = {
+                "id": "NORN-72-03",
+                "worktree_branch": child_branch,
+                "worktree_path": str(child_wt),
+            }
+            res = _integrate_into_epic_branch(repo, str(repo), mission, epic_branch)
+            self.assertEqual(res["status"], "INTEGRATED", msg=res)
+            self.assertEqual(self._git(repo, "show", f"{epic_branch}:ephemeral.txt"), "ephemeral change")
+            wt_list = self._git(repo, "worktree", "list", "--porcelain")
+            self.assertNotIn("norn-epic-int-", wt_list)
 
 
 if __name__ == "__main__":

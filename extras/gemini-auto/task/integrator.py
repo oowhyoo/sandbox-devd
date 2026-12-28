@@ -505,7 +505,7 @@ def _integrate_in_ephemeral_worktree(
         if holder.is_dir():
             st = run_git(holder, ["status", "--porcelain"], check=False)
             if st.returncode != 0 or st.stdout.strip():
-                return False, "integration_branch_worktree_dirty", {"worktree_path": str(holder)}
+                return False, "epic_worktree_dirty", {"worktree": str(holder)}
             return _try_integrate_commits(holder, target_head, branch, merge_base, allow_guarded=allow_guarded)
         run_git(git_root, ["worktree", "prune"], check=False)
     tmp_parent = pathlib.Path(tempfile.mkdtemp(prefix="norn-epic-int-"))

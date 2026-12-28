@@ -82,7 +82,8 @@ class TestIntegratorEpicWorktreeReuse(unittest.TestCase):
             }
             res = _integrate_into_epic_branch(repo, str(repo), mission, epic_branch)
             self.assertEqual(res["status"], "NEEDS_MERGE", msg=res)
-            self.assertEqual(res["reason"], "integration_branch_worktree_dirty")
+            self.assertEqual(res["reason"], "epic_worktree_dirty")
+            self.assertEqual(res["worktree"], str(epic_wt))
 
 
 if __name__ == "__main__":
