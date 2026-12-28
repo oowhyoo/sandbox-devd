@@ -166,6 +166,81 @@ def is_active_stale_flag_diag(
     )
 
 
+def _parse_positive_epoch(raw: object) -> Optional[float]:
+    if raw is None or isinstance(raw, bool) or raw == "":
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def is_active_sidenav_fail_diag(rec: dict, st_doc: Optional[dict], *, ext_lagging: bool = False) -> bool:
+    """Return True if a sidenav_expand_failed diag is post-restart on a current extension."""
+    if ext_lagging:
+        return False
+    started_at = _parse_positive_epoch(st_doc.get("started_at")) if isinstance(st_doc, dict) else None
+    if started_at is None:
+        return True
+    rec_epoch = _parse_positive_epoch(rec.get("epoch")) if isinstance(rec, dict) else None
+    return True if rec_epoch is None else rec_epoch >= started_at
+
+
+def _count_diag_row(
+    rec: dict,
+    counts: dict,
+    st_doc: Optional[dict],
+    *,
+    ext_lagging: bool = False,
+    active_reload_fn=None,
+    active_chat_ids: Optional[set] = None,
+) -> None:
+    kind = str(rec.get("kind") or "")
+    if kind == "bridge_ws_disconnected" and str(rec.get("reason") or "") != "stopping":
+        counts["ws_disconnect"] += 1
+    elif kind == "reload_budget_exhausted":
+        counts[kind] += int(active_reload_fn(rec, st_doc)) if active_reload_fn else 1
+    elif kind == "stale_flag_orphaned_card":
+        counts[kind] += int(is_active_stale_flag_diag(rec, st_doc, active_chat_ids))
+    elif kind == "sidenav_expand_failed":
+        counts[kind] += int(is_active_sidenav_fail_diag(rec, st_doc, ext_lagging=ext_lagging))
+    elif kind in counts:
+        counts[kind] += 1
+
+
+def summarize_diag_health(
+    acct_name: str,
+    rows: list,
+    window_sec: int,
+    *,
+    st_doc: Optional[dict] = None,
+    ext_lagging: bool = False,
+    now_ts: Optional[float] = None,
+    sidenav_thresh: int = 5,
+    active_reload_fn=None,
+    active_chat_ids: Optional[set] = None,
+) -> list:
+    counts = {"reload_budget_exhausted": 0, "ws_disconnect": 0, "sidenav_expand_failed": 0, "stale_flag_orphaned_card": 0}
+    for rec in rows:
+        _count_diag_row(
+            rec,
+            counts,
+            st_doc,
+            ext_lagging=ext_lagging,
+            active_reload_fn=active_reload_fn,
+            active_chat_ids=active_chat_ids,
+        )
+    thresholds = (("reload_budget_exhausted", 1), ("ws_disconnect", 1), ("sidenav_expand_failed", sidenav_thresh), ("stale_flag_orphaned_card", 1))
+    anomalies = [
+        {"account": acct_name, "kind": kind, "count": counts[kind], "window_sec": window_sec}
+        for kind, thresh in thresholds
+        if counts[kind] >= thresh
+    ]
+    anomalies.extend(collect_approval_diag_anomalies(acct_name, rows, window_sec, now_ts=now_ts))
+    return anomalies
+
+
 def _is_within_recency(rec: dict, now_ts: Optional[float], recency_sec: int) -> bool:
     if now_ts is None:
         return True

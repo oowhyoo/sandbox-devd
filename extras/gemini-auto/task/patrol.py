@@ -47,7 +47,8 @@ from task.snapshot import write_snapshot_file
 from task.repo_guard import cleanup_clean_worktree, inspect_repo_state
 from task.router import (
     build_account_budget, build_budget_policy, collect_in_flight_leases,
-    detect_ext_version_drift, latest_ext_version, list_account_snapshots, summarize_account_quota,
+    detect_ext_version_drift, latest_ext_version, list_account_snapshots, parse_ext_version,
+    summarize_account_quota,
 )
 from task.service import cmd_ls, cmd_prune, cmd_read, cmd_rm
 from task.skills_sync import auto_sync_idle_sandboxes
@@ -159,25 +160,14 @@ def _count_orphan_passive_tabs(st_doc: dict) -> int:
     return count
 
 
-def _collect_diag_health(acct_name: str, state_dir: pathlib.Path, now_ts: float, st_doc=None, active_chat_ids=None) -> list:
+def _collect_diag_health(acct_name: str, state_dir: pathlib.Path, now_ts: float, st_doc=None, active_chat_ids=None, *, ext_lagging: bool = False) -> list:
     rows = query_logs(state_dir, LogQuery(errors_only=True, since_sec=HEALTH_WINDOW_SEC, limit=500), now=now_ts)
-    counts = {"reload_budget_exhausted": 0, "ws_disconnect": 0, "sidenav_expand_failed": 0, "stale_flag_orphaned_card": 0}
-    for rec in rows:
-        kind = str(rec.get("kind") or "")
-        if kind == "bridge_ws_disconnected" and str(rec.get("reason") or "") != "stopping":
-            counts["ws_disconnect"] += 1
-        elif kind == "reload_budget_exhausted":
-            counts[kind] += int(is_active_reload_budget_diag(rec, st_doc))
-        elif kind == "stale_flag_orphaned_card":
-            counts[kind] += int(_ah.is_active_stale_flag_diag(rec, st_doc, active_chat_ids))
-        elif kind in counts:
-            counts[kind] += 1
-    anomalies = []
-    for kind, thresh in (("reload_budget_exhausted", 1), ("ws_disconnect", 1), ("sidenav_expand_failed", SIDENAV_FAIL_ALERT_THRESHOLD), ("stale_flag_orphaned_card", 1)):
-        if counts[kind] >= thresh:
-            anomalies.append({"account": acct_name, "kind": kind, "count": counts[kind], "window_sec": HEALTH_WINDOW_SEC})
-    anomalies.extend(_ah.collect_approval_diag_anomalies(acct_name, rows, HEALTH_WINDOW_SEC, now_ts=now_ts))
-    return anomalies
+    return _ah.summarize_diag_health(
+        acct_name, rows, HEALTH_WINDOW_SEC,
+        st_doc=st_doc, ext_lagging=ext_lagging, now_ts=now_ts,
+        sidenav_thresh=SIDENAV_FAIL_ALERT_THRESHOLD,
+        active_reload_fn=is_active_reload_budget_diag, active_chat_ids=active_chat_ids,
+    )
 
 
 def _check_sandbox_health(
@@ -191,12 +181,15 @@ def _check_sandbox_health(
     task_index = build_task_tab_index(store) if store is not None else None
     anomalies = []
     ext_versions = {}
+    latest_ext = latest_ext_version(snaps)
     for s in snaps:
         acct = by_name.get(s["name"]) if s.get("running") else None
         if acct is None:
             continue
         st_doc = read_account_status(acct)
-        ext_versions[acct.name] = str(s.get("ext_version") or st_doc.get("ext_version") or "").strip()
+        ext_ver = str(s.get("ext_version") or st_doc.get("ext_version") or "").strip()
+        ext_versions[acct.name] = ext_ver
+        ext_lagging = bool(latest_ext and parse_ext_version(ext_ver) < latest_ext)
         if st_doc.get("running") and st_doc.get("ws_connected") is False:
             anomalies.append({"account": acct.name, "kind": "ws_disconnected", "count": 1, "window_sec": 0})
         orphans = _count_orphan_passive_tabs(st_doc)
@@ -204,7 +197,7 @@ def _check_sandbox_health(
             anomalies.append({"account": acct.name, "kind": "orphan_passive_app_tab", "count": orphans, "window_sec": 0})
         anomalies.extend(detect_dead_stream_stall_anomalies(acct.name, st_doc, task_index=task_index))
         anomalies.extend(_ah.detect_unmounted_flagged_chats(acct.name, st_doc, now_ts=ts_now))
-        anomalies.extend(_collect_diag_health(acct.name, acct.state_dir, ts_now, st_doc, _ah.collect_active_chat_ids(acct.name, st_doc, task_index)))
+        anomalies.extend(_collect_diag_health(acct.name, acct.state_dir, ts_now, st_doc, _ah.collect_active_chat_ids(acct.name, st_doc, task_index), ext_lagging=ext_lagging))
     anomalies.extend(detect_ext_version_drift(ext_versions))
     return anomalies
 
