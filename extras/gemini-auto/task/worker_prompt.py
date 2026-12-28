@@ -160,6 +160,9 @@ def _build_worker_prompt(
         f"Done Criteria: {done_criteria}",
         "Contract:\n" + "\n".join(contract_lines),
     ]
+    watch_delta = str(mission.get("watch_delta") or "").strip()
+    if watch_delta:
+        sections.append(f"Watch Delta:\n{watch_delta[:4096]}")
     if cleaned_memory:
         sections.append(f"Playbooks:\n{cleaned_memory}")
     return "\n\n".join(sections)

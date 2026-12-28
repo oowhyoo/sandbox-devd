@@ -46,6 +46,7 @@ from task.skills_sync import (
 )
 from task.snapshot import cmd_snapshot, format_snapshot_text
 from task.store import TaskError, TaskStore
+from task.watchers import add_watch_parser, handle_watch_cli
 
 _GTASK_CAPABILITIES_META = {
     "one_shot": [
@@ -456,7 +457,7 @@ def _handle_mission(args) -> int:
         'model': args.model, 'lock_scope': args.lock_scope, 'title': args.title, 'objective': objective,
         'done_criteria': args.done_criteria, 'depends_on': args.depends_on, 'severity': args.severity,
         'worktree': args.worktree, 'read_only': args.read_only, 'allow_guarded': args.allow_guarded,
-        'run_at': args.run_at, 'recur': args.recur, 'epic_id': args.epic_id,
+        'run_at': args.run_at, 'recur': args.recur, 'watch_json': args.watch_json, 'epic_id': args.epic_id,
         'integration_branch': args.integration_branch, 'progress_file': args.progress_file,
         'escalate': bool(args.escalate), 'files': args.files, 'spec_file': args.spec_file,
     }
@@ -631,6 +632,7 @@ def _add_control_parsers(sub) -> None:
     p_miss.add_argument("--allow-guarded", action="store_true", help="Pre-authorize guarded harness file edits during integration")
     p_miss.add_argument("--run-at", default="", help="Optional ISO-8601 scheduled start time (UTC or offset)")
     p_miss.add_argument("--recur", default="", help="Optional recurrence (daily@HH:MM, weekly@MON,FRI@HH:MM, every:Nh/Nd)")
+    p_miss.add_argument("--watch-json", default="", help="Optional JSON condition watch spec for recurring missions")
     p_miss.add_argument("--epic-id", default="", help="Optional parent Epic ID")
     p_miss.add_argument("--integration-branch", default="", help="Optional Epic integration branch (e.g. epic/<id>)")
     p_miss.add_argument("--progress-file", default="", help="Optional Epic progress.md handoff ledger path")
@@ -700,6 +702,7 @@ def _add_control_parsers(sub) -> None:
 
     add_epic_parser(sub)
     add_repo_parser(sub)
+    add_watch_parser(sub)
 
     p_caps = sub.add_parser("capabilities", help="Emit concise machine-readable CLI capabilities manifest")
     p_caps.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -743,6 +746,12 @@ def _handle_repo(args) -> int:
     return rc
 
 
+def _handle_watch(args) -> int:
+    res, summary, rc = handle_watch_cli(args, store=TaskStore())
+    _emit(res, args.json, summary)
+    return rc
+
+
 def _handle_capabilities(args, parser: argparse.ArgumentParser) -> int:
     manifest = build_capabilities_manifest(parser, "gtask", _GTASK_CAPABILITIES_META)
     _emit(manifest, args.json, format_capabilities_text(manifest))
@@ -768,7 +777,7 @@ def main(argv=None) -> int:
         "ls": _handle_ls, "read": _handle_read, "send": _handle_send,
         "stop": _handle_stop, "wait": _handle_wait, "rm": _handle_rm, "prune": _handle_prune,
         "quota": _handle_quota, "patrol": _handle_patrol, "mission": _handle_mission,
-        "epic": _handle_epic, "repo": _handle_repo, "export": _handle_export,
+        "epic": _handle_epic, "repo": _handle_repo, "watch": _handle_watch, "export": _handle_export,
         "meta-audit": _handle_meta_audit, "dispatch": _handle_dispatch,
         "board": _handle_board, "digest": _handle_digest, "snapshot": _handle_snapshot,
         "sync-skills": _handle_sync_skills, "capabilities": lambda a: _handle_capabilities(a, parser),

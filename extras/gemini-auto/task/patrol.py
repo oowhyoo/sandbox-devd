@@ -52,6 +52,7 @@ from task.service import cmd_ls, cmd_prune, cmd_read, cmd_rm
 from task.skills_sync import auto_sync_idle_sandboxes
 from task.spool import process_spool_inbox
 from task.store import TaskError, TaskStore, _FileLock, task_title_match_rank, utc_now_iso, write_json_atomic, write_text_atomic
+from task.watchers import build_watchers_summary
 from task.vnc_ux import clear_recovered_captcha_cooldowns, is_account_challenged, reconcile_challenge_vnc, recover_cleared_challenge_missions, recovered_challenge_mission_ids
 
 PATROL_LOG_MAX_LINES = 200
@@ -791,6 +792,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
         "ci_watch": ci_watch,
         "orphan_reconciled": orphan_reconciled,
         "spool": spool_summary,
+        "watchers_summary": build_watchers_summary(store.root),
     }
     _append_patrol_log(store.root, entry)
     write_snapshot_file(store, client_factory=client_factory)

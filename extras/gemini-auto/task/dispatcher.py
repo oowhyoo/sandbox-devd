@@ -42,6 +42,7 @@ from task.mission import (
 )
 from task.repo_guard import should_use_worktree
 from task.parity import enrich_dispatch_accounts
+from task.watchers import evaluate_due_watchers
 from task.portfolio_patrol import maybe_wake_quota_harvester
 from task.protocols import build_worker_protocol_block
 from task.quota import QuotaStore
@@ -639,13 +640,14 @@ def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, runtime: dic
         mem_changed = _reconcile_terminal_memory_outcomes(doc, store.root, conf.dry_run)
         lease_gc = _run_lease_gc(store, doc, conf.dry_run, client_factory)
         now_ts = time.time()
+        watch_res = evaluate_due_watchers(store.root, doc, now_ts, dry_run=conf.dry_run)
         snaps, accounts, policy, recovered = _collect_live_accounts(store, conf, client_factory, now_ts, (doc, transitions))
         nodes, repo_blocked = _index_missions_with_repo_guard(doc)
         eff = _load_efficiency(store.root) if efficiency is None else efficiency
         plan = plan_dispatch(nodes, accounts, policy=policy, efficiency=eff, now_ts=now_ts)
         dispatched, post_blocked = _apply_plan_dispatches(store, doc, plan, conf, runtime)
         repo_blocked.extend(post_blocked)
-        if not conf.dry_run and (transitions or dispatched or mem_changed or recovered):
+        if not conf.dry_run and (transitions or dispatched or mem_changed or recovered or watch_res["changed"]):
             write_missions_compacted(mpath, doc)
         human_actions = collect_needs_human_action({"sandboxes": snaps, "repo_blocked": repo_blocked, "missions": doc.get("missions") or ()})
         raw_missions = [dict(m) for m in (doc.get("missions") or []) if isinstance(m, dict)]

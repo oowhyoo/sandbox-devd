@@ -15,6 +15,7 @@ from task.reports import append_mission_report
 from task.worker_prompt import _build_worker_prompt, _repo_advisory_notes, build_oversized_scope_hint
 from task.schedule import compute_next_run_at, normalize_recur, normalize_run_at, parse_run_at
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
+from task.watchers import attach_watch_field, record_watch_mission_completion
 
 DEFAULT_MISSIONS_FILE = "missions.json"
 DEFAULT_MISSIONS_ARCHIVE_FILE = "missions_archive.jsonl"
@@ -26,7 +27,7 @@ _TRANSIENT_RUN_KEYS = frozenset({
     "completed_at", "verified", "verified_at", "verification_notes", "notes", "needs_verification",
     "last_task_id", "last_account", "last_model", "last_run_at", "last_halt_reason", "lock_key",
     "quota_start", "memory_playbook_ids", "memory_outcome_recorded", "worktree_path", "worktree_branch",
-    "stall_rotations", "last_stall_rotated_at", "archived_at",
+    "stall_rotations", "last_stall_rotated_at", "archived_at", "watch_delta",
 })
 
 
@@ -594,6 +595,7 @@ def _finalize_done_side_effects(store: TaskStore, root: pathlib.Path, last_task_
     report_path = append_mission_report(root, report_snapshot, notes=notes, extra={"integration": int_res} if int_res else None)
     if report_snapshot.get("epic_id") or report_snapshot.get("progress_file"):
         record_epic_child_progress(root, report_snapshot, notes=notes, integration=int_res)
+    record_watch_mission_completion(root, report_snapshot, notes)
     return lease_released, report_path
 
 
@@ -702,6 +704,7 @@ def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
     if tags:
         card["tags"] = tags
     _attach_schedule_fields(card, cfg_opts, severity)
+    attach_watch_field(card, cfg_opts)
     for opt_key in ("worktree", "epic_id", "integration_branch", "progress_file", "origin", "p0_signal"):
         val = _norm_str(cfg_opts, opt_key)
         if val:
