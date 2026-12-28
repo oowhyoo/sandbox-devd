@@ -66,7 +66,15 @@ function createWarmHarness({
     }
   };
 
-  const sandbox = loadSwModule('bg_warm.js', { clock, chrome });
+  const timeoutDelays = [];
+  const wrappedClock = {
+    ...clock,
+    setTimeout: (fn, delay) => {
+      timeoutDelays.push(delay);
+      return clock.setTimeout(fn, delay);
+    }
+  };
+  const sandbox = loadSwModule('bg_warm.js', { clock: wrappedClock, chrome });
   const ctx = {
     getMode: () => curMode,
     getAuthState: () => curAuth,
@@ -87,6 +95,8 @@ function createWarmHarness({
   return {
     warm,
     tabs: tabFake.tabs,
+    tabsApi: tabFake.api,
+    timeoutDelays,
     closedTabIds: tabFake.closedTabIds,
     sentMessages: tabFake.sentMessages,
     events,
@@ -326,5 +336,91 @@ runHarnessTests([
     h.setTabCaptchaConfirmed(true);
     await h.warm.reconcile();
     assert.strictEqual(h.closedTabIds.includes(tid), true, 'Must recycle warm tab once CAPTCHA is confirmed after grace');
+  }],
+  ['probe_timeout_bounds_hanging_send_message', async function testProbeTimeoutBoundsHangingSendMessage() {
+    const h = createWarmHarness({ composerReady: () => new Promise(() => {}) });
+    await h.warm.reconcile();
+    const tid = h.warm.getStatus().tab_id;
+    assert(tid, 'Warm tab should be created');
+
+    // Advance past probe interval + inject grace; sendMessage hangs forever.
+    h.advance(3500);
+    const outcome = await Promise.race([
+      h.warm.reconcile().then(() => 'resolved'),
+      new Promise((resolve) => setTimeout(() => resolve('hung'), 200))
+    ]);
+    assert.strictEqual(outcome, 'resolved', 'reconcile() must not hang when sendMessage never resolves');
+    assert(h.timeoutDelays.includes(3200), 'probeSlotReady must bound sendMessage with timeoutMs + 2000ms (3200ms)');
+    assert.strictEqual(h.warm.getStatus().ready, false, 'Timed-out probe must leave tab unready');
+    assert(h.injectedTabs.includes(tid), 'Timed-out probe after inject grace must fall back to ensureTabInjected');
+
+    // Once tab recovers, subsequent probe must succeed (slot.probing was cleared in finally).
+    h.setComposerReady(true);
+    h.advance(2500);
+    await h.warm.reconcile();
+    assert.strictEqual(h.warm.getStatus().ready, true, 'Warm tab must probe and become ready after prior timeout');
+  }],
+  ['stuck_reconciling_lock_recovers_after_15s', async function testStuckReconcilingLockRecoversAfter15s() {
+    const h = createWarmHarness({ composerReady: true });
+    await h.warm.reconcile();
+    const tid = h.warm.getStatus().tab_id;
+    assert(tid, 'Warm tab should be created');
+
+    const origGet = h.tabsApi.get;
+    let releaseStuck = null;
+    let getCalls = 0;
+    h.tabsApi.get = (id) => {
+      getCalls += 1;
+      if (getCalls === 1) {
+        return new Promise((resolve) => { releaseStuck = () => resolve({ id, url: 'https://gemini.google.com/app', pinned: false }); });
+      }
+      return origGet(id);
+    };
+
+    // Start a reconcile that stalls inside chrome.tabs.get.
+    const stuckP = h.warm.reconcile();
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(getCalls, 1, 'First reconcile should enter chrome.tabs.get');
+
+    // Within 15s, lock remains active and blocks re-entry.
+    h.advance(10000);
+    await h.warm.reconcile();
+    assert.strictEqual(getCalls, 1, 'reconcile() must stay locked while stuck <= 15s');
+
+    // Past 15s, lock auto-resets and allows recovery reconcile to proceed.
+    h.advance(6000);
+    await h.warm.reconcile();
+    assert.strictEqual(getCalls, 2, 'reconcile() must auto-reset stuck reconciling lock after > 15s');
+    assert.strictEqual(h.warm.getStatus().ready, true, 'Recovered reconcile should probe and mark tab ready');
+
+    // Unwinding the old stalled call must not break subsequent reconciles.
+    releaseStuck();
+    await stuckP;
+    h.advance(1000);
+    await h.warm.reconcile();
+    assert.strictEqual(getCalls, 3, 'Subsequent reconcile must still run after old stalled call unwinds');
+  }],
+  ['claim_miss_recycles_unready_warm_tab_past_hydrate_timeout', async function testClaimMissRecyclesUnreadyWarmTabPastHydrateTimeout() {
+    const h = createWarmHarness({ composerReady: false });
+    await h.warm.reconcile();
+    const tid = h.warm.getStatus().tab_id;
+    assert(tid, 'Warm tab should be created');
+    assert.strictEqual(h.warm.getStatus().ready, false);
+
+    // Before WARM_HYDRATE_TIMEOUT_MS (45s): claim misses without recycling.
+    h.advance(44000);
+    assert.strictEqual(h.warm.claimTab(), null, 'Unready warm tab must miss on claim');
+    assert.strictEqual(h.warm.getStatus().misses, 1);
+    assert.strictEqual(h.closedTabIds.includes(tid), false, 'Must not recycle before WARM_HYDRATE_TIMEOUT_MS');
+
+    // At/past WARM_HYDRATE_TIMEOUT_MS (45s): claim misses and immediately recycles.
+    h.advance(2000);
+    assert.strictEqual(h.warm.claimTab(), null, 'Timed-out unready warm tab must miss on claim');
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(h.warm.getStatus().misses, 2);
+    assert.strictEqual(h.closedTabIds.includes(tid), true, 'Timed-out unready warm tab must be closed immediately on claim miss');
+    assert.strictEqual(h.warm.getStatus().tab_id, null, 'Warm slot must be cleared on hydrate_timeout recycle');
+    assert.strictEqual(h.warm.getStatus().recycles, 1);
+    assert.strictEqual(h.warm.getStatus().last_recycle_reason, 'hydrate_timeout');
   }]
 ]);

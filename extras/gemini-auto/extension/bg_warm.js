@@ -9,6 +9,7 @@
   const WARM_PROBE_INTERVAL_MS = 2000;
   const WARM_INJECT_GRACE_MS = 3000;
   const WARM_QUOTA_MAX_PCT = 80;
+  const WARM_RECONCILE_STUCK_MS = 15000;
 
   function isQuotaRoutable(usage) {
     if (!usage || typeof usage !== 'object') return true;
@@ -51,6 +52,7 @@
   function createWarmController(ctx) {
     let slot = null;
     let reconciling = false;
+    let reconcilingSince = 0;
     let lastSpawnTs = 0;
     let replenishTimer = null;
     const stats = {
@@ -143,7 +145,13 @@
     }
 
     function isSlotHealthyForClaim(now) {
-      if (!slot || !slot.ready || !slot.tabId) return { ok: false, recycleReason: '' };
+      if (!slot || !slot.tabId) return { ok: false, recycleReason: '' };
+      if (!slot.ready) {
+        if ((now - slot.createdAt) >= WARM_HYDRATE_TIMEOUT_MS) {
+          return { ok: false, recycleReason: 'hydrate_timeout' };
+        }
+        return { ok: false, recycleReason: '' };
+      }
       const hubId = ctx.getHubTabId ? ctx.getHubTabId() : 0;
       if (slot.tabId === hubId || ctx.isLeased(slot.tabId)) return { ok: false, disown: true };
       const poolRec = ctx.getPoolRec ? ctx.getPoolRec(slot.tabId) : null;
@@ -226,12 +234,19 @@
       const tabId = slot.tabId;
       slot.probing = true;
       slot.lastProbeTs = now;
+      const probeTimeoutMs = 1200;
+      let probeTimer = null;
       try {
-        const res = await chrome.tabs.sendMessage(tabId, {
-          type: 'LEASE_WAIT_COMPOSER',
-          requireTaskToggle: true,
-          timeoutMs: 1200
-        });
+        const res = await Promise.race([
+          chrome.tabs.sendMessage(tabId, {
+            type: 'LEASE_WAIT_COMPOSER',
+            requireTaskToggle: true,
+            timeoutMs: probeTimeoutMs
+          }),
+          new Promise((_, reject) => {
+            probeTimer = setTimeout(() => reject(new Error('warm_probe_timeout')), probeTimeoutMs + 2000);
+          })
+        ]);
         if (slot && slot.tabId === tabId && res?.ok) {
           slot.ready = true;
           slot.readyAt = Date.now();
@@ -247,6 +262,7 @@
           await ctx.ensureTabInjected(tabId);
         }
       } finally {
+        if (probeTimer) clearTimeout(probeTimer);
         if (slot && slot.tabId === tabId) slot.probing = false;
       }
     }
@@ -286,8 +302,17 @@
     }
 
     async function reconcile() {
-      if (reconciling) return;
+      const entryNow = Date.now();
+      if (reconciling) {
+        if (reconcilingSince && (entryNow - reconcilingSince) > WARM_RECONCILE_STUCK_MS) {
+          reconciling = false;
+          reconcilingSince = 0;
+        } else {
+          return;
+        }
+      }
       reconciling = true;
+      reconcilingSince = entryNow;
       try {
         const now = Date.now();
         const mode = ctx.getMode();
@@ -336,7 +361,10 @@
           }
         }
       } finally {
-        reconciling = false;
+        if (reconcilingSince === entryNow) {
+          reconciling = false;
+          reconcilingSince = 0;
+        }
       }
     }
 
