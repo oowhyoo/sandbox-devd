@@ -198,6 +198,23 @@ class TestTierWeightedQuotaAndRouting(unittest.TestCase):
         self.assertEqual(pro_only_capped.state, "tight")
         self.assertEqual(pro_only_capped.effective_concurrency, 1)
 
+    def test_parity_ready_pro_outranks_ext_lag_ultra_for_neon_below_soft_cap(self):
+        pol = BudgetPolicy()
+        ultra_lag = AccountBudget(name="ultra", current_pct=20.0, mins_to_5h_reset=200.0, ext_lag=1)
+        pro_ready = AccountBudget(name="pro", current_pct=30.0, mins_to_5h_reset=200.0, ext_lag=0)
+        fleet = [ultra_lag, pro_ready]
+
+        # Parity-ready pro absorbs neon ahead of ext_lag=1 ultra when both are below soft cap
+        self.assertEqual(select_account_and_model(MissionNode(id="N1", model="neon"), fleet, policy=pol), ("pro", "neon", False))
+
+        # When both are parity-ready, tier affinity still sends neon to ultra
+        ultra_ready = AccountBudget(name="ultra", current_pct=20.0, mins_to_5h_reset=200.0, ext_lag=0)
+        self.assertEqual(select_account_and_model(MissionNode(id="N2", model="neon"), [ultra_ready, pro_ready], policy=pol), ("ultra", "neon", False))
+
+        # over_soft still outranks ext_lag: cool lagging ultra beats hot parity-ready pro
+        pro_hot = AccountBudget(name="pro", current_pct=90.0, mins_to_5h_reset=200.0, ext_lag=0)
+        self.assertEqual(select_account_and_model(MissionNode(id="N3", model="neon"), [pro_hot, ultra_lag], policy=pol), ("ultra", "neon", False))
+
 
 class TestThreeTierEscalationLadder(unittest.TestCase):
     def test_l05_deterministic_sentinel_triggers(self):

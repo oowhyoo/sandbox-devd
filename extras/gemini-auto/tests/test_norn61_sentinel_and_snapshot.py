@@ -252,7 +252,7 @@ class Norn63IdleExpiringAndAffinityTests(unittest.TestCase):
         pro_later = AccountBudget(name="pro", current_pct=54.0, mins_to_5h_reset=80.9, tier_weight=1.0)
         ranked = sorted([pro_later, ultra_urgent], key=lambda a: account_rank_key(a, "helium", pol))
         self.assertEqual([a.name for a in ranked], ["ultra", "pro"])
-        self.assertEqual(account_rank_key(ultra_urgent, "helium", pol)[3], 0)
+        self.assertEqual(account_rank_key(ultra_urgent, "helium", pol)[4], 0)
 
     def test_account_rank_key_keeps_pro_affinity_when_elastic_ultra_over_30m(self):
         pol = BudgetPolicy()
@@ -260,7 +260,7 @@ class Norn63IdleExpiringAndAffinityTests(unittest.TestCase):
         pro_later = AccountBudget(name="pro", current_pct=54.0, mins_to_5h_reset=80.9, tier_weight=1.0)
         ranked = sorted([ultra_non_urgent, pro_later], key=lambda a: account_rank_key(a, "helium", pol))
         self.assertEqual([a.name for a in ranked], ["pro", "ultra"])
-        self.assertEqual(account_rank_key(ultra_non_urgent, "helium", pol)[3], 1)
+        self.assertEqual(account_rank_key(ultra_non_urgent, "helium", pol)[4], 1)
 
 
 if __name__ == "__main__":

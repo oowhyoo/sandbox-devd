@@ -265,7 +265,7 @@ def account_rank_key(acct: AccountBudget, model: str, policy: BudgetPolicy) -> t
     eff_wk = 0.0 if (acct.weekly_reset_imminent and wk < policy.hard_weekly_pct) else wk
     affinity = _effective_tier_affinity(acct, model, policy)
     rem_units = compute_remaining_pro_units(acct, policy)
-    return (over_soft, prefer_exp_5h, prefer_exp_wk, affinity, -rem_units, exp_5h_mins, acct.active_leases, eff_wk, acct.ext_lag, acct.turns_5h, acct.name)
+    return (over_soft, acct.ext_lag, prefer_exp_5h, prefer_exp_wk, affinity, -rem_units, exp_5h_mins, acct.active_leases, eff_wk, acct.turns_5h, acct.name)
 
 
 def routing_reason_for_account(acct: AccountBudget, policy: BudgetPolicy) -> str:
