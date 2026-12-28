@@ -718,74 +718,74 @@ def record_episode(event: dict, root: Optional[pathlib.Path] = None, promote: bo
 
 
 def record_mission_outcome(
-    playbook_ids: list,
-    helped: bool,
-    root: Optional[pathlib.Path] = None,
-    failure_event: Optional[dict] = None,
-    mission: Optional[dict] = None,
+    playbook_ids: list, helped: bool, root: Optional[pathlib.Path] = None,
+    failure_event: Optional[dict] = None, mission: Optional[dict] = None,
 ) -> dict:
     store = MemoryStore(root=root)
     is_ext_halt = (
-        not helped
-        and isinstance(failure_event, dict)
-        and is_external_infra_halt(
-            failure_event.get("halt_reason") or failure_event.get("summary"),
-            failure_event.get("detail"),
-        )
+        not helped and isinstance(failure_event, dict)
+        and is_external_infra_halt(failure_event.get("halt_reason") or failure_event.get("summary"), failure_event.get("detail"))
     )
     if is_ext_halt:
         reverted = store.revert_hits(playbook_ids)
-        episode_res = store.record_episode(failure_event, promote=False)
         return {
-            "feedback": {
-                "updated": [],
-                "helped": False,
-                "exempt_external_halt": True,
-                "reverted_hits": reverted["updated"],
-            },
-            "episode": episode_res,
-            "exempt_external_halt": True,
+            "feedback": {"updated": [], "helped": False, "exempt_external_halt": True, "reverted_hits": reverted["updated"]},
+            "episode": store.record_episode(failure_event, promote=False), "exempt_external_halt": True,
         }
     feedback = store.record_feedback(playbook_ids=playbook_ids, helped=helped, mission=mission)
-    episode_res = None
-    if not helped and isinstance(failure_event, dict):
-        episode_res = store.record_episode(failure_event, promote=True)
-    return {
-        "feedback": feedback,
-        "episode": episode_res,
-        "skipped_wildcard_ids": feedback.get("skipped_wildcard_ids", []),
-    }
+    episode_res = store.record_episode(failure_event, promote=True) if (not helped and isinstance(failure_event, dict)) else None
+    return {"feedback": feedback, "episode": episode_res, "skipped_wildcard_ids": feedback.get("skipped_wildcard_ids", [])}
 
 
-def run_memory_maintenance(
-    root: Optional[pathlib.Path] = None,
-    now_ts: Optional[float] = None,
-    dry_run: bool = False,
+def _is_regressive_playbook_candidate(pb: dict, since_ts: Optional[float]) -> bool:
+    if not pb.get("active", True) or pb.get("pinned"):
+        return False
+    if since_ts is None:
+        return str(pb.get("source") or "").startswith("reflexion:")
+    ts = parse_iso_ts(pb.get("created_at")) or parse_iso_ts(pb.get("updated_at"))
+    return ts is not None and ts >= float(since_ts)
+
+
+def retire_regressive_playbooks(
+    root: Optional[pathlib.Path] = None, pre_first_pass_rate: float = 1.0,
+    post_first_pass_rate: float = 1.0, since_ts: Optional[float] = None, drop_threshold: float = 0.10,
 ) -> dict:
+    """Auto-retire newly promoted unpinned playbooks when first_pass_rate drops >= drop_threshold."""
+    drop = round(float(pre_first_pass_rate) - float(post_first_pass_rate), 4)
+    if drop < float(drop_threshold):
+        return {"regression_suspected": False, "first_pass_rate_drop": drop, "retired_ids": []}
+    store, now_iso, retired = MemoryStore(root=root), utc_now_iso(), []
+    reason = f"regression_suspected (first_pass_rate_drop={drop:.2f})"
+    with _FileLock(store.lock_path):
+        doc = _read_playbooks_doc(store.playbooks_path)
+        for pb in doc["playbooks"]:
+            if _is_regressive_playbook_candidate(pb, since_ts):
+                pb.update({"active": False, "regression_suspected": True, "pruned_reason": reason, "pruned_at": now_iso, "updated_at": now_iso})
+                retired.append(str(pb.get("id") or ""))
+        if retired:
+            doc["updated_at"] = now_iso
+            write_json_atomic(store.playbooks_path, doc)
+    return {"regression_suspected": True, "first_pass_rate_drop": drop, "retired_ids": retired}
+
+
+def run_memory_maintenance(root: Optional[pathlib.Path] = None, now_ts: Optional[float] = None, dry_run: bool = False) -> dict:
     store = MemoryStore(root=root)
-    prune_res = store.prune({"now_ts": now_ts, "dry_run": dry_run})
-    compact_res = store.compact_summaries(dry_run=dry_run)
-    episodes = store.load_episodes()
     return {
-        "prune": prune_res,
-        "compact": compact_res,
-        "episode_count": len(episodes),
+        "prune": store.prune({"now_ts": now_ts, "dry_run": dry_run}),
+        "compact": store.compact_summaries(dry_run=dry_run),
+        "episode_count": len(store.load_episodes()),
         "memory_dir": str(store.dir),
     }
 
 
 def get_memory_summary(root: Optional[pathlib.Path] = None) -> dict:
     store = MemoryStore(root=root)
-    doc = store.load_playbooks()
-    episodes = store.load_episodes()
+    doc, episodes = store.load_playbooks(), store.load_episodes()
     active = [pb for pb in doc["playbooks"] if pb.get("active", True)]
     inactive = [pb for pb in doc["playbooks"] if not pb.get("active", True)]
     return {
-        "playbooks_total": len(doc["playbooks"]),
-        "playbooks_active": len(active),
-        "playbooks_inactive": len(inactive),
+        "playbooks_total": len(doc["playbooks"]), "playbooks_active": len(active), "playbooks_inactive": len(inactive),
         "playbooks_cap": MAX_ACTIVE_PLAYBOOKS,
         "cap_evictions": sum(1 for pb in inactive if str(pb.get("pruned_reason") or "") == "cap_evicted"),
-        "episodes_total": len(episodes),
-        "updated_at": doc.get("updated_at") or "",
+        "episodes_total": len(episodes), "updated_at": doc.get("updated_at") or "",
     }

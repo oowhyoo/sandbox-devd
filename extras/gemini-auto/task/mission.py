@@ -12,7 +12,7 @@ from task.epic_progress import record_epic_child_progress, requeue_epic_conflict
 from task.integrator import integrate_verified_mission, requeue_integration_repair, worktree_is_dirty
 from task.repo_guard import inspect_repo_state, prepare_mission_worktree, should_use_worktree
 from task.reports import append_mission_report
-from task.worker_prompt import _build_worker_prompt, _repo_advisory_notes
+from task.worker_prompt import _build_worker_prompt, _repo_advisory_notes, build_oversized_scope_hint
 from task.schedule import compute_next_run_at, normalize_recur, normalize_run_at, parse_run_at
 from task.store import TaskError, TaskStore, _FileLock, utc_now_iso, write_json_atomic
 
@@ -20,6 +20,7 @@ DEFAULT_MISSIONS_FILE = "missions.json"
 DEFAULT_MISSIONS_ARCHIVE_FILE = "missions_archive.jsonl"
 SELF_INFRA_PREFIXES = ("META-", "ARCH-")
 SELF_INFRA_MIN_PRIORITY = 20
+DEFAULT_MAX_ATTEMPTS = 3
 VALID_MISSION_MODELS = ("helium", "neon", "carbon")
 _TRANSIENT_RUN_KEYS = frozenset({
     "completed_at", "verified", "verified_at", "verification_notes", "notes", "needs_verification",
@@ -693,8 +694,8 @@ def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
     for flag in ("read_only", "allow_guarded"):
         if cfg_opts.get(flag):
             card[flag] = True
-    if cfg_opts.get("max_attempts") is not None:
-        card["max_attempts"] = max(1, int(cfg_opts["max_attempts"]))
+    raw_max = cfg_opts.get("max_attempts")
+    card["max_attempts"] = max(1, int(raw_max)) if raw_max is not None else DEFAULT_MAX_ATTEMPTS
     if cfg_opts.get("auto_generated") is not None:
         card["auto_generated"] = bool(cfg_opts["auto_generated"])
     tags = [str(t).strip() for t in (cfg_opts.get("tags") or ()) if str(t).strip()] if isinstance(cfg_opts.get("tags"), (list, tuple)) else []
@@ -705,6 +706,9 @@ def _attach_optional_fields(card: dict, cfg_opts: dict, severity: str) -> None:
         val = _norm_str(cfg_opts, opt_key)
         if val:
             card[opt_key] = val
+    scope_hint = build_oversized_scope_hint(card)
+    if scope_hint:
+        card["oversized_scope_hint"] = scope_hint
 
 
 def _build_new_mission_card(cfg_opts: dict) -> tuple:

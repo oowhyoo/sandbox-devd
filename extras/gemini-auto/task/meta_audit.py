@@ -755,6 +755,9 @@ def run_trajectory_audit(
     prompt = _build_meta_prompt_bundle(store.root, int(state.get("runs_completed") or 0) + 1, reason, prompt_bundle)
     if efficacy["evaluated"] or efficacy["pending_count"]:
         prompt += f" EFFICACY_2H: evaluated={len(efficacy['evaluated'])} improved={efficacy['improved_count']} regressed={efficacy['regressed_count']} pending={efficacy['pending_count']}."
+    if efficacy.get("rollback_candidates"):
+        cands = ",".join(f"{c['mission_id']}@{c['integrated_sha'][:8]}" for c in efficacy["rollback_candidates"][:5])
+        prompt += f" ROLLBACK_CANDIDATES(regression_suspected): {cands} (prefer rollback/retirement over stacking compensating rules)."
     task_opts = {
         "auto": True,
         "model": str(cfg.get("model") or DEFAULT_L3_MODEL).strip().lower(),

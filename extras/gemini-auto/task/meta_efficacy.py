@@ -19,6 +19,7 @@ MAX_L3_EVIDENCE_ITEMS = 8
 MAX_EFFICACY_RECORDS = 50
 EFFICACY_IDLE_DEADBAND = 0.02
 EFFICACY_ERR_DEADBAND = 0.005
+FIRST_PASS_REGRESSION_DROP = 0.10
 P0_MAX_ATTEMPTS = 2
 MAX_SELF_INFRA_ENQUEUED_PER_2H = 2
 SELF_INFRA_THROTTLE_WINDOW_SEC = 7200
@@ -558,7 +559,12 @@ def capture_friction_snapshot(
     window_sec: int = EFFICACY_VERIFY_DELAY_SEC,
     norn_sids: Optional[set] = None,
 ) -> dict:
-    from task.meta_audit import DEFAULT_DEVD_AUDIT_PATH, compute_system_efficiency_metrics, summarize_devd_audit
+    from task.meta_audit import (
+        DEFAULT_DEVD_AUDIT_PATH,
+        compute_l3_batch_metrics,
+        compute_system_efficiency_metrics,
+        summarize_devd_audit,
+    )
     from task.silent_friction import collect_known_norn_sids
 
     ts_now = time.time() if now_ts is None else float(now_ts)
@@ -569,6 +575,7 @@ def capture_friction_snapshot(
     err_cnt = int(audit.get("error_records") if audit.get("error_records") is not None else audit.get("nonzero_exits") or 0)
     err_rate = round(err_cnt / analyzed, 4) if analyzed > 0 else 0.0
     eff = compute_system_efficiency_metrics(pathlib.Path(root), now_ts=ts_now, window_sec=window_sec)
+    l3 = compute_l3_batch_metrics(pathlib.Path(root))
     wakes = _count_window_wakes(pathlib.Path(root), ts_now, window_sec)
     return {
         "ts": int(ts_now),
@@ -582,6 +589,8 @@ def capture_friction_snapshot(
         "devd_spool_poll_404_count": int(audit.get("spool_poll_404_count") or 0),
         "wake_count": wakes,
         "demand_idle_ratio": float(eff.get("demand_idle_ratio") or 0.0),
+        "first_pass_rate": float(l3.get("first_pass_rate", 1.0)),
+        "evaluated_missions": int(l3.get("evaluated_missions") or 0),
     }
 
 
@@ -620,26 +629,33 @@ def record_pre_merge_baseline(
     return record
 
 
-def _compute_efficacy_delta(pre: dict, post: dict) -> tuple:
-    d_err = round(float(post.get("devd_error_rate") or 0.0) - float(pre.get("devd_error_rate") or 0.0), 4)
-    d_wake = int(post.get("wake_count") or 0) - int(pre.get("wake_count") or 0)
-    d_idle = round(float(post.get("demand_idle_ratio") or 0.0) - float(pre.get("demand_idle_ratio") or 0.0), 4)
+def _check_first_pass_regression(pre: dict, post: dict) -> tuple:
+    if pre.get("first_pass_rate") is None or post.get("first_pass_rate") is None:
+        return {"regression_suspected": False}, False
+    drop = round(float(pre["first_pass_rate"]) - float(post["first_pass_rate"]), 4)
+    suspected = drop >= FIRST_PASS_REGRESSION_DROP
+    return {"first_pass_rate_delta": round(-drop, 4), "regression_suspected": suspected}, suspected
+
+
+def _score_friction_verdict(d_err: float, d_wake: int, d_idle: float) -> str:
     eff_err = 0.0 if abs(d_err) <= EFFICACY_ERR_DEADBAND else d_err
     eff_idle = 0.0 if abs(d_idle) <= EFFICACY_IDLE_DEADBAND else d_idle
     deltas = (eff_err, d_wake, eff_idle)
     improved = sum(1 for v in deltas if v < 0)
     regressed = sum(1 for v in deltas if v > 0)
     if improved > regressed:
-        verdict = "IMPROVED"
-    elif regressed > improved:
-        verdict = "REGRESSED"
-    else:
-        verdict = "NEUTRAL"
-    return {
-        "devd_error_rate_delta": d_err,
-        "wake_count_delta": d_wake,
-        "demand_idle_ratio_delta": d_idle,
-    }, verdict
+        return "IMPROVED"
+    return "REGRESSED" if regressed > improved else "NEUTRAL"
+
+
+def _compute_efficacy_delta(pre: dict, post: dict) -> tuple:
+    d_err = round(float(post.get("devd_error_rate") or 0.0) - float(pre.get("devd_error_rate") or 0.0), 4)
+    d_wake = int(post.get("wake_count") or 0) - int(pre.get("wake_count") or 0)
+    d_idle = round(float(post.get("demand_idle_ratio") or 0.0) - float(pre.get("demand_idle_ratio") or 0.0), 4)
+    verdict = _score_friction_verdict(d_err, d_wake, d_idle)
+    fpr_fields, suspected = _check_first_pass_regression(pre, post)
+    out = {"devd_error_rate_delta": d_err, "wake_count_delta": d_wake, "demand_idle_ratio_delta": d_idle, **fpr_fields}
+    return out, ("REGRESSED" if suspected else verdict)
 
 
 def _is_efficacy_due(rec: object, ts_now: float) -> bool:
@@ -655,17 +671,34 @@ def _apply_efficacy_eval(fresh: dict, ts_now: float, post: dict, evaluated: list
         if not _is_efficacy_due(rec, ts_now):
             continue
         delta, verdict = _compute_efficacy_delta(rec.get("pre_merge") or {}, post)
-        rec.update({"post_merge": post, "delta": delta, "verdict": verdict, "evaluated_ts": int(ts_now), "evaluated_at": now_iso})
+        suspected = bool(delta.get("regression_suspected"))
+        rec.update({
+            "post_merge": post, "delta": delta, "verdict": verdict,
+            "regression_suspected": suspected, "rollback_candidate": suspected,
+            "evaluated_ts": int(ts_now), "evaluated_at": now_iso,
+        })
         evaluated.append(dict(rec))
 
 
-def _summarize_efficacy_records(records: object, evaluated: list) -> dict:
+def _extract_rollback_candidates(all_recs: list) -> list:
+    return [
+        {"mission_id": str(r.get("mission_id") or ""), "integrated_sha": str(r.get("integrated_sha") or ""), "first_pass_rate_delta": (r.get("delta") or {}).get("first_pass_rate_delta")}
+        for r in all_recs if r.get("regression_suspected")
+    ]
+
+
+def _summarize_efficacy_records(records: object, evaluated: list, retired_playbooks: Optional[list] = None) -> dict:
     all_recs = [r for r in (records if isinstance(records, list) else []) if isinstance(r, dict)]
+    rollbacks = _extract_rollback_candidates(all_recs)
+    counts = {"PENDING": 0, "IMPROVED": 0, "REGRESSED": 0}
+    for r in all_recs:
+        v = str(r.get("verdict") or "")
+        if v in counts:
+            counts[v] += 1
     return {
-        "evaluated": evaluated,
-        "pending_count": sum(1 for r in all_recs if r.get("verdict") == "PENDING"),
-        "improved_count": sum(1 for r in all_recs if r.get("verdict") == "IMPROVED"),
-        "regressed_count": sum(1 for r in all_recs if r.get("verdict") == "REGRESSED"),
+        "evaluated": evaluated, "pending_count": counts["PENDING"], "improved_count": counts["IMPROVED"],
+        "regressed_count": counts["REGRESSED"], "regression_suspected_count": len(rollbacks),
+        "rollback_candidates": rollbacks, "retired_playbooks": list(retired_playbooks or []),
     }
 
 
@@ -674,6 +707,7 @@ def evaluate_post_merge_efficacy(
     now_ts: Optional[float] = None,
     devd_audit_path: Optional[pathlib.Path] = None,
 ) -> dict:
+    from task.memory import retire_regressive_playbooks
     from task.meta_audit import META_STATE_FILE, _read_state, _update_meta_state
 
     ts_now = time.time() if now_ts is None else float(now_ts)
@@ -687,7 +721,44 @@ def evaluate_post_merge_efficacy(
     post = capture_friction_snapshot(root, now_ts=ts_now, devd_audit_path=devd_audit_path)
     evaluated = []
     updated = _update_meta_state(spath, lambda fresh: _apply_efficacy_eval(fresh, ts_now, post, evaluated))
-    return _summarize_efficacy_records(updated.get("efficacy_records"), evaluated)
+    retired = []
+    for rec in evaluated:
+        if not rec.get("regression_suspected"):
+            continue
+        pre_fpr = float((rec.get("pre_merge") or {}).get("first_pass_rate", 1.0))
+        res = retire_regressive_playbooks(
+            root=root, pre_first_pass_rate=pre_fpr, post_first_pass_rate=float(post.get("first_pass_rate", 1.0)),
+            since_ts=rec.get("merged_ts"), drop_threshold=FIRST_PASS_REGRESSION_DROP,
+        )
+        retired.extend(res.get("retired_ids") or [])
+    return _summarize_efficacy_records(updated.get("efficacy_records"), evaluated, retired_playbooks=sorted(set(retired)))
+
+
+def build_failure_digest(mission: dict, reason: str, status: str = "") -> str:
+    """Build a concise single-line failure digest when a mission exhausts max_attempts."""
+    mid = str(mission.get("id") or "M?").strip()
+    attempts = int(mission.get("attempts") or 0)
+    max_att = max(1, int(mission.get("max_attempts") or 3))
+    parts = [f"{mid} exhausted {attempts}/{max_att} attempts (reason={reason or status or 'unknown'}"]
+    if status:
+        parts.append(f"last_status={status}")
+    task_id = str(mission.get("last_task_id") or "").strip()
+    if task_id:
+        parts.append(f"task={task_id}")
+    digest = ", ".join(parts) + ")"
+    notes = " ".join(str(mission.get("notes") or "").split())
+    if notes:
+        digest = f"{digest} | notes: {notes[:140]}"
+    return digest
+
+
+def _park_exhausted_mission(mission: dict, status: str, reason: str, now_iso: str) -> tuple:
+    digest = build_failure_digest(mission, reason=reason, status=status)
+    mission.update({
+        "status": "PARKED_NEEDS_DECISION", "last_halt_reason": reason,
+        "parked_reason": reason, "parked_at": now_iso or utc_now_iso(), "failure_digest": digest,
+    })
+    return "PARKED_NEEDS_DECISION", reason
 
 
 def resolve_non_running_mission_status(mission: dict, status: str, halt_reason: str, now_iso: str = "") -> tuple:
@@ -700,15 +771,15 @@ def resolve_non_running_mission_status(mission: dict, status: str, halt_reason: 
         return p0_next, mission.get("last_halt_reason")
     is_halted = status == "HALTED"
     exhausted = int(mission.get("attempts") or 0) >= max(1, int(mission.get("max_attempts") or 3))
+    reason = halt_reason if is_halted else f"max_attempts_exhausted:{status}"
     if (is_halted or exhausted) and is_routine_auto_mission(mission):
-        reason = halt_reason if is_halted else f"max_attempts_exhausted:{status}"
         apply_routine_auto_drop(mission, reason=reason, now_iso=now_iso)
         return "AUTO_DROPPED", reason
-    next_st = "HALTED" if (is_halted or exhausted) else "PENDING"
-    mission["status"] = next_st
-    new_reason = halt_reason if is_halted else (f"max_attempts_exhausted:{status}" if next_st == "HALTED" else None)
-    if new_reason is None:
-        mission.pop("last_halt_reason", None)
-    else:
-        mission["last_halt_reason"] = new_reason
-    return next_st, new_reason
+    if exhausted:
+        return _park_exhausted_mission(mission, status, reason, now_iso)
+    mission["status"] = "HALTED" if is_halted else "PENDING"
+    if is_halted:
+        mission["last_halt_reason"] = halt_reason
+        return "HALTED", halt_reason
+    mission.pop("last_halt_reason", None)
+    return "PENDING", None

@@ -24,8 +24,9 @@ class DispatcherHaltReasonTest(unittest.TestCase):
             DispatcherConfig(dry_run=True),
             lambda *_a, **_kw: None,
         )
-        self.assertEqual(res["to"], "HALTED")
+        self.assertEqual(res["to"], "PARKED_NEEDS_DECISION")
         self.assertEqual(mission["last_halt_reason"], "max_attempts_exhausted:TURN_COMPLETED")
+        self.assertIn("XFLOW-TEST-01", str(mission.get("failure_digest") or ""))
 
     def test_retry_pending_clears_stale_halt_reason(self):
         mission = {

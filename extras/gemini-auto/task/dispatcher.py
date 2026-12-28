@@ -249,7 +249,10 @@ def _transition_non_running_mission(store: TaskStore, mission: dict, task_info: 
             kind = "halt_anomaly" if status == "HALTED" else "task_failure"
             _record_outcome_once(mission, False, store.root, _build_failure_event(mission, kind, new_reason or f"mission {mid} failed ({status})"))
         release_task_lease_quietly(store, task_id, client_factory)
-    return {"mission_id": mid, "task_id": task_id, "from": "IN_PROGRESS", "to": next_st, "lease_status": status}
+    out = {"mission_id": mid, "task_id": task_id, "from": "IN_PROGRESS", "to": next_st, "lease_status": status}
+    if next_st == "PARKED_NEEDS_DECISION" and mission.get("failure_digest"):
+        out["failure_digest"] = mission["failure_digest"]
+    return out
 
 
 def _reconcile_completed_turn(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, ctx: dict) -> Optional[dict]:

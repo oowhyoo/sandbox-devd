@@ -1,9 +1,68 @@
 """Structured worker prompt assembly for autonomous Norn missions."""
 
 import pathlib
+import re
 from typing import Optional
 
 from task.epic_progress import build_epic_prompt_notes
+
+OVERSIZED_FILE_THRESHOLD = 5
+OVERSIZED_MODULE_THRESHOLD = 3
+_URL_RE = re.compile(r"https?://\S+")
+_TARGET_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|go|sh|json|yaml|yml|md|css|html|sql|toml))\b"
+)
+_MODULE_DIR_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*)/(?=[\s,;)\]}`\"']|$)"
+)
+_NON_CODE_SCOPE_TYPES = frozenset({"audit", "research", "review", "docs", "patrol"})
+
+
+def _is_scope_hint_eligible(mission: dict) -> bool:
+    if not isinstance(mission, dict) or mission.get("read_only") or mission.get("repair_context"):
+        return False
+    if str(mission.get("epic_id") or "").strip():
+        return False
+    return str(mission.get("task_type") or "").strip().lower() not in _NON_CODE_SCOPE_TYPES
+
+
+def _collect_scope_modules(blob: str, files: list) -> list:
+    modules = {f.rsplit("/", 1)[0] for f in files if "/" in f}
+    for m in _MODULE_DIR_RE.finditer(blob):
+        mod = m.group(1).strip("/")
+        if mod and not any(f.startswith(mod + "/") for f in files):
+            modules.add(mod)
+    return sorted(modules)
+
+
+def detect_oversized_scope(mission: dict) -> dict:
+    """Detect non-Epic missions whose objective spans >5 target files or >=3 modules (80%-horizon hint)."""
+    if not _is_scope_hint_eligible(mission):
+        return {"oversized": False, "file_count": 0, "module_count": 0, "files": [], "modules": []}
+    blob = _URL_RE.sub(" ", " ".join(str(mission.get(k) or "") for k in ("title", "objective", "done_criteria")))
+    files = sorted({m.group(1).lstrip("./") for m in _TARGET_FILE_RE.finditer(blob)})
+    mod_list = _collect_scope_modules(blob, files)
+    oversized = len(files) > OVERSIZED_FILE_THRESHOLD or len(mod_list) >= OVERSIZED_MODULE_THRESHOLD
+    return {
+        "oversized": oversized,
+        "file_count": len(files),
+        "module_count": len(mod_list),
+        "files": files,
+        "modules": mod_list,
+    }
+
+
+def build_oversized_scope_hint(mission: dict) -> str:
+    """Build a concise 80%-horizon scope pre-flight hint for oversized non-Epic missions."""
+    scope = detect_oversized_scope(mission)
+    if not scope["oversized"]:
+        return ""
+    mid = str(mission.get("id") or "M?").strip()
+    return (
+        f"[80%-Horizon Scope Hint]: Objective spans {scope['file_count']} files / "
+        f"{scope['module_count']} modules; evaluate `devctl -- gtask mission promote {mid}` "
+        "before editing source files."
+    )
 from task.prompt_health import strip_conflicting_memory_block
 from task.protocols import build_explore_promote_block, build_worker_protocol_block
 from task.reports import format_report_path_hint
@@ -59,6 +118,9 @@ def _collect_worker_advisory(
     proto = build_worker_protocol_block(mission)
     if proto["text"]:
         advisory.append(proto["text"])
+    scope_hint = str(mission.get("oversized_scope_hint") or "").strip() or build_oversized_scope_hint(mission)
+    if scope_hint:
+        advisory.append(scope_hint)
     promote_rule = build_explore_promote_block(mission)
     if promote_rule:
         advisory.append(promote_rule)
