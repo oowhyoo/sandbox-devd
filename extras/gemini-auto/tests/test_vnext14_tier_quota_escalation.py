@@ -252,14 +252,15 @@ class TestThreeTierEscalationLadder(unittest.TestCase):
         self.assertIsNotNone(taint_hit)
         self.assertEqual(taint_hit["count"], 2)
 
-        # 4. Repeated 0-commit reopens
+        # 4. Repeated 0-commit reopens (requires >=2 on one mission or >=3 distinct missions)
         missions_reopen = [
             {"id": "M3", "status": "PENDING", "attempts": 2, "verification_notes": "REJECT: 0-commit worktree"},
             {"id": "M4", "status": "PENDING", "attempts": 2, "notes": "reopened: zero commit diff"},
+            {"id": "M5", "status": "PENDING", "attempts": 2, "reopen_reason": "zero-commit worktree"},
         ]
         reopen_hit = detect_repeated_zero_commit_reopens(missions_reopen)
         self.assertIsNotNone(reopen_hit)
-        self.assertEqual(reopen_hit["count"], 2)
+        self.assertEqual(reopen_hit["count"], 3)
 
         with tempfile.TemporaryDirectory() as td:
             res = evaluate_l05_sentinel(

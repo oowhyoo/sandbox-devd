@@ -61,11 +61,14 @@ class TestSentinelInactiveExclusions(unittest.TestCase):
         self.assertIsNone(detect_repeated_zero_commit_reopens(missions, threshold=2))
 
         missions.append({"id": "M-ACTIVE-2", "status": "PENDING", "zero_commit_reopens": 1})
+        self.assertIsNone(detect_repeated_zero_commit_reopens(missions, threshold=2))
+
+        missions.append({"id": "M-ACTIVE-3", "status": "PENDING", "zero_commit_reopens": 1})
         hit = detect_repeated_zero_commit_reopens(missions, threshold=2)
         self.assertIsNotNone(hit)
         self.assertEqual(hit["kind"], "repeated_zero_commit_reopens")
-        self.assertEqual(hit["count"], 2)
-        self.assertEqual(hit["mission_ids"], ["M-ACTIVE", "M-ACTIVE-2"])
+        self.assertEqual(hit["count"], 3)
+        self.assertEqual(hit["mission_ids"], ["M-ACTIVE", "M-ACTIVE-2", "M-ACTIVE-3"])
 
     def test_policy_tainted_excludes_paused_cancelled_dropped_parked(self):
         missions = [

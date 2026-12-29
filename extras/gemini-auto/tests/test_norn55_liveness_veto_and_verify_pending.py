@@ -122,11 +122,14 @@ class TestNorn55VerifyPendingExclusion(unittest.TestCase):
             {"id": "M-OPEN-1", "status": "PENDING", "zero_commit_reopens": 1},
             {"id": "M-OPEN-2", "status": "IN_PROGRESS", "zero_commit_reopens": 1},
         ]
+        self.assertIsNone(detect_repeated_zero_commit_reopens(with_active, threshold=2))
+
+        with_active.append({"id": "M-OPEN-3", "status": "PENDING", "zero_commit_reopens": 1})
         finding = detect_repeated_zero_commit_reopens(with_active, threshold=2)
         self.assertIsNotNone(finding)
         self.assertEqual(finding["kind"], "repeated_zero_commit_reopens")
-        self.assertEqual(finding["count"], 2)
-        self.assertEqual(finding["mission_ids"], ["M-OPEN-1", "M-OPEN-2"])
+        self.assertEqual(finding["count"], 3)
+        self.assertEqual(finding["mission_ids"], ["M-OPEN-1", "M-OPEN-2", "M-OPEN-3"])
 
     def test_transition_completed_mission_resets_zero_commit_reopens(self):
         with tempfile.TemporaryDirectory() as td:

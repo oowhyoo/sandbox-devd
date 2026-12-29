@@ -179,23 +179,14 @@ def _mission_zero_commit_count(mission: dict) -> int:
     return 0
 
 
-def detect_repeated_zero_commit_reopens(
-    missions: list,
-    threshold: int = SENTINEL_REPEAT_THRESHOLD,
-) -> Optional[dict]:
-    """Detect repeated 0-commit mission reopens across active missions."""
-    excluded = ("DONE", "VERIFY_PENDING", "PAUSED", "CANCELLED", "AUTO_DROPPED", "PARKED_NEEDS_DECISION")
-    total = 0
-    ids = []
-    for m in missions or []:
-        if not isinstance(m, dict) or str(m.get("status") or "").strip().upper() in excluded:
-            continue
-        cnt = _mission_zero_commit_count(m)
-        if cnt > 0:
-            total += cnt
-            ids.append(str(m.get("id") or "mission"))
-    if total >= max(1, int(threshold)):
-        return {"kind": "repeated_zero_commit_reopens", "count": total, "mission_ids": ids[:10]}
+def detect_repeated_zero_commit_reopens(missions: list, threshold: int = SENTINEL_REPEAT_THRESHOLD) -> Optional[dict]:
+    """Detect repeated 0-commit reopens."""
+    excl = ("DONE", "VERIFY_PENDING", "PAUSED", "CANCELLED", "AUTO_DROPPED", "PARKED_NEEDS_DECISION")
+    counts = [(_mission_zero_commit_count(m), str(m.get("id") or "mission")) for m in (missions or []) if isinstance(m, dict) and str(m.get("status") or "").strip().upper() not in excl]
+    hits = [(c, mid) for c, mid in counts if c > 0]
+    thr = max(1, int(threshold))
+    if hits and (max(c for c, _ in hits) >= thr or len(hits) >= max(3, thr + 1)):
+        return {"kind": "repeated_zero_commit_reopens", "count": sum(c for c, _ in hits), "mission_ids": [mid for _, mid in hits[:10]]}
     return None
 
 

@@ -236,11 +236,19 @@ class TestNorn41PreCriticGateAndSentinel(unittest.TestCase):
                 "reopen_reason": "zero-commit worktree",
             },
         ]
+        self.assertIsNone(detect_repeated_zero_commit_reopens(active_missions, threshold=2))
+
+        active_missions.append({
+            "id": "M-ACT-3",
+            "status": "PENDING",
+            "attempts": 2,
+            "zero_commit_reopens": 1,
+        })
         finding = detect_repeated_zero_commit_reopens(active_missions, threshold=2)
         self.assertIsNotNone(finding)
         self.assertEqual(finding["kind"], "repeated_zero_commit_reopens")
-        self.assertEqual(finding["count"], 2)
-        self.assertEqual(finding["mission_ids"], ["M-ACT-1", "M-ACT-2"])
+        self.assertEqual(finding["count"], 3)
+        self.assertEqual(finding["mission_ids"], ["M-ACT-1", "M-ACT-2", "M-ACT-3"])
 
 
 class TestNorn41PromptHealthFalsePositives(unittest.TestCase):

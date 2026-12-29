@@ -113,7 +113,9 @@ def _build_pre_critic_gate_note(branch: str, base_ref: str, reason: str) -> str:
     return f"Commit required on {branch}: 0 commits ahead of {base_ref or 'base'}; commit verified changes on {branch} (no --no-verify)."
 
 
-def _apply_pre_critic_requeue(mission: dict, reason: str, gate_note: str, zero_commits: bool) -> None:
+def _apply_pre_critic_requeue(mission: dict, reason: str, gate_note: str, zero_commits: bool, task_id: str = "") -> None:
+    from task.store import utc_now_iso
+
     prev_notes = str(mission.get("notes") or "").strip()
     mission.update({
         "status": "PENDING",
@@ -121,6 +123,8 @@ def _apply_pre_critic_requeue(mission: dict, reason: str, gate_note: str, zero_c
         "notes": f"{prev_notes} | {gate_note}" if prev_notes else gate_note,
         "reopen_reason": reason,
         "reopen_count": int(mission.get("reopen_count") or 0) + 1,
+        "reopen_task_id": str(task_id or mission.get("last_task_id") or "").strip(),
+        "reopen_at": utc_now_iso(),
     })
     if zero_commits:
         mission["zero_commit_reopens"] = int(mission.get("zero_commit_reopens") or 0) + 1
@@ -136,7 +140,7 @@ def gate_zero_commit_worktree_turn(store, mission: dict, task_id: str, cfg, clie
         return None
     branch = str(mission.get("worktree_branch") or "mission branch").strip()
     gate_note = _build_pre_critic_gate_note(branch, str(wt_state.get("base_ref") or ""), reason)
-    _apply_pre_critic_requeue(mission, reason, gate_note, "zero_commits" in reason)
+    _apply_pre_critic_requeue(mission, reason, gate_note, "zero_commits" in reason, task_id=task_id)
     if not cfg.dry_run and cfg.auto_release_completed:
         _release_completed_leases(store, mission, task_id, client_factory)
     return {

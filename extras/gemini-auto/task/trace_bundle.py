@@ -38,26 +38,30 @@ def _mission_ts(mission: dict) -> str:
     return ""
 
 
-def _extract_critic_reject(mission: dict, ts: str) -> Optional[dict]:
-    mid = str(mission.get("id") or "").strip()
-    tid = str(mission.get("last_task_id") or "").strip()
+def _critic_reject_reason(mission: dict) -> str:
     raw = str(mission.get("reopen_reason") or "").strip()
-    if not raw:
-        vnotes = str(mission.get("verification_notes") or "").strip()
-        if "reject" in vnotes.lower():
-            raw = vnotes
-    if not raw and isinstance(mission.get("repair_context"), dict):
-        rc = mission["repair_context"]
+    if raw:
+        return raw
+    vnotes = str(mission.get("verification_notes") or "").strip()
+    if "reject" in vnotes.lower():
+        return vnotes
+    rc = mission.get("repair_context")
+    if isinstance(rc, dict):
         cand = str(rc.get("rationale") or rc.get("reason") or "").strip()
         if "reject" in cand.lower():
-            raw = cand
+            return cand
+    return ""
+
+
+def _extract_critic_reject(mission: dict, ts: str) -> Optional[dict]:
+    raw = _critic_reject_reason(mission)
     if not raw:
         return None
     return {
         "kind": "critic_reject",
-        "ts": ts,
-        "mission_id": mid,
-        "task_id": tid,
+        "ts": str(mission.get("reopen_at") or "").strip() or ts,
+        "mission_id": str(mission.get("id") or "").strip(),
+        "task_id": str(mission.get("reopen_task_id") or mission.get("last_task_id") or "").strip(),
         "source": "missions.json",
         "raw": raw,
         "truncated": False,
