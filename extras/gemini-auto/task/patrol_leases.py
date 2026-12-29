@@ -7,7 +7,9 @@ from account_ctx import list_accounts
 from task.exception_wake import EXCEPTION_WAKE_ROLE, EXCEPTION_WAKE_TITLE
 from task.invariants import can_reclaim_lease, load_recent_devd_sid_ts
 from task.meta_audit import META_STATE_FILE, META_TITLE
+from task.parity import evaluate_sandbox_readiness
 from task.reclamation import collect_in_progress_worker_ids, safe_reclaim_completed_task
+from task.router import inspect_account
 from task.sentinel import MINI_OBSERVER_ROLE, MINI_OBSERVER_TITLE
 from task.service import cmd_rm
 from task.store import TaskError, TaskStore, task_title_match_rank
@@ -155,3 +157,53 @@ def _reclaim_control_and_audit_halted_leases(store: TaskStore, tasks: list, alre
     completed_reclaimed = _reclaim_completed_control_leases(store, all_tasks, ctx, client_factory)
     halted_reclaimed, halted_anomalies = _audit_halted_leases(store, all_tasks, ctx, client_factory)
     return completed_reclaimed + halted_reclaimed, halted_anomalies
+
+
+def _is_non_dormant_offline_row(row: object) -> bool:
+    return (
+        isinstance(row, dict)
+        and bool(row.get("name"))
+        and not row.get("running")
+        and not row.get("dormant")
+        and row.get("readiness_reason") != "dormant"
+    )
+
+
+def _apply_recovered_row(row: dict, fresh: dict) -> None:
+    rd = evaluate_sandbox_readiness(fresh)
+    row.update({
+        "running": True,
+        "dormant": False,
+        "auth_state": fresh.get("auth_state", row.get("auth_state")),
+        "active_leases": int(fresh.get("active_leases", row.get("active_leases") or 0)),
+        "free_slots": int(fresh.get("free_slots", row.get("free_slots") or 0)),
+        "readiness_reason": rd["readiness_reason"],
+        "parity_ready": rd["parity_ready"],
+    })
+
+
+def refresh_recovered_patrol_accounts(
+    root: pathlib.Path,
+    entry: dict,
+    client_factory: Callable,
+    inspect_fn: Optional[Callable] = None,
+) -> list:
+    accounts = entry.get("accounts")
+    targets = [r for r in accounts if _is_non_dormant_offline_row(r)] if isinstance(accounts, list) else []
+    if not targets:
+        return []
+    by_name = {ctx.name: ctx for ctx in list_accounts(root=root)}
+    probe = inspect_fn or inspect_account
+    recovered = []
+    for row in targets:
+        ctx = by_name.get(str(row["name"]))
+        if ctx is None:
+            continue
+        try:
+            fresh = probe(ctx, client_factory=client_factory)
+        except Exception:
+            continue
+        if isinstance(fresh, dict) and fresh.get("running"):
+            _apply_recovered_row(row, fresh)
+            recovered.append(str(row["name"]))
+    return recovered

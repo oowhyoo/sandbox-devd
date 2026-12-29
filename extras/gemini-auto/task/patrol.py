@@ -46,6 +46,7 @@ from task.patrol_leases import (
     _release_halted_task,
     _resolve_role_current_id,
     _should_reclaim_completed_control,
+    refresh_recovered_patrol_accounts,
 )
 from task.policy_recovery import handle_patrol_policy_taint
 from task.portfolio_patrol import run_portfolio_patrol
@@ -663,6 +664,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
         "spool": spool_summary,
         "watchers_summary": build_watchers_summary(store.root),
     }
+    refresh_recovered_patrol_accounts(store.root, entry, client_factory=client_factory)
     _append_patrol_log(store.root, entry)
     write_snapshot_file(store, client_factory=client_factory)
     return entry
