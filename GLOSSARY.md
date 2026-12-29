@@ -71,3 +71,25 @@ _Avoid_: Output re-read, truncation retry
 **Match Tier**:
 The discrete matching stage (Tier 1–4) by which `edit_file` located its target block, recorded alongside the closed `file_err` class in **Call Context** to track anchor-matching quality over time.
 _Avoid_: Fuzzy level, edit strategy
+
+## Multi-Path Ingress & Routing
+
+**Ingress Pool**:
+The heterogeneous set of HTTPS endpoints (such as Tailscale Funnel, Cloudflare CDN to IPv6 Caddy, and Cloudflare Tunnel) forwarding to loopback `devd`, formed by merging local `config.json` seed URLs additively with **Server-Advertised Ingress** entries so `devctl` treats all healthy paths as peers.
+_Avoid_: Primary/backup pair, fallback list, tunnel list
+
+**Server-Advertised Ingress**:
+Optional `https://` endpoint URLs returned by `devd` on authenticated `/v1/health` responses so existing `devctl` clients automatically discover added or changed host paths without re-exporting `devctl-bundle.tar.gz`, merged additively without deleting local seed URLs.
+_Avoid_: Remote config override, dynamic bundle, URL push
+
+**Route Scorer**:
+The `poolDaemon` path selector combining smoothed latency, failure state, circuit-breaker cooldown, hysteresis, and active-session `/healthz` probing to pick the healthiest **Ingress Pool** path on each call without blind time-based snap-back to `base_url`.
+_Avoid_: Static failover, round-robin, load balancer
+
+**Hedged Read**:
+A bounded speculative secondary request sent to the next-best healthy **Ingress Pool** path when an idempotent read-only call (`status`, `read_file`, `pull`) receives no response headers within the hedge threshold, returning the first valid response and canceling the slower branch; strictly forbidden for side-effecting calls.
+_Avoid_: Parallel retry, broadcast call, speculative write
+
+**Pre-Origin Failover**:
+The zero-double-execute safety boundary for side-effecting calls (`run`, `write_file`, `edit_file`, `push`, `job start`) that permits automatic path switching only when failure is provably pre-origin (DNS/TCP/TLS dial error or edge-unreachable `521`/`522`/`523`/`525`/`526`/`530`), tripping the path circuit breaker without retrying on ambiguous post-send `502`/`504` or mid-flight EOF.
+_Avoid_: Blind retry, write replay, unconditional failover
