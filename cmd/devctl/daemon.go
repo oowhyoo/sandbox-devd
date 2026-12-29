@@ -21,7 +21,7 @@ import (
 
 func isFailoverStatus(code int) bool {
 	switch code {
-	case 502, 503, 504, 521, 522, 523, 524:
+	case 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530:
 		return true
 	default:
 		return false
