@@ -32,8 +32,13 @@ from task.sentinel import _APP_SID_RE, _is_active_critic_task
 from task.store import TaskStore, _FileLock, utc_now_iso
 
 
+DEAD_CRITIC_RETRY_COOLDOWN_SEC = 120
+
+
 def _is_tab_stranded_idle(tab: object, lease_id: str) -> bool:
     if not isinstance(tab, dict):
+        return False
+    if str(tab.get("role") or "").strip().upper() != "LEASED":
         return False
     if str(tab.get("lease_id") or "").strip() != lease_id:
         return False
@@ -49,10 +54,10 @@ def is_critic_tab_stranded(root, rec: Mapping) -> bool:
     lid = str(rec.get("lease_id") or "").strip()
     if not acct or not lid:
         return False
-    from account_ctx import load_account, read_account_status
+    from account_ctx import AccountError, load_account, read_account_status
     try:
         st_doc = read_account_status(load_account(acct, root=root))
-    except Exception:
+    except (AccountError, OSError, ValueError):
         return False
     tabs = st_doc.get("tabs") if isinstance(st_doc, dict) else None
     if not isinstance(tabs, list):
@@ -64,7 +69,7 @@ def is_critic_record_retryable(root, rec: Optional[Mapping], entry: Mapping, now
     if rec is None:
         return False
     ts_now = time.time() if now_ts is None else float(now_ts)
-    if (ts_now - float(entry.get("ts") or 0)) < 120:
+    if (ts_now - float(entry.get("ts") or 0)) < DEAD_CRITIC_RETRY_COOLDOWN_SEC:
         return False
     if str(rec.get("status") or "").strip().upper() != "ACTIVE":
         return True
@@ -223,15 +228,20 @@ def _skipped_critic_row(item: Mapping, halted_ids: set) -> dict:
 def _reap_wedged_critic_if_needed(
     store: TaskStore,
     prior_entry: Optional[dict],
+    now_ts: float,
     client_factory: Callable,
-) -> str:
+) -> tuple[str, bool]:
     if not isinstance(prior_entry, dict):
-        return ""
+        return "", False
     tid = str(prior_entry.get("task_id") or "").strip()
     rec = store.get_task(tid) if tid else None
     if not rec or str(rec.get("status") or "").strip().upper() != "ACTIVE":
-        return ""
-    return tid if release_task_lease_quietly(store, tid, client_factory=client_factory) else ""
+        return "", False
+    if not is_critic_record_retryable(store.root, rec, prior_entry, now_ts):
+        return "", False
+    if release_task_lease_quietly(store, tid, client_factory=client_factory):
+        return tid, False
+    return tid, True
 
 
 def dispatch_critic_fanout(
@@ -277,7 +287,19 @@ def dispatch_critic_fanout(
                 "role": CRITIC_ROLE,
             })
             continue
-        reaped_tid = _reap_wedged_critic_if_needed(store, hist.get(_critic_dedup_key(item["mission"])), client_factory)
+        reaped_tid, reap_failed = _reap_wedged_critic_if_needed(
+            store, hist.get(_critic_dedup_key(item["mission"])), now_ts, client_factory,
+        )
+        if reap_failed:
+            results.append({
+                "ok": False,
+                "triggered": False,
+                "skipped": True,
+                "reason": "critic_reap_failed",
+                "mission_id": item["mission_id"],
+                "task_id": reaped_tid,
+            })
+            continue
         opts = {"account": item["account"], "model": item["model"], "force": bool(cfg.force)}
         res = trigger_critic(store, dict(item["mission"]), opts=opts, client_factory=client_factory)
         if reaped_tid:
