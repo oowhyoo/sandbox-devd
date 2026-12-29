@@ -40,7 +40,7 @@ def is_isolated_verify_pending(mission: Mapping) -> bool:
         return False
     if str(mission.get("status") or "").strip().upper() != "VERIFY_PENDING":
         return False
-    if not mission_worktree_path(mission):
+    if not mission_worktree_path(mission) and not bool(mission.get("read_only")):
         return False
     eligible, _ = should_trigger_critic(dict(mission))
     return eligible

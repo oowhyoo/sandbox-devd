@@ -112,13 +112,15 @@ class TestParallelCriticFanOut(unittest.TestCase):
             })
 
             first = dispatch_once(store, cfg=DispatcherConfig(wake_cooldown_sec=300), client_factory=factory)
+            first_critics = {c["mission_id"]: c for c in first["critics_dispatched"]}
             first_wakes = {w["mission_ids"][0]: w for w in first["wakes_dispatched"]}
-            self.assertEqual(set(first_wakes.keys()), {"DOC-1", "CODE-1"})
-            self.assertEqual(first_wakes["DOC-1"]["model"], "helium")
+            self.assertEqual(set(first_critics.keys()), {"DOC-1"})
+            self.assertEqual(set(first_wakes.keys()), {"CODE-1"})
+            self.assertEqual(first_critics["DOC-1"]["model"], "helium")
             self.assertEqual(first_wakes["CODE-1"]["model"], "neon")
-            self.assertEqual(first_wakes["DOC-1"]["role"], CRITIC_ROLE)
+            self.assertEqual(first_critics["DOC-1"]["role"], CRITIC_ROLE)
             # Concurrent 1:1 critics spread across distinct idle accounts
-            self.assertNotEqual(first_wakes["DOC-1"]["account"], first_wakes["CODE-1"]["account"])
+            self.assertNotEqual(first_critics["DOC-1"]["account"], first_wakes["CODE-1"]["account"])
 
             # Add CODE-2 while DOC-1 & CODE-1 are in per-mission cooldown: CODE-2 still fires immediately
             doc = json.loads((root / "missions.json").read_text(encoding="utf-8"))
@@ -126,8 +128,9 @@ class TestParallelCriticFanOut(unittest.TestCase):
             write_json_atomic(root / "missions.json", doc)
 
             second = dispatch_once(store, cfg=DispatcherConfig(wake_cooldown_sec=300), client_factory=factory)
+            critics_by_mid = {c["mission_id"]: c for c in second["critics_dispatched"]}
             by_mid = {w["mission_ids"][0]: w for w in second["wakes_dispatched"]}
-            self.assertTrue(by_mid["DOC-1"]["skipped"])
+            self.assertTrue(critics_by_mid["DOC-1"]["skipped"])
             self.assertTrue(by_mid["CODE-1"]["skipped"])
             self.assertFalse(by_mid["CODE-2"].get("skipped", False))
             self.assertEqual(by_mid["CODE-2"]["model"], "neon")
