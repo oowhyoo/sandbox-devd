@@ -1,4 +1,4 @@
-"""L3 calibration helpers: rolling 24h budget, dedup queue enrichment, and post-merge efficacy delta."""
+"""L3 calibration: rolling budget, dedup enrichment, efficacy delta."""
 
 import json
 import pathlib
@@ -45,7 +45,7 @@ def is_p0_self_infra_mission(mission: object) -> bool:
 
 
 def apply_p0_failure_circuit_breaker(mission: dict, reason: str = "", now_iso: str = "") -> Optional[str]:
-    """Enforce 2-failure circuit breaker for P0 self-infra missions (attempts>=2 or p0_failures>=2 -> PARKED_NEEDS_DECISION)."""
+    """2-failure circuit breaker for P0 self-infra missions."""
     if not is_p0_self_infra_mission(mission):
         return None
     failures = int(mission.get("p0_failures") or 0) + 1
@@ -78,22 +78,16 @@ def has_ready_p0_mission(root: pathlib.Path) -> bool:
     return False
 
 
-def _extract_p0_signal_fields(signal_or_finding: object) -> tuple:
-    if isinstance(signal_or_finding, str):
-        return signal_or_finding.strip().lower(), None, None, ""
-    if not isinstance(signal_or_finding, dict):
+def _extract_p0_signal_fields(s: object) -> tuple:
+    if isinstance(s, str):
+        return s.strip().lower(), None, None, ""
+    if not isinstance(s, dict):
         return "", None, None, ""
-    sig = str(
-        signal_or_finding.get("p0_signal")
-        or signal_or_finding.get("signal")
-        or signal_or_finding.get("trigger")
-        or ""
-    ).strip().lower()
-    raw_cnt = signal_or_finding.get("repeat_count", signal_or_finding.get("count"))
+    sig = str(s.get("p0_signal") or s.get("signal") or s.get("trigger") or "").strip().lower()
+    raw_cnt = s.get("repeat_count", s.get("count"))
     cnt = int(raw_cnt) if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool) else None
-    pers = signal_or_finding.get("persistent")
-    reason = str(signal_or_finding.get("reason") or signal_or_finding.get("halt_reason") or "").strip()
-    return sig, cnt, pers, reason
+    reason = str(s.get("reason") or s.get("halt_reason") or "").strip()
+    return sig, cnt, s.get("persistent"), reason
 
 
 def is_p0_control_plane_signal(signal_or_finding: object) -> bool:
@@ -509,7 +503,7 @@ def enqueue_or_enrich_infra_finding(
     now_ts: Optional[float] = None,
     dispatch_fn=None,
 ) -> dict:
-    """Enrich matching infra card via dedup; enforce P0 fast-lane and 2h non-P0 self-infra throttle."""
+    """Enrich matching infra card or enforce P0 fast-lane / 2h throttle."""
     opts, is_p0 = _normalize_p0_card_opts(card_opts)
     if is_p0:
         return _enqueue_p0_finding(root, opts, now_iso, now_ts, dispatch_fn)
@@ -637,23 +631,22 @@ def _check_first_pass_regression(pre: dict, post: dict) -> tuple:
     return {"first_pass_rate_delta": round(-drop, 4), "regression_suspected": suspected}, suspected
 
 
-def _score_friction_verdict(d_err: float, d_wake: int, d_idle: float) -> str:
+def _score_friction_verdict(d_err: float, d_wake: int, d_idle: float, post_idle: float = 1.0, d_fpr: float = 0.0) -> str:
     eff_err = 0.0 if abs(d_err) <= EFFICACY_ERR_DEADBAND else d_err
-    eff_idle = 0.0 if abs(d_idle) <= EFFICACY_IDLE_DEADBAND else d_idle
-    deltas = (eff_err, d_wake, eff_idle)
+    eff_idle = 0.0 if abs(d_idle) <= EFFICACY_IDLE_DEADBAND or (d_idle > 0 and post_idle <= 0.25) else d_idle
+    deltas = (eff_err, d_wake, eff_idle, -1.0 if d_fpr >= 0.01 else 0.0)
     improved = sum(1 for v in deltas if v < 0)
     regressed = sum(1 for v in deltas if v > 0)
-    if improved > regressed:
-        return "IMPROVED"
-    return "REGRESSED" if regressed > improved else "NEUTRAL"
+    return "IMPROVED" if improved > regressed else ("REGRESSED" if regressed > improved else "NEUTRAL")
 
 
 def _compute_efficacy_delta(pre: dict, post: dict) -> tuple:
+    p_idle = float(post.get("demand_idle_ratio") or 0.0)
     d_err = round(float(post.get("devd_error_rate") or 0.0) - float(pre.get("devd_error_rate") or 0.0), 4)
     d_wake = int(post.get("wake_count") or 0) - int(pre.get("wake_count") or 0)
-    d_idle = round(float(post.get("demand_idle_ratio") or 0.0) - float(pre.get("demand_idle_ratio") or 0.0), 4)
-    verdict = _score_friction_verdict(d_err, d_wake, d_idle)
+    d_idle = round(p_idle - float(pre.get("demand_idle_ratio") or 0.0), 4)
     fpr_fields, suspected = _check_first_pass_regression(pre, post)
+    verdict = _score_friction_verdict(d_err, d_wake, d_idle, p_idle, float(fpr_fields.get("first_pass_rate_delta") or 0.0))
     out = {"devd_error_rate_delta": d_err, "wake_count_delta": d_wake, "demand_idle_ratio_delta": d_idle, **fpr_fields}
     return out, ("REGRESSED" if suspected else verdict)
 

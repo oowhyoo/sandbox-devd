@@ -234,11 +234,41 @@ class TestNorn22EfficacyScopeDeadbandAndPrompt(unittest.TestCase):
         self.assertEqual(delta_flat["devd_error_rate_delta"], 0.005)
         self.assertEqual(delta_flat["demand_idle_ratio_delta"], 0.02)
 
-        # Above deadband: d_idle=+0.025 -> REGRESSED
-        _, verdict_reg_idle = _compute_efficacy_delta(
+        # Sub-target drift above deadband: 0.10 -> 0.125 (<=0.25) -> NEUTRAL
+        _, verdict_sub_idle = _compute_efficacy_delta(
             pre, {"devd_error_rate": 0.010, "wake_count": 1, "demand_idle_ratio": 0.125}
         )
+        self.assertEqual(verdict_sub_idle, "NEUTRAL")
+
+        # Above healthy target (0.25) and above deadband: 0.24 -> 0.265 -> REGRESSED
+        _, verdict_reg_idle = _compute_efficacy_delta(
+            {"devd_error_rate": 0.010, "wake_count": 1, "demand_idle_ratio": 0.24},
+            {"devd_error_rate": 0.010, "wake_count": 1, "demand_idle_ratio": 0.265},
+        )
         self.assertEqual(verdict_reg_idle, "REGRESSED")
+
+        # NORN-EVO-03 replay: err delta within deadband, wake=0, fpr=+0.0423, post idle 0.15 <= 0.25 -> IMPROVED
+        delta_evo, verdict_evo = _compute_efficacy_delta(
+            {"devd_error_rate": 0.0100, "wake_count": 2, "demand_idle_ratio": 0.05, "first_pass_rate": 0.8000},
+            {"devd_error_rate": 0.0141, "wake_count": 2, "demand_idle_ratio": 0.15, "first_pass_rate": 0.8423},
+        )
+        self.assertEqual(verdict_evo, "IMPROVED")
+        self.assertFalse(delta_evo["regression_suspected"])
+
+        # Meaningful fpr gain (+0.01) still overridden when above-target idle? tie -> NEUTRAL
+        _, verdict_tie = _compute_efficacy_delta(
+            {"devd_error_rate": 0.010, "wake_count": 1, "demand_idle_ratio": 0.24, "first_pass_rate": 0.80},
+            {"devd_error_rate": 0.010, "wake_count": 1, "demand_idle_ratio": 0.27, "first_pass_rate": 0.81},
+        )
+        self.assertEqual(verdict_tie, "NEUTRAL")
+
+        # Sub-target idle with large first_pass_rate drop (>=0.10) still overrides to REGRESSED
+        delta_fpr_drop, verdict_fpr_drop = _compute_efficacy_delta(
+            {"devd_error_rate": 0.010, "wake_count": 1, "demand_idle_ratio": 0.10, "first_pass_rate": 0.90},
+            {"devd_error_rate": 0.010, "wake_count": 1, "demand_idle_ratio": 0.15, "first_pass_rate": 0.80},
+        )
+        self.assertEqual(verdict_fpr_drop, "REGRESSED")
+        self.assertTrue(delta_fpr_drop["regression_suspected"])
 
         # Above deadband: d_err=+0.006 -> REGRESSED
         _, verdict_reg_err = _compute_efficacy_delta(
