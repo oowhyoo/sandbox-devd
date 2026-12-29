@@ -504,7 +504,7 @@
         leases.set(leaseId, rec); tabToLease.set(tab.id, leaseId); pendingCreates.delete(leaseId);
         await persistLeases();
 
-        const ready = await sendTabMsg(tab.id, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: false, timeoutMs: 12000 }, 13000);
+        const ready = await sendTabMsg(tab.id, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: false, timeoutMs: 30000 }, 32000);
         if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');
         checkDeadline(deadlineMs);
 
