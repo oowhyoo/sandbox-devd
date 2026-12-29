@@ -52,20 +52,21 @@ def _mission_metrics(ms: list, now: float, cfg: dict) -> dict:
     vc, vm, vs = _status_ages(ms, "VERIFY_PENDING", now, float(cfg.get("vp_stall_min", 30.0))); ic, im, ist = _status_ages(ms, "IN_PROGRESS", now, float(cfg.get("ip_stall_min", 60.0)))
     return {"runnable_demand": run, "last_transition_age_min": round(max(0.0, (now - lt) / 60.0), 1) if lt else None, "mission_stall": run > 0 and (lt == 0.0 or (now - lt) >= float(cfg.get("stall_min", 30.0)) * 60.0), "verify_pending_count": vc, "max_verify_pending_age_min": vm, "stalled_verify_pending": vs, "in_progress_count": ic, "max_in_progress_age_min": im, "stalled_in_progress": ist}
 def sample_patrol(state_dir: pathlib.Path, now: float, stale_min: float) -> dict:
-    pf = state_dir / "patrol_status.json"
-    if not pf.is_file(): return {"present": False, "age_min": None, "stale": True, "running_accounts": []}
-    doc = _read_json(pf); age = round(max(0.0, (now - (_iso_to_ts(doc.get("ts")) or pf.stat().st_mtime)) / 60.0), 1); return {"present": bool(doc), "age_min": age, "stale": (not doc) or age > stale_min, "running_accounts": sorted(str(a["name"]) for a in (doc.get("accounts") or []) if isinstance(a, dict) and a.get("running") and a.get("name"))}
+    pf = state_dir / "patrol_status.json"; doc = _read_json(pf) if pf.is_file() else None
+    return {"present": False, "age_min": None, "stale": True, "running_accounts": []} if doc is None else {"present": bool(doc), "age_min": (age := round(max(0.0, (now - (_iso_to_ts(doc.get("ts")) or pf.stat().st_mtime)) / 60.0), 1)), "stale": (not doc) or age > stale_min, "running_accounts": sorted(str(a["name"]) for a in (doc.get("accounts") or []) if isinstance(a, dict) and a.get("running") and a.get("name"))}
 def _claim_retry(rems: dict, key: str, ep: str, ts_iso: str) -> tuple:
     cur = rems.get(key) if isinstance(rems.get(key), dict) else {}; cnt = int(_as_float(cur.get("attempts")) or 0) if cur.get("episode") == ep else 0
     if cnt >= MAX_RETRIES: return False, cnt
     rems[key] = {"episode": ep, "attempts": cnt + 1, "last_ts": ts_iso}; return True, cnt + 1
-def _active_tids(sdir: pathlib.Path) -> set: t = _read_json(sdir / "tasks.json").get("tasks"); return {str(k) for k, r in t.items() if isinstance(r, dict) and r.get("status") == "ACTIVE"} if isinstance(t, dict) else set()
+def _active_tids(sdir: pathlib.Path, to: float):
+    tp = sdir / "tasks.json"; st, doc = _locked_mutate(sdir / ".tasks.lock", tp, to, lambda d: (d, False)) if tp.is_file() else ("ok", {})
+    return st if st != "ok" else ({str(k) for k, r in doc["tasks"].items() if isinstance(r, dict) and r.get("status") == "ACTIVE"} if isinstance(doc.get("tasks"), dict) else (set() if doc.get("tasks") is None else "read_error"))
 def _orphan_groups(tasks: dict, running: set) -> tuple:
     by_acct, aids = {}, set()
     for tid, rec in [(str(k), v) for k, v in tasks.items() if isinstance(v, dict) and v.get("status") == "ACTIVE"]: acct = str(rec.get("account") or "").strip(); (by_acct.setdefault(acct, []).append((tid, rec)) if (acct and acct not in running) else aids.add(tid))
     return by_acct, aids
 def _reclaim_doc(doc: dict, running: set, rems: dict, ts_iso: str) -> tuple:
-    if not isinstance(doc.get("tasks"), dict): return ([], set()), False
+    if not isinstance(doc.get("tasks"), dict): return ([], set() if doc.get("tasks") is None else "read_error"), False
     by_acct, aids = _orphan_groups(doc["tasks"], running); acts, dirty = [], False
     for acct, items in sorted(by_acct.items()):
         ok, att, tids = *_claim_retry(rems, f"orphan:{acct}", "stopped", ts_iso), [t for t, _ in items]
@@ -73,16 +74,15 @@ def _reclaim_doc(doc: dict, running: set, rems: dict, ts_iso: str) -> tuple:
         [rec.update({"status": "RELEASED", "updated_at": ts_iso, "released_reason": "oob_orphan_stopped_container"}) for _, rec in items]; dirty = True; acts.append({"kind": "orphan_lease", "account": acct, "task_ids": tids, "status": "applied", "attempts": att})
     return (acts, aids), dirty
 def _reclaim_orphans(sdir: pathlib.Path, running: set, rems: dict, ctx: dict) -> tuple:
-    tp = sdir / "tasks.json"
-    if not (ctx["docker_ok"] and tp.is_file()): return [], _active_tids(sdir)
-    st, res = _locked_mutate(sdir / ".tasks.lock", tp, ctx["lock_timeout"], lambda d: _reclaim_doc(d, running, rems, ctx["ts"])); return ([{"kind": "orphan_lease", "status": st}], _active_tids(sdir)) if st != "ok" else res
+    if not (ctx["docker_ok"] and (tp := sdir / "tasks.json").is_file()): return [], _active_tids(sdir, ctx["lock_timeout"])
+    st, res = _locked_mutate(sdir / ".tasks.lock", tp, ctx["lock_timeout"], lambda d: _reclaim_doc(d, running, rems, ctx["ts"])); return ([{"kind": "orphan_lease", "status": st}], st) if st != "ok" else res
 def _critic_key(m: dict) -> str: mid, att, comp = str(m.get("id") or "").strip(), int(_as_float(m.get("attempts") or m.get("attempt")) or 1), str(m.get("completed_at") or "").strip(); return f"{mid}:{att}:verify_pending:{comp}" if comp else f"{mid}:{att}:verify_pending"
-def _hist_lock(raw) -> tuple: tid = str(raw.get("task_id") or "").strip() if isinstance(raw, dict) else ""; return (isinstance(raw, dict) and bool(tid or raw.get("ts")) and int(_as_float(raw.get("dispatches")) or 1) < MAX_RETRIES), tid
+def _hist_lock(raw) -> tuple: tid, ts = (str(raw.get("task_id") or "").strip(), raw.get("ts")) if isinstance(raw, dict) else ("", None); return (isinstance(raw, dict) and bool(tid or ts) and int(_as_float(raw.get("dispatches")) or 1) < MAX_RETRIES), tid, ts
 def _is_dead_critic(m, svp: set, aids: set, hist: dict) -> tuple:
-    if not (isinstance(m, dict) and str(m.get("id") or "") in svp and m.get("status") == "VERIFY_PENDING" and not m.get("verified")): return False, ""
-    key = _critic_key(m); has_h, h_tid = _hist_lock(hist.get(key) if isinstance(hist, dict) else None)
-    if not (any(m.get(k) for k in CRITIC_KEYS) or has_h): return False, ""
-    return (not (({str(m.get("critic_task_id") or "").strip(), h_tid} - {""}) & aids)), (key if has_h else "")
+    if not (isinstance(m, dict) and str(m.get("id") or "") in svp and m.get("status") == "VERIFY_PENDING" and not m.get("verified")): return False, None
+    key = _critic_key(m); has_h, h_tid, h_ts = _hist_lock(hist.get(key) if isinstance(hist, dict) else None)
+    if not (any(m.get(k) for k in CRITIC_KEYS) or has_h): return False, None
+    return (not (({str(m.get("critic_task_id") or "").strip(), h_tid} - {""}) & aids)), ((key, h_tid, h_ts) if has_h else None)
 def _reset_critics_doc(doc: dict, args: tuple, rems: dict, ts_iso: str) -> tuple:
     svp, aids, hist = args; acts, ckeys, dirty = [], [], False
     for m, dkey in [(x, dk) for x in (doc.get("missions") or []) for dead, dk in (_is_dead_critic(x, svp, aids, hist),) if dead]:
@@ -90,27 +90,27 @@ def _reset_critics_doc(doc: dict, args: tuple, rems: dict, ts_iso: str) -> tuple
         if not ok: acts.append({"kind": "critic_reset", "mission_id": mid, "status": "retry_capped", "attempts": att}); continue
         [m.pop(k, None) for k in CRITIC_KEYS]; m["critic_lock_cleared_at"], dirty = ts_iso, True; acts.append({"kind": "critic_reset", "mission_id": mid, "status": "applied", "attempts": att}); (ckeys.append(dkey) if dkey else None)
     return (acts, ckeys), dirty
-def _clear_meta_doc(doc: dict, keys: list) -> tuple:
-    hist = doc.get("critic_history"); hits = [k for k in keys if isinstance(hist, dict) and isinstance(hist.get(k), dict)]
-    return None, bool([hist.__setitem__(k, {**hist[k], "task_id": "", "ts": 0}) for k in hits])
-def _reset_critics(sdir: pathlib.Path, svp: set, aids: set, rems: dict, ctx: dict) -> list:
+def _clear_meta_doc(doc: dict, keys: list, aids: set) -> tuple:
+    h = doc.get("critic_history"); hits = [k for k, t, ts in keys if isinstance(h, dict) and isinstance(h.get(k), dict) and str(h[k].get("task_id") or "").strip() == t and h[k].get("ts") == ts and (not t or t not in aids)]; return None, bool([h.__setitem__(k, {**h[k], "task_id": "", "ts": 0}) for k in hits])
+def _reset_critics(sdir: pathlib.Path, svp: set, aids, rems: dict, ctx: dict) -> list:
     mp, meta = sdir / "missions.json", sdir / "meta_audit_state.json"
     if not (svp and mp.is_file()): return []
-    hist = (_read_json(meta).get("critic_history") or {}) if meta.is_file() else {}
-    st, res = _locked_mutate(sdir / ".missions.lock", mp, ctx["lock_timeout"], lambda d: _reset_critics_doc(d, (svp, aids, hist), rems, ctx["ts"]))
+    if not isinstance(aids, set): return [{"kind": "critic_reset", "status": str(aids or "read_error")}]
+    mst, mdoc = _locked_mutate(sdir / ".meta_audit.lock", meta, ctx["lock_timeout"], lambda d: (d, False)) if meta.is_file() else ("ok", {})
+    if mst != "ok" or (mdoc.get("critic_history") is not None and not isinstance(mdoc.get("critic_history"), dict)): return [{"kind": "critic_reset_meta", "status": mst if mst != "ok" else "read_error"}]
+    st, res = _locked_mutate(sdir / ".missions.lock", mp, ctx["lock_timeout"], lambda d: _reset_critics_doc(d, (svp, aids, mdoc.get("critic_history") or {}), rems, ctx["ts"]))
     if st != "ok": return [{"kind": "critic_reset", "status": st}]
-    acts, ckeys = res; mst = _locked_mutate(sdir / ".meta_audit.lock", meta, ctx["lock_timeout"], lambda d: _clear_meta_doc(d, ckeys))[0] if (ckeys and meta.is_file()) else "ok"
-    return acts + ([{"kind": "critic_reset_meta", "status": mst}] if mst != "ok" else [])
+    acts, ckeys = res; mst2 = _locked_mutate(sdir / ".meta_audit.lock", meta, ctx["lock_timeout"], lambda d: _clear_meta_doc(d, ckeys, aids))[0] if (ckeys and meta.is_file()) else "ok"; return acts + ([{"kind": "critic_reset_meta", "status": mst2}] if mst2 != "ok" else [])
 def _quota_reset_due(a: dict, name: str, ctx: dict) -> bool: mins, qe = _as_float(a.get("mins_to_5h_reset")), ctx["qlast"].get(name); rts = _as_float(qe.get("current_reset_ts")) if isinstance(qe, dict) else None; return (mins is not None and mins - ctx["elapsed"] <= 0.0) or (rts is not None and 0.0 < rts <= ctx["now"])
 def _is_dormant_ready(a, running: set, sdir: pathlib.Path, ctx: dict) -> bool:
-    name = str(a.get("name") or "").strip() if isinstance(a, dict) else ""
-    return bool(name) and name not in running and not a.get("running") and bool(a.get("dormant") or a.get("readiness_reason") == "dormant") and str(a.get("auth_state") or "").upper() == "OK" and not a.get("needs_human_action") and not _read_json(sdir / "accounts" / name / "account.json").get("disabled") and _quota_reset_due(a, name, ctx)
+    name = str(a.get("name") or "").strip() if isinstance(a, dict) else ""; acc = _read_json(sdir / "accounts" / name / "account.json", True) if name else None
+    return bool(name) and acc is not None and not acc.get("disabled") and name not in running and not a.get("running") and bool(a.get("dormant") or a.get("readiness_reason") == "dormant") and str(a.get("auth_state") or "").upper() == "OK" and not a.get("needs_human_action") and _quota_reset_due(a, name, ctx)
 def _wake_dormant(rroot: pathlib.Path, sdir: pathlib.Path, running: set, rems: dict, ctx: dict) -> list:
     if not ctx["docker_ok"]: return []
     pdoc, hc, acts, ql = _read_json(sdir / "patrol_status.json"), rroot / "extras" / "gemini-auto", [], _read_json(sdir / "quota_state.json").get("last_usage")
-    dctx = {**ctx, "elapsed": max(0.0, (ctx["now"] - _iso_to_ts(pdoc.get("ts"))) / 60.0) if pdoc.get("ts") else 0.0, "qlast": ql if isinstance(ql, dict) else {}}
+    qlast = ql if isinstance(ql, dict) else {}; eps = {k: f"reset:{int(r)}" for k, v in qlast.items() if isinstance(v, dict) and (r := _as_float(v.get("current_reset_ts"))) and r > 0}; dctx = {**ctx, "elapsed": max(0.0, (ctx["now"] - _iso_to_ts(pdoc.get("ts"))) / 60.0) if pdoc.get("ts") else 0.0, "qlast": qlast}
     for acct in sorted(str(a["name"]).strip() for a in (pdoc.get("accounts") or []) if _is_dormant_ready(a, running, sdir, dctx)):
-        ok, att = _claim_retry(rems, f"dormant:{acct}", "dormant_reset", ctx["ts"])
+        ok, att = _claim_retry(rems, f"dormant:{acct}", eps.get(acct, "dormant_reset"), ctx["ts"])
         if not ok: acts.append({"kind": "dormant_start", "account": acct, "status": "retry_capped", "attempts": att}); continue
         rc, _ = _run_cmd([str(hc / "gauto"), "start", "-a", acct], hc, 60.0); acts.append({"kind": "dormant_start", "account": acct, "status": "applied" if rc == 0 else "failed", "rc": rc, "attempts": att})
     return acts

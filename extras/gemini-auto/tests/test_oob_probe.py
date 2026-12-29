@@ -576,6 +576,7 @@ class OobProbeTest(unittest.TestCase):
             self.assertEqual(errors, [])
             final_doc = json.loads((state / "missions.json").read_text(encoding="utf-8"))
             self.assertIn("missions", final_doc)
+            self.assertGreater(final_doc.get("patrol_ticks", 0), 0)
             self.assertNotIn("critic_already_dispatched", final_doc["missions"][0])
             self.assertEqual(list(state.glob("*.tmp")), [])
 
@@ -723,6 +724,122 @@ class OobProbeTest(unittest.TestCase):
                 os.close(l_fd)
             self.assertFalse(ok2)
             self.assertTrue(any("log lock timeout" in str(c.args[0]) for c in spy_err.call_args_list))
+
+    def test_fail_closed_on_corrupt_tasks_meta_and_account_json(self):
+        now = 1_800_000_000.0
+        comp = _iso(now - 45 * 60)
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            state.mkdir()
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True, "ts": _iso(now - 60),
+                "accounts": [{"name": "pro01", "running": False, "dormant": True, "auth_state": "OK", "mins_to_5h_reset": -5.0}],
+            }), encoding="utf-8")
+            (state / "accounts" / "pro01").mkdir(parents=True)
+            (state / "accounts" / "pro01" / "account.json").write_text("{corrupt", encoding="utf-8")
+            (state / "tasks.json").write_text("{corrupt", encoding="utf-8")
+            (state / "missions.json").write_text(json.dumps({
+                "missions": [{
+                    "id": "M-CORRUPT", "status": "VERIFY_PENDING", "attempts": 1, "completed_at": comp,
+                    "critic_already_dispatched": True, "critic_task_id": "t_active_unknown",
+                }]
+            }), encoding="utf-8")
+            ckey = f"M-CORRUPT:1:verify_pending:{comp}"
+            (state / "meta_audit_state.json").write_text(json.dumps({
+                "critic_history": {ckey: {"task_id": "t_active_unknown", "ts": int(now - 2400), "dispatches": 1}}
+            }), encoding="utf-8")
+
+            started = []
+            orig_run = norn_oob_probe._run_cmd
+
+            def fake_run(cmd, cwd, timeout=10.0):
+                if cmd and cmd[0] == "docker":
+                    return 0, ""
+                if cmd and len(cmd) >= 4 and cmd[0].endswith("gauto") and cmd[1:3] == ["start", "-a"]:
+                    started.append(cmd[3])
+                    return 0, "started"
+                return orig_run(cmd, cwd, timeout)
+
+            with mock.patch.object(norn_oob_probe, "_run_cmd", side_effect=fake_run):
+                rec = norn_oob_probe.run_probe(repo, state, {"now": now})
+
+            self.assertEqual(started, [])
+            self.assertEqual(
+                [(a["kind"], a["status"]) for a in rec["remediations"]],
+                [("orphan_lease", "read_error"), ("critic_reset", "read_error")],
+            )
+            m_after = json.loads((state / "missions.json").read_text(encoding="utf-8"))["missions"][0]
+            self.assertTrue(m_after["critic_already_dispatched"])
+            self.assertNotIn("critic_lock_cleared_at", m_after)
+            hist_after = json.loads((state / "meta_audit_state.json").read_text(encoding="utf-8"))["critic_history"]
+            self.assertEqual(hist_after[ckey]["task_id"], "t_active_unknown")
+
+            # Valid tasks.json + corrupt meta_audit_state.json -> fail closed on critic reset
+            (state / "tasks.json").write_text(json.dumps({"version": 1, "tasks": {}}), encoding="utf-8")
+            (state / "meta_audit_state.json").write_text("{corrupt", encoding="utf-8")
+            with mock.patch.object(norn_oob_probe, "_run_cmd", side_effect=fake_run):
+                rec2 = norn_oob_probe.run_probe(repo, state, {"now": now + 60})
+            self.assertEqual([(a["kind"], a["status"]) for a in rec2["remediations"]], [("critic_reset_meta", "read_error")])
+            self.assertEqual((state / "meta_audit_state.json").read_text(encoding="utf-8"), "{corrupt")
+            m_after2 = json.loads((state / "missions.json").read_text(encoding="utf-8"))["missions"][0]
+            self.assertTrue(m_after2["critic_already_dispatched"])
+
+    def test_meta_audit_toctou_and_dormant_reset_ts_episode(self):
+        # 1) _clear_meta_doc refuses to clobber a concurrently dispatched fresh critic
+        doc = {"critic_history": {
+            "M-1:1:verify_pending:t0": {"task_id": "t_fresh", "ts": 2000, "dispatches": 2},
+            "M-2:1:verify_pending:t0": {"task_id": "t_dead", "ts": 1000, "dispatches": 1},
+        }}
+        _, dirty = norn_oob_probe._clear_meta_doc(
+            doc,
+            [("M-1:1:verify_pending:t0", "t_old", 1000), ("M-2:1:verify_pending:t0", "t_dead", 1000)],
+            set(),
+        )
+        self.assertTrue(dirty)
+        self.assertEqual(doc["critic_history"]["M-1:1:verify_pending:t0"]["task_id"], "t_fresh")
+        self.assertEqual(doc["critic_history"]["M-2:1:verify_pending:t0"]["task_id"], "")
+        self.assertEqual(doc["critic_history"]["M-2:1:verify_pending:t0"]["ts"], 0)
+
+        # 2) Dormant retry cap resets when quota_state current_reset_ts advances to a new 5h window
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            state.mkdir()
+            (state / "missions.json").write_text(json.dumps({"missions": []}), encoding="utf-8")
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True, "ts": _iso(now - 60),
+                "accounts": [{"name": "pro01", "running": False, "dormant": True, "auth_state": "OK", "mins_to_5h_reset": None}],
+            }), encoding="utf-8")
+            (state / "quota_state.json").write_text(json.dumps({
+                "last_usage": {"pro01": {"current_reset_ts": now - 60}}
+            }), encoding="utf-8")
+
+            rc_box = [1]
+            orig_run = norn_oob_probe._run_cmd
+
+            def fake_run(cmd, cwd, timeout=10.0):
+                if cmd and cmd[0] == "docker":
+                    return 0, ""
+                if cmd and len(cmd) >= 4 and cmd[0].endswith("gauto") and cmd[1:3] == ["start", "-a"]:
+                    return rc_box[0], ""
+                return orig_run(cmd, cwd, timeout)
+
+            with mock.patch.object(norn_oob_probe, "_run_cmd", side_effect=fake_run):
+                recs = [norn_oob_probe.run_probe(repo, state, {"now": now + i * 60}) for i in range(4)]
+            self.assertEqual(recs[3]["remediations"][0]["status"], "retry_capped")
+
+            (state / "quota_state.json").write_text(json.dumps({
+                "last_usage": {"pro01": {"current_reset_ts": now + 18000}}
+            }), encoding="utf-8")
+            rc_box[0] = 0
+            with mock.patch.object(norn_oob_probe, "_run_cmd", side_effect=fake_run):
+                rec_next = norn_oob_probe.run_probe(repo, state, {"now": now + 18060})
+            self.assertEqual(rec_next["remediations"][0]["status"], "applied")
+            self.assertEqual(rec_next["remediations"][0]["attempts"], 1)
 
 
 if __name__ == "__main__":
