@@ -432,6 +432,8 @@ def _format_mission(res: dict) -> str:
         return f"[gtask] Mission tick: {res.get('outcome')}"
     if act in ('done', 'integrate'):
         return _format_mission_done(res)
+    if act in ('reject', 'park'):
+        return f"[gtask] Mission {res.get('id')} marked {res.get('status')}."
     if act == 'promote':
         msg = f"parked in {res.get('status')} (clarifications={len(res.get('clarification_items') or [])})" if res.get('parked') else f"promoted to Epic {res.get('epic_id')} (escalated={bool(res.get('escalated'))})"
         return f"[gtask] Mission {res.get('id')} {msg}."
@@ -588,8 +590,8 @@ def _add_control_parsers(sub) -> None:
     p_rm = sub.add_parser("rm", help="Release task session lease(s) while preserving chat_url")
     p_rm.add_argument("task_ids", nargs="+", help="One or more short task IDs")
     p_rm.add_argument("--keep-record", action="store_true", help="Keep RELEASED record in tasks.json (default)")
-    p_rm.add_argument("--purge-history", action="store_true", help="Run guarded ghistory deletion for released chat_id (dry-run unless --execute)")
-    p_rm.add_argument("--execute", action="store_true", help="Execute cloud deletion when combined with --purge-history (ADR-004 Trash Backup required)")
+    p_rm.add_argument("--purge-history", action="store_true", help="Guarded ghistory delete for released chat_id")
+    p_rm.add_argument("--execute", action="store_true", help="Execute delete with --purge-history (ADR-004)")
     p_rm.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     p_prune = sub.add_parser("prune", help="Reclaim idle completed task session leases across online sandboxes")
@@ -613,9 +615,9 @@ def _add_control_parsers(sub) -> None:
     p_patrol.add_argument("--dry-run-portfolio", action="store_true", help="Scan portfolio signals without enqueueing missions")
     p_patrol.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
-    p_miss = sub.add_parser("mission", help="Inspect or mutate mission backlog atomically (ls | done | add | compact | tick)")
-    p_miss.add_argument("action", nargs="?", default="status", help="status | ls | list | done | add | promote | compact | pause | resume | tick")
-    p_miss.add_argument("target_id", nargs="?", default="", help="Mission ID for done or promote")
+    p_miss = sub.add_parser("mission", help="Inspect/mutate missions (ls|done|reject|park|add|compact|tick)")
+    p_miss.add_argument("action", nargs="?", default="status", help="status|ls|list|done|reject|park|add|promote|compact|pause|resume|tick")
+    p_miss.add_argument("target_id", nargs="?", default="", help="Mission ID for done/reject/park/promote")
     p_miss.add_argument("--id", dest="mission_id", default="", help="Mission ID for add")
     p_miss.add_argument("--priority", type=int, default=50, help="Mission priority (lower runs first)")
     p_miss.add_argument("--repo", default="", help="Target repository path")
@@ -674,10 +676,7 @@ def _add_control_parsers(sub) -> None:
     p_dig.add_argument("--limit", type=int, default=DEFAULT_DIGEST_LIMIT, help="Max completed outcomes to show (default 10)")
     p_dig.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
-    p_snap = sub.add_parser(
-        "snapshot",
-        help="One-shot view of sandboxes, live tabs, active tasks, missions, patrol, dispatcher, and Meta-Triage",
-    )
+    p_snap = sub.add_parser("snapshot", help="One-shot view of sandboxes, tabs, tasks, missions, patrol, dispatcher")
     p_snap.add_argument("-a", "--account", default="", help="Filter to a single account sandbox")
     p_snap.add_argument("--refresh-usage", action="store_true", help="Refresh live Chrome /usage telemetry")
     p_snap.add_argument("--json", action="store_true", help="Emit machine-readable JSON")

@@ -278,10 +278,8 @@ def _is_self_infra_card(mid: str) -> bool:
 
 
 def _check_anti_goodhart(doc: dict, mid: str, priority: int, severity: str) -> None:
-    del doc  # queue-ratio cap removed; non-P0 self-infra yields to user tasks via priority floor
-    if not _is_self_infra_card(mid):
-        return
-    if str(severity or "").strip().upper() == "P0":
+    del doc
+    if not _is_self_infra_card(mid) or str(severity or "").strip().upper() == "P0":
         return
     if priority < SELF_INFRA_MIN_PRIORITY:
         raise TaskError(
@@ -289,9 +287,6 @@ def _check_anti_goodhart(doc: dict, mid: str, priority: int, severity: str) -> N
             f"Non-P0 self-infra mission {mid} requires priority >= {SELF_INFRA_MIN_PRIORITY} (got P{priority})",
             2,
         )
-
-
-# _repo_advisory_notes and _build_worker_prompt live in task.worker_prompt (re-exported above).
 
 
 
@@ -752,21 +747,23 @@ def _cmd_mission_compact(mpath: pathlib.Path) -> dict:
     return {"ok": True, "action": "compact", "configured": True, "archived_count": archived, "active_count": active_count, "done_ids_count": done_count}
 
 
-def cmd_mission(store: TaskStore, action: str = "status", opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
-    cfg_opts = opts if isinstance(opts, dict) else {}
-    act = str(action or "status").strip().lower()
-    mpath = store.root / DEFAULT_MISSIONS_FILE
-    if act == "add":
-        return _cmd_mission_add(mpath, cfg_opts)
-    if act == "done":
-        return _cmd_mission_done(store, mpath, cfg_opts, client_factory=client_factory)
-    if act == "integrate":
-        return _cmd_mission_integrate(store, mpath, cfg_opts, client_factory=client_factory)
+def _mut(store, mpath, act, opts, cf):
+    if act == "add": return _cmd_mission_add(mpath, opts)
+    if act == "done": return _cmd_mission_done(store, mpath, opts, client_factory=cf)
+    if act == "integrate": return _cmd_mission_integrate(store, mpath, opts, client_factory=cf)
+    if act in ("reject", "park"):
+        from task.mission_verdict import apply_mission_verdict
+        return apply_mission_verdict(store, mpath, act, opts, cf)
     if act == "promote":
         from task.mission_promote import promote_mission
-        return promote_mission(store, mpath, cfg_opts, client_factory=client_factory)
-    if act == "compact":
-        return _cmd_mission_compact(mpath)
+        return promote_mission(store, mpath, opts, client_factory=cf)
+    return _cmd_mission_compact(mpath) if act == "compact" else None
+
+
+def cmd_mission(store: TaskStore, action: str = "status", opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
+    cfg_opts, act, mpath = (opts if isinstance(opts, dict) else {}), str(action or "status").strip().lower(), store.root / DEFAULT_MISSIONS_FILE
+    mut = _mut(store, mpath, act, cfg_opts, client_factory)
+    if mut is not None: return mut
     doc = read_missions(mpath)
     if not doc:
         return {"ok": True, "action": act, "configured": False, "missions": [], "done_ids": []}

@@ -159,8 +159,8 @@ def build_critic_two_axis_rubric(mid: str) -> str:
         f"STAGE 3 (3-Way Verdict — output exactly one of PASS | REJECT | PARK): "
         f"(a) PASS (requires BOTH STANDARDS_AXIS=PASS and SPEC_AXIS=PASS): run `devctl -- gtask mission done {mid} --verified --notes \"...\"`; "
         f"(b) REJECT (if EITHER axis fails): emit structured axis-specific failure reasons "
-        f"(`STANDARDS_AXIS: PASS|FAIL <reasons>`; `SPEC_AXIS: PASS|FAIL <reasons>`) and record 1 concise root-cause retry note before returning mission to PENDING; "
-        f"(c) PARK: transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION."
+        f"(`STANDARDS_AXIS: PASS|FAIL <reasons>`; `SPEC_AXIS: PASS|FAIL <reasons>`) and run `devctl -- gtask mission reject {mid} --notes \"...\"`; "
+        f"(c) PARK: run `devctl -- gtask mission park {mid} --notes \"...\"` to transition unrecoverable or ambiguous mission to PARKED_NEEDS_DECISION."
     )
 
 
