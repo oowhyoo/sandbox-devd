@@ -328,6 +328,14 @@
       if (rec && !rec.awaitingNewDocFrom && rec.turnSeq === lease.turnSeq) {
         const quiet = lease.sawTurnActivity && rec.activeStreams.size === 0 && !rec.isGenerating && !rec.anyPendingCard && (rec.lastClickTs === 0 || (now - rec.lastClickTs) >= 10000);
         if (quiet) {
+          if (lease.turnSeq >= 1) {
+            if (rec.url) {
+              const liveChatId = guard.extractChatId(rec.url);
+              const expectedChatId = guard.extractChatId(lease.chatUrl);
+              if (!liveChatId || (expectedChatId && liveChatId !== expectedChatId)) return 'RUNNING';
+            }
+            if (Number(rec.respCount || 0) <= Number(lease.baselineRespCount || 0) && !(rec.latestResponse || '').trim()) return 'RUNNING';
+          }
           if (rec.phase === 'COMPLETED') return 'TURN_COMPLETED';
           if (rec.phase === 'SETTLING') return 'SETTLING';
           if (rec.respCount > lease.baselineRespCount && (now - (lease.turnStartedAt || 0)) >= 1500) return 'TURN_COMPLETED';
