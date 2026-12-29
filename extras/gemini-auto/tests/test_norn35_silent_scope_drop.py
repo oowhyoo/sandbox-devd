@@ -209,6 +209,57 @@ class SilentScopeDropDetectorTest(unittest.TestCase):
             for sample in res["samples"]:
                 self.assertIn("skipped_en", sample["matched_patterns"])
 
+    def test_clean_spec_axis_pass_and_fail_accept_equals_and_colon_separators(self):
+        archived = [
+            {
+                "id": "EQ-PASS",
+                "status": "DONE",
+                "completed_at": "2026-12-27T13:00:00Z",
+                "notes": "L2 Critic PASS: STANDARDS_AXIS=PASS, SPEC_AXIS=PASS. 2 tests skipped intentionally.",
+            },
+            {
+                "id": "COLON-PASS",
+                "status": "DONE",
+                "completed_at": "2026-12-27T13:05:00Z",
+                "notes": "L2 Critic PASS: STANDARDS_AXIS: PASS, SPEC_AXIS: PASS. 2 tests skipped intentionally.",
+            },
+            {
+                "id": "EQ-STD-FAIL",
+                "status": "DONE",
+                "completed_at": "2026-12-27T13:10:00Z",
+                "notes": "STANDARDS_AXIS=FAIL, SPEC_AXIS=PASS. 2 tests skipped.",
+            },
+            {
+                "id": "EQ-SPEC-FAIL",
+                "status": "DONE",
+                "completed_at": "2026-12-27T13:15:00Z",
+                "notes": "STANDARDS_AXIS=PASS, SPEC_AXIS=FAIL. 2 tests skipped.",
+            },
+            {
+                "id": "EQ-CROSS-FIELD-FAIL",
+                "status": "DONE",
+                "completed_at": "2026-12-27T13:20:00Z",
+                "notes": "L2 Critic PASS: SPEC_AXIS=PASS. 2 tests skipped.",
+                "verification_notes": "SPEC_AXIS=FAIL — unapproved skip.",
+            },
+            {
+                "id": "COLON-FAIL",
+                "status": "DONE",
+                "completed_at": "2026-12-27T13:25:00Z",
+                "notes": "STANDARDS_AXIS: FAIL, SPEC_AXIS: PASS. 2 tests skipped.",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write_archive(root, archived)
+            res = detect_silent_scope_drops(root)
+            self.assertEqual(
+                res["mission_ids"],
+                ["COLON-FAIL", "EQ-CROSS-FIELD-FAIL", "EQ-SPEC-FAIL", "EQ-STD-FAIL"],
+            )
+            for sample in res["samples"]:
+                self.assertIn("skipped_en", sample["matched_patterns"])
+
 
 if __name__ == "__main__":
     unittest.main()

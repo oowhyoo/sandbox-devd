@@ -659,8 +659,8 @@ def _collect_recent_done_missions_for_notes(root: pathlib.Path, exclude_ids: set
     return _dedup_ordered_by_mid(ordered, limit)
 
 
-_CLEAN_SPEC_AXIS_PASS_RE = re.compile(r"\bSPEC_AXIS\s*:?\s*PASS\b", re.IGNORECASE)
-_AXIS_FAIL_RE = re.compile(r"\b(?:SPEC_AXIS|STANDARDS_AXIS)\s*:?\s*FAIL\b", re.IGNORECASE)
+_CLEAN_SPEC_AXIS_PASS_RE = re.compile(r"\bSPEC_AXIS\s*[:=]?\s*PASS\b", re.IGNORECASE)
+_AXIS_FAIL_RE = re.compile(r"\b(?:SPEC_AXIS|STANDARDS_AXIS)\s*[:=]?\s*FAIL\b", re.IGNORECASE)
 
 
 def _is_clean_spec_axis_pass_note(text: str) -> bool:
@@ -711,7 +711,7 @@ def detect_silent_scope_drops(root: pathlib.Path, opts: Optional[dict] = None) -
 
 
 def build_silent_friction_state_snapshot(sf: dict) -> dict:
-    """Build compact persistent state summary of the latest silent_friction scan."""
+    """Compact summary of latest silent_friction scan."""
     return {
         "sampled_count": int(sf.get("sampled_count") or 0),
         "exported_count": int(sf.get("exported_count") or 0),
