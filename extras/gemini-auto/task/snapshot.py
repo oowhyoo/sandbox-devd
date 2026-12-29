@@ -1,4 +1,4 @@
-"""One-shot observability helpers for `gtask snapshot` and `gauto tabs`."""
+"""Observability helpers for `gtask snapshot` and `gauto tabs`."""
 
 import json
 import pathlib
@@ -24,7 +24,7 @@ _PATROL_STATUS_FILE = "patrol_status.json"
 
 
 def normalize_tab_entry(tab: dict) -> dict:
-    """Normalize a raw status.json tab entry into a stable observability record."""
+    """Normalize a status.json tab entry."""
     is_hub = bool(tab.get("is_hub") or tab.get("role") == "HUB")
     role = str(tab.get("role") or ("HUB" if is_hub else "PASSIVE"))
     entry = {
@@ -68,7 +68,7 @@ def _extract_normalized_tabs(st: dict) -> list:
 
 
 def collect_sandbox_tabs(account: str = "", root=None) -> dict:
-    """Collect normalized live browser tabs from status.json across one or all sandboxes."""
+    """Collect live browser tabs from status.json."""
     accounts = _target_accounts(account=account, root=root)
     sandboxes = []
     total_tabs = 0
@@ -103,7 +103,7 @@ def _compact_usage(raw) -> dict:
     if not isinstance(raw, dict):
         return {}
     keys = ("plan", "current_pct", "current_reset", "weekly_pct", "weekly_reset", "fetched_at")
-    return {k: raw[k] for k in keys if k in raw and raw[k] is not None}
+    return {k: raw[k] for k in keys if raw.get(k) is not None}
 
 
 def _maybe_refresh_usage(ctx: AccountContext, snap: dict, refresh_usage: bool, client_factory):
@@ -112,8 +112,9 @@ def _maybe_refresh_usage(ctx: AccountContext, snap: dict, refresh_usage: bool, c
         return usage
     try:
         res = client_factory(ctx.sock_path).get_usage(force=False, max_age_sec=300)
-        if isinstance(res, dict) and isinstance(res.get("usage"), dict):
-            return res["usage"]
+        doc = res[1] if isinstance(res, tuple) and len(res) == 2 and res[0] == 200 else res
+        if isinstance(doc, dict) and isinstance(doc.get("usage"), dict):
+            return doc["usage"]
     except Exception:
         pass
     return usage

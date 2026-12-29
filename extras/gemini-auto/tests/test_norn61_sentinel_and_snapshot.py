@@ -14,7 +14,7 @@ from task.sentinel import (
     evaluate_l05_sentinel,
     filter_sentinel_after_supervision,
 )
-from task.snapshot import _build_snapshot_summary, _inspect_snapshot_sandbox
+from task.snapshot import _build_snapshot_summary, _inspect_snapshot_sandbox, _maybe_refresh_usage
 from task.tier_quota import AccountBudget, BudgetPolicy, account_rank_key
 
 
@@ -261,6 +261,55 @@ class Norn63IdleExpiringAndAffinityTests(unittest.TestCase):
         ranked = sorted([ultra_non_urgent, pro_later], key=lambda a: account_rank_key(a, "helium", pol))
         self.assertEqual([a.name for a in ranked], ["pro", "ultra"])
         self.assertEqual(account_rank_key(ultra_non_urgent, "helium", pol)[4], 1)
+
+
+class Norn89SnapshotUsageRefreshTests(unittest.TestCase):
+    def _ctx(self) -> AccountContext:
+        return AccountContext(name="pro", root=pathlib.Path("/tmp/norn89-test"), vnc_port=6081)
+
+    def test_unpacks_200_tuple_from_lease_client_get_usage(self):
+        old_usage = {"plan": "Pro", "current_pct": 10, "fetched_at": 100}
+        new_usage = {"plan": "Pro", "current_pct": 42, "weekly_pct": 55, "fetched_at": 200}
+
+        class FakeClient:
+            def __init__(self, _sock):
+                pass
+
+            def get_usage(self, force=False, max_age_sec=300):
+                return 200, {"ok": True, "cached": False, "usage": new_usage}
+
+        snap = {"running": True, "auth_state": "OK", "usage": old_usage}
+        out = _maybe_refresh_usage(self._ctx(), snap, True, FakeClient)
+        self.assertEqual(out, new_usage)
+
+    def test_preserves_existing_usage_on_non_200_tuple(self):
+        old_usage = {"plan": "Pro", "current_pct": 10, "fetched_at": 100}
+
+        class FakeClient:
+            def __init__(self, _sock):
+                pass
+
+            def get_usage(self, force=False, max_age_sec=300):
+                return 409, {"ok": False, "error": {"code": "ERR_USAGE_BUSY"}}
+
+        snap = {"running": True, "auth_state": "OK", "usage": old_usage}
+        out = _maybe_refresh_usage(self._ctx(), snap, True, FakeClient)
+        self.assertEqual(out, old_usage)
+
+    def test_still_supports_plain_dict_mock_from_get_usage(self):
+        old_usage = {"plan": "Pro", "current_pct": 10, "fetched_at": 100}
+        new_usage = {"plan": "Pro", "current_pct": 66, "fetched_at": 300}
+
+        class FakeClient:
+            def __init__(self, _sock):
+                pass
+
+            def get_usage(self, force=False, max_age_sec=300):
+                return {"ok": True, "usage": new_usage}
+
+        snap = {"running": True, "auth_state": "OK", "usage": old_usage}
+        out = _maybe_refresh_usage(self._ctx(), snap, True, FakeClient)
+        self.assertEqual(out, new_usage)
 
 
 if __name__ == "__main__":
