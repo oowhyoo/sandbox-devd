@@ -51,11 +51,79 @@ class TestNorn18DiskManifestParity(unittest.TestCase):
         # Dormant stopped sandbox is not flagged as ext_lagging
         self.assertFalse(rmap["main"]["ext_lagging"])
 
-        # Running snap ahead of disk manifest wins max(disk, running)
+        # Authoritative disk manifest wins over running snap ahead of disk (e.g. post-revert)
         snaps_ahead = [
             {"name": "pro", "running": True, "auth_state": "OK", "ext_version": "9.9.9", "active_leases": 0},
         ]
-        self.assertEqual(latest_ext_version(snaps_ahead), (9, 9, 9))
+        self.assertEqual(latest_ext_version(snaps_ahead), disk_ver)
+        # Fallback to max(running_snaps) only when disk_version=()
+        self.assertEqual(latest_ext_version(snaps_ahead, disk_version=()), (9, 9, 9))
+
+    def test_post_revert_disk_ver_keeps_aligned_ready_and_reloads_stale_ahead(self):
+        from task.router import detect_ext_version_drift
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            restarts = []
+
+            def fake_restart(acct_name):
+                restarts.append(acct_name)
+                return True, "restarted"
+
+            snaps = [
+                {
+                    "name": "ultra",
+                    "running": True,
+                    "auth_state": "OK",
+                    "ext_version": "4.0.38",
+                    "active_leases": 0,
+                    "warm_pool": {"ready": True, "hits": 1, "misses": 0},
+                },
+                {
+                    "name": "pro01",
+                    "running": True,
+                    "auth_state": "OK",
+                    "ext_version": "4.0.39",
+                    "active_leases": 0,
+                    "warm_pool": {"ready": True, "hits": 1, "misses": 0},
+                },
+            ]
+            disk_ver = (4, 0, 38)
+            self.assertEqual(latest_ext_version(snaps, disk_version=disk_ver), disk_ver)
+            self.assertEqual(latest_ext_version(snaps, disk_version=()), (4, 0, 39))
+
+            rmap = build_parity_readiness_map(snaps, disk_version=disk_ver)
+            self.assertFalse(rmap["ultra"]["ext_lagging"])
+            self.assertTrue(rmap["ultra"]["parity_ready"])
+            self.assertEqual(rmap["ultra"]["readiness_reason"], "ok")
+            self.assertTrue(rmap["pro01"]["ext_lagging"])
+            self.assertFalse(rmap["pro01"]["parity_ready"])
+            self.assertIn("ext_version_lagging", rmap["pro01"]["readiness_reasons"])
+
+            drifts = detect_ext_version_drift(
+                {"ultra": "4.0.38", "pro": "4.0.39", "pro01": "4.0.39"},
+                disk_version=disk_ver,
+            )
+            self.assertEqual(len(drifts), 1)
+            self.assertEqual(drifts[0]["latest_version"], "4.0.38")
+            self.assertEqual(drifts[0]["lagging_accounts"], ["pro", "pro01"])
+
+            fallback_drifts = detect_ext_version_drift(
+                {"ultra": "4.0.38", "pro": "4.0.39"},
+                disk_version=(),
+            )
+            self.assertEqual(len(fallback_drifts), 1)
+            self.assertEqual(fallback_drifts[0]["latest_version"], "4.0.39")
+            self.assertEqual(fallback_drifts[0]["lagging_accounts"], ["ultra"])
+
+            gate = run_idle_parity_gate(
+                root,
+                snaps,
+                opts={"disk_version": disk_ver, "self_account": "pro", "restart_fn": fake_restart, "now_ts": 2000},
+            )
+            self.assertEqual(gate["latest_ext_version"], "4.0.38")
+            self.assertEqual(restarts, ["pro01"])
+            self.assertEqual([c["account"] for c in gate["candidates"]], ["pro01"])
 
     def test_idle_parity_gate_defaults_auto_reload_true_and_caps_one_per_tick(self):
         with tempfile.TemporaryDirectory() as td:
@@ -168,7 +236,7 @@ class _DormantStubClient:
                         "ok": True,
                         "auth_state": "OK",
                         "active_leases": 1,
-                        "ext_version": "4.0.28",
+                        "ext_version": ".".join(str(p) for p in latest_ext_version([])),
                         "warm_pool": {"ready": True, "hits": 1, "misses": 0},
                     }
                 return 503, {"ok": False, "error": {"code": "ERR_SUPERVISOR_OFFLINE"}}
@@ -223,7 +291,7 @@ class TestNorn18DormantSandboxHygiene(unittest.TestCase):
                     "mode": "guard",
                     "ws_connected": True,
                     "auth_state": "OK",
-                    "ext_version": "4.0.28",
+                    "ext_version": ".".join(str(p) for p in latest_ext_version([])),
                     "active_leases": 1,
                     "warm_pool": {"ready": True, "hits": 1, "misses": 0},
                     "tabs": [{"role": "HUB", "title": "Live Hub", "url": "https://gemini.google.com/app"}],

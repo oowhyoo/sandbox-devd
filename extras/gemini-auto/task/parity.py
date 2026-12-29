@@ -90,7 +90,7 @@ def _warm_pool_fields(raw_warm: object) -> tuple:
 def evaluate_sandbox_readiness(snap: dict, latest_ext: tuple = ()) -> dict:
     ext_ver = str(snap.get("ext_version") or "").strip()
     running = bool(snap.get("running"))
-    ext_lagging = bool(running and latest_ext and parse_ext_version(ext_ver) < latest_ext)
+    ext_lagging = bool(running and latest_ext and parse_ext_version(ext_ver) != latest_ext)
     warm, warm_fields = _warm_pool_fields(snap.get("warm_pool"))
     reasons = _readiness_reasons(snap, ext_ver, ext_lagging, warm)
     auth_ok = str(snap.get("auth_state") or "").upper() == "OK" and not is_account_challenged(snap)[0]

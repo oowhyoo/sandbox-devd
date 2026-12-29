@@ -73,33 +73,43 @@ def read_disk_ext_version(manifest_path: Optional[pathlib.Path] = None) -> tuple
 
 
 def latest_ext_version(snaps: list, disk_version: Optional[tuple] = None) -> tuple:
-    parsed = [
+    disk_ver = read_disk_ext_version() if disk_version is None else disk_version
+    if disk_ver:
+        return disk_ver
+    valid = [
         parse_ext_version(s.get("ext_version"))
         for s in (snaps or [])
         if isinstance(s, dict) and s.get("running", True)
     ]
-    disk_ver = read_disk_ext_version() if disk_version is None else disk_version
-    if disk_ver:
-        parsed.append(disk_ver)
-    valid = [p for p in parsed if p]
+    valid = [p for p in valid if p]
     return max(valid) if valid else ()
 
 
-def detect_ext_version_drift(versions: dict) -> list:
-    if len(versions) < 2:
+def _resolve_drift_target(versions: dict, disk_version: Optional[tuple]) -> tuple:
+    disk_ver = read_disk_ext_version() if disk_version is None else disk_version
+    if disk_ver:
+        return disk_ver, ".".join(str(p) for p in disk_ver)
+    reported = [str(ver or "").strip() for ver in versions.values() if parse_ext_version(ver)]
+    if len(versions) < 2 or not reported:
+        return (), ""
+    target_t = max(parse_ext_version(v) for v in reported)
+    target_ver = next(v for v in reported if parse_ext_version(v) == target_t)
+    return target_t, target_ver
+
+
+def detect_ext_version_drift(versions: dict, disk_version: Optional[tuple] = None) -> list:
+    if not versions:
         return []
-    reported = {acct: str(ver or "").strip() for acct, ver in versions.items() if parse_ext_version(ver)}
-    if not reported:
+    target_t, target_ver = _resolve_drift_target(versions, disk_version)
+    if not target_t:
         return []
-    latest_t = max(parse_ext_version(v) for v in reported.values())
-    latest_ver = next(v for v in reported.values() if parse_ext_version(v) == latest_t)
-    lagging = sorted(acct for acct, ver in versions.items() if parse_ext_version(ver) < latest_t)
+    lagging = sorted(acct for acct, ver in versions.items() if parse_ext_version(ver) != target_t)
     if not lagging:
         return []
     return [{
         "account": "fleet",
         "kind": "ext_version_drift",
-        "latest_version": latest_ver,
+        "latest_version": target_ver,
         "versions": {k: (str(v or "").strip() or "unknown") for k, v in sorted(versions.items())},
         "lagging_accounts": lagging,
         "count": len(lagging),

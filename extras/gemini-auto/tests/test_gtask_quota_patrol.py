@@ -903,33 +903,36 @@ class TestGtaskQuotaAndPatrol(unittest.TestCase):
             store = TaskStore(root=root)
             cf = _FakeClient({"pro": _AcctStub("pro"), "pro01": _AcctStub("pro01")})
 
-            res = cmd_patrol(store, opts={"idle": "2h"}, client_factory=cf)
-            drifts = [a for a in res["health_anomalies"] if a.get("kind") == "ext_version_drift"]
-            self.assertEqual(len(drifts), 1)
-            self.assertEqual(drifts[0]["latest_version"], "4.0.16")
-            self.assertEqual(drifts[0]["lagging_accounts"], ["pro01"])
-            self.assertEqual(drifts[0]["versions"], {"pro": "4.0.16", "pro01": "4.0.15"})
-            acct_vers = {a["name"]: a["ext_version"] for a in res["accounts"]}
-            self.assertEqual(acct_vers, {"pro": "4.0.16", "pro01": "4.0.15"})
+            from unittest.mock import patch
 
-            # Mixed telemetry (pro01 missing ext_version) also flags pro01 as unknown lagging
-            (root / "accounts" / "pro01" / "state" / "status.json").write_text(
-                json.dumps({"running": True, "auth_state": "OK"}),
-                encoding="utf-8",
-            )
-            res_unk = cmd_patrol(store, opts={"idle": "2h"}, client_factory=cf)
-            drifts_unk = [a for a in res_unk["health_anomalies"] if a.get("kind") == "ext_version_drift"]
-            self.assertEqual(len(drifts_unk), 1)
-            self.assertEqual(drifts_unk[0]["lagging_accounts"], ["pro01"])
-            self.assertEqual(drifts_unk[0]["versions"]["pro01"], "unknown")
+            with patch("task.router.read_disk_ext_version", return_value=()):
+                res = cmd_patrol(store, opts={"idle": "2h"}, client_factory=cf)
+                drifts = [a for a in res["health_anomalies"] if a.get("kind") == "ext_version_drift"]
+                self.assertEqual(len(drifts), 1)
+                self.assertEqual(drifts[0]["latest_version"], "4.0.16")
+                self.assertEqual(drifts[0]["lagging_accounts"], ["pro01"])
+                self.assertEqual(drifts[0]["versions"], {"pro": "4.0.16", "pro01": "4.0.15"})
+                acct_vers = {a["name"]: a["ext_version"] for a in res["accounts"]}
+                self.assertEqual(acct_vers, {"pro": "4.0.16", "pro01": "4.0.15"})
 
-            # Aligned versions clear drift
-            (root / "accounts" / "pro01" / "state" / "status.json").write_text(
-                json.dumps({"running": True, "auth_state": "OK", "ext_version": "4.0.16"}),
-                encoding="utf-8",
-            )
-            res_ok = cmd_patrol(store, opts={"idle": "2h"}, client_factory=cf)
-            self.assertFalse([a for a in res_ok["health_anomalies"] if a.get("kind") == "ext_version_drift"])
+                # Mixed telemetry (pro01 missing ext_version) also flags pro01 as unknown lagging
+                (root / "accounts" / "pro01" / "state" / "status.json").write_text(
+                    json.dumps({"running": True, "auth_state": "OK"}),
+                    encoding="utf-8",
+                )
+                res_unk = cmd_patrol(store, opts={"idle": "2h"}, client_factory=cf)
+                drifts_unk = [a for a in res_unk["health_anomalies"] if a.get("kind") == "ext_version_drift"]
+                self.assertEqual(len(drifts_unk), 1)
+                self.assertEqual(drifts_unk[0]["lagging_accounts"], ["pro01"])
+                self.assertEqual(drifts_unk[0]["versions"]["pro01"], "unknown")
+
+                # Aligned versions clear drift
+                (root / "accounts" / "pro01" / "state" / "status.json").write_text(
+                    json.dumps({"running": True, "auth_state": "OK", "ext_version": "4.0.16"}),
+                    encoding="utf-8",
+                )
+                res_ok = cmd_patrol(store, opts={"idle": "2h"}, client_factory=cf)
+                self.assertFalse([a for a in res_ok["health_anomalies"] if a.get("kind") == "ext_version_drift"])
 
     def test_router_reset_window_aware_weekly_and_ext_lag_preference(self):
         from task.quota import hours_until_weekly_reset, is_weekly_reset_imminent
