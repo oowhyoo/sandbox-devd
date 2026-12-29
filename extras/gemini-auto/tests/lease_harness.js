@@ -365,6 +365,21 @@ async function testAttachPromotesPassiveTabOpensNewAndGuardsDuplicate() {
   assert.strictEqual(b.httpStatus, 201);
   assert.strictEqual(b.data.chat_url, 'https://gemini.google.com/app/chat_new');
   assert.strictEqual(h.tabs.length, tabsAfterSeed + 1, 'New tab must be opened when URL not already open');
+
+  // Releasing adopted passive tab must preserve it; releasing newly created tab must close it
+  const relA = await h.leaseCtl.handleRpc('release_lease', { lease_id: a1.data.lease_id });
+  assert.strictEqual(relA.data.tab_preserved, true, 'Adopted passive tab must be preserved on release');
+  assert(h.tabs.some((t) => t.id === 300), 'Original passive tab 300 must remain open after release');
+  const relB = await h.leaseCtl.handleRpc('release_lease', { lease_id: b.data.lease_id });
+  assert.strictEqual(relB.data.tab_preserved, false, 'Newly created attach tab must close on release');
+  assert(!h.tabs.some((t) => t.id === Number(b.data.target_id)), 'Created attach tab must be closed on release');
+
+  // Idle reclamation of an adopted passive tab must also preserve the tab
+  const a3 = await h.leaseCtl.handleRpc('attach_lease', { chat_url: 'https://gemini.google.com/app/chat_existing', idle_timeout_sec: 60 });
+  h.advance(70000);
+  const swept = await h.leaseCtl.sweepIdleLeases(h.now());
+  assert(swept.includes(a3.data.lease_id), 'Adopted passive lease must still be reclaimed on idle timeout');
+  assert(h.tabs.some((t) => t.id === 300), 'Original passive tab 300 must remain open after idle reclamation');
 }
 
 async function testIdleLeaseReclamationAndActiveImmunity() {

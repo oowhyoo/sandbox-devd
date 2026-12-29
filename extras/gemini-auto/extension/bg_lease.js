@@ -489,7 +489,7 @@
         const rec = {
           leaseId, tabId: tab.id, chatUrl, title: String(tab.title || ''), desiredTitle: '',
           model: 'neon', turnSeq: 0, pendingTurnSeq: 0, baselineRespCount: 0,
-          sawTurnActivity: true, dispatching: false, approvals: 0,
+          sawTurnActivity: true, dispatching: false, approvals: 0, adoptedPassive: !createdTab,
           createdAt: now, turnStartedAt: now, lastActivityAt: now,
           idleTimeoutSec: Number(payload.idle_timeout_sec) || DEFAULT_IDLE_TIMEOUT_SEC
         };
@@ -574,11 +574,13 @@
         if (!lease) throw makeRpcError(404, 'ERR_LEASE_NOT_FOUND', `unknown lease_id: ${leaseId}`);
         leases.delete(leaseId); tabToLease.delete(lease.tabId); perLeaseChain.delete(leaseId);
         const now = Date.now();
-        noteLeaseTabClosed(lease.tabId, 'lease_released', lease, leaseId, now, lease.lastActivityAt || lease.createdAt || now, {});
-        await chrome.tabs.remove(lease.tabId).catch(() => {}); await persistLeases();
+        const preserveTab = Boolean(lease.adoptedPassive);
+        noteLeaseTabClosed(lease.tabId, 'lease_released', lease, leaseId, now, lease.lastActivityAt || lease.createdAt || now, preserveTab ? { preserved_tab: true } : {});
+        if (!preserveTab) await chrome.tabs.remove(lease.tabId).catch(() => {});
+        await persistLeases();
         if (ctx.scheduleWarmReplenish) ctx.scheduleWarmReplenish();
         ctx.markDirty();
-        return { httpStatus: 200, data: { ok: true, lease_id: leaseId, chat_url: lease.chatUrl || '' } };
+        return { httpStatus: 200, data: { ok: true, lease_id: leaseId, chat_url: lease.chatUrl || '', tab_preserved: preserveTab } };
       });
     }
 
@@ -594,8 +596,9 @@
         const lastTs = Number(lease.lastActivityAt) || Number(lease.turnStartedAt) || Number(lease.createdAt) || now;
         if ((now - lastTs) < idleSec * 1000) continue;
         leases.delete(lid); tabToLease.delete(lease.tabId); perLeaseChain.delete(lid);
-        noteLeaseTabClosed(lease.tabId, 'lease_reclaimed', lease, lid, now, lastTs, { idle_timeout_sec: idleSec, reason: 'idle_timeout' });
-        await chrome.tabs.remove(lease.tabId).catch(() => {});
+        const preserveTab = Boolean(lease.adoptedPassive);
+        noteLeaseTabClosed(lease.tabId, 'lease_reclaimed', lease, lid, now, lastTs, { idle_timeout_sec: idleSec, reason: 'idle_timeout', ...(preserveTab ? { preserved_tab: true } : {}) });
+        if (!preserveTab) await chrome.tabs.remove(lease.tabId).catch(() => {});
         reclaimed.push(lid);
       }
       if (reclaimed.length > 0) { await persistLeases(); ctx.markDirty(); }
