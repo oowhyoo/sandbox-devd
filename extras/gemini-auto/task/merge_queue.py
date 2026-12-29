@@ -9,10 +9,8 @@ from typing import Callable, Optional
 
 from swarm.git_ops import SwarmGitError, ensure_git_repo, run_git
 from swarm.lease_client import UnixLeaseClient
-from task.primary_commit import (
-    compute_dirty_tree_fingerprint,
-    prune_resolved_dirty_anomalies,
-)
+from task.integrator import is_oob_integration_frozen
+from task.primary_commit import compute_dirty_tree_fingerprint, prune_resolved_dirty_anomalies
 from task.store import (
     TaskError,
     TaskStore,
@@ -123,17 +121,7 @@ def compute_merge_fingerprint(git_root: pathlib.Path, target_branch: str, source
 
 
 def _empty_summary() -> dict:
-    return {
-        "checked": 0,
-        "queued": 0,
-        "committed_repos": [],
-        "integrated_ids": [],
-        "dispatched_agents": [],
-        "active_agents": [],
-        "parked": [],
-        "skipped_cooldown": [],
-        "skipped_locked": [],
-    }
+    return {"checked": 0, "queued": 0, "committed_repos": [], "integrated_ids": [], "dispatched_agents": [], "active_agents": [], "parked": [], "skipped_cooldown": [], "skipped_locked": []}
 
 
 def _resolve_target_branch(git_root: pathlib.Path, mission: dict) -> str:
@@ -312,6 +300,9 @@ class MergeQueueController:
         out["checked"] = len(groups)
         out["queued"] = sum(len(g["missions"]) for g in groups.values())
         for (repo_key, target_branch), grp in groups.items():
+            if target_branch == "main" and is_oob_integration_frozen(self.store.root, grp["git_root"]):
+                out["skipped_locked"].append({"repo": repo_key, "target_branch": target_branch, "reason": "oob_integration_freeze"})
+                continue
             lpath = target_lock_path(self.store.root, repo_key, target_branch)
             fd = _try_acquire_target_lock(lpath)
             if fd is None:

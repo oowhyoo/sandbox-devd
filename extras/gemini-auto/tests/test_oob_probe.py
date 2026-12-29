@@ -841,6 +841,361 @@ class OobProbeTest(unittest.TestCase):
             self.assertEqual(rec_next["remediations"][0]["status"], "applied")
             self.assertEqual(rec_next["remediations"][0]["attempts"], 1)
 
+    def _make_cloned_repo(self, base: pathlib.Path, verify_rc: int = 0, commit_ts: int = 1_799_999_000) -> pathlib.Path:
+        origin = base / "origin_src"
+        (origin / "ops").mkdir(parents=True)
+        (origin / "extras" / "gemini-auto" / "ops").mkdir(parents=True)
+        vh = origin / "ops" / "verify-harness.sh"
+        vh.write_text(f"#!/usr/bin/env bash\nif [ {verify_rc} -ne 0 ]; then echo 'FAIL: gate broken' >&2; fi\nexit {verify_rc}\n", encoding="utf-8")
+        vh.chmod(0o755)
+        (origin / "extras" / "gemini-auto" / "ops" / "harnesscheck.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        (origin / "app.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(origin), check=True)
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_AUTHOR_DATE": f"{commit_ts} +0000", "GIT_COMMITTER_DATE": f"{commit_ts} +0000",
+        }
+        subprocess.run(["git", "add", "."], cwd=str(origin), env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial baseline"], cwd=str(origin), env=env, check=True)
+        clone = base / "sandbox-devd"
+        subprocess.run(["git", "clone", "-q", str(origin), str(clone)], cwd=str(base), check=True)
+        return clone
+
+    def test_e10_lkg_promotion_requires_green_main_post_commit_done_and_zero_deadlocks(self):
+        now = 1_800_000_000.0
+        commit_ts = int(now - 600)
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = self._make_cloned_repo(base, verify_rc=0, commit_ts=commit_ts)
+            head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+            state = base / "state"
+            state.mkdir()
+            (state / "missions.json").write_text(json.dumps({"missions": []}), encoding="utf-8")
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now - 60), "accounts": []}), encoding="utf-8")
+
+            # 1) Pre-commit DONE, authoring-commit DONE, or >30m old DONE must NOT promote lkg/norn-main
+            (state / "missions_archive.jsonl").write_text(
+                json.dumps({"id": "M-PRE", "status": "DONE", "archived_at": _iso(commit_ts - 120)}) + "\n"
+                + json.dumps({"id": "M-SELF", "status": "DONE", "archived_at": _iso(commit_ts + 5), "integration": {"integrated_sha": head_sha[:7]}}) + "\n"
+                + json.dumps({"id": "M-STALE", "status": "DONE", "archived_at": _iso(now - 35 * 60)}) + "\n",
+                encoding="utf-8",
+            )
+            with self._mock_docker_run(""):
+                rec_no = norn_oob_probe.run_probe(repo, state, {"now": now})
+            tag_chk = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "refs/tags/lkg/norn-main"], cwd=str(repo), capture_output=True, text=True)
+            self.assertNotEqual(tag_chk.returncode, 0)
+            self.assertFalse(any(a.get("kind") == "lkg_promote" for a in rec_no["remediations"]))
+
+            # 2) Post-commit DONE within 30m BUT active deadlock alert in patrol_status -> must NOT promote
+            (state / "missions_archive.jsonl").write_text(
+                json.dumps({"id": "M-POST-1", "status": "DONE", "verified": True, "archived_at": _iso(now - 300)}) + "\n",
+                encoding="utf-8",
+            )
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True, "ts": _iso(now - 60), "accounts": [],
+                "sentinel": {"triggered": True, "reasons": ["verify_pending_critic_deadlock"]},
+            }), encoding="utf-8")
+            with self._mock_docker_run(""):
+                norn_oob_probe.run_probe(repo, state, {"now": now})
+            tag_chk2 = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "refs/tags/lkg/norn-main"], cwd=str(repo), capture_output=True, text=True)
+            self.assertNotEqual(tag_chk2.returncode, 0)
+
+            # 3) Deadlock cleared, shadow mode -> must NOT promote
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now - 60), "accounts": []}), encoding="utf-8")
+            with self._mock_docker_run(""):
+                norn_oob_probe.run_probe(repo, state, {"now": now, "shadow": True})
+            tag_chk3 = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "refs/tags/lkg/norn-main"], cwd=str(repo), capture_output=True, text=True)
+            self.assertNotEqual(tag_chk3.returncode, 0)
+
+            # 4) Active mode, green verify-harness.sh on main, post-commit DONE <= 30m, 0 deadlocks -> promotes lkg/norn-main
+            with self._mock_docker_run(""):
+                rec_ok = norn_oob_probe.run_probe(repo, state, {"now": now})
+                rec_idem = norn_oob_probe.run_probe(repo, state, {"now": now + 60})
+            tag_sha = subprocess.run(["git", "rev-parse", "refs/tags/lkg/norn-main"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(tag_sha, head_sha)
+            self.assertTrue(any(a.get("kind") == "lkg_promote" and a.get("status") == "applied" for a in rec_ok["remediations"]))
+            self.assertFalse(any(a.get("kind") == "lkg_promote" for a in rec_idem["remediations"]))
+
+    def _git_commit_at(self, repo: pathlib.Path, msg: str, ts: float) -> str:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_AUTHOR_DATE": f"{int(ts)} +0000", "GIT_COMMITTER_DATE": f"{int(ts)} +0000",
+        }
+        subprocess.run(["git", "add", "-A"], cwd=str(repo), env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", msg], cwd=str(repo), env=env, check=True)
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_e10_surgical_repair_freeze_single_neon_dispatch_and_passthrough(self):
+        from task.integrator import integrate_verified_mission
+
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = self._make_cloned_repo(base, verify_rc=0, commit_ts=int(now - 1200))
+            vh = repo / "ops" / "verify-harness.sh"
+            vh.write_text(
+                "#!/usr/bin/env bash\nif ! grep -q '^OK$' gate.txt; then echo 'FAIL: gate.txt broken' >&2; exit 2; fi\nexit 0\n",
+                encoding="utf-8",
+            )
+            vh.chmod(0o755)
+            (repo / "gate.txt").write_text("OK\n", encoding="utf-8")
+            lkg_sha = self._git_commit_at(repo, "chore: add gate.txt invariant", now - 900)
+
+            state = base / "state"
+            state.mkdir()
+            (state / "missions.json").write_text(json.dumps({"missions": []}), encoding="utf-8")
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now - 60), "accounts": []}), encoding="utf-8")
+            (state / "missions_archive.jsonl").write_text(
+                json.dumps({"id": "M-PROVE", "status": "DONE", "archived_at": _iso(now - 600)}) + "\n",
+                encoding="utf-8",
+            )
+            with self._mock_docker_run(""):
+                norn_oob_probe.run_probe(repo, state, {"now": now - 500})
+            self.assertEqual(
+                subprocess.run(["git", "rev-parse", "refs/tags/lkg/norn-main"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip(),
+                lkg_sha,
+            )
+
+            # Prepare an unrelated verified mission worktree ready to integrate
+            wt_ready = base / "wt-ready"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "mission/other-ready", str(wt_ready), "main"], cwd=str(repo), check=True)
+            (wt_ready / "feature.txt").write_text("ready\n", encoding="utf-8")
+            self._git_commit_at(wt_ready, "feat: ready mission", now - 400)
+            ready_mission = {"id": "M-READY", "repo": str(repo), "worktree_branch": "mission/other-ready", "worktree_path": str(wt_ready)}
+
+            # Break trunk verify-harness.sh on main
+            (repo / "gate.txt").write_text("BROKEN\n", encoding="utf-8")
+            (repo / "app.txt").write_text("v2-wip\n", encoding="utf-8")
+            bad_sha = self._git_commit_at(repo, "feat: bad trunk commit", now)
+
+            with self._mock_docker_run(""):
+                rec1 = norn_oob_probe.run_probe(repo, state, {"now": now + 10})
+            self.assertTrue(rec1["integration_freeze"])
+            wd1 = json.loads((state / "oob_watchdog_state.json").read_text(encoding="utf-8"))
+            self.assertTrue(wd1["integration_freeze"])
+
+            # Regular Integrator merge must pause while integration_freeze is held
+            blocked_res = integrate_verified_mission(ready_mission, root=state, push_opts={"auto_push_repos": ()})
+            self.assertEqual(blocked_res["status"], "NEEDS_MERGE")
+            self.assertEqual(blocked_res["reason"], "oob_integration_freeze")
+
+            # Exactly 1 out-of-band neon surgical repair lease spooled with raw diagnostics & 10m cap
+            inbox = sorted((state / "spool" / "inbox").glob("*.json"))
+            self.assertEqual(len(inbox), 1)
+            req = json.loads(inbox[0].read_text(encoding="utf-8"))
+            spec, err = validate_spool_request(req, inbox[0].stem)
+            self.assertIsNone(err)
+            self.assertIn("new", spec["argv"])
+            self.assertIn("neon", spec["argv"])
+            self.assertIn("10m", spec["argv"])
+            joined_argv = " ".join(spec["argv"])
+            self.assertIn("FAIL: gate.txt broken", joined_argv)
+            self.assertIn(bad_sha[:7], joined_argv)
+
+            # At +5m (< 10m deadline), hold freeze, no duplicate dispatch, no premature revert
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now + 300), "accounts": []}), encoding="utf-8")
+            with self._mock_docker_run(""):
+                rec2 = norn_oob_probe.run_probe(repo, state, {"now": now + 310})
+            self.assertTrue(rec2["integration_freeze"])
+            self.assertEqual(len(list((state / "spool" / "inbox").glob("*.json"))), 1)
+            self.assertEqual(
+                subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip(),
+                bad_sha,
+            )
+
+            # At +7m (< 10m deadline), surgical repair lands forward fix -> pass-through clears freeze without revert!
+            (repo / "gate.txt").write_text("OK\n", encoding="utf-8")
+            (repo / "app.txt").write_text("v2-fixed\n", encoding="utf-8")
+            fix_sha = self._git_commit_at(repo, "fix: surgical repair forward fix", now + 420)
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now + 425), "accounts": []}), encoding="utf-8")
+            with self._mock_docker_run(""):
+                rec3 = norn_oob_probe.run_probe(repo, state, {"now": now + 430})
+            self.assertFalse(rec3["integration_freeze"])
+            wd3 = json.loads((state / "oob_watchdog_state.json").read_text(encoding="utf-8"))
+            self.assertFalse(wd3.get("integration_freeze"))
+            self.assertEqual((repo / "app.txt").read_text(encoding="utf-8"), "v2-fixed\n")
+            self.assertEqual(
+                subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip(),
+                fix_sha,
+            )
+
+            # Regular merges resume cleanly once freeze is lifted
+            ok_res = integrate_verified_mission(ready_mission, root=state, push_opts={"auto_push_repos": ()})
+            self.assertEqual(ok_res["status"], "INTEGRATED")
+
+    def test_e10_timeout_auto_revert_preserves_mission_worktrees_and_requeues_offending_card(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = self._make_cloned_repo(base, verify_rc=0, commit_ts=int(now - 1800))
+            vh = repo / "ops" / "verify-harness.sh"
+            vh.write_text(
+                "#!/usr/bin/env bash\nif ! grep -q '^OK$' gate.txt; then echo 'FAIL: gate.txt broken' >&2; exit 2; fi\nexit 0\n",
+                encoding="utf-8",
+            )
+            vh.chmod(0o755)
+            (repo / "gate.txt").write_text("OK\n", encoding="utf-8")
+            lkg_sha = self._git_commit_at(repo, "chore: lkg baseline", now - 1200)
+            subprocess.run(["git", "tag", "-f", "lkg/norn-main", lkg_sha], cwd=str(repo), check=True)
+
+            # Create offending mission/bad-04 worktree + sibling mission/other-wip worktree
+            wt_bad = base / "wt-bad"
+            wt_other = base / "wt-other"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "mission/bad-04", str(wt_bad), "main"], cwd=str(repo), check=True)
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "mission/other-wip", str(wt_other), "main"], cwd=str(repo), check=True)
+
+            (wt_bad / "gate.txt").write_text("BROKEN\n", encoding="utf-8")
+            (wt_bad / "broken_feature.txt").write_text("bad\n", encoding="utf-8")
+            wt_bad_sha = self._git_commit_at(wt_bad, "feat: regress trunk gate (M-BAD-04)", now - 300)
+            (wt_bad / "evidence.log").write_text("trace\n", encoding="utf-8")
+
+            (wt_other / "other.txt").write_text("other\n", encoding="utf-8")
+            wt_other_sha = self._git_commit_at(wt_other, "wip: sibling work", now - 250)
+            (wt_other / "wip.txt").write_text("wip\n", encoding="utf-8")
+
+            # Integrate mission/bad-04 commit onto main and archive M-BAD-04 as DONE
+            subprocess.run(["git", "cherry-pick", "--no-commit", wt_bad_sha], cwd=str(repo), check=True)
+            bad_main_sha = self._git_commit_at(repo, "feat: regress trunk gate (M-BAD-04)", now - 60)
+
+            state = base / "state"
+            state.mkdir()
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now - 30), "accounts": []}), encoding="utf-8")
+            (state / "missions.json").write_text(json.dumps({
+                "missions": [],
+                "done_ids": ["M-PROVE", "M-BAD-04"],
+            }), encoding="utf-8")
+            (state / "missions_archive.jsonl").write_text(
+                json.dumps({"id": "M-PROVE", "status": "DONE", "archived_at": _iso(now - 900)}) + "\n"
+                + json.dumps({
+                    "id": "M-BAD-04",
+                    "status": "DONE",
+                    "repo": str(repo),
+                    "worktree_branch": "mission/bad-04",
+                    "worktree_path": str(wt_bad),
+                    "attempts": 3,
+                    "max_attempts": 3,
+                    "verified": True,
+                    "completed_at": _iso(now - 60),
+                    "archived_at": _iso(now - 59),
+                    "integration": {"status": "INTEGRATED", "integrated_sha": bad_main_sha[:7], "branch": "mission/bad-04"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            # Tick 1 (T=0): red main -> freeze + 1 neon surgical repair lease
+            with self._mock_docker_run(""):
+                rec1 = norn_oob_probe.run_probe(repo, state, {"now": now})
+            self.assertTrue(rec1["integration_freeze"])
+            self.assertEqual(len(list((state / "spool" / "inbox").glob("*.json"))), 1)
+
+            # Tick 2 (T=+10m+5s): still broken -> forward git revert --no-edit to lkg/norn-main + requeue M-BAD-04
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now + 600), "accounts": []}), encoding="utf-8")
+            with self._mock_docker_run(""):
+                rec2 = norn_oob_probe.run_probe(repo, state, {"now": now + 605})
+
+            revert_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+            self.assertNotEqual(revert_sha, bad_main_sha)
+            self.assertNotEqual(revert_sha, lkg_sha)
+            ahead_cnt = subprocess.run(["git", "rev-list", "--count", "lkg/norn-main..HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(int(ahead_cnt), 2)
+            subj = subprocess.run(["git", "log", "-1", "--format=%s", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+            self.assertIn("Revert", subj)
+            diff_lkg = subprocess.run(["git", "diff", "lkg/norn-main", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout
+            self.assertEqual(diff_lkg, "")
+            self.assertFalse((repo / "broken_feature.txt").exists())
+            self.assertEqual(subprocess.run(["bash", str(vh)], cwd=str(repo)).returncode, 0)
+            self.assertFalse(rec2["integration_freeze"])
+
+            # mission/* worktrees and branch refs must remain completely untouched
+            self.assertEqual((wt_bad / "broken_feature.txt").read_text(encoding="utf-8"), "bad\n")
+            self.assertEqual((wt_bad / "evidence.log").read_text(encoding="utf-8"), "trace\n")
+            self.assertEqual((wt_other / "wip.txt").read_text(encoding="utf-8"), "wip\n")
+            self.assertEqual(
+                subprocess.run(["git", "rev-parse", "refs/heads/mission/bad-04"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip(),
+                wt_bad_sha,
+            )
+            self.assertEqual(
+                subprocess.run(["git", "rev-parse", "refs/heads/mission/other-wip"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip(),
+                wt_other_sha,
+            )
+
+            # Offending mission M-BAD-04 requeued to PENDING with revert evidence in repair_context
+            mdoc = json.loads((state / "missions.json").read_text(encoding="utf-8"))
+            self.assertNotIn("M-BAD-04", mdoc.get("done_ids") or [])
+            self.assertIn("M-PROVE", mdoc.get("done_ids") or [])
+            by_id = {m["id"]: m for m in mdoc["missions"]}
+            self.assertIn("M-BAD-04", by_id)
+            requeued = by_id["M-BAD-04"]
+            self.assertEqual(requeued["status"], "PENDING")
+            self.assertFalse(requeued.get("verified", True))
+            self.assertGreater(requeued["max_attempts"], requeued["attempts"])
+            rc = requeued["repair_context"]
+            self.assertEqual(rc["reverted_from"], bad_main_sha)
+            self.assertEqual(rc["revert_commit"], revert_sha)
+            self.assertEqual(rc["lkg_sha"], lkg_sha)
+            self.assertIn("FAIL: gate.txt broken", rc["diagnostics"])
+            self.assertTrue(rc.get("instructions"))
+
+    def test_e10_stall_45m_triggers_surgical_repair_and_timeout_revert_multi_commit(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = self._make_cloned_repo(base, verify_rc=0, commit_ts=int(now - 5400))
+            lkg_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+            subprocess.run(["git", "tag", "-f", "lkg/norn-main", lkg_sha], cwd=str(repo), check=True)
+
+            # Two commits landed after lkg/norn-main, followed by a >=45m runnable-mission stall
+            (repo / "disp.txt").write_text("stalled-v1\n", encoding="utf-8")
+            c1_sha = self._git_commit_at(repo, "feat: break dispatcher loop (M-DISP-01)", now - 3000)
+            (repo / "extra.txt").write_text("partial\n", encoding="utf-8")
+            c2_sha = self._git_commit_at(repo, "fix: incomplete follow-up", now - 2900)
+
+            state = base / "state"
+            state.mkdir()
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now - 30), "accounts": []}), encoding="utf-8")
+            (state / "missions.json").write_text(json.dumps({
+                "missions": [
+                    {"id": "M-RUNNABLE", "status": "PENDING", "created_at": _iso(now - 46 * 60)},
+                ],
+                "done_ids": ["M-DISP-01"],
+            }), encoding="utf-8")
+            (state / "missions_archive.jsonl").write_text(
+                json.dumps({
+                    "id": "M-DISP-01", "status": "DONE", "repo": str(repo),
+                    "worktree_branch": "mission/m-disp-01",
+                    "completed_at": _iso(now - 3000), "archived_at": _iso(now - 2999),
+                    "integration": {"status": "INTEGRATED", "integrated_sha": c1_sha[:7]},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            with self._mock_docker_run(""):
+                rec1 = norn_oob_probe.run_probe(repo, state, {"now": now})
+            self.assertTrue(rec1["integration_freeze"])
+            inbox = sorted((state / "spool" / "inbox").glob("*.json"))
+            self.assertEqual(len(inbox), 1)
+            self.assertIn("mission_stall_45m", inbox[0].read_text(encoding="utf-8"))
+
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now + 600), "accounts": []}), encoding="utf-8")
+            with self._mock_docker_run(""):
+                rec2 = norn_oob_probe.run_probe(repo, state, {"now": now + 610})
+
+            rev_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+            self.assertNotIn(rev_sha, (lkg_sha, c1_sha, c2_sha))
+            self.assertEqual(
+                subprocess.run(["git", "diff", "lkg/norn-main", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout,
+                "",
+            )
+            self.assertFalse(rec2["integration_freeze"])
+            mdoc = json.loads((state / "missions.json").read_text(encoding="utf-8"))
+            by_id = {m["id"]: m for m in mdoc["missions"]}
+            self.assertEqual(by_id["M-DISP-01"]["status"], "PENDING")
+            self.assertEqual(by_id["M-DISP-01"]["repair_context"]["lkg_sha"], lkg_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

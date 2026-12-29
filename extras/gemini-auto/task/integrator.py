@@ -74,18 +74,7 @@ def requeue_integration_repair(
         int_res.update({"repair_budget_exhausted": True, "repair_rounds": retries})
         return False
     target_branch, head_sha, conflicts, err_text = _repair_metadata(target, int_res)
-    meta = {
-        "kind": "conflict" if reason in _REPAIRABLE_CONFLICT_REASONS else "harness_gate",
-        "reason": reason,
-        "target_branch": target_branch,
-        "primary_head": head_sha,
-        "conflicts": conflicts,
-        "error": err_text,
-        "round": retries + 1,
-        "max_rounds": limit,
-        "instructions": _build_repair_instructions(target, int_res, target_branch, head_sha),
-        "recorded_at": now,
-    }
+    meta = {"kind": "conflict" if reason in _REPAIRABLE_CONFLICT_REASONS else "harness_gate", "reason": reason, "target_branch": target_branch, "primary_head": head_sha, "conflicts": conflicts, "error": err_text, "round": retries + 1, "max_rounds": limit, "instructions": _build_repair_instructions(target, int_res, target_branch, head_sha), "recorded_at": now}
     _apply_repair_requeue_fields(target, int_res, meta, notes)
     return True
 
@@ -166,24 +155,11 @@ def maybe_auto_push(
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "git push failed").strip()[-400:]
         if state_root is not None:
-            record_push_failure(state_root, {
-                "repo": str(git_root), "repo_name": git_root.name, "mission_id": mid,
-                "branch": primary_branch, "sha": sha, "error": err, "failed_at": now,
-            })
+            record_push_failure(state_root, {"repo": str(git_root), "repo_name": git_root.name, "mission_id": mid, "branch": primary_branch, "sha": sha, "error": err, "failed_at": now})
         return {"status": "FAILED", "branch": primary_branch, "sha": sha, "error": err, "failed_at": now}
     if state_root is not None:
-        record_pending_push(state_root, {
-            "repo": str(git_root), "repo_name": git_root.name, "mission_id": mid,
-            "pushed_sha": sha, "branch": primary_branch, "pushed_at": now,
-        })
-    return {
-        "status": "PUSHED",
-        "pushed_sha": sha,
-        "branch": primary_branch,
-        "pushed_at": now,
-        "ci_status": "PENDING",
-        "upstream_set": not has_upstream,
-    }
+        record_pending_push(state_root, {"repo": str(git_root), "repo_name": git_root.name, "mission_id": mid, "pushed_sha": sha, "branch": primary_branch, "pushed_at": now})
+    return {"status": "PUSHED", "pushed_sha": sha, "branch": primary_branch, "pushed_at": now, "ci_status": "PENDING", "upstream_set": not has_upstream}
 
 
 def touches_guarded_harness_files(changed_files: list) -> list:
@@ -301,15 +277,14 @@ def _clean_worktree_or_dirty(wt_path: str, committed_files: list, base_meta: dic
     return _worktree_is_dirty(wt_path)
 
 
+def is_oob_integration_frozen(root: Optional[pathlib.Path], git_root: pathlib.Path) -> bool:
+    doc = _read_optional_json(pathlib.Path(root) / "oob_watchdog_state.json") if root is not None else {}
+    frepo = str(doc.get("freeze_repo") or "").strip()
+    return bool(doc.get("integration_freeze")) and (not frepo or pathlib.Path(frepo).resolve() == git_root.resolve())
+
+
 def _needs_merge_result(mission: dict, primary_branch: str, reason: str, details: Optional[dict] = None) -> dict:
-    out = {
-        "status": "NEEDS_MERGE",
-        "reason": reason,
-        "branch": str(mission.get("worktree_branch") or "").strip(),
-        "worktree_path": str(mission.get("worktree_path") or "").strip(),
-        "primary_branch": primary_branch,
-        "checked_at": utc_now_iso(),
-    }
+    out = {"status": "NEEDS_MERGE", "reason": reason, "branch": str(mission.get("worktree_branch") or "").strip(), "worktree_path": str(mission.get("worktree_path") or "").strip(), "primary_branch": primary_branch, "checked_at": utc_now_iso()}
     if details:
         out.update(details)
     return out
@@ -408,27 +383,12 @@ def _count_ahead(git_root: pathlib.Path, merge_base: str, branch_head: str) -> i
 
 def _finalize_integrated(repo_raw: str, mission: dict, primary_branch: str, payload: dict) -> dict:
     wt_path = str(mission.get("worktree_path", "")).strip()
-    cleaned = cleanup_clean_worktree(repo_raw, wt_path) if wt_path else False
-    return {
-        "status": "INTEGRATED",
-        "branch": str(mission.get("worktree_branch", "")).strip(),
-        "primary_branch": primary_branch,
-        "worktree_cleaned": cleaned,
-        "integrated_at": utc_now_iso(),
-        **payload,
-    }
+    return {"status": "INTEGRATED", "branch": str(mission.get("worktree_branch", "")).strip(), "primary_branch": primary_branch, "worktree_cleaned": cleanup_clean_worktree(repo_raw, wt_path) if wt_path else False, "integrated_at": utc_now_iso(), **payload}
 
 
 def _finalize_no_changes(repo_raw: str, mission: dict, primary_branch: str, payload: dict) -> dict:
     wt_path = str(mission.get("worktree_path", "")).strip()
-    cleaned = cleanup_clean_worktree(repo_raw, wt_path) if wt_path else False
-    return {
-        "status": "NO_CHANGES",
-        "branch": str(mission.get("worktree_branch", "")).strip(),
-        "primary_branch": primary_branch,
-        "worktree_cleaned": cleaned,
-        **payload,
-    }
+    return {"status": "NO_CHANGES", "branch": str(mission.get("worktree_branch", "")).strip(), "primary_branch": primary_branch, "worktree_cleaned": cleanup_clean_worktree(repo_raw, wt_path) if wt_path else False, **payload}
 
 
 def _resolve_epic_diff(git_root: pathlib.Path, target_head: str, branch: str) -> tuple:
@@ -505,12 +465,7 @@ def _integrate_into_epic_branch(
     if not branch_head:
         return _needs_merge_result(mission, primary_branch, "branch_not_found", {"integration_branch": integration_branch})
     commit_count = _count_ahead(git_root, merge_base, branch_head)
-    base_meta = {
-        "integration_branch": integration_branch,
-        "commit_count": commit_count,
-        "diff_summary": summary,
-        "changed_files": changed[:_MAX_REPORTED_FILES],
-    }
+    base_meta = {"integration_branch": integration_branch, "commit_count": commit_count, "diff_summary": summary, "changed_files": changed[:_MAX_REPORTED_FILES]}
     wt_dirty = _clean_worktree_or_dirty(str(mission.get("worktree_path", "")), changed, base_meta)
     if commit_count == 0 and not wt_dirty:
         return _finalize_no_changes(repo_raw, mission, primary_branch, {"integrated_sha": target_head[:7], **base_meta})
@@ -546,12 +501,7 @@ def _retry_after_primary_commit(
     if primary_head is None:
         return _needs_merge_result(mission, primary_branch, "branch_not_found", {"primary_commit": commit_res})
     commit_count = _count_ahead(git_root, merge_base, branch_head)
-    base_meta = {
-        "commit_count": commit_count,
-        "diff_summary": summary,
-        "changed_files": changed[:_MAX_REPORTED_FILES],
-        "primary_commit": commit_res,
-    }
+    base_meta = {"commit_count": commit_count, "diff_summary": summary, "changed_files": changed[:_MAX_REPORTED_FILES], "primary_commit": commit_res}
     blocked = _preflight_integration(mission, primary_state, base_meta, changed)
     if blocked is not None:
         return blocked
@@ -607,6 +557,8 @@ def integrate_verified_mission(
     push_ctx = _build_push_ctx(root, push_opts)
     primary_state = inspect_repo_state(repo_raw)
     primary_branch = str(primary_state.get("branch", ""))
+    if is_oob_integration_frozen(root, git_root):
+        return _needs_merge_result(mission, primary_branch, "oob_integration_freeze")
     primary_head, branch_head, merge_base, summary, changed = _resolve_branch_diff(git_root, branch)
     if primary_head is None:
         return _needs_merge_result(mission, primary_branch, "branch_not_found")
@@ -656,19 +608,8 @@ def apply_routine_auto_drop(mission: dict, reason: str, now_iso: str = "") -> di
     """Silently transition a routine auto-generated mission to AUTO_DROPPED and clean its worktree/branch."""
     ts = str(now_iso or "").strip() or utc_now_iso()
     drop_reason = str(reason or "routine_auto_dropped").strip()
-    cleanup = cleanup_dropped_mission_worktree(
-        str(mission.get("repo") or ""),
-        str(mission.get("worktree_path") or ""),
-        str(mission.get("worktree_branch") or ""),
-    )
-    mission.update({
-        "status": "AUTO_DROPPED",
-        "dropped_at": ts,
-        "drop_reason": drop_reason,
-        "last_halt_reason": drop_reason,
-        "needs_verification": False,
-        "auto_dropped_cleanup": cleanup,
-    })
+    cleanup = cleanup_dropped_mission_worktree(str(mission.get("repo") or ""), str(mission.get("worktree_path") or ""), str(mission.get("worktree_branch") or ""))
+    mission.update({"status": "AUTO_DROPPED", "dropped_at": ts, "drop_reason": drop_reason, "last_halt_reason": drop_reason, "needs_verification": False, "auto_dropped_cleanup": cleanup})
     return cleanup
 
 
