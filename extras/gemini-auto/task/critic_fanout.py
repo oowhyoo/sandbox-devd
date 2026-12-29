@@ -17,65 +17,16 @@ from task.dag_kernel import (
     select_critic_model,
 )
 from task.critic import critic_dedup_key
-from task.lease_gc import release_task_lease_quietly
 from task.meta_audit import (
     CRITIC_ROLE,
     META_STATE_FILE,
     _critic_dedup_hit,
-    _read_state,
     should_trigger_critic,
     trigger_critic,
 )
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, write_missions_compacted
 from task.router import build_budget_policy
-from task.sentinel import _APP_SID_RE, _is_active_critic_task
 from task.store import TaskStore, _FileLock, utc_now_iso
-
-
-DEAD_CRITIC_RETRY_COOLDOWN_SEC = 120
-
-
-def _is_tab_stranded_idle(tab: object, lease_id: str) -> bool:
-    if not isinstance(tab, dict):
-        return False
-    if str(tab.get("role") or "").strip().upper() != "LEASED":
-        return False
-    if str(tab.get("lease_id") or "").strip() != lease_id:
-        return False
-    if str(tab.get("dom_state") or "").strip().upper() != "IDLE":
-        return False
-    has_live_sid = bool(_APP_SID_RE.search(str(tab.get("url") or "")))
-    has_intended_sid = bool(_APP_SID_RE.search(str(tab.get("intended_url") or "")))
-    return (not has_live_sid) and has_intended_sid
-
-
-def is_critic_tab_stranded(root, rec: Mapping) -> bool:
-    acct = str(rec.get("account") or "").strip()
-    lid = str(rec.get("lease_id") or "").strip()
-    if not acct or not lid:
-        return False
-    from account_ctx import AccountError, load_account, read_account_status
-    try:
-        st_doc = read_account_status(load_account(acct, root=root))
-    except (AccountError, OSError, ValueError):
-        return False
-    tabs = st_doc.get("tabs") if isinstance(st_doc, dict) else None
-    if not isinstance(tabs, list):
-        return False
-    return any(_is_tab_stranded_idle(t, lid) for t in tabs)
-
-
-def is_critic_record_retryable(root, rec: Optional[Mapping], entry: Mapping, now_ts: Optional[float]) -> bool:
-    if rec is None:
-        return False
-    ts_now = time.time() if now_ts is None else float(now_ts)
-    if (ts_now - float(entry.get("ts") or 0)) < DEAD_CRITIC_RETRY_COOLDOWN_SEC:
-        return False
-    if str(rec.get("status") or "").strip().upper() != "ACTIVE":
-        return True
-    if not _is_active_critic_task(dict(rec), ts_now):
-        return True
-    return is_critic_tab_stranded(root, rec)
 
 def mission_worktree_path(mission: Mapping) -> str:
     raw = mission.get("worktree_path") or mission.get("worktree")
@@ -225,25 +176,6 @@ def _skipped_critic_row(item: Mapping, halted_ids: set) -> dict:
     return row
 
 
-def _reap_wedged_critic_if_needed(
-    store: TaskStore,
-    prior_entry: Optional[dict],
-    now_ts: float,
-    client_factory: Callable,
-) -> tuple[str, bool]:
-    if not isinstance(prior_entry, dict):
-        return "", False
-    tid = str(prior_entry.get("task_id") or "").strip()
-    rec = store.get_task(tid) if tid else None
-    if not rec or str(rec.get("status") or "").strip().upper() != "ACTIVE":
-        return "", False
-    if not is_critic_record_retryable(store.root, rec, prior_entry, now_ts):
-        return "", False
-    if release_task_lease_quietly(store, tid, client_factory=client_factory):
-        return tid, False
-    return tid, True
-
-
 def dispatch_critic_fanout(
     store: TaskStore,
     missions: Sequence[Mapping],
@@ -259,8 +191,6 @@ def dispatch_critic_fanout(
         now_ts=now_ts,
     )
     spath = store.root / META_STATE_FILE
-    hist = _read_state(spath).get("critic_history")
-    hist = hist if isinstance(hist, dict) else {}
     dedup = lambda m: _critic_dedup_hit(spath, _critic_dedup_key(m), bool(cfg.force), now_ts=now_ts)
     planned = plan_critic_fanout(missions, accounts, policy=policy, dedup_checker=dedup)
     exhausted_keys = {
@@ -287,24 +217,8 @@ def dispatch_critic_fanout(
                 "role": CRITIC_ROLE,
             })
             continue
-        reaped_tid, reap_failed = _reap_wedged_critic_if_needed(
-            store, hist.get(_critic_dedup_key(item["mission"])), now_ts, client_factory,
-        )
-        if reap_failed:
-            results.append({
-                "ok": False,
-                "triggered": False,
-                "skipped": True,
-                "reason": "critic_reap_failed",
-                "mission_id": item["mission_id"],
-                "task_id": reaped_tid,
-            })
-            continue
         opts = {"account": item["account"], "model": item["model"], "force": bool(cfg.force)}
-        res = trigger_critic(store, dict(item["mission"]), opts=opts, client_factory=client_factory)
-        if reaped_tid:
-            res["reaped_task_id"] = reaped_tid
-        results.append(res)
+        results.append(trigger_critic(store, dict(item["mission"]), opts=opts, client_factory=client_factory))
     return results
 
 

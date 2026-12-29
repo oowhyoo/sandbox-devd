@@ -276,13 +276,18 @@ def compute_system_efficiency_metrics(
         "efficiency_alert": alert,
     }
 
+
+
+
 def _is_dead_critic_retryable(spath: pathlib.Path, entry: dict, now_ts: Optional[float]) -> bool:
     tid = str(entry.get("task_id") or "").strip()
     if not tid or int(entry.get("dispatches") or 1) >= CRITIC_MAX_DISPATCHES:
         return False
     rec = TaskStore(spath.parent).get_task(tid) if (spath.parent / "tasks.json").exists() else None
-    from task.critic_fanout import is_critic_record_retryable
-    return is_critic_record_retryable(spath.parent, rec, entry, now_ts)
+    if rec is None or str(rec.get("status") or "").strip().upper() == "ACTIVE":
+        return False
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    return (ts_now - float(entry.get("ts") or 0)) >= 120
 
 
 def _critic_dedup_hit(spath: pathlib.Path, dedup_key: str, force: bool, now_ts: Optional[float] = None, cooldown_sec: int = 0) -> Optional[dict]:

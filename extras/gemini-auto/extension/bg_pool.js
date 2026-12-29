@@ -276,7 +276,25 @@
         }
       }
 
-      challenge.handleHubReport(tab, r, normUrl(`${ctx.getAppOrigin()}/app`), now, bouncedUrls);
+      const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
+      const intNorm = normUrl(r.intendedUrl);
+      const curNorm = normUrl(r.url);
+      if (curNorm !== hubNorm) {
+        r.hubLandedTs = 0;
+      } else if (!ctx.isLeased(tab.id) && r.hasAppShell && intNorm.startsWith(`${hubNorm}/`)) {
+        const awaitingHardEscalation = r.softSyncCount === 1 && (now - r.lastSyncTs) < (FLAG_ESCALATE_MS + REDIRECT_BOUNCE_DWELL_MS);
+        if ((now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS || awaitingHardEscalation) {
+          r.hubLandedTs = 0;
+        } else {
+          if (!r.hubLandedTs) r.hubLandedTs = now;
+          if ((now - r.hubLandedTs) >= REDIRECT_BOUNCE_DWELL_MS) {
+            bouncedUrls.set(intNorm, now + BOUNCE_COOLDOWN_MS);
+            ctx.emitEvent('tab_redirect_bounce_cooled', { intended_url: r.intendedUrl, landed_url: r.url });
+            r.intendedUrl = r.url;
+            r.hubLandedTs = 0;
+          }
+        }
+      }
       ctx.onLeaseReport(tab.id, r);
       ctx.markDirty();
     }
@@ -507,7 +525,6 @@
             }
           }
         }
-        if (ctx.getLeaseIdForTab(t.id) && await challenge.tryHealLeasedHubStrand(t, r, hubNorm, now)) continue;
         if (normUrl(effUrl) !== hubNorm || !ctx.getLeaseIdForTab(t.id)) await checkStallAndReload(t, r, now, effUrl);
       }
       if (!sidebarReady) return;
@@ -653,9 +670,14 @@
     }
 
     const challenge = createChallengeHelper({
-      ctx, byTabId, ensureRec, markNavigating, resolveTabRole,
-      getAuthState: () => authState, isCaptchaHalt: () => captchaHalt,
-      isTabCaptchaConfirmed, setLastTabOpenTs: (ts) => { lastTabOpenTs = ts; }
+      ctx,
+      byTabId,
+      ensureRec,
+      resolveTabRole,
+      getAuthState: () => authState,
+      isCaptchaHalt: () => captchaHalt,
+      isTabCaptchaConfirmed,
+      setLastTabOpenTs: (ts) => { lastTabOpenTs = ts; }
     });
 
     async function reconcile() {
@@ -701,7 +723,6 @@
               const hubNorm = normUrl(hubUrl);
               for (const t of leasedWorkers) {
                 const r = ensureRec(t.id, t.url);
-                if (await challenge.tryHealLeasedHubStrand(t, r, hubNorm, now)) continue;
                 const effUrl = resolveEffectiveUrl(t, r, hubNorm);
                 if (!r.captchaChallenge && normUrl(effUrl) !== hubNorm) await checkStallAndReload(t, r, now, effUrl);
               }

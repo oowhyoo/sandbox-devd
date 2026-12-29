@@ -7,21 +7,9 @@
   const STANDBY_HEAL_WAIT_MS = 300000;
   const STANDBY_HEAL_MAX_RETRIES = 2;
   const STANDBY_HEAL_HEALTHY_RESET_MS = 120000;
-  const LEASED_HUB_HEAL_DWELL_MS = 20000;
-  const LEASED_HUB_HEAL_COOLDOWN_MS = 30000;
-  const LEASED_HUB_HEAL_MAX_ATTEMPTS = 3;
-  const BOUNCE_COOLDOWN_MS = 120000;
-  const SOFT_SYNC_GRACE_MS = 5000;
-  const REDIRECT_BOUNCE_DWELL_MS = 3000;
-  const FLAG_ESCALATE_MS = 15000;
 
   function normUrl(u) {
     return String(u || '').split('#')[0].split('?')[0].replace(/\/+$/, '');
-  }
-
-  function isCanonicalChatUrl(u, hubNorm) {
-    const clean = normUrl(u);
-    return Boolean(hubNorm && clean.startsWith(`${hubNorm}/`) && /^[0-9a-f]{16}$/i.test(clean.slice(hubNorm.length + 1)));
   }
 
   function chatIdOf(u) {
@@ -42,9 +30,8 @@
     return u.startsWith(origin) || isAuthUrl(u) || isCaptchaUrl(u) || u === 'about:blank';
   }
 
-  function createChallengeHelper({ ctx, byTabId, ensureRec, markNavigating, resolveTabRole, getAuthState, isCaptchaHalt, isTabCaptchaConfirmed, setLastTabOpenTs }) {
+  function createChallengeHelper({ ctx, byTabId, ensureRec, resolveTabRole, getAuthState, isCaptchaHalt, isTabCaptchaConfirmed, setLastTabOpenTs }) {
     let captchaRecoverTimes = [];
-    const leasedHubHeals = new Map();
     let lastFocusedChallengeTabId = 0;
     let standbyHealRetryCount = 0;
     let standbyHealWaitStartedAt = 0;
@@ -222,89 +209,11 @@
       };
     }
 
-    function noteLeasedHub(tab, r, hubNorm, now) {
-      const targetNorm = normUrl(r.intendedUrl);
-      const isIdle = r.hasAppShell && !r.authRequired && !r.captchaChallenge && !r.isGenerating && !r.anyPendingCard && r.activeStreams.size === 0;
-      if (isIdle && isCanonicalChatUrl(targetNorm, hubNorm)) {
-        if (!r.hubLandedTs) r.hubLandedTs = now;
-      } else {
-        r.hubLandedTs = 0;
-      }
-    }
-
-    function handleHubReport(tab, r, hubNorm, now, bouncedUrls) {
-      const intNorm = normUrl(r.intendedUrl);
-      if (normUrl(r.url) !== hubNorm) { r.hubLandedTs = 0; return; }
-      if (ctx.getLeaseIdForTab(tab.id)) { noteLeasedHub(tab, r, hubNorm, now); return; }
-      if (ctx.isLeased(tab.id) || !r.hasAppShell || !intNorm.startsWith(`${hubNorm}/`)) return;
-      const awaitingHard = r.softSyncCount === 1 && (now - r.lastSyncTs) < (FLAG_ESCALATE_MS + REDIRECT_BOUNCE_DWELL_MS);
-      if ((now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS || awaitingHard) { r.hubLandedTs = 0; return; }
-      if (!r.hubLandedTs) r.hubLandedTs = now;
-      if ((now - r.hubLandedTs) >= REDIRECT_BOUNCE_DWELL_MS) {
-        bouncedUrls.set(intNorm, now + BOUNCE_COOLDOWN_MS);
-        ctx.emitEvent('tab_redirect_bounce_cooled', { intended_url: r.intendedUrl, landed_url: r.url });
-        r.intendedUrl = r.url;
-        r.hubLandedTs = 0;
-      }
-    }
-
-    async function tryHealLeasedHubStrand(tab, r, hubNorm, now) {
-      const leaseId = ctx.getLeaseIdForTab(tab.id);
-      if (!leaseId) return false;
-      const curNorm = normUrl(tab.url || r.url);
-      const targetNorm = normUrl(r.intendedUrl);
-      if (curNorm !== hubNorm) {
-        r.hubLandedTs = 0;
-        if (targetNorm && curNorm === targetNorm) leasedHubHeals.delete(`${tab.id}:${targetNorm}`);
-        return false;
-      }
-      if (!r.hasAppShell || r.authRequired || r.captchaChallenge || isCaptchaUrl(tab.url || r.url)) return false;
-      if (!isCanonicalChatUrl(targetNorm, hubNorm)) return false;
-      if (r.isGenerating || r.anyPendingCard || r.activeStreams.size > 0) {
-        r.hubLandedTs = 0;
-        return false;
-      }
-      if (!r.hubLandedTs) r.hubLandedTs = now;
-      const dwellMs = now - r.hubLandedTs;
-      if (dwellMs < LEASED_HUB_HEAL_DWELL_MS) return false;
-      const key = `${tab.id}:${targetNorm}`;
-      const st = leasedHubHeals.get(key) || { attempts: 0, lastHealTs: 0, exhausted: false };
-      if (st.attempts >= LEASED_HUB_HEAL_MAX_ATTEMPTS) {
-        if (!st.exhausted) {
-          st.exhausted = true;
-          leasedHubHeals.set(key, st);
-          ctx.emitDiag('leased_hub_strand_heal_exhausted', 'warn', {
-            tab_id: tab.id, lease_id: leaseId, chat_id: chatIdOf(targetNorm),
-            url: r.url, intended_url: targetNorm, dwell_ms: dwellMs,
-            attempts: st.attempts, max_attempts: LEASED_HUB_HEAL_MAX_ATTEMPTS
-          });
-        }
-        return false;
-      }
-      if (st.lastHealTs > 0 && (now - st.lastHealTs) < LEASED_HUB_HEAL_COOLDOWN_MS) return false;
-      st.attempts += 1;
-      st.lastHealTs = now;
-      leasedHubHeals.set(key, st);
-      const landedUrl = r.url;
-      markNavigating(tab.id, targetNorm);
-      await chrome.tabs.update(tab.id, { url: targetNorm }).catch(() => {});
-      ctx.emitDiag('leased_hub_strand_healed', 'warn', {
-        tab_id: tab.id, lease_id: leaseId, chat_id: chatIdOf(targetNorm),
-        url: landedUrl, intended_url: targetNorm, dwell_ms: dwellMs,
-        attempt: st.attempts, max_attempts: LEASED_HUB_HEAL_MAX_ATTEMPTS
-      });
-      ctx.markDirty();
-      return true;
-    }
-
     return {
       tryRecoverCaptchaTabs,
       tickStandbyCaptchaHeal,
       noteHealthyIfClear,
       getStandbyHealState,
-      noteLeasedHub,
-      handleHubReport,
-      tryHealLeasedHubStrand,
       focusChallengeTab,
       maybeAutoResumeGuard,
       resetFocus: () => { lastFocusedChallengeTabId = 0; }
@@ -315,6 +224,6 @@
     STANDBY_HEAL_WAIT_MS,
     STANDBY_HEAL_MAX_RETRIES,
     STANDBY_HEAL_HEALTHY_RESET_MS,
-    normUrl, chatIdOf, isCaptchaUrl, isAuthUrl, isWatchableUrl, isCanonicalChatUrl, createChallengeHelper
+    normUrl, chatIdOf, isCaptchaUrl, isAuthUrl, isWatchableUrl, createChallengeHelper
   };
 })();
