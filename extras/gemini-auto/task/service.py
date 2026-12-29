@@ -18,6 +18,12 @@ from task.lifecycle import (
     wait_for_tasks,
 )
 from task.quota import QuotaStore
+from task.read_fallback import (
+    _truncate_response,
+    build_released_read_payload,
+    is_lease_not_found,
+    is_task_released,
+)
 from task.router import list_account_snapshots, select_target, select_target_with_quota
 from task.store import TaskError, TaskStore, merge_chat_url, parse_duration, task_title_match_rank, utc_now_iso
 from task.uploads import cleanup_staged_uploads, stage_upload_files, validate_upload_paths
@@ -302,13 +308,6 @@ def cmd_ls(
 # Anomaly and card_skipped correlation live in task.anomalies (re-exported above).
 
 
-def _truncate_response(text: str, full: bool, max_chars: int = LATEST_RESPONSE_PREVIEW_CHARS) -> tuple:
-    limit = max(1, int(max_chars or LATEST_RESPONSE_PREVIEW_CHARS))
-    if full or len(text) <= limit:
-        return text, False
-    return text[:limit], True
-
-
 def _require_task(store: TaskStore, task_id: str) -> tuple:
     tid = str(task_id or "").strip()
     record = store.get_task(tid)
@@ -351,17 +350,8 @@ def _apply_lease_update(item: dict, lease: dict, status: str, halt_reason: str) 
 
 
 def _raise_read_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
-    st, doc = resp
+    _, doc = resp
     tid = str(record.get("task_id") or "")
-    if st == 404:
-        updated = store.update_task(tid, lambda item: item.__setitem__("status", "RELEASED")) or record
-        chat_url = updated.get("chat_url", "")
-        raise TaskError(
-            "ERR_LEASE_NOT_FOUND",
-            f"Lease {record['lease_id']} missing; re-attach via gtask attach {chat_url}",
-            1,
-            extra={"task_id": tid, "chat_url": chat_url},
-        )
     code, msg = _extract_error(doc, "ERR_LEASE_READ_FAILED")
     if code in ("ERR_AUTH_REQUIRED", "ERR_CAPTCHA_HALT"):
         reason = "AUTH_REQUIRED" if code == "ERR_AUTH_REQUIRED" else "CAPTCHA_HALT"
@@ -429,8 +419,15 @@ def cmd_read(
 ) -> dict:
     tid, record = _require_task(store, task_id)
     ctx = load_account(record["account"], root=store.root)
+    read_opts = {"full": full, "max_chars": max_chars}
+    if is_task_released(record):
+        return build_released_read_payload(record, ctx, read_opts)
     st, doc = client_factory(ctx.sock_path).get_lease(record["lease_id"])
     if st >= 400 or not doc.get("ok"):
+        code, _ = _extract_error(doc, "ERR_LEASE_READ_FAILED")
+        if is_lease_not_found(st, code):
+            upd = store.update_task(tid, lambda it: it.__setitem__("status", "RELEASED")) or dict(record, status="RELEASED")
+            return build_released_read_payload(upd, ctx, read_opts)
         _raise_read_error(store, record, ctx, (st, doc))
     lease = doc.get("lease") if isinstance(doc.get("lease"), dict) else {}
     chat_url = str(lease.get("chat_url") or record.get("chat_url") or "")

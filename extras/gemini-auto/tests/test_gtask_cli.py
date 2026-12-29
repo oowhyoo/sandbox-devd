@@ -857,10 +857,11 @@ class GtaskSupervisionTests(GtaskCliBase):
         del self.servers["main"].leases[t_send["lease_id"]]
 
         p_read = self._run_gtask("read", t_read["task_id"], "--json")
-        self.assertNotEqual(p_read.returncode, 0)
-        e_read = json.loads(p_read.stdout)
-        self.assertEqual(e_read["error"]["code"], "ERR_LEASE_NOT_FOUND")
-        self.assertIn(f"gtask attach {t_read['chat_url']}", e_read['error']['message'])
+        self.assertEqual(p_read.returncode, 0)
+        r_read = json.loads(p_read.stdout)
+        self.assertTrue(r_read["ok"])
+        self.assertEqual(r_read["status"], "RELEASED")
+        self.assertTrue(r_read["lease_released"])
 
         p_send = self._run_gtask('send', t_send['task_id'], 'Follow up', '--json')
         self.assertNotEqual(p_send.returncode, 0)
