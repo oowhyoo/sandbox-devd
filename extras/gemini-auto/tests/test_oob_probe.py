@@ -579,6 +579,151 @@ class OobProbeTest(unittest.TestCase):
             self.assertNotIn("critic_already_dispatched", final_doc["missions"][0])
             self.assertEqual(list(state.glob("*.tmp")), [])
 
+    def test_production_critic_history_reset_under_meta_audit_lock(self):
+        now = 1_800_000_000.0
+        comp = _iso(now - 45 * 60)
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            state.mkdir()
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True, "ts": _iso(now - 60), "accounts": [{"name": "pro", "running": True}],
+            }), encoding="utf-8")
+            (state / "tasks.json").write_text(json.dumps({
+                "version": 1,
+                "tasks": {
+                    "t_live_hist": {"task_id": "t_live_hist", "account": "pro", "status": "ACTIVE"},
+                    "t_dead_hist": {"task_id": "t_dead_hist", "account": "pro", "status": "RELEASED"},
+                },
+            }), encoding="utf-8")
+            (state / "missions.json").write_text(json.dumps({
+                "missions": [
+                    {"id": "M-DEAD-H", "status": "VERIFY_PENDING", "attempts": 2, "completed_at": comp},
+                    {"id": "M-LIVE-H", "status": "VERIFY_PENDING", "attempts": 1, "completed_at": comp},
+                    {"id": "M-EXH-H", "status": "VERIFY_PENDING", "attempts": 1, "completed_at": comp},
+                ]
+            }), encoding="utf-8")
+            k_dead = f"M-DEAD-H:2:verify_pending:{comp}"
+            k_live = f"M-LIVE-H:1:verify_pending:{comp}"
+            k_exh = f"M-EXH-H:1:verify_pending:{comp}"
+            (state / "meta_audit_state.json").write_text(json.dumps({
+                "critic_history": {
+                    k_dead: {"task_id": "t_dead_hist", "ts": int(now - 2400), "dispatches": 1},
+                    k_live: {"task_id": "t_live_hist", "ts": int(now - 2400), "dispatches": 1},
+                    k_exh: {"task_id": "t_dead_hist", "ts": int(now - 2400), "dispatches": 3},
+                }
+            }), encoding="utf-8")
+
+            with self._mock_docker_run("gemini-auto-pro\n"):
+                rec = norn_oob_probe.run_probe(repo, state, {"now": now})
+
+            self.assertEqual(rec["remediations"], [{"kind": "critic_reset", "mission_id": "M-DEAD-H", "status": "applied", "attempts": 1}])
+            self.assertTrue((state / ".meta_audit.lock").is_file())
+            hist_after = json.loads((state / "meta_audit_state.json").read_text(encoding="utf-8"))["critic_history"]
+            self.assertEqual(hist_after[k_dead], {"task_id": "", "ts": 0, "dispatches": 1})
+            self.assertEqual(hist_after[k_live]["task_id"], "t_live_hist")
+            self.assertEqual(hist_after[k_exh]["task_id"], "t_dead_hist")
+            by_id = {m["id"]: m for m in json.loads((state / "missions.json").read_text(encoding="utf-8"))["missions"]}
+            self.assertEqual(by_id["M-DEAD-H"]["critic_lock_cleared_at"], _iso(now))
+            self.assertNotIn("critic_lock_cleared_at", by_id["M-LIVE-H"])
+            self.assertNotIn("critic_lock_cleared_at", by_id["M-EXH-H"])
+
+    def test_dormant_quota_reset_current_reset_ts_and_non_numeric_mins(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            state.mkdir()
+            (state / "missions.json").write_text(json.dumps({"missions": []}), encoding="utf-8")
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True,
+                "ts": _iso(now - 60),
+                "accounts": [
+                    {"name": "pro01", "running": False, "dormant": True, "auth_state": "OK", "mins_to_5h_reset": "not-a-number"},
+                    {"name": "pro02", "running": False, "dormant": True, "auth_state": "OK", "mins_to_5h_reset": None},
+                    {"name": "pro03", "running": False, "dormant": True, "auth_state": "OK", "mins_to_5h_reset": "bad"},
+                ],
+            }), encoding="utf-8")
+            (state / "quota_state.json").write_text(json.dumps({
+                "last_usage": {
+                    "pro01": {"current_reset_ts": now - 30},
+                    "pro02": {"current_reset_ts": now + 600},
+                }
+            }), encoding="utf-8")
+
+            started = []
+            orig_run = norn_oob_probe._run_cmd
+
+            def fake_run(cmd, cwd, timeout=10.0):
+                if cmd and cmd[0] == "docker":
+                    return 0, ""
+                if cmd and len(cmd) >= 4 and cmd[0].endswith("gauto") and cmd[1:3] == ["start", "-a"]:
+                    started.append(cmd[3])
+                    return 0, "started"
+                return orig_run(cmd, cwd, timeout)
+
+            with mock.patch.object(norn_oob_probe, "_run_cmd", side_effect=fake_run):
+                rec = norn_oob_probe.run_probe(repo, state, {"now": now})
+
+            self.assertEqual(started, ["pro01"])
+            self.assertEqual(rec["remediations"], [{"kind": "dormant_start", "account": "pro01", "status": "applied", "rc": 0, "attempts": 1}])
+
+    def test_watchdog_state_lock_and_corrupt_json_fail_closed(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            state.mkdir()
+            (state / "missions.json").write_text(json.dumps({"missions": []}), encoding="utf-8")
+            (state / "patrol_status.json").write_text(json.dumps({"ok": True, "ts": _iso(now - 60), "accounts": []}), encoding="utf-8")
+            (state / "tasks.json").write_text(json.dumps({
+                "version": 1, "tasks": {"t_1": {"task_id": "t_1", "account": "pro01", "status": "ACTIVE"}},
+            }), encoding="utf-8")
+
+            # 1) External lock on oob_watchdog_state.lock skips Tier-1 cleanly without losing retry state
+            w_fd = os.open(str(state / "oob_watchdog_state.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(w_fd, fcntl.LOCK_EX)
+                with self._mock_docker_run(""):
+                    rec_lock = norn_oob_probe.run_probe(repo, state, {"now": now, "lock_timeout": 0.08})
+            finally:
+                fcntl.flock(w_fd, fcntl.LOCK_UN)
+                os.close(w_fd)
+            self.assertEqual(rec_lock["action"], "lock_timeout")
+            self.assertEqual(rec_lock["remediations"], [{"kind": "watchdog_state", "status": "lock_timeout"}])
+            self.assertEqual(json.loads((state / "tasks.json").read_text(encoding="utf-8"))["tasks"]["t_1"]["status"], "ACTIVE")
+
+            # 2) Corrupt oob_watchdog_state.json fails closed without resetting retry caps or overwriting file
+            (state / "oob_watchdog_state.json").write_text("{corrupt", encoding="utf-8")
+            with self._mock_docker_run(""):
+                rec_bad = norn_oob_probe.run_probe(repo, state, {"now": now})
+            self.assertEqual(rec_bad["action"], "state_read_error")
+            self.assertEqual(rec_bad["remediations"], [{"kind": "watchdog_state", "status": "state_read_error"}])
+            self.assertEqual((state / "oob_watchdog_state.json").read_text(encoding="utf-8"), "{corrupt")
+            self.assertEqual(json.loads((state / "tasks.json").read_text(encoding="utf-8"))["tasks"]["t_1"]["status"], "ACTIVE")
+
+    def test_append_jsonl_bounded_lock_timeout_and_fsync(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "oob_watchdog.jsonl"
+            with mock.patch.object(os, "fsync", wraps=os.fsync) as spy_fsync:
+                ok = norn_oob_probe.append_jsonl_bounded(log, {"ok": True}, max_lines=5)
+            self.assertTrue(ok)
+            self.assertGreaterEqual(spy_fsync.call_count, 1)
+
+            l_fd = os.open(str(log.with_suffix(".lock")), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(l_fd, fcntl.LOCK_EX)
+                with mock.patch("sys.stderr.write") as spy_err:
+                    ok2 = norn_oob_probe.append_jsonl_bounded(log, {"ok": False}, max_lines=5, timeout=0.05)
+            finally:
+                fcntl.flock(l_fd, fcntl.LOCK_UN)
+                os.close(l_fd)
+            self.assertFalse(ok2)
+            self.assertTrue(any("log lock timeout" in str(c.args[0]) for c in spy_err.call_args_list))
+
 
 if __name__ == "__main__":
     unittest.main()
