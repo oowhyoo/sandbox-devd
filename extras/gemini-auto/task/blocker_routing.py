@@ -85,6 +85,43 @@ def is_human_authority_blocker(reason_or_kind: object, status: object = "") -> b
     return bool(classify_human_authority_blocker(reason_or_kind, status=status))
 
 
+def park_human_authority_repo_blocker(
+    item: dict,
+    blocked: dict,
+    now_iso: str,
+    transitions: Optional[list] = None,
+    dry_run: bool = False,
+) -> bool:
+    """Transition a PENDING mission blocked by a human-authority repo blocker to PARKED_NEEDS_DECISION."""
+    if not isinstance(item, dict) or not isinstance(blocked, dict):
+        return False
+    if str(item.get("status") or "PENDING").strip().upper() != "PENDING":
+        return False
+    reason = str(blocked.get("reason") or "").strip()
+    if not is_human_authority_blocker(reason):
+        return False
+    if not dry_run:
+        item["status"] = "PARKED_NEEDS_DECISION"
+        item["blocker_reason"] = reason
+        item["parked_at"] = now_iso
+        if transitions is not None:
+            transitions.append({"mission_id": str(item.get("id") or "").strip(), "from": "PENDING", "to": "PARKED_NEEDS_DECISION", "reason": reason})
+    return True
+
+
+def resolve_repo_blocked_node(
+    item: dict,
+    blocked: dict,
+    now_iso: str,
+    transitions: Optional[list] = None,
+    dry_run: bool = False,
+) -> Optional[dict]:
+    """Park a human-authority repo-blocked PENDING mission and return the DAG node dict, if any."""
+    if not park_human_authority_repo_blocker(item, blocked, now_iso, transitions, dry_run):
+        return None
+    return {**item, "status": "BLOCKED", "last_halt_reason": blocked.get("reason", "")} if dry_run else item
+
+
 def all_repo_blocks_human_authority(supervised: Optional[Mapping]) -> bool:
     """True when supervised repo_blocked entries are non-empty and all human-authority."""
     if not isinstance(supervised, Mapping):

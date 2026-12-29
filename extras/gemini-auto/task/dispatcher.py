@@ -23,7 +23,7 @@ from account_ctx import list_accounts, read_account_status, resolve_account
 from swarm.lease_client import UnixLeaseClient
 from task.blocker_routing import (
     collect_needs_human_action, compute_blocker_fingerprint, evaluate_fingerprint_dedup,
-    is_human_authority_blocker, record_blocker_fingerprint,
+    record_blocker_fingerprint, resolve_repo_blocked_node as _park_blk,
 )
 from task.silent_friction import record_prompt_health_dispatch
 from task.critic_fanout import dispatch_critic_fanout, filter_wakes_for_critics
@@ -560,7 +560,8 @@ def _apply_plan_dispatches(store: TaskStore, doc: dict, plan: SchedulePlan, cfg:
         skip_out, wt_info, repo_state = guard_worker_repo(doc, mission, store.root)
         skip_out = skip_out or build_worktree_busy_skip(store, doc, mission, wt_info)
         if skip_out is not None:
-            repo_blocked.append(compact_skipped_entry(skip_out))
+            c = compact_skipped_entry(skip_out); repo_blocked.append(c)
+            _park_blk(mission, c, utc_now_iso(), runtime.get("transitions"), cfg.dry_run)
             continue
         _maybe_stagger_dispatch(bool(dispatched), dec.account, seen_accounts, cfg, sleep_fn)
         seen_accounts.add(dec.account)
@@ -568,14 +569,8 @@ def _apply_plan_dispatches(store: TaskStore, doc: dict, plan: SchedulePlan, cfg:
     return dispatched, repo_blocked
 
 
-def _shared_running_repos(missions: Sequence) -> set:
-    return {
-        normalize_repo_key(str(m.get("repo") or ""))
-        for m in missions
-        if isinstance(m, dict)
-        and str(m.get("status") or "").upper() == "IN_PROGRESS"
-        and not m.get("worktree") and not m.get("worktree_path") and not m.get("read_only")
-    }
+def _shared_running_repos(ms: Sequence) -> set:
+    return {normalize_repo_key(str(m.get("repo") or "")) for m in ms if isinstance(m, dict) and str(m.get("status") or "").upper() == "IN_PROGRESS" and not (m.get("worktree") or m.get("worktree_path") or m.get("read_only"))}
 
 
 def _resolve_indexed_item(doc: dict, cfg: dict, item: dict, shared_repos: set) -> tuple:
@@ -590,21 +585,19 @@ def _resolve_indexed_item(doc: dict, cfg: dict, item: dict, shared_repos: set) -
     return item, None
 
 
-def _index_missions_with_repo_guard(doc: dict) -> tuple:
-    missions = doc.get("missions") or []
-    nodes, repo_blocked, cfg, shared = [], [], doc.get("config") or {}, _shared_running_repos(missions)
-    for item in missions:
-        if not isinstance(item, dict):
-            continue
-        eff_item, blocked = _resolve_indexed_item(doc, cfg, item, shared)
-        if blocked is not None:
-            repo_blocked.append(blocked)
-            if is_human_authority_blocker(blocked.get("reason")):
-                nodes.append(mission_from_dict({**item, "status": "BLOCKED", "last_halt_reason": blocked["reason"]}))
-        elif eff_item is not None:
-            nodes.append(mission_from_dict(eff_item))
-    nodes.extend(mission_from_dict(stub) for stub in build_done_id_stubs(doc))
-    return nodes, repo_blocked
+def _index_missions_with_repo_guard(doc: dict, tr=None, dry: bool = False) -> tuple:
+    ms, nodes, blk, cfg, now = doc.get("missions") or [], [], [], doc.get("config") or {}, utc_now_iso()
+    sh = _shared_running_repos(ms)
+    for it in ms:
+        if not isinstance(it, dict): continue
+        eff, b = _resolve_indexed_item(doc, cfg, it, sh)
+        if b is not None:
+            blk.append(b)
+            n = _park_blk(it, b, now, tr, dry)
+            if n is not None: nodes.append(mission_from_dict(n))
+        elif eff is not None: nodes.append(mission_from_dict(eff))
+    nodes.extend(mission_from_dict(s) for s in build_done_id_stubs(doc))
+    return nodes, blk
 
 def _collect_live_accounts(store: TaskStore, conf: DispatcherConfig, client_factory: Callable, now_ts: float, recovery_ctx: Optional[tuple] = None) -> tuple:
     snaps = list_account_snapshots(root=store.root, client_factory=client_factory)
@@ -643,7 +636,8 @@ def _plan_locked_missions(store: TaskStore, conf: DispatcherConfig, runtime: dic
         now_ts = time.time()
         watch_res = evaluate_due_watchers(store.root, doc, now_ts, dry_run=conf.dry_run)
         snaps, accounts, policy, recovered = _collect_live_accounts(store, conf, client_factory, now_ts, (doc, transitions))
-        nodes, repo_blocked = _index_missions_with_repo_guard(doc)
+        runtime["transitions"] = transitions
+        nodes, repo_blocked = _index_missions_with_repo_guard(doc, transitions, conf.dry_run)
         eff = _load_efficiency(store.root) if efficiency is None else efficiency
         plan = plan_dispatch(nodes, accounts, policy=policy, efficiency=eff, now_ts=now_ts)
         dispatched, post_blocked = _apply_plan_dispatches(store, doc, plan, conf, runtime)
