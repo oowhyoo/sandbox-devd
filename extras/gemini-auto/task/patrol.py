@@ -18,6 +18,8 @@ from task.anomalies import (
 from task.exception_wake import (
     collect_exception_triggers,
     prepare_supervision_anomalies,
+    suppress_unconfirmed_harness_tampered,
+    update_repo_harness_tampered_streak,
     wake_exception_handler,
 )
 from task import approval_health as _ah
@@ -531,13 +533,15 @@ def _run_patrol_supervision(store: TaskStore, cfg: dict, state: tuple, client_fa
     supervised = run_mission_tick(store, client_factory=client_factory)
     sentinel_res = filter_sentinel_after_supervision(sentinel_res, supervised)
     epic_gate = reconcile_epics_final_gate(store, opts=cfg.get("epic_opts"), client_factory=client_factory)
-    exc_triggers = collect_exception_triggers(wake_anoms, supervised)
+    tampered_confirmed, _ = update_repo_harness_tampered_streak(store.root, wake_anoms, supervised)
+    eff_anoms, eff_sup = suppress_unconfirmed_harness_tampered(wake_anoms, supervised, tampered_confirmed)
+    exc_triggers = collect_exception_triggers(eff_anoms, eff_sup)
     exception_wake = None
     if exc_triggers:
-        exc_ctx = {"health_anomalies": wake_anoms[:5], "pacing": pacing_summary, "quota_alerts": quota_hits}
+        exc_ctx = {"health_anomalies": eff_anoms[:5], "pacing": pacing_summary, "quota_alerts": quota_hits}
         exception_wake = wake_exception_handler(store, exc_triggers, opts={"context": exc_ctx}, client_factory=client_factory)
     from task.meta_efficacy import has_ready_p0_mission
-    ladder_ctx = {"sentinel": sentinel_res, "supervised": supervised, "wake_anoms": wake_anoms, "reactive_fn": maybe_trigger_reactive_meta_audit}
+    ladder_ctx = {"sentinel": sentinel_res, "supervised": eff_sup, "wake_anoms": eff_anoms, "reactive_fn": maybe_trigger_reactive_meta_audit}
     reactive_meta, mini_observer = run_escalation_ladder(store, ladder_ctx, client_factory=client_factory)
     if has_ready_p0_mission(store.root):
         supervised = run_mission_tick(store, force=True, client_factory=client_factory)

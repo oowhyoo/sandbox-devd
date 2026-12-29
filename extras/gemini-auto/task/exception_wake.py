@@ -21,6 +21,9 @@ DEFAULT_EXCEPTION_COOLDOWN_SEC = 600
 STUCK_WORKER_WAKE_IDLE_SEC = 600
 QUOTA_HOT_STALL_IDLE_SEC = 300
 MAX_STALL_ROTATIONS = 2
+REPO_HARNESS_TAMPERED_REASON = "repo_harness_tampered"
+REPO_HARNESS_TAMPERED_MIN_TICKS = 2
+REPO_HARNESS_TAMPERED_STREAK_KEY = "repo_harness_tampered_streak"
 HARD_ANOMALY_KINDS = frozenset({
     "bridge_ws_disconnected",
     "repo_harness_tampered",
@@ -250,3 +253,45 @@ def wake_exception_handler(store: TaskStore, triggers: Sequence[str], opts: Opti
         "dedup_opts": {"now_ts": now_ts, "cooldown_sec": cooldown, "force": bool(cfg.get("force")), "cooldown_reason": "cooldown_active"},
     }
     return _spawn_locked_exception_wake(store, spec, client_factory)
+
+
+def _supervised_only_harness_tampered(supervised: Optional[dict]) -> bool:
+    if not isinstance(supervised, dict):
+        return False
+    reason = str(supervised.get("reason") or "").strip()
+    if reason == REPO_HARNESS_TAMPERED_REASON:
+        return True
+    if reason != "all_missions_repo_blocked":
+        return False
+    blocked = supervised.get("skipped_blocked") or supervised.get("repo_blocked") or ()
+    dicts = [b for b in blocked if isinstance(b, dict)]
+    return bool(dicts) and all(str(b.get("reason") or "").strip() == REPO_HARNESS_TAMPERED_REASON for b in dicts)
+
+
+def _is_repo_harness_tampered_observed(wake_anoms: Optional[Sequence], supervised: Optional[dict]) -> bool:
+    if _supervised_only_harness_tampered(supervised):
+        return True
+    return any(isinstance(a, dict) and str(a.get("kind") or "").strip() == REPO_HARNESS_TAMPERED_REASON for a in (wake_anoms or ()))
+
+
+def update_repo_harness_tampered_streak(root: pathlib.Path, wake_anoms: Optional[Sequence], supervised: Optional[dict]) -> tuple:
+    """Track consecutive patrol ticks of repo_harness_tampered in dispatcher_state.json; reset when clear."""
+    observed = _is_repo_harness_tampered_observed(wake_anoms, supervised)
+    state_path = pathlib.Path(root) / DISPATCHER_STATE_FILE
+    with _FileLock(state_path.with_name(".dispatcher_state.lock")):
+        state = _read_state(state_path)
+        prev = int(state.get(REPO_HARNESS_TAMPERED_STREAK_KEY) or 0)
+        streak = (prev + 1) if observed else 0
+        if streak != prev or (observed and REPO_HARNESS_TAMPERED_STREAK_KEY not in state):
+            state[REPO_HARNESS_TAMPERED_STREAK_KEY] = streak
+            write_json_atomic(state_path, state)
+    return streak >= REPO_HARNESS_TAMPERED_MIN_TICKS, streak
+
+
+def suppress_unconfirmed_harness_tampered(wake_anoms: list, supervised: Optional[dict], confirmed: bool) -> tuple:
+    """Return copies of (wake_anoms, supervised) with repo_harness_tampered stripped until confirmed."""
+    if confirmed:
+        return wake_anoms, supervised
+    filtered_anoms = [a for a in wake_anoms if not (isinstance(a, dict) and str(a.get("kind") or "").strip() == REPO_HARNESS_TAMPERED_REASON)]
+    eff_sup = {**supervised, "reason": "", "suppressed_reason": REPO_HARNESS_TAMPERED_REASON} if _supervised_only_harness_tampered(supervised) else supervised
+    return filtered_anoms, eff_sup
