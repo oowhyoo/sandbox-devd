@@ -12,7 +12,7 @@
   let activeTurnSeq = prevTurn ? prevTurn.turnSeq : 0;
   let baselineRespCount = prevTurn ? prevTurn.baselineRespCount : 0;
 
-  function extractLatestResponse(limit = 8192) {
+  function extractLatestResponse(limit = 65536) {
     const resps = document.querySelectorAll('model-response');
     if (!resps.length) return '';
     const last = resps[resps.length - 1];

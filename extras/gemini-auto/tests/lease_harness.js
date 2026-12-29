@@ -786,5 +786,15 @@ runHarnessTests([
     assert(errCaught && errCaught.httpStatus === 409 && errCaught.code === 'ERR_LEASE_URL_MISMATCH', 'Expected 409 ERR_LEASE_URL_MISMATCH on drifted new tab');
     assert.strictEqual(h.sentTabMessages.filter((m) => m.msg?.type === 'LEASE_ACTUATE_TURN').length, 0, 'Must never actuate drifted create tab');
     assert(h.diags.some((d) => d.kind === 'wrong_session_inject_blocked'), 'Must emit wrong_session_inject_blocked diag');
+  }],
+  ['compute_lease_status_blocks_bare_app_or_empty_response', async function testAntiFalseComplete() {
+    const h = createLeaseHarness(), c = await h.leaseCtl.handleRpc('create_lease', { prompt: 'T1', model: 'neon' }), lid = c.data.lease_id, tid = Number(c.data.target_id), canon = c.data.chat_url;
+    h.poolRecs.set(tid, { url: canon, turnSeq: 1, phase: 'RUNNING', respCount: 0, isGenerating: true, anyPendingCard: false, activeStreams: new Set(['s1']), lastClickTs: 0, latestResponse: '' });
+    h.leaseCtl.onLeaseReport(tid, h.poolRecs.get(tid)); h.advance(2000);
+    const base = { turnSeq: 1, phase: 'COMPLETED', isGenerating: false, anyPendingCard: false, activeStreams: new Set(), lastClickTs: 0 };
+    const tab = h.tabs.find((x) => x.id === tid); tab.url = 'https://gemini.google.com/app'; h.poolRecs.set(tid, { ...base, url: tab.url, respCount: 0, latestResponse: '' });
+    assert.notStrictEqual((await h.leaseCtl.handleRpc('get_lease', { lease_id: lid })).data.lease.status, 'TURN_COMPLETED', 'Bare /app empty response must not complete');
+    tab.url = canon; h.poolRecs.set(tid, { ...base, url: canon, respCount: 0, latestResponse: '   ' }); assert.notStrictEqual((await h.leaseCtl.handleRpc('get_lease', { lease_id: lid })).data.lease.status, 'TURN_COMPLETED', 'Empty response at baseline must not complete');
+    tab.url = 'https://gemini.google.com/app/other9999'; h.poolRecs.set(tid, { ...base, url: tab.url, respCount: 1, latestResponse: 'Wrong' }); assert.notStrictEqual((await h.leaseCtl.handleRpc('get_lease', { lease_id: lid })).data.lease.status, 'TURN_COMPLETED', 'Mismatched chat URL must not complete');
   }]
 ]);

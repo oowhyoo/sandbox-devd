@@ -62,7 +62,8 @@ function createContentLeaseEnv({
   onComposerKeydown = null,
   hasStopButton = false,
   stopButtonTier1 = null,
-  stopButtonTier2 = null
+  stopButtonTier2 = null,
+  latestModelResponse = null
 } = {}) {
   const ce = hasComposer ? createFakeElement('div') : null;
   const execCalls = [];
@@ -144,7 +145,10 @@ function createContentLeaseEnv({
       return null;
     },
     querySelectorAll(sel) {
-      if (sel === 'model-response') return new Array(state.respCount).fill({});
+      if (sel === 'model-response') {
+        if (latestModelResponse) return [latestModelResponse];
+        return new Array(state.respCount).fill({});
+      }
       return [];
     },
     createDocumentFragment() {
@@ -422,5 +426,13 @@ runHarnessTests([
     assert.strictEqual(res.code, 'ERR_LEASE_URL_MISMATCH');
     assert.strictEqual(env.state.submitClicks, 0, 'Must never click submit when bare /app is required');
     assert.strictEqual(env.ce.textContent, '', 'Must never fill composer when bare /app is required');
+  }],
+  ['extract_latest_response_supports_64k_limit', async function testExtractLatestResponse64kLimit() {
+    const longText = 'x'.repeat(20000);
+    const body = { cloneNode: () => ({ querySelectorAll: () => [], textContent: longText }) };
+    const latestModelResponse = { querySelector: () => body };
+    const env = createContentLeaseEnv({ latestModelResponse });
+    const out = env.ctl.extractLatestResponse();
+    assert.strictEqual(out.length, 20000, 'extractLatestResponse default limit must not truncate 20000 chars at 8192');
   }]
 ]);

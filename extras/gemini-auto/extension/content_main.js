@@ -287,7 +287,7 @@
       anyPendingCard: act.hasPendingCard, phase: pt.phase,
       turnSeq: ts.turnSeq, baselineRespCount: ts.baselineRespCount,
       respCount: responses.length, respLen: lastResp ? (lastResp.textContent || '').length : 0,
-      latestResponse: leaseCtl ? leaseCtl.extractLatestResponse(8192) : '',
+      latestResponse: leaseCtl ? leaseCtl.extractLatestResponse(65536) : '',
       lastMutTs: lastChatMutTs, sidenavOpen: core.isSidenavOpen(),
       sidebarLinks: isPassiveGuardActive() ? collectSidebarLinks() : []
     };
