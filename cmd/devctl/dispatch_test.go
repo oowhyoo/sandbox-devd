@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRewriteLeadingCWDSubcommand(t *testing.T) {
@@ -269,5 +270,62 @@ func TestBuildReadQueryRejectsOffsetLineConflict(t *testing.T) {
 		if _, err := buildReadQuery(tc); err == nil {
 			t.Fatalf("expected conflict error for %+v", tc)
 		}
+	}
+}
+
+func TestStatusHelpAndRoutesOutputAndTotalOutageSingleLine(t *testing.T) {
+	code, out, errOut := captureDispatchOutput(t, []string{"status", "--help"})
+	if code != 0 || !strings.Contains(out, "--routes") || errOut != "" {
+		t.Fatalf("status --help: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Spin up in-process poolDaemon against two dead TCP ports to verify total outage output & status --routes.
+	dead1 := closedLocalURL(t)
+	dead2 := closedLocalURL(t)
+	cfgFile := t.TempDir() + "/client.json"
+	rawCfg := `{"base_url":"` + dead1 + `","fallback_urls":["` + dead2 + `"],"token":"tok"}`
+	if err := os.WriteFile(cfgFile, []byte(rawCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	sdir := t.TempDir()
+	t.Setenv("DEVCTL_CONFIG", cfgFile)
+	t.Setenv("DEVCTL_STATE_DIR", sdir)
+	t.Setenv("DEVCTL_NO_SELF_UPDATE", "1")
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+
+	doneCh := make(chan int, 1)
+	go func() { doneCh <- runPoolDaemon() }()
+	waitForPoolPing(t, 2*time.Second)
+	t.Cleanup(func() {
+		_ = stopPoolDaemon()
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	// 1. Total outage across 2 paths emits single concise stderr line and exits 1.
+	codeOutage, stdOut, stdErr := captureDispatchOutput(t, []string{"--", "echo", "hi"})
+	if codeOutage != 1 {
+		t.Fatalf("total outage exit code = %d, want 1 (stderr=%q)", codeOutage, stdErr)
+	}
+	if stdOut != "" {
+		t.Fatalf("expected empty stdout on outage, got %q", stdOut)
+	}
+	wantLine := "devctl: unreachable across 2 paths (last: network)"
+	if strings.TrimSpace(stdErr) != wantLine {
+		t.Fatalf("total outage stderr = %q, want single line %q", strings.TrimSpace(stdErr), wantLine)
+	}
+
+	// 2. devctl status --routes prints route table even when health fails, and exits 1.
+	codeRoutes, routesOut, routesErr := captureDispatchOutput(t, []string{"status", "--routes"})
+	if codeRoutes != 1 {
+		t.Fatalf("status --routes on outage exit = %d, want 1", codeRoutes)
+	}
+	if strings.TrimSpace(routesErr) != wantLine {
+		t.Fatalf("status --routes stderr = %q, want %q", strings.TrimSpace(routesErr), wantLine)
+	}
+	if !strings.Contains(routesOut, dead1) || !strings.Contains(routesOut, dead2) || !strings.Contains(routesOut, "EWMA_MS") {
+		t.Fatalf("expected routes table on stdout, got %q", routesOut)
 	}
 }

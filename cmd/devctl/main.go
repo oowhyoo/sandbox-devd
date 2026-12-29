@@ -24,7 +24,7 @@ Subcommands:
 Run 'devctl <subcommand> --help' for subcommand flags.`
 
 var subHelpText = map[string]string{
-	"status":     "Usage: devctl status",
+	"status":     "Usage: devctl status [--routes]",
 	"push":       "Usage: devctl [-C DIR] push [--include-all] <local_path> <remote_path> [--mode OCTAL]\n(Directory pushes exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
 	"pull":       "Usage: devctl [-C DIR] pull [--include-all] <remote_path>... <local_path>\n(Directory pulls exclude .git, node_modules, __pycache__, .venv, target unless --include-all)",
 	"read_file":  "Usage: devctl [-C DIR] read_file <remote_path> [--start-line N] [--end-line M] [--lines A:B] [--offset BYTES] [--wait SEC] [-N|--no-numbers]",
@@ -171,7 +171,7 @@ func peelLeadingCWD(argv []string) (string, []string, bool) {
 }
 
 var namedDispatchers = map[string]func([]string) int{
-	"status":     func(_ []string) int { return cmdStatus() },
+	"status":     cmdStatus,
 	"push":       cmdPush,
 	"pull":       cmdPull,
 	"job":        cmdJob,

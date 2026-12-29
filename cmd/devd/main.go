@@ -203,14 +203,11 @@ func runServe(args []string) error {
 	}
 	fmt.Printf("LISTENING %s\n", ln.Addr().String())
 	rec := audit.NewRecorder(audit.DefaultLogPath(), clientembed.ServerVersion)
-	mux, err := buildMux(guard, jobMgr)
+	mux, err := buildMux(guard, jobMgr, cfg.IngressURLs)
 	if err != nil {
 		return err
 	}
-	onDenial := func(d auth.DenialEvent) {
-		rec.RecordAuthDenied(d.Status, d.Reason, d.PathClass, d.ClientIP)
-	}
-	handler := stripDevdPrefix(auth.MiddlewareWithAudit(verifier, onDenial, rec.Middleware(mux)))
+	handler := buildHTTPHandler(mux, verifier, rec)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -219,7 +216,33 @@ func runServe(args []string) error {
 	return srv.Serve(ln)
 }
 
-func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) (http.Handler, error) {
+func buildHTTPHandler(mux http.Handler, verifier *auth.DynamicVerifier, rec *audit.Recorder) http.Handler {
+	onDenial := func(d auth.DenialEvent) {
+		rec.RecordAuthDenied(d.Status, d.Reason, d.PathClass, d.ClientIP)
+	}
+	authed := auth.MiddlewareWithAudit(verifier, onDenial, rec.Middleware(mux))
+	return stripDevdPrefix(withUnauthHealthz(authed))
+}
+
+func withUnauthHealthz(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				auth.WriteError(w, http.StatusMethodNotAllowed, "ERR_METHOD_NOT_ALLOWED", "method not allowed")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte("{\"ok\":true}\n"))
+			}
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager, ingressURLs []string) (http.Handler, error) {
 	mux := http.NewServeMux()
 	art := artifacts.NewHandler(guard)
 	spillDir := runner.DefaultSpillDir()
@@ -232,7 +255,7 @@ func buildMux(guard *pathguard.Guard, jobMgr *jobs.Manager) (http.Handler, error
 	runs := runner.NewHandlerWithSpillDir(guard, spillDir)
 	jb := jobs.NewHandler(jobMgr)
 	pt := patch.NewHandlerWithSpillDir(guard, spillDir)
-	mux.HandleFunc("GET /v1/health", clientembed.HandleHealth)
+	mux.HandleFunc("GET /v1/health", clientembed.NewHealthHandler(ingressURLs))
 	mux.HandleFunc("GET /v1/client", clientembed.HandleClient)
 	mux.HandleFunc("PUT /v1/artifacts", art.HandlePut)
 	mux.HandleFunc("GET /v1/artifacts", art.HandleGet)

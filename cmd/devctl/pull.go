@@ -102,6 +102,10 @@ func pullOneArtifact(remotePath, localPath string, includeAll bool) int {
 			recordCompletedTiming("pull", dialMS)
 		}
 	}()
+	if outageErr := checkTotalOutageResp(resp); outageErr != nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return writeCLIError("devctl pull", outageErr)
+	}
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(resp.Body)
 		fmt.Fprintf(os.Stderr, "devctl pull: HTTP %d: %s\n", resp.StatusCode, string(errBody))

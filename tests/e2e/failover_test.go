@@ -22,6 +22,7 @@ type failoverEnv struct {
 	cfgPath    string
 	stateDir   string
 	workDir    string
+	extraEnv   []string
 }
 
 func initServerWithRoot(t *testing.T, bin, srvDir string) (string, string) {
@@ -86,9 +87,31 @@ func setupFailoverEnv(t *testing.T, primaryURL, fallbackURL, tok string) failove
 	return setupMultiFailoverEnv(t, primaryURL, []string{fallbackURL}, fallbackURL, tok)
 }
 
+func (e failoverEnv) buildEnv() []string {
+	base := append(os.Environ(), "DEVCTL_CONFIG="+e.cfgPath, "DEVCTL_STATE_DIR="+e.stateDir)
+	return append(base, e.extraEnv...)
+}
+
+func (e failoverEnv) runSplit(args ...string) (int, string, string) {
+	cmd := exec.Command(e.devctlPath, args...)
+	cmd.Env = e.buildEnv()
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		code = 1
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		}
+	}
+	return code, outBuf.String(), errBuf.String()
+}
+
 func (e failoverEnv) runIgnoringErr(args ...string) string {
 	cmd := exec.Command(e.devctlPath, args...)
-	cmd.Env = append(os.Environ(), "DEVCTL_CONFIG="+e.cfgPath, "DEVCTL_STATE_DIR="+e.stateDir)
+	cmd.Env = e.buildEnv()
 	out, _ := cmd.CombinedOutput()
 	return string(out)
 }
@@ -96,7 +119,7 @@ func (e failoverEnv) runIgnoringErr(args ...string) string {
 func (e failoverEnv) mustRun(t *testing.T, args ...string) string {
 	t.Helper()
 	cmd := exec.Command(e.devctlPath, args...)
-	cmd.Env = append(os.Environ(), "DEVCTL_CONFIG="+e.cfgPath, "DEVCTL_STATE_DIR="+e.stateDir)
+	cmd.Env = e.buildEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("devctl %v failed: %v\n%s", args, err, string(out))
@@ -139,11 +162,20 @@ func newHeaderInspectingProxy(t *testing.T, targetURL string) (*httptest.Server,
 func TestFailoverStickyCooldownAndRecovery(t *testing.T) {
 	bin := buildDevdBinary(t)
 	srvDir := t.TempDir()
-	fallbackURL, tok := initServerWithRoot(t, bin, srvDir)
+	liveOriginURL, tok := initServerWithRoot(t, bin, srvDir)
 
 	var primaryHealthy atomic.Bool
 	var primaryHits atomic.Int32
-	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			if !primaryHealthy.Load() {
+				w.WriteHeader(522)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{\"ok\":true}\n"))
+			return
+		}
 		primaryHits.Add(1)
 		if !primaryHealthy.Load() {
 			w.WriteHeader(522)
@@ -155,15 +187,29 @@ func TestFailoverStickyCooldownAndRecovery(t *testing.T) {
 	}))
 	defer primarySrv.Close()
 
-	env := setupFailoverEnv(t, primarySrv.URL, fallbackURL, tok)
+	parsedOrigin, _ := url.Parse(liveOriginURL)
+	originProxy := httputil.NewSingleHostReverseProxy(parsedOrigin)
+	var fallbackHealthy atomic.Bool
+	fallbackHealthy.Store(true)
+	fallbackEdge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !fallbackHealthy.Load() {
+			w.WriteHeader(530)
+			return
+		}
+		originProxy.ServeHTTP(w, r)
+	}))
+	defer fallbackEdge.Close()
+
+	env := setupMultiFailoverEnv(t, primarySrv.URL, []string{fallbackEdge.URL}, liveOriginURL, tok)
+	env.extraEnv = []string{"DEVCTL_BREAKER_BASE_MS=250"}
 
 	statusOut := env.mustRun(t, "status")
-	if !strings.Contains(statusOut, "endpoint="+fallbackURL) {
+	if !strings.Contains(statusOut, "endpoint="+fallbackEdge.URL) {
 		t.Fatalf("expected fallback endpoint in status, got: %s", statusOut)
 	}
 	hitsAfterFirst := primaryHits.Load()
 	if hitsAfterFirst == 0 {
-		t.Fatalf("expected primary to be probed initially")
+		t.Fatalf("expected primary to be tried initially")
 	}
 
 	execOut := env.mustRun(t, "--cwd", srvDir, "--", "echo", "via-fallback")
@@ -171,7 +217,7 @@ func TestFailoverStickyCooldownAndRecovery(t *testing.T) {
 		t.Fatalf("unexpected exec output: %q", execOut)
 	}
 	if got := primaryHits.Load(); got != hitsAfterFirst {
-		t.Fatalf("expected sticky cooldown to skip primary (hits=%d, want %d)", got, hitsAfterFirst)
+		t.Fatalf("expected sticky Route Scorer to skip degraded primary (hits=%d, want %d)", got, hitsAfterFirst)
 	}
 
 	srcFile := filepath.Join(env.workDir, "sample.txt")
@@ -181,11 +227,20 @@ func TestFailoverStickyCooldownAndRecovery(t *testing.T) {
 	pulledFile := filepath.Join(env.workDir, "pulled.txt")
 	env.mustRun(t, "pull", remoteTarget, pulledFile)
 
+	// ADR-006: failover_cooldown_sec=1.0 is parsed without error, and active healthy fallback
+	// MUST NOT blindly snap back to base_url merely because 1.2s elapsed.
 	primaryHealthy.Store(true)
 	time.Sleep(1200 * time.Millisecond)
+	stickyOut := env.mustRun(t, "status")
+	if !strings.Contains(stickyOut, "endpoint="+fallbackEdge.URL) {
+		t.Fatalf("expected zero blind snap-back while fallback remains healthy, got: %s", stickyOut)
+	}
+
+	// Once fallback edge degrades (530), Route Scorer switches back to recovered primary.
+	fallbackHealthy.Store(false)
 	recoveredOut := env.mustRun(t, "status")
 	if !strings.Contains(recoveredOut, "0.1.0-primary") || !strings.Contains(recoveredOut, "endpoint="+primarySrv.URL) {
-		t.Fatalf("expected recovery to primary endpoint, got: %s", recoveredOut)
+		t.Fatalf("expected recovery to primary endpoint when fallback degrades, got: %s", recoveredOut)
 	}
 }
 
@@ -210,7 +265,7 @@ func TestReplayableStreamPushFailoverAcrossThreeEndpoints(t *testing.T) {
 
 	dead1, dead1Hits := newStatusStubServer(522, "origin timed out")
 	defer dead1.Close()
-	dead2, dead2Hits := newStatusStubServer(http.StatusServiceUnavailable, "backend unavailable")
+	dead2, dead2Hits := newStatusStubServer(530, "origin unreachable")
 	defer dead2.Close()
 	liveProxy, liveHits, leakedHdrs := newHeaderInspectingProxy(t, liveURL)
 	defer liveProxy.Close()

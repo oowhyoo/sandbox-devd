@@ -476,3 +476,37 @@ func TestHandleHealth(t *testing.T) {
 		}
 	}
 }
+
+func TestNewHealthHandlerIngressURLs(t *testing.T) {
+	t.Setenv("DEVD_CLIENT_BIN", "")
+
+	// Empty ingressURLs must omit ingress_urls in JSON.
+	recEmpty := httptest.NewRecorder()
+	NewHealthHandler(nil)(recEmpty, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	if recEmpty.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recEmpty.Code)
+	}
+	var rawEmpty map[string]any
+	if err := json.Unmarshal(recEmpty.Body.Bytes(), &rawEmpty); err != nil {
+		t.Fatalf("unmarshal empty health: %v", err)
+	}
+	if _, exists := rawEmpty["ingress_urls"]; exists {
+		t.Fatalf("expected ingress_urls omitted when empty, got %v", rawEmpty["ingress_urls"])
+	}
+
+	// Configured ingressURLs must serialize cleanly and clone input slice defensively.
+	src := []string{"https://a.example.com/devd", "https://b.example.com:2053"}
+	h := NewHealthHandler(src)
+	src[0] = "https://mutated.example.com"
+
+	rec := httptest.NewRecorder()
+	h(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	var resp HealthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal health: %v", err)
+	}
+	want := []string{"https://a.example.com/devd", "https://b.example.com:2053"}
+	if !slices.Equal(resp.IngressURLs, want) {
+		t.Fatalf("IngressURLs = %v, want %v", resp.IngressURLs, want)
+	}
+}

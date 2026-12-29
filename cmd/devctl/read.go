@@ -49,8 +49,7 @@ func cmdReadFile(args []string) int {
 	}
 	status, body, err := fetchReadWithWait(q, opts.waitSec)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl read_file: %v\n", err)
-		return 1
+		return writeCLIError("devctl read_file", err)
 	}
 	return printReadResult(status, body, "read_file", false)
 }

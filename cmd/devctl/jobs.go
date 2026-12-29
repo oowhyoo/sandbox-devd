@@ -64,8 +64,7 @@ func jobStart(args []string) int {
 func startJobFromSpec(spec taskSpec, wait bool) int {
 	status, raw, _, err := poolJSONRequestWithOp(http.MethodPost, "/v1/jobs", spec, "job-start")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl job start: %v\n", err)
-		return 1
+		return writeCLIError("devctl job start", err)
 	}
 	var doc struct {
 		JobID string `json:"job_id"`
@@ -84,8 +83,7 @@ func startJobFromSpec(spec taskSpec, wait bool) int {
 func jobList() int {
 	status, raw, _, err := poolJSONRequestWithOp(http.MethodGet, "/v1/jobs", nil, "job-list")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl job list: %v\n", err)
-		return 1
+		return writeCLIError("devctl job list", err)
 	}
 	var doc struct {
 		Jobs []struct {
@@ -262,8 +260,7 @@ func streamJobLogs(jobID string, follow bool, timeoutSec int, errPrefix string) 
 		poll = true
 		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff, op)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s (%s): %v\n", errPrefix, jobID, err)
-			return 1
+			return writeCLIError(fmt.Sprintf("%s (%s)", errPrefix, jobID), err)
 		}
 		hasMore := writeJobChunks(snap.StdoutB64, snap.StderrB64)
 		outOff = snap.NextStdoutOffset
@@ -292,8 +289,7 @@ func waitJobWithTail(jobID string, timeoutSec, tailLines int) int {
 		poll = true
 		snap, err := fetchJobLogSnapshot(jobID, outOff, errOff, op)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "devctl job wait (%s): %v\n", jobID, err)
-			return 1
+			return writeCLIError(fmt.Sprintf("devctl job wait (%s)", jobID), err)
 		}
 		hasMore := false
 		if b := decodeB64(snap.StdoutB64); len(b) > 0 {
@@ -412,8 +408,7 @@ func jobCancel(args []string) int {
 	}
 	status, raw, _, err := poolJSONRequestWithOp(http.MethodDelete, "/v1/jobs/"+args[0], nil, "job-cancel")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl job cancel: %v\n", err)
-		return 1
+		return writeCLIError("devctl job cancel", err)
 	}
 	var doc struct {
 		JobID string `json:"job_id"`

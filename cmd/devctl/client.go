@@ -296,5 +296,8 @@ func poolJSONRequestWithOp(method, path string, payload any, op string) (int, []
 	if recordTiming {
 		recordCompletedTiming(op, dialMS)
 	}
+	if outageErr := checkTotalOutageResp(resp); outageErr != nil {
+		return 0, nil, "", outageErr
+	}
 	return resp.StatusCode, respBytes, resp.Header.Get("X-Devctl-Endpoint"), err
 }

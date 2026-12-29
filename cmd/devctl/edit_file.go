@@ -68,8 +68,7 @@ func cmdEditFile(args []string) int {
 	}
 	status, body, _, err := poolJSONRequestWithOp(http.MethodPost, "/v1/edit", req, "edit_file")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl edit_file: %v\n", err)
-		return 1
+		return writeCLIError("devctl edit_file", err)
 	}
 	return printEditResult(status, body, opts.dryRun)
 }

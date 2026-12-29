@@ -88,10 +88,6 @@ func sockPath() string {
 	return tempScopedSockPath(configPath())
 }
 
-func endpointCachePath() string {
-	return filepath.Join(stateDir(), "endpoint.json")
-}
-
 func remoteHomeCachePath() string {
 	return filepath.Join(stateDir(), "remote_home.txt")
 }
@@ -141,48 +137,6 @@ func resolveCooldownSec(cfgVal *float64) float64 {
 	return defaultCooldownSec
 }
 
-type endpointCacheDoc struct {
-	URL   string  `json:"url"`
-	Until float64 `json:"until"`
-}
-
-func orderedEndpoints(cfg *ClientConfig) []string {
-	if len(cfg.URLs) <= 1 {
-		return append([]string(nil), cfg.URLs...)
-	}
-	raw, err := os.ReadFile(endpointCachePath())
-	if err != nil {
-		return append([]string(nil), cfg.URLs...)
-	}
-	var doc endpointCacheDoc
-	nowSec := float64(time.Now().UnixNano()) / 1e9
-	if json.Unmarshal(raw, &doc) != nil || doc.URL == "" || nowSec >= doc.Until {
-		return append([]string(nil), cfg.URLs...)
-	}
-	return promoteEndpoint(cfg.URLs, doc.URL)
-}
-
-func promoteEndpoint(urls []string, active string) []string {
-	found := false
-	for _, u := range urls {
-		if u == active {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return append([]string(nil), urls...)
-	}
-	out := make([]string, 0, len(urls))
-	out = append(out, active)
-	for _, u := range urls {
-		if u != active {
-			out = append(out, u)
-		}
-	}
-	return out
-}
-
 func writeFileAtomic(path string, data []byte, perm os.FileMode) {
 	dir := filepath.Dir(path)
 	if os.MkdirAll(dir, 0o700) != nil {
@@ -203,21 +157,6 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) {
 	_ = os.Chmod(tmpName, perm)
 	if os.Rename(tmpName, path) != nil {
 		_ = os.Remove(tmpName)
-	}
-}
-
-func recordActiveEndpoint(cfg *ClientConfig, url string) {
-	if len(cfg.URLs) <= 1 {
-		return
-	}
-	cpath := endpointCachePath()
-	if url == cfg.BaseURL {
-		_ = os.Remove(cpath)
-		return
-	}
-	until := float64(time.Now().UnixNano())/1e9 + cfg.CooldownSec
-	if raw, err := json.Marshal(endpointCacheDoc{URL: url, Until: until}); err == nil {
-		writeFileAtomic(cpath, raw, 0o600)
 	}
 }
 

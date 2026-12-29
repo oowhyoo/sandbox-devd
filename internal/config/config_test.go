@@ -254,3 +254,78 @@ func TestValidateAndListenAddr(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateIngressURLs(t *testing.T) {
+	validSecret, err := GenerateSecretHex()
+	if err != nil {
+		t.Fatalf("GenerateSecretHex() error = %v", err)
+	}
+	roots := []string{t.TempDir()}
+
+	t.Run("normalizes valid https ingress_urls and omits when empty", func(t *testing.T) {
+		emptyCfg := &Config{Listen: DefaultListen, HMACSecretHex: validSecret, AllowedRoots: roots}
+		if err := Validate(emptyCfg, false); err != nil {
+			t.Fatalf("Validate(empty ingress_urls) err = %v", err)
+		}
+		rawEmpty, _ := json.Marshal(emptyCfg)
+		if strings.Contains(string(rawEmpty), "ingress_urls") {
+			t.Fatalf("expected ingress_urls omitted when empty, got %s", string(rawEmpty))
+		}
+
+		cfg := &Config{
+			Listen:        DefaultListen,
+			HMACSecretHex: validSecret,
+			AllowedRoots:  roots,
+			IngressURLs: []string{
+				" HTTPS://node.tailnet.ts.net/devd/ ",
+				"https://edge.example.com:2053/",
+				"https://node.tailnet.ts.net/devd",
+			},
+		}
+		if err := Validate(cfg, false); err != nil {
+			t.Fatalf("Validate(valid ingress_urls) err = %v", err)
+		}
+		want := []string{"https://node.tailnet.ts.net/devd", "https://edge.example.com:2053"}
+		if len(cfg.IngressURLs) != len(want) || cfg.IngressURLs[0] != want[0] || cfg.IngressURLs[1] != want[1] {
+			t.Fatalf("normalized IngressURLs = %v, want %v", cfg.IngressURLs, want)
+		}
+	})
+
+	badCases := []struct {
+		name string
+		urls []string
+	}{
+		{"http scheme rejected", []string{"http://edge.example.com"}},
+		{"http loopback rejected", []string{"http://127.0.0.1:19443"}},
+		{"empty entry", []string{""}},
+		{"missing host", []string{"https:///devd"}},
+		{"port without host", []string{"https://:443/devd"}},
+		{"opaque url", []string{"https:edge.example.com"}},
+		{"userinfo forbidden", []string{"https://user:pass@edge.example.com"}},
+		{"query forbidden", []string{"https://edge.example.com/devd?x=1"}},
+		{"bare question mark forbidden", []string{"https://edge.example.com/devd?"}},
+		{"fragment forbidden", []string{"https://edge.example.com/devd#frag"}},
+		{"bare hash forbidden", []string{"https://edge.example.com/devd#"}},
+		{"exceeds 256 bytes", []string{"https://edge.example.com/" + strings.Repeat("a", 240)}},
+		{"exceeds 16 unique entries", func() []string {
+			out := make([]string, 17)
+			for i := range out {
+				out[i] = "https://edge-" + string(rune('a'+i)) + ".example.com"
+			}
+			return out
+		}()},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{
+				Listen:        DefaultListen,
+				HMACSecretHex: validSecret,
+				AllowedRoots:  roots,
+				IngressURLs:   tc.urls,
+			}
+			if err := Validate(cfg, false); err == nil {
+				t.Fatalf("expected error for %s (%v), got nil", tc.name, tc.urls)
+			}
+		})
+	}
+}

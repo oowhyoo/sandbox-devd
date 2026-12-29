@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 	"time"
 )
 
@@ -29,31 +30,38 @@ type taskSpec struct {
 	MaxOutputBytes *int              `json:"max_output_bytes,omitempty"`
 }
 
-func cmdStatus() int {
-	status, raw, ep, err := poolJSONRequestWithOp(http.MethodGet, "/v1/health?"+clientTargetQuery(), nil, "status")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl: %v\n", err)
-		return 1
+func parseStatusArgs(args []string) (bool, error) {
+	showRoutes := false
+	for _, a := range args {
+		if a == "--routes" {
+			showRoutes = true
+			continue
+		}
+		return false, fmt.Errorf("unknown option %q", a)
 	}
-	if status != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "devctl: HTTP %d: %s\n", status, string(raw))
-		return 1
-	}
+	return showRoutes, nil
+}
+
+func printStatusHealthLine(raw []byte, ep string) int {
 	var doc struct {
-		ServerVersion  string `json:"server_version"`
-		OS             string `json:"os"`
-		Arch           string `json:"arch"`
-		User           string `json:"user"`
-		Hostname       string `json:"hostname"`
-		DefaultCWD     string `json:"default_cwd"`
-		TokenExpiresAt *int64 `json:"token_expires_at"`
-		ClientSHA256   string `json:"client_sha256"`
+		ServerVersion  string   `json:"server_version"`
+		OS             string   `json:"os"`
+		Arch           string   `json:"arch"`
+		User           string   `json:"user"`
+		Hostname       string   `json:"hostname"`
+		DefaultCWD     string   `json:"default_cwd"`
+		TokenExpiresAt *int64   `json:"token_expires_at"`
+		ClientSHA256   string   `json:"client_sha256"`
+		IngressURLs    []string `json:"ingress_urls"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		fmt.Fprintf(os.Stderr, "devctl: invalid health json: %v\n", err)
 		return 1
 	}
 	saveRemoteHome(doc.DefaultCWD)
+	if len(doc.IngressURLs) > 0 {
+		saveAdvertisedIngressCache(doc.IngressURLs, time.Now())
+	}
 	updated, updErr := selfUpdateFromPool(doc.ClientSHA256)
 	if updErr != nil {
 		fmt.Fprintf(os.Stderr, "devctl: self-update skipped: %v\n", updErr)
@@ -78,6 +86,58 @@ func cmdStatus() int {
 	fmt.Printf("ok=true server_version=%s client_version=%s%s user=%s@%s cwd=%s ttl_remaining=%s%s%s\n",
 		doc.ServerVersion, clientVersion, osField, doc.User, doc.Hostname, doc.DefaultCWD, ttlStr, epSuffix, updSuffix)
 	return 0
+}
+
+func printDaemonRoutesTable() {
+	if ensurePoolDaemon() != nil {
+		return
+	}
+	resp, err := newUnixPoolClient(5 * time.Second).Get("http://unix/_daemon/routes")
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var snap RoutesResponse
+	if json.NewDecoder(resp.Body).Decode(&snap) != nil {
+		return
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "ACTIVE\tSTATE\tSOURCE\tEWMA_MS\tFAILS\tCOOLDOWN_MS\tURL")
+	for _, r := range snap.Routes {
+		mark := ""
+		if r.Active {
+			mark = "*"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t%s\n",
+			mark, r.State, r.Source, r.EWMAMS, r.ConsecFailures, r.CooldownRemMS, r.URL)
+	}
+	_ = tw.Flush()
+}
+
+func cmdStatus(args []string) int {
+	showRoutes, err := parseStatusArgs(args)
+	if err != nil {
+		recordClientFailure("status", errCatCLIUsage)
+		fmt.Fprintf(os.Stderr, "devctl status: %v\n", err)
+		return 2
+	}
+	status, raw, ep, reqErr := poolJSONRequestWithOp(http.MethodGet, "/v1/health?"+clientTargetQuery(), nil, "status")
+	exitCode := 0
+	if reqErr != nil {
+		exitCode = writeCLIError("devctl", reqErr)
+	} else if status != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "devctl: HTTP %d: %s\n", status, strings.TrimSpace(string(raw)))
+		exitCode = 1
+	} else {
+		exitCode = printStatusHealthLine(raw, ep)
+	}
+	if showRoutes {
+		printDaemonRoutesTable()
+	}
+	return exitCode
 }
 
 func takeOptVal(args []string, idx int, flagName string) (string, int, error) {
@@ -387,9 +447,13 @@ func streamRunSpec(spec taskSpec, legacyExec bool) int {
 			recordCompletedTiming(op, dialMS)
 		}
 	}()
+	if outageErr := checkTotalOutageResp(resp); outageErr != nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return writeCLIError("devctl", outageErr)
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		fmt.Fprintf(os.Stderr, "devctl: HTTP %d: %s\n", resp.StatusCode, string(body))
+		fmt.Fprintf(os.Stderr, "devctl: HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
 		if resp.StatusCode == http.StatusBadGateway {
 			return 255
 		}

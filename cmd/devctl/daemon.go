@@ -9,24 +9,18 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-func isFailoverStatus(code int) bool {
-	switch code {
-	case 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530:
-		return true
-	default:
-		return false
-	}
-}
+const (
+	upstreamHeaderTimeout = 15 * time.Second
+	healthzProbeTimeout   = 5 * time.Second
+)
 
 func buildTLSConfig() *tls.Config {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -67,7 +61,7 @@ func newUpstreamHTTPClient(baseURL string) *http.Client {
 		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   8 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
+		ResponseHeaderTimeout: envDurationMS("DEVCTL_HEADER_TIMEOUT_MS", upstreamHeaderTimeout),
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialUpstream(ctx, dialer, forceV4, network, addr)
 		},
@@ -80,6 +74,7 @@ func newUpstreamHTTPClient(baseURL string) *http.Client {
 
 type poolDaemon struct {
 	cfg            *ClientConfig
+	router         *RouteScorer
 	lastClientNano atomic.Int64
 	lastWireNano   atomic.Int64
 	lastUpdChkNano atomic.Int64
@@ -93,11 +88,13 @@ type poolDaemon struct {
 	selfPath       string
 	selfSHA256     string
 
-	mu       sync.Mutex
-	cfgModNs int64
-	cfgSize  int64
-	clients  map[string]*http.Client
-	srv      *http.Server
+	mu           sync.Mutex
+	cfgModNs     int64
+	cfgSize      int64
+	ingressModNs int64
+	ingressSize  int64
+	clients      map[string]*http.Client
+	srv          *http.Server
 }
 
 func newPoolDaemon(cfg *ClientConfig) *poolDaemon {
@@ -106,37 +103,70 @@ func newPoolDaemon(cfg *ClientConfig) *poolDaemon {
 		exe = realExe
 	}
 	selfSum, _, _ := sha256File(exe)
+	entries := loadActiveIngressPool(cfg)
 	d := &poolDaemon{
 		cfg:        cfg,
+		router:     newRouteScorer(entries, nil),
 		selfPath:   exe,
 		selfSHA256: selfSum,
 		clients:    make(map[string]*http.Client),
+	}
+	if info, err := os.Stat(ingressCachePath()); err == nil {
+		d.ingressModNs = info.ModTime().UnixNano()
+		d.ingressSize = info.Size()
 	}
 	d.lastClientNano.Store(time.Now().UnixNano())
 	return d
 }
 
-func (d *poolDaemon) reloadConfigIfChanged() {
-	info, err := os.Stat(configPath())
+func fileSig(path string) (int64, int64, bool) {
+	info, err := os.Stat(path)
 	if err != nil {
-		return
+		return 0, 0, false
 	}
-	modNs, sz := info.ModTime().UnixNano(), info.Size()
+	return info.ModTime().UnixNano(), info.Size(), true
+}
+
+func (d *poolDaemon) refreshRouterPool() {
+	cfg := d.currentConfig()
+	if modNs, sz, ok := fileSig(ingressCachePath()); ok {
+		d.mu.Lock()
+		d.ingressModNs = modNs
+		d.ingressSize = sz
+		d.mu.Unlock()
+	}
+	d.router.UpdatePool(loadActiveIngressPool(cfg))
+}
+
+func (d *poolDaemon) reloadPoolInputs() {
+	cfgChanged := false
+	if modNs, sz, ok := fileSig(configPath()); ok {
+		d.mu.Lock()
+		unchanged := d.cfgModNs == modNs && d.cfgSize == sz
+		d.mu.Unlock()
+		if !unchanged {
+			if fresh, err := loadConfig(); err == nil {
+				d.mu.Lock()
+				d.cfg = fresh
+				d.cfgModNs = modNs
+				d.cfgSize = sz
+				d.mu.Unlock()
+				cfgChanged = true
+			}
+		}
+	}
+	ingModNs, ingSz, _ := fileSig(ingressCachePath())
 	d.mu.Lock()
-	unchanged := d.cfgModNs == modNs && d.cfgSize == sz
-	d.mu.Unlock()
-	if unchanged {
-		return
+	ingChanged := d.ingressModNs != ingModNs || d.ingressSize != ingSz
+	if ingChanged {
+		d.ingressModNs = ingModNs
+		d.ingressSize = ingSz
 	}
-	fresh, err := loadConfig()
-	if err != nil {
-		return
-	}
-	d.mu.Lock()
-	d.cfg = fresh
-	d.cfgModNs = modNs
-	d.cfgSize = sz
+	cfg := d.cfg
 	d.mu.Unlock()
+	if cfgChanged || ingChanged {
+		d.router.UpdatePool(loadActiveIngressPool(cfg))
+	}
 }
 
 func (d *poolDaemon) currentConfig() *ClientConfig {
@@ -179,49 +209,6 @@ func (d *poolDaemon) closeAll() {
 	}
 }
 
-type attemptSlot struct {
-	baseURL string
-	hasAlt  bool
-}
-
-func (d *poolDaemon) buildAttemptPlan(replayable bool) []attemptSlot {
-	eps := orderedEndpoints(d.currentConfig())
-	if !replayable {
-		return []attemptSlot{{baseURL: eps[0], hasAlt: false}}
-	}
-	raw := make([]string, 0, len(eps)+1)
-	raw = append(raw, eps[0], eps[0])
-	raw = append(raw, eps[1:]...)
-	plan := make([]attemptSlot, len(raw))
-	for i, u := range raw {
-		plan[i] = attemptSlot{baseURL: u, hasAlt: hasDifferentAfter(raw[i+1:], u)}
-	}
-	return plan
-}
-
-func hasDifferentAfter(rest []string, cur string) bool {
-	for _, u := range rest {
-		if u != cur {
-			return true
-		}
-	}
-	return false
-}
-
-func (d *poolDaemon) promoteNextFallback(failedURL string) {
-	cfg := d.currentConfig()
-	if len(cfg.URLs) <= 1 {
-		return
-	}
-	for i, u := range cfg.URLs {
-		if u == failedURL {
-			recordActiveEndpoint(cfg, cfg.URLs[(i+1)%len(cfg.URLs)])
-			return
-		}
-	}
-	recordActiveEndpoint(cfg, cfg.URLs[0])
-}
-
 func (d *poolDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/_daemon/ping" {
 		if d.stopping.Load() {
@@ -230,6 +217,12 @@ func (d *poolDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
+		return
+	}
+	if r.URL.Path == "/_daemon/routes" {
+		d.reloadPoolInputs()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(d.router.Snapshot())
 		return
 	}
 	if r.URL.Path == "/_daemon/stop" {
@@ -246,7 +239,7 @@ func (d *poolDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	d.activeReqs.Add(1)
 	defer d.onRequestDone()
 	d.lastClientNano.Store(time.Now().UnixNano())
-	d.reloadConfigIfChanged()
+	d.reloadPoolInputs()
 	d.proxyUpstream(w, r)
 }
 
@@ -279,37 +272,38 @@ func (d *poolDaemon) proxyUpstream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	var lastErr error
-	for idx, slot := range d.buildAttemptPlan(body.replayable) {
-		done, err := d.tryForwardOnce(w, r, slot, body, idx)
-		if done {
+	cands := d.router.RankCandidates()
+	if len(cands) == 0 {
+		d.writeTotalOutage(w, errCatConfig)
+		return
+	}
+	if r.Method == http.MethodGet {
+		if len(cands) >= 2 && cands[0].State != routeOpen && cands[1].State != routeOpen {
+			d.forwardHedgedGET(w, r, cands)
 			return
 		}
-		if err != nil {
-			lastErr = err
-		}
+		d.forwardSequentialGET(w, r, cands, 0, "")
+		return
 	}
-	msg := "connection failed across configured endpoints"
-	if lastErr != nil {
-		msg = lastErr.Error()
-		w.Header().Set(hdrErrCat, classifyFailureErr(lastErr))
+	if !body.replayable && len(cands) > 1 {
+		cands = cands[:1]
 	}
-	http.Error(w, msg, http.StatusBadGateway)
+	d.forwardSideEffecting(w, r, cands, body)
 }
 
-func buildUpstreamRequest(r *http.Request, baseURL, token string, body replayBody, retries int) (*http.Request, error) {
+func (d *poolDaemon) buildUpstreamRequest(ctx context.Context, r *http.Request, baseURL string, body replayBody, retries int) (*http.Request, error) {
 	reader, contentLen, gzipped, err := body.openForAttempt(r.Body)
 	if err != nil {
 		return nil, err
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, baseURL+r.URL.RequestURI(), reader)
+	upReq, err := http.NewRequestWithContext(ctx, r.Method, baseURL+r.URL.RequestURI(), reader)
 	if err != nil {
 		if rc, ok := reader.(io.Closer); ok && reader != r.Body {
 			_ = rc.Close()
 		}
 		return nil, err
 	}
-	copyRequestHeaders(upReq.Header, r.Header, token)
+	copyRequestHeaders(upReq.Header, r.Header, d.currentConfig().Token)
 	if rawMeta := upReq.Header.Get(hdrTelemetryMeta); rawMeta != "" {
 		upReq.Header.Set(hdrTelemetryMeta, enrichTelemetryMeta(rawMeta, baseURL, retries))
 	}
@@ -322,74 +316,6 @@ func buildUpstreamRequest(r *http.Request, baseURL, token string, body replayBod
 		upReq.ContentLength = r.ContentLength
 	}
 	return upReq, nil
-}
-
-func attachDialTrace(req *http.Request) (*http.Request, func() int64) {
-	var mu sync.Mutex
-	var start time.Time
-	var dialMS int64
-	reused := false
-	trace := &httptrace.ClientTrace{
-		ConnectStart: func(_, _ string) {
-			mu.Lock()
-			start = time.Now()
-			mu.Unlock()
-		},
-		ConnectDone: func(_, _ string, err error) {
-			mu.Lock()
-			if err == nil && !start.IsZero() {
-				dialMS = max(int64(0), time.Since(start).Milliseconds())
-			}
-			mu.Unlock()
-		},
-		GotConn: func(info httptrace.GotConnInfo) {
-			mu.Lock()
-			reused = info.Reused
-			mu.Unlock()
-		},
-	}
-	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), func() int64 {
-		mu.Lock()
-		defer mu.Unlock()
-		if reused {
-			return 0
-		}
-		return dialMS
-	}
-}
-
-func (d *poolDaemon) tryForwardOnce(w http.ResponseWriter, r *http.Request, slot attemptSlot, body replayBody, retries int) (bool, error) {
-	upReq, err := buildUpstreamRequest(r, slot.baseURL, d.currentConfig().Token, body, retries)
-	if err != nil {
-		return false, err
-	}
-	upReq, getDialMS := attachDialTrace(upReq)
-	resp, err := d.clientFor(slot.baseURL).Do(upReq)
-	if err != nil {
-		if errors.Is(r.Context().Err(), context.Canceled) {
-			return true, nil
-		}
-		d.dropClient(slot.baseURL)
-		if !body.replayable {
-			d.promoteNextFallback(slot.baseURL)
-		}
-		return false, err
-	}
-	defer resp.Body.Close()
-	d.lastWireNano.Store(time.Now().UnixNano())
-	if isFailoverStatus(resp.StatusCode) {
-		if slot.hasAlt {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			return false, nil
-		}
-		d.promoteNextFallback(slot.baseURL)
-	} else {
-		recordActiveEndpoint(d.currentConfig(), slot.baseURL)
-	}
-	w.Header().Set(hdrDialMS, strconv.FormatInt(getDialMS(), 10))
-	d.streamResponseBack(w, resp, slot.baseURL)
-	d.maybeScheduleUpdateCheck(r.URL.Path, resp.StatusCode, slot.baseURL)
-	return true, nil
 }
 
 var hopByHopHeaders = map[string]bool{
@@ -445,61 +371,114 @@ func (d *poolDaemon) maybeScheduleUpdateCheck(reqPath string, status int, baseUR
 		return
 	}
 	if d.lastUpdChkNano.CompareAndSwap(prev, now) {
-		go d.probeKeepaliveAndUpdate(baseURL, true)
+		go d.probeAuthenticatedV1Health(baseURL, true)
 	}
 }
 
 func (d *poolDaemon) backgroundLoop(stopCh <-chan struct{}) {
-	ticker := time.NewTicker(keepaliveInterval)
+	tickDur := envDurationMS("DEVCTL_KEEPALIVE_MS", keepaliveInterval)
+	ticker := time.NewTicker(tickDur)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-ticker.C:
-			d.onKeepaliveTick()
+			d.onKeepaliveTick(tickDur)
 		}
 	}
 }
 
-func (d *poolDaemon) onKeepaliveTick() {
+func (d *poolDaemon) onKeepaliveTick(tickDur time.Duration) {
 	idleFor := time.Since(time.Unix(0, d.lastClientNano.Load()))
 	if idleFor > idleTimeout && d.activeReqs.Load() == 0 {
 		d.closeServer()
 		return
 	}
+	d.reloadPoolInputs()
 	wireAge := time.Since(time.Unix(0, d.lastWireNano.Load()))
-	if wireAge >= keepaliveInterval-time.Second {
-		eps := orderedEndpoints(d.currentConfig())
-		d.probeKeepaliveAndUpdate(eps[0], false)
+	activeWireIdle := wireAge >= max(time.Duration(0), tickDur-time.Second)
+	d.probeDueRoutes(activeWireIdle)
+}
+
+func (d *poolDaemon) probeDueRoutes(activeWireIdle bool) {
+	for _, baseURL := range d.router.DueProbes(activeWireIdle) {
+		d.probeSingleRoute(baseURL)
 	}
 }
 
-func (d *poolDaemon) probeKeepaliveAndUpdate(baseURL string, checkUpdateOnly bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+func (d *poolDaemon) probeSingleRoute(baseURL string) {
+	ctx, cancel := context.WithTimeout(context.Background(), healthzProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/healthz", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("User-Agent", userAgent)
+	t0 := time.Now()
+	resp, err := d.clientFor(baseURL).Do(req)
+	headerDur := time.Since(t0)
+	if err != nil {
+		d.dropClient(baseURL)
+		d.router.RecordProbeFailure(baseURL, 0)
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		d.lastWireNano.Store(time.Now().UnixNano())
+		d.router.RecordProbeSuccess(baseURL, http.StatusOK, headerDur)
+		return
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized {
+		d.probeAuthenticatedV1Health(baseURL, false)
+		return
+	}
+	d.router.RecordProbeFailure(baseURL, resp.StatusCode)
+}
+
+func (d *poolDaemon) probeAuthenticatedV1Health(baseURL string, checkUpdateOnly bool) {
+	timeout := healthzProbeTimeout
+	if checkUpdateOnly {
+		timeout = 8 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/health?"+clientTargetQuery(), nil)
 	if err != nil {
 		return
 	}
 	copyRequestHeaders(req.Header, nil, d.currentConfig().Token)
+	t0 := time.Now()
 	resp, err := d.clientFor(baseURL).Do(req)
+	headerDur := time.Since(t0)
 	if err != nil {
+		d.dropClient(baseURL)
 		if !checkUpdateOnly {
-			d.dropClient(baseURL)
+			d.router.RecordProbeFailure(baseURL, 0)
 		}
 		return
 	}
-	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	_ = resp.Body.Close()
 	d.lastWireNano.Store(time.Now().UnixNano())
 	if resp.StatusCode != http.StatusOK {
+		if !checkUpdateOnly {
+			d.router.RecordProbeFailure(baseURL, resp.StatusCode)
+		}
 		return
+	}
+	if !checkUpdateOnly {
+		d.router.RecordProbeSuccess(baseURL, http.StatusOK, headerDur)
+	}
+	if _, updated := ingestHealthAdvertisedIngress(raw); updated {
+		d.refreshRouterPool()
 	}
 	var doc struct {
 		DefaultCWD   string `json:"default_cwd"`
 		ClientSHA256 string `json:"client_sha256"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&doc) != nil {
+	if json.Unmarshal(raw, &doc) != nil {
 		return
 	}
 	saveRemoteHome(doc.DefaultCWD)

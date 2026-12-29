@@ -56,8 +56,7 @@ func cmdWriteFile(args []string) int {
 	}
 	status, body, _, err := poolJSONRequestWithOp(http.MethodPost, "/v1/write", req, "write_file")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl write_file: %v\n", err)
-		return 1
+		return writeCLIError("devctl write_file", err)
 	}
 	return printWriteResult(status, body)
 }

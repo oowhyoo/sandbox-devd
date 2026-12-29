@@ -11,7 +11,7 @@ devctl -C projects/app read_file main.go --start-line 1 --end-line 120   # Bound
 devctl -C projects/app write_file note.txt --content "hi" # Create file (--overwrite / --append; --stdin / -f FILE)
 devctl -C projects/app edit_file main.go --target A --replacement B      # Atomic single-file edit (--all / --dry-run; stdin SEARCH/REPLACE or -f FILE)
 devctl -w -C projects/app 'go test -race ./...'           # Detached job streamed to completion
-devctl status                                             # Connectivity, client/server version, active endpoint
+devctl status [--routes]                                  # Connectivity, versions, active endpoint (--routes for path health)
 devctl job start [-w] [-C DIR] [--label srv] 'cmd'        # Persistent background job (-f SCRIPT, --shell CMD, --timeout SEC)
 devctl job list                                           # List running and recent background jobs
 devctl job wait <job_id> [--timeout SEC] [--tail N]       # Bounded wait + tail (exit 124 if still running)

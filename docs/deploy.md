@@ -6,7 +6,7 @@
   - **Go 1.24+** installed (`go version`).
   - Linux: `systemd --user` and `/proc`.
   - Windows 10/11: PowerShell 7 (`pwsh`, recommended) or Windows PowerShell 5.1, and Task Scheduler.
-  - One HTTPS ingress forwarding external TLS traffic to `http://127.0.0.1:19443`.
+  - One or more HTTPS ingresses forwarding external TLS traffic to `http://127.0.0.1:19443`.
 - **Client Container:**
   - Linux container (`amd64` or `arm64`) with outbound HTTPS access and **Python 3.10+**.
   - Writable executable directory under `$HOME` (if `/tmp` is mounted `noexec`, keep `devctl` in `$HOME/.local/` and set `TMPDIR` under `$HOME` when running `go test`).
@@ -25,6 +25,8 @@
   - Forward TLS traffic to `http://127.0.0.1:19443`.
   - Disable response buffering so NDJSON streams and 10s heartbeats flush immediately (Nginx: `proxy_buffering off; proxy_read_timeout 3600s;`; Caddy: `flush_interval -1`).
   - If proxying through Cloudflare CDN, use a supported HTTPS port (`443`, `2053`, `2083`, `2087`, `2096`, `8443`).
+- **Multi-Path Server-Advertised Ingress (Optional):**
+  - Add `"ingress_urls": ["https://<funnel>.ts.net/devd", "https://<cdn-domain>:2053"]` (`https://`-only, up to 16 entries) to `~/.config/devd/config.json` so existing `devctl` clients automatically merge new or rotated host HTTPS paths via `/v1/health` without re-exporting `devctl-bundle.tar.gz`. Inspect live client path scores with `devctl status --routes`.
 
 ## 2. Install Host Service & Export Client Bundle
 

@@ -7,18 +7,25 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
-const DefaultListen = "127.0.0.1:19443"
+const (
+	DefaultListen    = "127.0.0.1:19443"
+	MaxIngressURLs   = 16
+	MaxIngressURLLen = 256
+)
 
 type Config struct {
 	Listen            string   `json:"listen"`
 	HMACSecretHex     string   `json:"hmac_secret_hex"`
 	StaticTokenSHA256 string   `json:"static_token_sha256,omitempty"`
 	AllowedRoots      []string `json:"allowed_roots"`
+	IngressURLs       []string `json:"ingress_urls,omitempty"`
 }
 
 func DefaultPath() (string, error) {
@@ -112,7 +119,66 @@ func Validate(cfg *Config, allowNonLoopback bool) error {
 	if len(cfg.AllowedRoots) == 0 {
 		return errors.New("allowed_roots must not be empty")
 	}
+	normIngress, err := validateIngressURLs(cfg.IngressURLs)
+	if err != nil {
+		return err
+	}
+	cfg.IngressURLs = normIngress
 	return validateListenAddr(cfg.Listen, allowNonLoopback)
+}
+
+func validateIngressURLs(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		norm, err := normalizeIngressURL(item)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	if len(out) > MaxIngressURLs {
+		return nil, fmt.Errorf("ingress_urls exceeds maximum of %d unique entries", MaxIngressURLs)
+	}
+	return out, nil
+}
+
+func hasValidHTTPSPrefix(s string) bool {
+	if len(s) < len("https://") || len(s) > MaxIngressURLLen {
+		return false
+	}
+	if !strings.EqualFold(s[:8], "https://") {
+		return false
+	}
+	return !strings.ContainsAny(s, " \t\r\n?#")
+}
+
+func normalizeIngressURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if !hasValidHTTPSPrefix(s) {
+		return "", fmt.Errorf("invalid ingress_url %q: must be https:// without query/fragment (<=256 bytes)", raw)
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Opaque != "" || u.User != nil {
+		return "", fmt.Errorf("invalid ingress_url %q: userinfo and opaque URLs forbidden", raw)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid ingress_url %q: non-empty host required", raw)
+	}
+	u.Scheme = "https"
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	norm := u.String()
+	if len(norm) > MaxIngressURLLen {
+		return "", fmt.Errorf("invalid ingress_url %q: exceeds %d bytes", raw, MaxIngressURLLen)
+	}
+	return norm, nil
 }
 
 func validateListenAddr(addr string, allowNonLoopback bool) error {

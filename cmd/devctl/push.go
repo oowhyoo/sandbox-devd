@@ -52,6 +52,9 @@ func putLocalFileViaPool(localPath, queryStr, digest string, gzipBody bool, time
 	if recordTiming {
 		recordCompletedTiming("push", dialMS)
 	}
+	if outageErr := checkTotalOutageResp(resp); outageErr != nil {
+		return nil, nil, outageErr
+	}
 	return resp, body, nil
 }
 
@@ -127,8 +130,7 @@ func cmdPush(args []string) int {
 	q.Set("mode", mode)
 	resp, body, err := putLocalFileViaPool(opts.localPath, q.Encode(), digest, shouldGzipFile(opts.localPath, size), 180*time.Second)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "devctl push: %v\n", err)
-		return 1
+		return writeCLIError("devctl push", err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "devctl push: HTTP %d: %s\n", resp.StatusCode, string(body))
@@ -170,8 +172,7 @@ func uploadStagedTarGz(tarPath, remoteDir, errPrefix string) (int, int64, string
 	q.Set("format", "tar.gz")
 	resp, body, err := putLocalFileViaPool(tarPath, q.Encode(), digest, false, 240*time.Second)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", errPrefix, err)
-		return 1, 0, ""
+		return writeCLIError(errPrefix, err), 0, ""
 	}
 	if resp.StatusCode != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "%s: HTTP %d: %s\n", errPrefix, resp.StatusCode, string(body))
