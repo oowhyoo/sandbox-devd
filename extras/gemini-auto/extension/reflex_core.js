@@ -14,9 +14,14 @@
   const PENDING_CARD_SEL = 'remy-confirmation-card-v2 gem-button:not(.secondary-button) button:not([disabled]):not([aria-disabled="true"])';
   const PENDING_REVEAL_CSS = 'response-element.pending:has(remy-confirmation-card-v2), .attachment-container.pending:has(remy-confirmation-card-v2) { display: block !important; }';
   const SIDENAV_MENU_BTN_SEL = 'button[data-test-id="side-nav-menu-button"]';
+  const MODAL_DIALOG_SEL = 'mat-dialog-container, [role="dialog"]';
+  const MODAL_DISALLOW_SEL = 'input, textarea, select, remy-confirmation-card-v2';
+  const MODAL_ACTION_BTN_SEL = 'button, [role="button"]';
+  const MODAL_DISMISS_COOLDOWN_MS = 10000;
   const MAX_TAIL_SKIP_SCAN = 4;
   const POST_EXPAND_RESCAN_DELAYS = [150, 600];
   const POST_EXPAND_COOLDOWN_MS = 5000;
+  let lastModalDismissTs = 0;
 
   function checkVisible(el, mode) {
     if (!el || !el.isConnected) return false;
@@ -182,10 +187,41 @@
     return false;
   }
 
+  function dismissBenignInfoModal(opts = {}) {
+    const href = String(location.href || '');
+    if (/accounts\.google\.com|\/sorry\b|recaptcha/i.test(href)) return { dismissed: false, reason: 'unsafe_url' };
+    const normPath = String(location.pathname || '').replace(/\/+$/, '');
+    if (!/^\/app(\/[a-zA-Z0-9_-]{4,})?$/.test(normPath)) return { dismissed: false, reason: 'not_app_route' };
+    const cooldownMs = Number(opts.cooldownMs ?? MODAL_DISMISS_COOLDOWN_MS);
+    const now = Date.now();
+    if (lastModalDismissTs > 0 && (now - lastModalDismissTs) < cooldownMs) return { dismissed: false, reason: 'cooldown' };
+    const dialogs = document.querySelectorAll(MODAL_DIALOG_SEL);
+    for (let i = 0; i < dialogs.length; i++) {
+      const dlg = dialogs[i];
+      if (!isShown(dlg) || dlg.querySelector(MODAL_DISALLOW_SEL)) continue;
+      const btns = [];
+      const rawBtns = dlg.querySelectorAll(MODAL_ACTION_BTN_SEL);
+      for (let j = 0; j < rawBtns.length; j++) {
+        if (isButtonEnabled(rawBtns[j]) && isShown(rawBtns[j])) btns.push(rawBtns[j]);
+      }
+      if (btns.length !== 1) continue;
+      lastModalDismissTs = now;
+      dispatchSyntheticClick(btns[0]);
+      return { dismissed: true, label: extractText(btns[0], 40), snippet: extractText(dlg, 120) };
+    }
+    return { dismissed: false, reason: 'no_match' };
+  }
+
   function classifyDomActivity(anyPendingOverride) {
     const hasPendingCard = typeof anyPendingOverride === 'boolean' ? anyPendingOverride : hasPendingElement();
-    const hasStopButton = hasComposerStopButton();
-    const hasThinking = hasThinkingIndicator({ hasStopButton, hasPendingCard });
+    const rawStopButton = hasComposerStopButton();
+    const hasThinking = hasThinkingIndicator({ hasStopButton: rawStopButton, hasPendingCard });
+    let hasStopButton = rawStopButton;
+    if (!hasPendingCard && !hasThinking && rawStopButton) {
+      const resps = document.querySelectorAll('model-response');
+      const latestResp = resps.length ? resps[resps.length - 1] : null;
+      if (latestResp && isResponseCompleted(latestResp)) hasStopButton = false;
+    }
     const domState = hasPendingCard ? 'WAITING_APPROVAL' : (hasThinking ? 'THINKING' : (hasStopButton ? 'TOOL_RUNNING' : 'IDLE'));
     return { domState, hasPendingCard, hasThinking, hasStopButton };
   }
@@ -582,7 +618,7 @@
   window.__GeminiReflexCore = {
     CARD_SEL, CMD_NODE_SEL, PENDING_REVEAL_CSS, SIDENAV_MENU_BTN_SEL, isLayoutVisible, isVisualVisible, isShown, isButtonEnabled, isButtonReady,
     extractText, isCommandCard, findRawPrimaryButton, findPrimaryButton, findConfirmCandidates, dispatchSyntheticClick,
-    isResponseCompleted, hasComposerStopButton, hasThinkingIndicator, hasPendingElement, classifyDomActivity,
+    isResponseCompleted, hasComposerStopButton, hasThinkingIndicator, hasPendingElement, dismissBenignInfoModal, classifyDomActivity,
     findSidenavMenuBtn, findSidenavAnchor, dispatchHoverReveal, isSidenavOpen, locateSidenavTarget,
     probeTrustedButton,
     syncRevealCss, createPhaseTracker, mount

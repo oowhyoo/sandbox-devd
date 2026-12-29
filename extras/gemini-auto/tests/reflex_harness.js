@@ -411,6 +411,142 @@ async function testCollapsedCardPostExpandRescanRespectsCooldownWhenStillInvisib
   ctl.destroy();
 }
 
+function loadReflexWithDialogs({ dialogs = [], href = 'https://gemini.google.com/app/test1234', pathname = '/app/test1234', clock = null } = {}) {
+  const doc = {
+    readyState: 'complete',
+    body: { nodeType: 1 },
+    querySelectorAll: (sel) => {
+      if (sel.includes('mat-dialog-container')) return dialogs;
+      return [];
+    },
+    querySelector: () => null
+  };
+  const win = {
+    document: doc,
+    getComputedStyle: (el) => el._style || { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' },
+    location: { href, pathname }
+  };
+  const FakeDate = clock ? { now: () => clock.now() } : Date;
+  const ctx = vm.createContext({
+    window: win, document: doc, location: win.location, getComputedStyle: win.getComputedStyle,
+    Date: FakeDate, Math, Set, Map, Array, Number, String, Boolean, RegExp, console
+  });
+  const src = fs.readFileSync(path.join(__dirname, '..', 'extension', 'reflex_core.js'), 'utf8');
+  vm.runInContext(src, ctx, { filename: 'extension/reflex_core.js' });
+  return win.__GeminiReflexCore;
+}
+
+function makeDialog({ buttons = [], disallowedEl = null, visible = true, text = 'Take a break' } = {}) {
+  return {
+    nodeType: 1,
+    isConnected: true,
+    textContent: text,
+    classList: { contains: () => false },
+    parentElement: null,
+    _style: visible ? { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' } : { display: 'none', visibility: 'hidden', opacity: '0', pointerEvents: 'none' },
+    getBoundingClientRect: () => (visible ? { width: 320, height: 180, left: 100, top: 100, right: 420, bottom: 280 } : { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }),
+    querySelector: (sel) => {
+      if (disallowedEl && (sel.includes('input') || sel.includes('textarea') || sel.includes('select') || sel.includes('remy-confirmation-card-v2'))) {
+        return disallowedEl;
+      }
+      return null;
+    },
+    querySelectorAll: (sel) => (sel.includes('button') ? buttons : [])
+  };
+}
+
+function makeDialogBtn({ label = 'OK', disabled = false, visible = true } = {}) {
+  let clicks = 0;
+  const el = {
+    nodeType: 1,
+    isConnected: true,
+    disabled,
+    textContent: label,
+    classList: { contains: () => false },
+    parentElement: null,
+    _style: visible ? { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' } : { display: 'none', visibility: 'hidden', opacity: '0', pointerEvents: 'none' },
+    hasAttribute: (k) => (k === 'disabled' ? disabled : false),
+    getAttribute: (k) => (k === 'aria-disabled' && disabled ? 'true' : null),
+    closest: () => null,
+    dispatchEvent: () => true,
+    getBoundingClientRect: () => (visible ? { width: 80, height: 32, left: 150, top: 200, right: 230, bottom: 232 } : { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }),
+    click: () => { clicks += 1; },
+    getClicks: () => clicks
+  };
+  return el;
+}
+
+async function testAgentUiSettledResponseExitsToolRunning() {
+  const stopBtn = makeEl({ opacity: '1' });
+  const copyBtn = makeEl({ opacity: '1', pointerEvents: 'auto' });
+
+  const settledMr = makeResponse({ thinkingEls: [], procHeader: null, actionBtns: [copyBtn] });
+  const settledCore = loadReflexWithDom({ responses: [settledMr], stopButtons: [stopBtn] });
+  const settledAct = settledCore.classifyDomActivity(false);
+  assert.strictEqual(settledAct.domState, 'IDLE', 'Completed latest response with lingering Agent UI stop button must settle to IDLE');
+  assert.strictEqual(settledAct.hasStopButton, false, 'Settled Agent UI turn must report hasStopButton=false');
+
+  const incompleteMr = makeResponse({ thinkingEls: [], procHeader: null, actionBtns: [] });
+  const runningCore = loadReflexWithDom({ responses: [incompleteMr], stopButtons: [stopBtn] });
+  const runningAct = runningCore.classifyDomActivity(false);
+  assert.strictEqual(runningAct.domState, 'TOOL_RUNNING', 'Incomplete latest response with stop button must stay TOOL_RUNNING');
+  assert.strictEqual(runningAct.hasStopButton, true);
+
+  const noRespCore = loadReflexWithDom({ responses: [], stopButtons: [stopBtn] });
+  const noRespAct = noRespCore.classifyDomActivity(false);
+  assert.strictEqual(noRespAct.domState, 'TOOL_RUNNING', 'Stop button without any model-response must stay TOOL_RUNNING');
+}
+
+async function testDismissBenignInfoModalSingleButtonAndCooldown() {
+  const { createVirtualClock } = require('./sw_vm_common');
+  const clock = createVirtualClock(9_000_000);
+  const okBtn = makeDialogBtn({ label: 'Got it' });
+  const dlg = makeDialog({ buttons: [okBtn], text: 'Take a break' });
+  const core = loadReflexWithDialogs({ dialogs: [dlg], clock });
+
+  const r1 = core.dismissBenignInfoModal({ cooldownMs: 10000 });
+  assert.strictEqual(r1.dismissed, true, 'Single-button input-free dialog on /app* must be dismissed');
+  assert.strictEqual(okBtn.getClicks(), 1);
+
+  const r2 = core.dismissBenignInfoModal({ cooldownMs: 10000 });
+  assert.strictEqual(r2.dismissed, false, 'Second call inside 10s cooldown must not click again');
+  assert.strictEqual(r2.reason, 'cooldown');
+  assert.strictEqual(okBtn.getClicks(), 1);
+
+  clock.advance(10001);
+  const r3 = core.dismissBenignInfoModal({ cooldownMs: 10000 });
+  assert.strictEqual(r3.dismissed, true, 'Call after 10s cooldown must be allowed');
+  assert.strictEqual(okBtn.getClicks(), 2);
+}
+
+async function testDismissBenignInfoModalSkipsTwoButtonAndInputDialogs() {
+  const b1 = makeDialogBtn({ label: 'Cancel' });
+  const b2 = makeDialogBtn({ label: 'Delete' });
+  const delDlg = makeDialog({ buttons: [b1, b2], text: 'Delete chat?' });
+  const delCore = loadReflexWithDialogs({ dialogs: [delDlg] });
+  assert.strictEqual(delCore.dismissBenignInfoModal({ cooldownMs: 10000 }).dismissed, false, 'Two-button dialog must stay untouched');
+  assert.strictEqual(b1.getClicks(), 0);
+  assert.strictEqual(b2.getClicks(), 0);
+
+  const renBtn = makeDialogBtn({ label: 'Save' });
+  const renDlg = makeDialog({ buttons: [renBtn], disallowedEl: { tagName: 'INPUT' }, text: 'Rename chat' });
+  const renCore = loadReflexWithDialogs({ dialogs: [renDlg] });
+  assert.strictEqual(renCore.dismissBenignInfoModal({ cooldownMs: 10000 }).dismissed, false, 'Dialog with input must stay untouched');
+  assert.strictEqual(renBtn.getClicks(), 0);
+
+  const cardBtn = makeDialogBtn({ label: 'Allow' });
+  const cardDlg = makeDialog({ buttons: [cardBtn], disallowedEl: { tagName: 'REMY-CONFIRMATION-CARD-V2' }, text: 'Confirm' });
+  const cardCore = loadReflexWithDialogs({ dialogs: [cardDlg] });
+  assert.strictEqual(cardCore.dismissBenignInfoModal({ cooldownMs: 10000 }).dismissed, false, 'Dialog with confirmation card must stay untouched');
+  assert.strictEqual(cardBtn.getClicks(), 0);
+
+  const safeBtn = makeDialogBtn({ label: 'OK' });
+  const safeDlg = makeDialog({ buttons: [safeBtn] });
+  const sorryCore = loadReflexWithDialogs({ dialogs: [safeDlg], href: 'https://www.google.com/sorry/index', pathname: '/sorry/index' });
+  assert.strictEqual(sorryCore.dismissBenignInfoModal({ cooldownMs: 10000 }).dismissed, false, 'Must not dismiss modals on /sorry');
+  assert.strictEqual(safeBtn.getClicks(), 0);
+}
+
 runHarnessTests([
   ['approved_card_suppressed_from_skips', testApprovedCardSuppressedFromSkips],
   ['completed_card_without_primary_button_suppressed', testCompletedCardWithoutPrimaryButtonSuppressed],
@@ -421,5 +557,8 @@ runHarnessTests([
   ['completed_latest_response_suppresses_stale_thinking', testCompletedLatestResponseSuppressesStaleThinking],
   ['global_thinking_outside_response_still_detected', testGlobalThinkingOutsideResponseStillDetected],
   ['collapsed_card_post_expand_rescan_clicks_after_reflow', testCollapsedCardPostExpandRescanClicksAfterReflow],
-  ['collapsed_card_post_expand_rescan_respects_cooldown_when_still_invisible', testCollapsedCardPostExpandRescanRespectsCooldownWhenStillInvisible]
+  ['collapsed_card_post_expand_rescan_respects_cooldown_when_still_invisible', testCollapsedCardPostExpandRescanRespectsCooldownWhenStillInvisible],
+  ['agent_ui_settled_response_exits_tool_running', testAgentUiSettledResponseExitsToolRunning],
+  ['dismiss_benign_info_modal_single_button_and_cooldown', testDismissBenignInfoModalSingleButtonAndCooldown],
+  ['dismiss_benign_info_modal_skips_two_button_and_input_dialogs', testDismissBenignInfoModalSkipsTwoButtonAndInputDialogs]
 ]);

@@ -293,10 +293,24 @@
     };
   }
 
+  function maybeDismissBenignModal() {
+    if (!isGuardEnabled() || isTabCaptchaChallenged() || typeof core.dismissBenignInfoModal !== 'function') return;
+    const signInLink = document.querySelector('a[href*="accounts.google.com/ServiceLogin"]');
+    const hasAuthedUi = Boolean(document.querySelector('a[href*="SignOutOptions"], conversations-list a[href*="/app/"]'));
+    if (signInLink && !hasAuthedUi) return;
+    const res = core.dismissBenignInfoModal({ cooldownMs: 10000 });
+    if (res?.dismissed) {
+      sendServerDiag('modal_dismissed', 'info', {
+        url: location.href, title: document.title, button: res.label || '', snippet: (res.snippet || '').slice(0, 120)
+      }, `modal:${location.pathname}`, 10000);
+    }
+  }
+
   function pushStateNow() {
     stateTimer = null;
     if (!chrome.runtime?.id || document.readyState === 'loading') return;
     lastStatePushTs = Date.now();
+    maybeDismissBenignModal();
     healSidenavIfNeeded();
     const snap = buildSnapshot();
     if (serverState.active) {
@@ -443,6 +457,7 @@
   chrome.storage.onChanged.addListener(onStorage);
 
   function scanNow() {
+    maybeDismissBenignModal();
     const res = reflex.scanNow();
     const flaggedPaths = isPassiveGuardActive() ? collectSidebarLinks().filter((l) => l.priority >= 2).map((l) => l.path) : [];
     if (!res.anyPending && document.hidden && flaggedPaths.includes(location.pathname)) softSyncChat(location.pathname);
