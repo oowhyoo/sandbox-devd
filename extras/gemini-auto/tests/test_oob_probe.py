@@ -1,10 +1,13 @@
 import datetime as dt
+import fcntl
 import json
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -298,6 +301,283 @@ class OobProbeTest(unittest.TestCase):
             rows = [json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()]
             self.assertEqual([r["idx"] for r in rows], [2, 3, 4])
             self.assertEqual(list(pathlib.Path(td).glob("*.tmp")), [])
+
+    def test_orphan_lease_reclamation_for_stopped_container(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            state.mkdir()
+            (state / "missions.json").write_text(json.dumps({"missions": []}), encoding="utf-8")
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True, "ts": _iso(now - 60), "accounts": [{"name": "pro", "running": True}],
+            }), encoding="utf-8")
+            tasks_doc = {
+                "version": 1,
+                "tasks": {
+                    "t_orphan": {"task_id": "t_orphan", "account": "pro01", "status": "ACTIVE"},
+                    "t_live": {"task_id": "t_live", "account": "pro", "status": "ACTIVE"},
+                    "t_done": {"task_id": "t_done", "account": "pro01", "status": "RELEASED"},
+                },
+            }
+            (state / "tasks.json").write_text(json.dumps(tasks_doc), encoding="utf-8")
+
+            with self._mock_docker_run("gemini-auto-pro\n"):
+                shadow_rec = norn_oob_probe.run_probe(repo, state, {"now": now, "shadow": True})
+                self.assertEqual(shadow_rec["remediations"], [])
+                self.assertEqual(json.loads((state / "tasks.json").read_text(encoding="utf-8"))["tasks"]["t_orphan"]["status"], "ACTIVE")
+
+                rec = norn_oob_probe.run_probe(repo, state, {"now": now})
+            out_log = state / "oob_watchdog.jsonl"
+            norn_oob_probe.append_jsonl_bounded(out_log, rec)
+
+            after = json.loads((state / "tasks.json").read_text(encoding="utf-8"))["tasks"]
+            self.assertEqual(after["t_orphan"]["status"], "RELEASED")
+            self.assertEqual(after["t_orphan"]["released_reason"], "oob_orphan_stopped_container")
+            self.assertEqual(after["t_live"]["status"], "ACTIVE")
+            self.assertTrue((state / ".tasks.lock").is_file())
+            self.assertEqual(list(state.glob("*.tmp")), [])
+            self.assertEqual(len(rec["remediations"]), 1)
+            self.assertEqual(rec["remediations"][0]["kind"], "orphan_lease")
+            self.assertEqual(rec["remediations"][0]["status"], "applied")
+            self.assertEqual(rec["remediations"][0]["task_ids"], ["t_orphan"])
+            wd_state = json.loads((state / "oob_watchdog_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(wd_state["remediations"]["orphan:pro01"]["attempts"], 1)
+            logged = json.loads(out_log.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(logged["remediations"][0]["kind"], "orphan_lease")
+            # Zero writes to tracked Git repository working tree
+            git_st = subprocess.run(["git", "status", "--porcelain"], cwd=str(repo), capture_output=True, text=True, check=True)
+            self.assertEqual(git_st.stdout.strip(), "")
+
+    def test_stalled_verify_pending_critic_reset_over_30m(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            state.mkdir()
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True, "ts": _iso(now - 60), "accounts": [{"name": "pro", "running": True}],
+            }), encoding="utf-8")
+            (state / "tasks.json").write_text(json.dumps({
+                "version": 1,
+                "tasks": {
+                    "t_live_critic": {"task_id": "t_live_critic", "account": "pro", "status": "ACTIVE"},
+                    "t_dead_critic": {"task_id": "t_dead_critic", "account": "pro", "status": "RELEASED"},
+                },
+            }), encoding="utf-8")
+            (state / "missions.json").write_text(json.dumps({
+                "missions": [
+                    {
+                        "id": "M-DEAD", "status": "VERIFY_PENDING", "completed_at": _iso(now - 45 * 60),
+                        "critic_already_dispatched": True, "critic_task_id": "t_dead_critic", "critic_dispatched_at": _iso(now - 40 * 60),
+                    },
+                    {
+                        "id": "M-LIVE", "status": "VERIFY_PENDING", "completed_at": _iso(now - 45 * 60),
+                        "critic_already_dispatched": True, "critic_task_id": "t_live_critic", "critic_dispatched_at": _iso(now - 40 * 60),
+                    },
+                    {
+                        "id": "M-FRESH", "status": "VERIFY_PENDING", "completed_at": _iso(now - 10 * 60),
+                        "critic_already_dispatched": True, "critic_task_id": "t_dead_critic", "critic_dispatched_at": _iso(now - 8 * 60),
+                    },
+                ]
+            }), encoding="utf-8")
+
+            with self._mock_docker_run("gemini-auto-pro\n"):
+                rec = norn_oob_probe.run_probe(repo, state, {"now": now})
+
+            by_id = {m["id"]: m for m in json.loads((state / "missions.json").read_text(encoding="utf-8"))["missions"]}
+            self.assertNotIn("critic_already_dispatched", by_id["M-DEAD"])
+            self.assertNotIn("critic_task_id", by_id["M-DEAD"])
+            self.assertNotIn("critic_dispatched_at", by_id["M-DEAD"])
+            self.assertEqual(by_id["M-DEAD"]["critic_lock_cleared_at"], _iso(now))
+            self.assertTrue(by_id["M-LIVE"]["critic_already_dispatched"])
+            self.assertEqual(by_id["M-LIVE"]["critic_task_id"], "t_live_critic")
+            self.assertTrue(by_id["M-FRESH"]["critic_already_dispatched"])
+            self.assertTrue((state / ".missions.lock").is_file())
+            self.assertEqual(rec["remediations"], [{"kind": "critic_reset", "mission_id": "M-DEAD", "status": "applied", "attempts": 1}])
+
+    def test_dormant_quota_reset_sandbox_start(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            (state / "accounts" / "disabled_acct").mkdir(parents=True)
+            (state / "accounts" / "disabled_acct" / "account.json").write_text(json.dumps({"disabled": True}), encoding="utf-8")
+            (state / "missions.json").write_text(json.dumps({"missions": []}), encoding="utf-8")
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True,
+                "ts": _iso(now - 60),
+                "accounts": [
+                    {"name": "pro", "running": True, "dormant": False, "auth_state": "OK", "mins_to_5h_reset": 120.0},
+                    {"name": "pro01", "running": False, "dormant": True, "auth_state": "OK", "needs_human_action": False, "mins_to_5h_reset": -5.0},
+                    {"name": "main", "running": False, "dormant": True, "auth_state": "CHECKING", "needs_human_action": False, "mins_to_5h_reset": -50.0},
+                    {"name": "pro02", "running": False, "dormant": True, "auth_state": "OK", "needs_human_action": False, "mins_to_5h_reset": 45.0},
+                    {"name": "disabled_acct", "running": False, "dormant": True, "auth_state": "OK", "needs_human_action": False, "mins_to_5h_reset": -10.0},
+                ],
+            }), encoding="utf-8")
+
+            started = []
+            orig_run = norn_oob_probe._run_cmd
+
+            def fake_run(cmd, cwd, timeout=10.0):
+                if cmd and cmd[0] == "docker":
+                    return 0, "gemini-auto-pro\n"
+                if cmd and len(cmd) >= 4 and cmd[0].endswith("gauto") and cmd[1:3] == ["start", "-a"]:
+                    started.append(cmd[3])
+                    return 0, "started"
+                return orig_run(cmd, cwd, timeout)
+
+            with mock.patch.object(norn_oob_probe, "_run_cmd", side_effect=fake_run):
+                rec = norn_oob_probe.run_probe(repo, state, {"now": now})
+
+            self.assertEqual(started, ["pro01"])
+            self.assertEqual(rec["remediations"], [{"kind": "dormant_start", "account": "pro01", "status": "applied", "rc": 0, "attempts": 1}])
+            wd_state = json.loads((state / "oob_watchdog_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(wd_state["remediations"]["dormant:pro01"]["attempts"], 1)
+
+    def test_hard_retry_cap_stops_after_3_attempts_and_resets_on_new_episode(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            state.mkdir()
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True,
+                "ts": _iso(now - 60),
+                "accounts": [
+                    {"name": "pro01", "running": False, "dormant": True, "auth_state": "OK", "needs_human_action": False, "mins_to_5h_reset": -5.0},
+                ],
+            }), encoding="utf-8")
+
+            started = []
+            orig_run = norn_oob_probe._run_cmd
+
+            def fake_run(cmd, cwd, timeout=10.0):
+                if cmd and cmd[0] == "docker":
+                    return 0, ""
+                if cmd and len(cmd) >= 4 and cmd[0].endswith("gauto") and cmd[1:3] == ["start", "-a"]:
+                    started.append(cmd[3])
+                    return 1, "start failed"
+                return orig_run(cmd, cwd, timeout)
+
+            ep1_completed = _iso(now - 45 * 60)
+            recs = []
+            with mock.patch.object(norn_oob_probe, "_run_cmd", side_effect=fake_run):
+                for tick in range(4):
+                    (state / "missions.json").write_text(json.dumps({
+                        "missions": [{
+                            "id": "M-CAP", "status": "VERIFY_PENDING", "completed_at": ep1_completed,
+                            "critic_already_dispatched": True, "critic_task_id": f"t_dead_{tick}",
+                        }]
+                    }), encoding="utf-8")
+                    recs.append(norn_oob_probe.run_probe(repo, state, {"now": now + tick * 60}))
+
+            self.assertEqual(len(started), 3)
+            self.assertEqual([r["status"] for r in recs[3]["remediations"]], ["retry_capped", "retry_capped"])
+            self.assertEqual([r["attempts"] for r in recs[3]["remediations"]], [3, 3])
+            # On 4th attempt, mission must NOT be mutated
+            m_after = json.loads((state / "missions.json").read_text(encoding="utf-8"))["missions"][0]
+            self.assertTrue(m_after["critic_already_dispatched"])
+            wd_state = json.loads((state / "oob_watchdog_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(wd_state["remediations"]["critic:M-CAP"]["attempts"], 3)
+            self.assertEqual(wd_state["remediations"]["dormant:pro01"]["attempts"], 3)
+
+            # Distinct new stall episode (new completed_at) resets critic budget and applies again
+            ep2_completed = _iso(now - 35 * 60)
+            (state / "missions.json").write_text(json.dumps({
+                "missions": [{
+                    "id": "M-CAP", "status": "VERIFY_PENDING", "completed_at": ep2_completed,
+                    "critic_already_dispatched": True, "critic_task_id": "t_dead_new",
+                }]
+            }), encoding="utf-8")
+            with mock.patch.object(norn_oob_probe, "_run_cmd", side_effect=fake_run):
+                rec_new = norn_oob_probe.run_probe(repo, state, {"now": now + 300})
+            critic_act = [a for a in rec_new["remediations"] if a["kind"] == "critic_reset"][0]
+            self.assertEqual(critic_act["status"], "applied")
+            self.assertEqual(critic_act["attempts"], 1)
+
+    def test_concurrent_flock_safety_and_bounded_timeout(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            repo = _make_fake_repo(base, harness_rc=0, dirty=False)
+            state = base / "state"
+            state.mkdir()
+            (state / "patrol_status.json").write_text(json.dumps({
+                "ok": True, "ts": _iso(now - 60), "accounts": [],
+            }), encoding="utf-8")
+            (state / "tasks.json").write_text(json.dumps({
+                "version": 1, "tasks": {"t_1": {"task_id": "t_1", "account": "pro01", "status": "ACTIVE"}},
+            }), encoding="utf-8")
+            (state / "missions.json").write_text(json.dumps({
+                "missions": [{
+                    "id": "M-LOCK", "status": "VERIFY_PENDING", "completed_at": _iso(now - 45 * 60),
+                    "critic_already_dispatched": True, "critic_task_id": "t_dead",
+                }]
+            }), encoding="utf-8")
+
+            # 1) Hold .tasks.lock and .missions.lock externally -> bounded timeout skips cleanly
+            t_fd = os.open(str(state / ".tasks.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            m_fd = os.open(str(state / ".missions.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(t_fd, fcntl.LOCK_EX)
+                fcntl.flock(m_fd, fcntl.LOCK_EX)
+                t0 = time.monotonic()
+                with self._mock_docker_run(""):
+                    rec_to = norn_oob_probe.run_probe(repo, state, {"now": now, "lock_timeout": 0.15})
+                elapsed = time.monotonic() - t0
+            finally:
+                fcntl.flock(t_fd, fcntl.LOCK_UN)
+                fcntl.flock(m_fd, fcntl.LOCK_UN)
+                os.close(t_fd)
+                os.close(m_fd)
+
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual([a["status"] for a in rec_to["remediations"]], ["lock_timeout", "lock_timeout"])
+            self.assertEqual(json.loads((state / "tasks.json").read_text(encoding="utf-8"))["tasks"]["t_1"]["status"], "ACTIVE")
+
+            # 2) Concurrent patrol-like writer under .missions.lock alongside run_probe -> zero JSON corruption
+            errors = []
+            stop = threading.Event()
+
+            def patrol_writer():
+                idx = 0
+                while not stop.is_set() and idx < 15:
+                    fd = os.open(str(state / ".missions.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                        doc = json.loads((state / "missions.json").read_text(encoding="utf-8"))
+                        doc["patrol_ticks"] = idx + 1
+                        tmp = state / f".missions.json.patrol.{idx}.tmp"
+                        tmp.write_text(json.dumps(doc), encoding="utf-8")
+                        os.replace(tmp, state / "missions.json")
+                    except Exception as exc:
+                        errors.append(exc)
+                    finally:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        os.close(fd)
+                    idx += 1
+                    time.sleep(0.01)
+
+            th = threading.Thread(target=patrol_writer)
+            th.start()
+            try:
+                with self._mock_docker_run(""):
+                    for i in range(6):
+                        norn_oob_probe.run_probe(repo, state, {"now": now + i * 10, "lock_timeout": 2.0})
+            finally:
+                stop.set()
+                th.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            final_doc = json.loads((state / "missions.json").read_text(encoding="utf-8"))
+            self.assertIn("missions", final_doc)
+            self.assertNotIn("critic_already_dispatched", final_doc["missions"][0])
+            self.assertEqual(list(state.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":
