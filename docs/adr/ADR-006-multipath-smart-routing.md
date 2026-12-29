@@ -31,5 +31,5 @@ Single-tunnel ingress (`cloudflared` over residential ISP or proxy nodes) suffer
 
 ```bash
 go test -v ./ops/harnesscheck
-go test -race ./cmd/devctl/... ./cmd/devd/... ./tests/e2e/...
+go test ./cmd/devctl ./cmd/devd ./internal/config
 ```
