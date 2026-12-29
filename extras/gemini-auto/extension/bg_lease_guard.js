@@ -144,6 +144,16 @@
     return chk;
   }
 
+  function shouldBlockTurnComplete(lease, rec) {
+    if (!lease || !rec || lease.turnSeq < 1) return false;
+    if (rec.url) {
+      const liveChatId = extractChatId(rec.url);
+      const expectedChatId = extractChatId(lease.chatUrl);
+      if (!liveChatId || (expectedChatId && liveChatId !== expectedChatId)) return true;
+    }
+    return Number(rec.respCount || 0) <= Number(lease.baselineRespCount || 0) && !(rec.latestResponse || '').trim();
+  }
+
   self.GautoLeaseGuard = {
     extractChatId,
     isCanonicalChatUrl,
@@ -154,6 +164,7 @@
     detectLeaseDrift,
     checkActuationUrl,
     noteLeaseDrift,
-    assertTabMatchesLease
+    assertTabMatchesLease,
+    shouldBlockTurnComplete
   };
 })();

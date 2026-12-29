@@ -84,9 +84,7 @@
     return serverState.mode === 'standby' && serverState.stopReason === 'captcha_challenge';
   }
 
-  function isPassiveGuardActive() {
-    return !serverState.active || Boolean(serverState.passiveGuard);
-  }
+  const isPassiveGuardActive = () => !serverState.active || Boolean(serverState.passiveGuard);
 
   function emitAttention(reason, snippet) {
     if (serverState.active) return;
@@ -213,10 +211,9 @@
         const low = label.toLowerCase();
         if (low.startsWith('[sub:') || low.startsWith('[sub ') || low.startsWith('[swarm]')) return;
         const row = a.closest('gem-nav-list-item') || a.parentElement;
-        const rawIcons = row ? Array.from(row.querySelectorAll('mat-icon')).map((i) => (
+        const icons = row ? [...new Set([...row.querySelectorAll('mat-icon')].map((i) => (
           i.getAttribute('fonticon') || i.getAttribute('data-mat-icon-name') || i.textContent || ''
-        ).trim()).filter(Boolean) : [];
-        const icons = Array.from(new Set(rawIcons));
+        ).trim()).filter(Boolean))] : [];
         const priority = icons.includes('flag') ? 2 : (icons.includes('progress_activity') ? 1 : 0);
         links.push({ url: u.href, path: u.pathname, label, rank: links.length + 1, icons, priority });
       } catch (_) {}
@@ -234,9 +231,7 @@
       return { ok: false, reason: 'cooldown' };
     }
     healSidenavIfNeeded();
-    const home = document.querySelector('a[href="/app"]')
-      || document.querySelector('[data-test-id="new-chat-button"] a')
-      || document.querySelector('[data-test-id="new-chat-button"]');
+    const home = document.querySelector('a[href="/app"], [data-test-id="new-chat-button"] a, [data-test-id="new-chat-button"]');
     const target = document.querySelector(`a[href="${curPath}"], a[href$="${curPath}"]`);
     if (!home || !target) return { ok: false, reason: 'nav_anchors_missing' };
     lastSoftSyncTs = now;
@@ -293,24 +288,13 @@
     };
   }
 
-  function maybeDismissBenignModal() {
-    if (!isGuardEnabled() || isTabCaptchaChallenged() || typeof core.dismissBenignInfoModal !== 'function') return;
-    const signInLink = document.querySelector('a[href*="accounts.google.com/ServiceLogin"]');
-    const hasAuthedUi = Boolean(document.querySelector('a[href*="SignOutOptions"], conversations-list a[href*="/app/"]'));
-    if (signInLink && !hasAuthedUi) return;
-    const res = core.dismissBenignInfoModal({ cooldownMs: 10000 });
-    if (res?.dismissed) {
-      sendServerDiag('modal_dismissed', 'info', {
-        url: location.href, title: document.title, button: res.label || '', snippet: (res.snippet || '').slice(0, 120)
-      }, `modal:${location.pathname}`, 10000);
-    }
-  }
+  const tickModal = () => window.__GeminiModalGuard?.maybeDismiss(isGuardEnabled(), isTabCaptchaChallenged(), sendServerDiag);
 
   function pushStateNow() {
     stateTimer = null;
     if (!chrome.runtime?.id || document.readyState === 'loading') return;
     lastStatePushTs = Date.now();
-    maybeDismissBenignModal();
+    tickModal();
     healSidenavIfNeeded();
     const snap = buildSnapshot();
     if (serverState.active) {
@@ -457,7 +441,7 @@
   chrome.storage.onChanged.addListener(onStorage);
 
   function scanNow() {
-    maybeDismissBenignModal();
+    tickModal();
     const res = reflex.scanNow();
     const flaggedPaths = isPassiveGuardActive() ? collectSidebarLinks().filter((l) => l.priority >= 2).map((l) => l.path) : [];
     if (!res.anyPending && document.hidden && flaggedPaths.includes(location.pathname)) softSyncChat(location.pathname);

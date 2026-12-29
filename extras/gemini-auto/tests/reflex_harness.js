@@ -433,6 +433,8 @@ function loadReflexWithDialogs({ dialogs = [], href = 'https://gemini.google.com
   });
   const src = fs.readFileSync(path.join(__dirname, '..', 'extension', 'reflex_core.js'), 'utf8');
   vm.runInContext(src, ctx, { filename: 'extension/reflex_core.js' });
+  const msrc = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content_modal.js'), 'utf8');
+  vm.runInContext(msrc, ctx, { filename: 'extension/content_modal.js' });
   return win.__GeminiReflexCore;
 }
 

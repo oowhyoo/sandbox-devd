@@ -55,6 +55,7 @@
       ],
       "js": [
         "reflex_core.js",
+        "content_modal.js",
         "content_lease.js",
         "content_history.js",
         "content_main.js",
