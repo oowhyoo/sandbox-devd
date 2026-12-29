@@ -208,8 +208,7 @@
         if (u.origin !== location.origin || !CHAT_PATH_RE.test(u.pathname) || seen.has(u.href)) return;
         seen.add(u.href);
         const label = (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
-        const low = label.toLowerCase();
-        if (low.startsWith('[sub:') || low.startsWith('[sub ') || low.startsWith('[swarm]')) return;
+        if (/^\[(sub[: ]|swarm\])/i.test(label)) return;
         const row = a.closest('gem-nav-list-item') || a.parentElement;
         const icons = row ? [...new Set([...row.querySelectorAll('mat-icon')].map((i) => (
           i.getAttribute('fonticon') || i.getAttribute('data-mat-icon-name') || i.textContent || ''
