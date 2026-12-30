@@ -82,19 +82,21 @@ def _load_status_tabs(ctx) -> list:
         return []
 
 
+def _is_bare_leased_tab(tab: dict) -> bool:
+    role = str(tab.get("role") or "").upper()
+    return role == "LEASED" and not extract_chat_id_from_url(str(tab.get("url") or ""))
+
+
 def _classify_empty_reason(chat_url: str, ctx) -> str:
     tabs = _load_status_tabs(ctx)
     if not tabs:
         return "MODEL_NO_TEXT"
     chat_id = extract_chat_id_from_url(str(chat_url or ""))
-    for tab in tabs:
-        if chat_id and extract_chat_id_from_url(str(tab.get("url") or "")) == chat_id:
-            return "TOOL_RUNNING" if str(tab.get("dom_state") or "").upper() == "TOOL_RUNNING" else "MODEL_NO_TEXT"
-    has_bare = any(
-        str(t.get("role") or "").upper() == "LEASED" and not extract_chat_id_from_url(str(t.get("url") or ""))
-        for t in tabs
-    )
-    return "LEASE_TAB_ON_BARE_APP" if has_bare else "TAB_MISSING"
+    matched = [t for t in tabs if chat_id and extract_chat_id_from_url(str(t.get("url") or "")) == chat_id]
+    if matched:
+        dom = str(matched[0].get("dom_state") or "").upper()
+        return "TOOL_RUNNING" if dom == "TOOL_RUNNING" else "MODEL_NO_TEXT"
+    return "LEASE_TAB_ON_BARE_APP" if any(_is_bare_leased_tab(t) for t in tabs) else "TAB_MISSING"
 
 
 def annotate_empty_response(payload: dict, ctx) -> dict:
