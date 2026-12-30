@@ -529,12 +529,17 @@
         .slice(0, Math.max(1, passiveBudget));
       const desiredSet = new Set(desired.map((l) => normUrl(l.url)));
       const mounted = new Set();
+      const origin = ctx.getAppOrigin();
       for (const t of activeNonLeased) {
-        const r = ensureRec(t.id, t.url);
+        const tabUrl = t.url || t.pendingUrl || '';
+        const r = ensureRec(t.id, tabUrl);
         if (!r.authRequired) {
           mounted.add(normUrl(t.url));
+          mounted.add(normUrl(t.pendingUrl));
           mounted.add(normUrl(r.url));
           mounted.add(normUrl(r.intendedUrl));
+          const cid = chatIdOf(t.url) || chatIdOf(t.pendingUrl) || chatIdOf(r.url) || chatIdOf(r.intendedUrl);
+          if (cid) mounted.add(`${origin}/app/${cid}`);
         }
       }
 
@@ -659,12 +664,12 @@
       try {
         const now = Date.now(), origin = ctx.getAppOrigin();
         const allTabs = await chrome.tabs.query({});
-        const managed = allTabs.filter((t) => t.id && isWatchableUrl(t.url || '', origin));
-        const liveIds = new Set(managed.map((t) => t.id));
+        const managed = allTabs.filter((t) => t.id && isWatchableUrl(t.url || t.pendingUrl || '', origin));
+        const liveIds = new Set(allTabs.filter((t) => t.id).map((t) => t.id));
         for (const id of [...byTabId.keys()]) { if (!liveIds.has(id)) byTabId.delete(id); }
         for (const t of managed) {
           if (t.autoDiscardable !== false) chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
-          ensureRec(t.id, t.url, t.title);
+          ensureRec(t.id, t.url || t.pendingUrl || '', t.title);
         }
         updateAuthVerdict(managed, now);
         if (ctx.getMode() === 'guard' && captchaHalt && await challenge.tryRecoverCaptchaTabs(managed, origin, now)) {
@@ -722,18 +727,19 @@
     async function buildSummary() {
       const now = Date.now(), origin = ctx.getAppOrigin();
       const allTabs = await chrome.tabs.query({});
-      const managed = allTabs.filter((t) => t.id && isWatchableUrl(t.url || '', origin));
+      const managed = allTabs.filter((t) => t.id && isWatchableUrl(t.url || t.pendingUrl || '', origin));
       const carrierRec = pickSidebarCarrierRec(managed);
       const sidebarHot = carrierRec
         ? carrierRec.sidebarLinks.filter((l) => (Number(l.priority) || 0) > 0).slice(0, 10)
         : [];
       const tabsDto = managed.map((t) => {
-        const r = ensureRec(t.id, t.url, t.title);
+        const tabUrl = t.url || t.pendingUrl || '';
+        const r = ensureRec(t.id, tabUrl, t.title);
         const leaseId = ctx.getLeaseIdForTab(t.id);
         const role = resolveTabRole(t.id);
         r.stateLabel = computeStateLabel(t, r, now);
         return {
-          url: t.url || r.url, intended_url: r.intendedUrl || t.url || r.url,
+          url: tabUrl || r.url, intended_url: r.intendedUrl || tabUrl || r.url,
           title: t.title || r.title || '', is_hub: false, role,
           lease_id: leaseId || null, state: r.stateLabel, dom_state: r.domState,
           captcha_challenge: isTabCaptchaConfirmed(r, t.url || r.url, now),

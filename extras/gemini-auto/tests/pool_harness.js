@@ -1791,5 +1791,50 @@ runHarnessTests([
       1,
       'Freshly navigated tab must not escalate before navTs settles for FLAG_ESCALATE_MS'
     );
+  }],
+  ['pending_url_tab_retains_rec_and_mounted', async function testPendingUrlTabRetainsRecAndMounted() {
+    const pendingChat = 'https://gemini.google.com/app/pending000000001';
+    const h = createPoolHarness({
+      maxTabs: 3,
+      tabStaggerSec: 1,
+      initialTabs: [{ id: 1, url: 'https://gemini.google.com/app', pinned: true }]
+    });
+    h.reportHub([{ url: pendingChat, label: 'Pending Chat', rank: 1, icons: ['flag'], priority: 2 }]);
+    h.tabs.push({ id: 2, url: '', pendingUrl: pendingChat, pinned: false, title: '' });
+    h.pool.ensureRec(2, pendingChat, 'Pending Chat');
+
+    h.advance(2000);
+    await h.pool.reconcile();
+
+    const rec = h.pool.getRec(2);
+    assert(rec, 'Expected byTabId record for freshly created tab with empty url and pendingUrl to be preserved');
+    assert.strictEqual(rec.intendedUrl, pendingChat, 'Expected intendedUrl to be retained when url is empty and pendingUrl is set');
+    assert.strictEqual(h.events.filter((e) => e.kind === 'tab_opened').length, 0, 'Must not spawn duplicate tab_opened for tab already loading via pendingUrl');
+    assert.strictEqual(h.tabs.filter((t) => !t.pinned).length, 1, 'Expected single passive tab for pendingChat');
+
+    const summary = await h.pool.buildSummary();
+    assert(summary.tabs.some((t) => t.intended_url === pendingChat), 'Expected buildSummary() to include tab matched via pendingUrl');
+  }],
+  ['captcha_sorry_continue_counted_in_mounted_no_duplicate_or_block', async function testCaptchaSorryContinueCountedInMounted() {
+    const chatUrl = 'https://gemini.google.com/app/capchat000000001';
+    const sorryUrl = `https://www.google.com/sorry/index?continue=${chatUrl}`;
+    const h = createPoolHarness({
+      maxTabs: 2,
+      tabStaggerSec: 1,
+      captchaGraceMs: 20000,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+        { id: 2, url: sorryUrl, pinned: false, title: 'https://www.google.com/sorry/index' }
+      ]
+    });
+    h.leaseByTabId.set(1, 'lease-hub');
+    h.reportHub([{ url: chatUrl, label: 'Flagged Captcha Chat', rank: 1, icons: ['flag'], priority: 2 }]);
+
+    h.advance(2000);
+    await h.pool.reconcile();
+
+    assert.strictEqual(h.events.filter((e) => e.kind === 'tab_opened').length, 0, 'Must not spawn duplicate passive tab for /sorry/index?continue=<chatUrl>');
+    const blocked = h.diags.filter((d) => d.kind === 'pool_open_blocked' && d.fields.reason === 'pool_full_no_victim');
+    assert.strictEqual(blocked.length, 0, `Must not emit pool_open_blocked (pool_full_no_victim), got: ${JSON.stringify(blocked)}`);
   }]
 ]);
