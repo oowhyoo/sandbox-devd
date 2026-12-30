@@ -227,6 +227,94 @@ class StaleFlagDiagFilterTests(unittest.TestCase):
             kept = _collect_diag_health("acct1", state_dir, now_ts, st_doc=active_doc, active_chat_ids={"passive11112222"})
             self.assertIn("stale_flag_orphaned_card", {a["kind"] for a in kept})
 
+    def test_collect_active_chat_ids_excludes_turn_completed_non_generating_and_keeps_running(self):
+        st_doc = {
+            "tabs": [
+                {"role": "LEASED", "url": "https://gemini.google.com/app/donegrace11112222"},
+                {"role": "LEASED", "url": "https://gemini.google.com/app/running11112222"},
+                {"role": "LEASED", "url": "https://gemini.google.com/app/donegen11112222"},
+            ],
+        }
+        task_index = {
+            "by_url": {
+                ("acct1", "https://gemini.google.com/app/donegrace11112222"): {
+                    "task_id": "t_41198c",
+                    "status": "ACTIVE",
+                    "lease_status": "TURN_COMPLETED",
+                    "is_generating": False,
+                    "chat_url": "https://gemini.google.com/app/donegrace11112222",
+                },
+                ("acct1", "https://gemini.google.com/app/running11112222"): {
+                    "task_id": "t_run001",
+                    "status": "ACTIVE",
+                    "lease_status": "RUNNING",
+                    "is_generating": True,
+                    "chat_url": "https://gemini.google.com/app/running11112222",
+                },
+                ("acct1", "https://gemini.google.com/app/donegen11112222"): {
+                    "task_id": "t_gen001",
+                    "status": "ACTIVE",
+                    "lease_status": "TURN_COMPLETED",
+                    "is_generating": True,
+                    "chat_url": "https://gemini.google.com/app/donegen11112222",
+                },
+            },
+        }
+        active = collect_active_chat_ids("acct1", st_doc, task_index)
+        self.assertEqual(active, {"running11112222", "donegen11112222"})
+
+    def test_stale_flag_diag_suppresses_turn_completed_and_keeps_running(self):
+        flagged = {"sidebar_hot": [{"chat_id": "aaaa1111bbbb2222", "priority": 2}]}
+        running_rec = {"kind": "stale_flag_orphaned_card", "chat_id": "aaaa1111bbbb2222", "lease_status": "RUNNING"}
+        done_rec = {"kind": "stale_flag_orphaned_card", "chat_id": "aaaa1111bbbb2222", "lease_status": "TURN_COMPLETED", "is_generating": False}
+        done_gen_rec = {"kind": "stale_flag_orphaned_card", "chat_id": "aaaa1111bbbb2222", "lease_status": "TURN_COMPLETED", "is_generating": True}
+
+        self.assertTrue(is_active_stale_flag_diag(running_rec, flagged))
+        self.assertFalse(is_active_stale_flag_diag(done_rec, flagged))
+        self.assertTrue(is_active_stale_flag_diag(done_gen_rec, flagged))
+
+    def test_patrol_collect_diag_health_suppresses_turn_completed_grace_lease(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            now_ts = 1_700_000_000.0
+            cid_done = "donegrace11112222"
+            cid_run = "running11112222"
+            append_diag(state_dir, "stale_flag_orphaned_card", "warn", {"chat_id": cid_done}, now=now_ts - 60)
+            st_doc = {
+                "sidebar_hot": [
+                    {"chat_id": cid_done, "priority": 2},
+                    {"chat_id": cid_run, "priority": 2},
+                ],
+                "tabs": [
+                    {"role": "LEASED", "url": f"https://gemini.google.com/app/{cid_done}"},
+                    {"role": "LEASED", "url": f"https://gemini.google.com/app/{cid_run}"},
+                ],
+            }
+            task_index = {
+                "by_url": {
+                    ("acct1", f"https://gemini.google.com/app/{cid_done}"): {
+                        "task_id": "t_41198c",
+                        "status": "ACTIVE",
+                        "lease_status": "TURN_COMPLETED",
+                        "is_generating": False,
+                        "chat_url": f"https://gemini.google.com/app/{cid_done}",
+                    },
+                    ("acct1", f"https://gemini.google.com/app/{cid_run}"): {
+                        "task_id": "t_run001",
+                        "status": "ACTIVE",
+                        "lease_status": "RUNNING",
+                        "chat_url": f"https://gemini.google.com/app/{cid_run}",
+                    },
+                },
+            }
+            active_ids = collect_active_chat_ids("acct1", st_doc, task_index)
+            suppressed = _collect_diag_health("acct1", state_dir, now_ts, st_doc=st_doc, active_chat_ids=active_ids)
+            self.assertNotIn("stale_flag_orphaned_card", {a["kind"] for a in suppressed})
+
+            append_diag(state_dir, "stale_flag_orphaned_card", "warn", {"chat_id": cid_run}, now=now_ts - 30)
+            kept = _collect_diag_health("acct1", state_dir, now_ts, st_doc=st_doc, active_chat_ids=active_ids)
+            self.assertIn("stale_flag_orphaned_card", {a["kind"] for a in kept})
+
 
 class ApprovalDiagAggregationTests(unittest.TestCase):
     def test_pool_full_no_victim_triggers_at_one(self):

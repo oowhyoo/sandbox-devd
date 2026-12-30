@@ -164,6 +164,31 @@ def _leased_tab_keys(st_doc: Optional[dict]) -> set:
     return _mounted_tab_keys(leased)
 
 
+def _is_completed_non_generating(rec: dict) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    lease_status = str(rec.get("lease_status") or "").strip().upper()
+    if lease_status != "TURN_COMPLETED":
+        return False
+    return not bool(rec.get("is_generating"))
+
+
+def _completed_task_keys(acct_name: str, task_index: Optional[dict]) -> set:
+    by_url = task_index.get("by_url") if isinstance(task_index, dict) else None
+    if not isinstance(by_url, dict):
+        return set()
+    completed = set()
+    for (acct, url), rec in by_url.items():
+        if acct != acct_name or not isinstance(rec, dict):
+            continue
+        if not _is_completed_non_generating(rec):
+            continue
+        key = _norm_url_key(url) or _norm_chat_key(rec)
+        if key:
+            completed.add(key)
+    return completed
+
+
 def _active_task_keys(acct_name: str, task_index: Optional[dict]) -> set:
     by_url = task_index.get("by_url") if isinstance(task_index, dict) else None
     if not isinstance(by_url, dict):
@@ -173,6 +198,8 @@ def _active_task_keys(acct_name: str, task_index: Optional[dict]) -> set:
         if acct != acct_name or not isinstance(rec, dict):
             continue
         if str(rec.get("status") or "").strip().upper() != "ACTIVE":
+            continue
+        if _is_completed_non_generating(rec):
             continue
         key = _norm_url_key(url) or _norm_chat_key(rec)
         if key:
@@ -185,8 +212,9 @@ def collect_active_chat_ids(
     st_doc: Optional[dict] = None,
     task_index: Optional[dict] = None,
 ) -> set:
-    """Return normalized chat IDs for ACTIVE tasks and LEASED tabs on acct_name."""
-    return _leased_tab_keys(st_doc) | _active_task_keys(acct_name, task_index)
+    """Return normalized chat IDs for ACTIVE non-completed tasks and LEASED tabs on acct_name."""
+    completed = _completed_task_keys(acct_name, task_index)
+    return (_leased_tab_keys(st_doc) - completed) | _active_task_keys(acct_name, task_index)
 
 
 def is_active_stale_flag_diag(
@@ -195,6 +223,8 @@ def is_active_stale_flag_diag(
     active_chat_ids: Optional[set] = None,
 ) -> bool:
     """Return True if a stale_flag_orphaned_card diag is active and flagged priority>=2."""
+    if isinstance(rec, dict) and _is_completed_non_generating(rec):
+        return False
     rec_key = _norm_chat_key(rec) if isinstance(rec, dict) else ""
     if not rec_key:
         return True
