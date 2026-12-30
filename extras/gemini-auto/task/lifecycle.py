@@ -17,8 +17,25 @@ from task.tier_quota import BudgetPolicy, DEFAULT_HARD_5H_PCT
 DEFAULT_IDLE_SPEC = "10m"
 SATURATED_5H_PCT = DEFAULT_HARD_5H_PCT
 _TERMINAL_WAIT_STATUSES = {"TURN_COMPLETED", "HALTED"}
+_INFINITE_WAIT_SPECS = frozenset({"0", "0s", "0m", "0h", "inf", "infinite", "none"})
 DEFAULT_WAIT_TIMEOUT = "10m"
 DEFAULT_WAIT_POLL_SEC = 0.25
+
+
+def parse_wait_timeout(raw: str) -> Optional[int]:
+    val = str(raw or "").strip().lower()
+    if val in _INFINITE_WAIT_SPECS:
+        return None
+    return parse_duration(raw)
+
+
+def _is_snapshot_terminal(snap: dict) -> bool:
+    st = str(snap.get("status") or "")
+    if st == "HALTED":
+        return True
+    if st != "TURN_COMPLETED":
+        return False
+    return not (snap.get("is_generating") or snap.get("has_pending_card") or int(snap.get("active_streams") or 0) > 0)
 
 
 def _compact_live_lease(item: dict) -> dict:
@@ -67,13 +84,28 @@ def reconcile_active_accounts(store: TaskStore, tasks: list, client_factory: Cal
 
 
 def _wait_is_done(snapshots: list, wait_any: bool) -> bool:
-    flags = [s.get("status") in _TERMINAL_WAIT_STATUSES for s in snapshots]
+    flags = [_is_snapshot_terminal(s) for s in snapshots]
     return any(flags) if wait_any else all(flags)
 
 
-def _wait_backoff(poll_sec: float, remaining: float, timeout_sec: int) -> float:
-    time.sleep(min(poll_sec, remaining))
-    return min(5.0, poll_sec * 1.5) if timeout_sec > 5 else poll_sec
+def _wait_backoff(
+    poll_sec: float,
+    remaining: Optional[float],
+    timeout_sec: Optional[int],
+    max_poll: float = 5.0,
+) -> float:
+    sleep_for = poll_sec if remaining is None else min(poll_sec, remaining)
+    time.sleep(max(0.0, sleep_for))
+    if timeout_sec is not None and timeout_sec <= 5:
+        return poll_sec
+    return min(max_poll, poll_sec * 1.5)
+
+
+def _init_wait_clock(timeout_spec: str) -> tuple:
+    timeout_sec = parse_wait_timeout(timeout_spec or DEFAULT_WAIT_TIMEOUT)
+    deadline = None if timeout_sec is None else (time.monotonic() + timeout_sec)
+    poll_sec = DEFAULT_WAIT_POLL_SEC if (timeout_sec is not None and timeout_sec <= 5) else 1.0
+    return timeout_sec, deadline, poll_sec
 
 
 def _partition_wait_sessions(snapshots: list) -> dict:
@@ -110,6 +142,17 @@ def _finalize_wait_result(snapshots: list, timed_out: bool, partial: bool, label
     return {"ok": True, "outcome": "COMPLETED", **extra}
 
 
+def _poll_snapshots(store: TaskStore, ids: list, read_fn: Callable, on_snapshot: object) -> list:
+    snapshots = [read_fn(store, tid) for tid in ids]
+    if callable(on_snapshot):
+        on_snapshot(snapshots)
+    return snapshots
+
+
+def _remaining_sec(deadline: Optional[float]) -> Optional[float]:
+    return None if deadline is None else (deadline - time.monotonic())
+
+
 def wait_for_tasks(
     store: TaskStore,
     task_ids: list,
@@ -121,23 +164,20 @@ def wait_for_tasks(
     if not ids:
         raise TaskError("ERR_INVALID_ARGS", "At least one task_id is required", 2)
     cfg = opts if isinstance(opts, dict) else {}
-    wait_any = bool(cfg.get("any"))
-    partial = bool(cfg.get("partial"))
-    timeout_sec = parse_duration(timeout_spec or DEFAULT_WAIT_TIMEOUT)
-    deadline = time.monotonic() + timeout_sec
-    poll_sec = DEFAULT_WAIT_POLL_SEC if timeout_sec <= 5 else 1.0
-    label = f"after {timeout_spec} waiting for {', '.join(ids)}"
+    timeout_sec, deadline, poll_sec = _init_wait_clock(timeout_spec)
+    max_poll = float(cfg.get("max_poll_sec") or 5.0)
     timed_out = False
     while True:
-        snapshots = [read_fn(store, tid) for tid in ids]
-        if _wait_is_done(snapshots, wait_any):
+        snapshots = _poll_snapshots(store, ids, read_fn, cfg.get("on_snapshot"))
+        if _wait_is_done(snapshots, bool(cfg.get("any"))):
             break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        remaining = _remaining_sec(deadline)
+        if remaining is not None and remaining <= 0:
             timed_out = True
             break
-        poll_sec = _wait_backoff(poll_sec, remaining, timeout_sec)
-    return _finalize_wait_result(snapshots, timed_out, partial, label)
+        poll_sec = _wait_backoff(poll_sec, remaining, timeout_sec, max_poll=max_poll)
+    label = f"after {timeout_spec} waiting for {', '.join(ids)}"
+    return _finalize_wait_result(snapshots, timed_out, bool(cfg.get("partial")), label)
 
 
 def is_lease_protected(task: Optional[dict]) -> bool:

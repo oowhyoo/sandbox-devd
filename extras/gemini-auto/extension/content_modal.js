@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const MODAL_DIALOG_SEL = 'mat-dialog-container, [role="dialog"]';
+  const MODAL_DIALOG_SEL = 'mat-dialog-container, [role="dialog"], [role="alertdialog"]';
   const MODAL_DISALLOW_SEL = 'input, textarea, select, [contenteditable="true"], remy-confirmation-card-v2';
   const MODAL_ACTION_BTN_SEL = 'button, [role="button"]';
   const MODAL_DISMISS_COOLDOWN_MS = 10000;

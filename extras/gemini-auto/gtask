@@ -262,11 +262,8 @@ def _format_wait(res: dict) -> str:
 
 
 def _handle_wait(args) -> int:
-    store = TaskStore()
-    wait_opts = {"any": args.any_done, "partial": args.partial}
-    res = cmd_wait(store, args.task_ids, timeout_spec=args.timeout, wait_opts=wait_opts)
-    _emit(res, args.json, _format_wait(res))
-    return 0
+    from task.stream_wait import handle_wait_cli
+    return handle_wait_cli(args, cmd_wait, _emit, _format_wait)
 
 
 def _handle_ls(args) -> int:
@@ -582,10 +579,12 @@ def _add_control_parsers(sub) -> None:
 
     p_wait = sub.add_parser("wait", help="Poll task sessions until TURN_COMPLETED, HALTED, or timeout")
     p_wait.add_argument("task_ids", nargs="+", help="One or more short task IDs")
-    p_wait.add_argument("--timeout", default=DEFAULT_WAIT_TIMEOUT, help="Wait timeout duration (e.g. 30s, 10m)")
-    p_wait.add_argument("--any", dest="any_done", action="store_true", help="Return when any target session finishes")
-    p_wait.add_argument("--partial", action="store_true", help="Return exit 0 with outcome=PARTIAL if some sessions completed on timeout/halt")
-    p_wait.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_wait.add_argument("--timeout", default=DEFAULT_WAIT_TIMEOUT, help="Wait timeout (e.g. 30s, 10m, 0=unlimited)")
+    p_wait.add_argument("--any", dest="any_done", action="store_true", help="Return when any target finishes")
+    p_wait.add_argument("--partial", action="store_true", help="Exit 0 on partial completion")
+    p_wait.add_argument("--stream", action="store_true", help="Stream deltas/heartbeats until done")
+    p_wait.add_argument("--heartbeat", default="15s", help="Stream heartbeat interval")
+    p_wait.add_argument("--json", action="store_true", help="JSON/NDJSON output")
 
     p_rm = sub.add_parser("rm", help="Release task session lease(s) while preserving chat_url")
     p_rm.add_argument("task_ids", nargs="+", help="One or more short task IDs")

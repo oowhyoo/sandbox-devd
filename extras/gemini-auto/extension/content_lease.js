@@ -3,9 +3,9 @@
   if (window.top !== window) return;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const ATTACHMENT_PREVIEW_SEL = 'uploader-file-preview, file-preview-container, [data-test-id="file-preview"], .file-preview-wrapper, uploader-file-chip, mat-chip-row';
-  const UPLOAD_PROGRESS_SEL = 'input-area-v2 mat-progress-spinner, input-area-v2 mat-progress-bar, input-area-v2 [role="progressbar"], input-container mat-progress-spinner, input-container mat-progress-bar, uploader mat-progress-spinner, uploader mat-progress-bar';
-  const UPLOAD_ERROR_SEL = 'input-area-v2 [data-test-id="upload-error"], input-container [data-test-id="upload-error"], uploader [data-test-id="upload-error"], .upload-error';
+  const ATTACHMENT_PREVIEW_SEL = 'uploader-file-preview,file-preview-container,[data-test-id="file-preview"],.file-preview-wrapper,uploader-file-chip,mat-chip-row';
+  const UPLOAD_PROGRESS_SEL = ':is(input-area-v2,input-container,uploader) :is(mat-progress-spinner,mat-progress-bar,[role="progressbar"])';
+  const UPLOAD_ERROR_SEL = ':is(input-area-v2,input-container,uploader) [data-test-id="upload-error"],.upload-error';
   const UPLOAD_TRIGGER_SEL = 'uploader button, file-uploader button, button[data-test-id="upload-file-button"], button.upload-card-button, xap-deferred-trigger-button button';
 
   const prevTurn = window.__gautoLeaseCtl ? window.__gautoLeaseCtl.getTurnState() : null;
@@ -19,7 +19,7 @@
     const body = last.querySelector('.markdown, message-content, .model-response-text') || last;
     const clone = body.cloneNode(true);
     clone.querySelectorAll(
-      'model-thoughts, .thoughts-container, remy-confirmation-card-v2, message-actions, thinking-dots-animation, .thinking-dots-animation, mat-icon, button, style, script'
+      'model-thoughts, .thoughts-container, remy-confirmation-card-v2, message-actions, thinking-dots-animation, .thinking-dots-animation, mat-dialog-container, [role="dialog"], [role="alertdialog"], [role="status"], snack-bar-container, mat-icon, button, style, script'
     ).forEach((n) => n.remove());
     clone.querySelectorAll('p, div, li, pre, h1, h2, h3, h4, tr, br').forEach((n) => n.after('\n'));
     return (clone.textContent || '').replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, limit);
