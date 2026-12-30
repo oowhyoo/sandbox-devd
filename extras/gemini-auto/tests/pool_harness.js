@@ -200,15 +200,61 @@ async function testRealRedirectBounceStillCoolsAfterGrace() {
   h.reportTab(2, { url: deadUrl });
   await h.pool.reconcile();
 
-  // Genuine redirect to /app with NO soft-sync in progress; stays on /app past grace window
+  // 1st genuine redirect to /app with NO soft-sync in progress -> auto-retries navigating back to deadUrl once
   h.advance(1000);
   h.reportTab(2, { url: 'https://gemini.google.com/app' });
   h.advance(4000);
   h.reportTab(2, { url: 'https://gemini.google.com/app' });
 
+  const retries = h.events.filter((e) => e.kind === 'tab_redirect_bounce_retried');
+  assert.strictEqual(retries.length, 1, 'Expected 1st persistent /app bounce to retry once before cooling');
+  assert.strictEqual(h.events.filter((e) => e.kind === 'tab_redirect_bounce_cooled').length, 0);
+  assert.strictEqual(h.pool.getRec(2).intendedUrl, deadUrl);
+
+  // 2nd bounce back to /app after retry -> genuine dead chat now cools down
+  h.advance(5000);
+  h.reportTab(2, { url: 'https://gemini.google.com/app', docId: 'doc_retry_2' });
+  h.advance(4000);
+  h.reportTab(2, { url: 'https://gemini.google.com/app', docId: 'doc_retry_2' });
+
   const bounces = h.events.filter((e) => e.kind === 'tab_redirect_bounce_cooled');
-  assert.strictEqual(bounces.length, 1, 'Expected genuine persistent /app redirect to cool');
+  assert.strictEqual(bounces.length, 1, 'Expected 2nd persistent /app redirect after retry to cool');
   assert.strictEqual(h.pool.getRec(2).intendedUrl, 'https://gemini.google.com/app');
+}
+
+async function testFreshPassiveTabNotHardReloadedDuringInitialLoad() {
+  const freshUrl = 'https://gemini.google.com/app/freshload1234567';
+  const h = createPoolHarness({
+    maxTabs: 5,
+    tabStaggerSec: 1,
+    initialTabs: [{ id: 1, url: 'https://gemini.google.com/app', pinned: true }]
+  });
+  const links = [{ url: freshUrl, label: 'Fresh Flagged Chat', rank: 1, icons: ['flag'], priority: 2 }];
+  h.reportHub(links);
+  h.advance(2000);
+  await h.pool.reconcile();
+  const opened = h.tabs.find((t) => !t.pinned && t.url === freshUrl);
+  assert(opened, 'Expected pool to open passive tab for flagged chat');
+
+  // 500ms after tab_opened (before hasAppShell arrives): must NOT interrupt load with sidebar_flag_hard_reloaded
+  h.advance(500);
+  h.reportHub(links);
+  await h.pool.reconcile();
+  assert.strictEqual(
+    h.events.filter((e) => e.kind === 'sidebar_flag_hard_reloaded').length,
+    0,
+    'Freshly opened passive tab must not be hard-reloaded before initial load grace expires'
+  );
+
+  // If still stuck without hasAppShell after 15s load grace, escalation is allowed
+  h.advance(15000);
+  h.reportHub(links);
+  await h.pool.reconcile();
+  assert.strictEqual(
+    h.events.filter((e) => e.kind === 'sidebar_flag_hard_reloaded' && e.fields.url === freshUrl).length,
+    1,
+    'Stuck unloaded tab should escalate to hard reload after 15s grace'
+  );
 }
 
 async function testDuplicatePassiveTabsAreDeduplicated() {
@@ -786,6 +832,7 @@ async function testStaleFlagNotifiedOnceWithoutPeriodicSoftSyncRetry() {
 runHarnessTests([
   ['soft_sync_bounce_does_not_cool_or_duplicate', testSoftSyncBounceDoesNotCoolOrDuplicate],
   ['real_redirect_bounce_still_cools_after_grace', testRealRedirectBounceStillCoolsAfterGrace],
+  ['fresh_passive_tab_not_hard_reloaded_during_initial_load', testFreshPassiveTabNotHardReloadedDuringInitialLoad],
   ['duplicate_passive_tabs_are_deduplicated', testDuplicatePassiveTabsAreDeduplicated],
   ['stale_flag_chat_becomes_evictable_and_does_not_starve', testStaleFlagChatBecomesEvictableAndDoesNotStarve],
   ['history_tab_labeled_history', testHistoryTabLabeledHistory],

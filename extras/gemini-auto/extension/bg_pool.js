@@ -153,7 +153,7 @@
           sidebarPrio: 0, sidebarLinks: [], activeStreams: new Set(), lastStreamEndTs: 0,
           attachedTs: now, navTs: 0, wasTaskChat: false, reloadBudgetExhausted: false, staleFlagNotified: false,
           sampleTs: 0, lastMutTs: now, lastActiveTs: now, lastHotTs: 0,
-          lastClickTs: 0, lastSyncTs: 0, softSyncCount: 0, hubLandedTs: 0, reloadTimes: [], stateLabel: 'INIT'
+          lastClickTs: 0, lastSyncTs: 0, softSyncCount: 0, hubLandedTs: 0, bounceRetries: 0, reloadTimes: [], stateLabel: 'INIT'
         };
         byTabId.set(tabId, r);
       }
@@ -174,7 +174,7 @@
       if (sameTarget) {
         r.wasTaskChat = Boolean(r.wasTaskChat || r.isTaskChat);
       } else {
-        r.softSyncCount = 0; r.staleFlagNotified = false;
+        r.softSyncCount = 0; r.staleFlagNotified = false; r.bounceRetries = 0;
         r.wasTaskChat = false; r.isTaskChat = null; r.reloadBudgetExhausted = false;
         r.reloadTimes = [];
       }
@@ -259,21 +259,11 @@
         r.sidebarLinks = [];
       }
       if (r.authRequired) {
-        if (signedInAccountTabId === 0 || signedInAccountTabId === tab.id) {
-          signedInAccount = null;
-          signedInAccountTabId = 0;
-        }
+        if (!signedInAccountTabId || signedInAccountTabId === tab.id) { signedInAccount = null; signedInAccountTabId = 0; }
       } else if (r.hasAppShell && !r.captchaChallenge && report.signedInAccount !== undefined) {
-        const clean = typeof report.signedInAccount === 'string'
-          ? report.signedInAccount.replace(/\s+/g, ' ').trim().slice(0, 60)
-          : '';
-        if (clean) {
-          signedInAccount = clean;
-          signedInAccountTabId = tab.id;
-        } else if (report.signedInAccount === null && (signedInAccountTabId === 0 || signedInAccountTabId === tab.id)) {
-          signedInAccount = null;
-          signedInAccountTabId = 0;
-        }
+        const clean = typeof report.signedInAccount === 'string' ? report.signedInAccount.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+        if (clean) { signedInAccount = clean; signedInAccountTabId = tab.id; }
+        else if (report.signedInAccount === null && (!signedInAccountTabId || signedInAccountTabId === tab.id)) { signedInAccount = null; signedInAccountTabId = 0; }
       }
 
       const hubNorm = normUrl(`${ctx.getAppOrigin()}/app`);
@@ -281,17 +271,25 @@
       const curNorm = normUrl(r.url);
       if (curNorm !== hubNorm) {
         r.hubLandedTs = 0;
+        if (curNorm === intNorm) r.bounceRetries = 0;
       } else if (!ctx.isLeased(tab.id) && r.hasAppShell && intNorm.startsWith(`${hubNorm}/`)) {
-        const awaitingHardEscalation = r.softSyncCount === 1 && (now - r.lastSyncTs) < (FLAG_ESCALATE_MS + REDIRECT_BOUNCE_DWELL_MS);
-        if ((now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS || awaitingHardEscalation) {
+        const waitHard = r.softSyncCount === 1 && (now - r.lastSyncTs) < (FLAG_ESCALATE_MS + REDIRECT_BOUNCE_DWELL_MS);
+        if ((now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS || waitHard) {
           r.hubLandedTs = 0;
         } else {
           if (!r.hubLandedTs) r.hubLandedTs = now;
           if ((now - r.hubLandedTs) >= REDIRECT_BOUNCE_DWELL_MS) {
-            bouncedUrls.set(intNorm, now + BOUNCE_COOLDOWN_MS);
-            ctx.emitEvent('tab_redirect_bounce_cooled', { intended_url: r.intendedUrl, landed_url: r.url });
-            r.intendedUrl = r.url;
-            r.hubLandedTs = 0;
+            if ((r.bounceRetries || 0) < 1) {
+              r.bounceRetries = 1;
+              const targetUrl = r.intendedUrl;
+              markNavigating(tab.id, targetUrl);
+              chrome.tabs.update(tab.id, { url: targetUrl }).catch(() => {});
+              ctx.emitEvent('tab_redirect_bounce_retried', { intended_url: targetUrl, landed_url: r.url });
+            } else {
+              bouncedUrls.set(intNorm, now + BOUNCE_COOLDOWN_MS);
+              ctx.emitEvent('tab_redirect_bounce_cooled', { intended_url: r.intendedUrl, landed_url: r.url });
+              r.intendedUrl = r.url; r.hubLandedTs = 0; r.bounceRetries = 0;
+            }
           }
         }
       }
@@ -485,43 +483,25 @@
             r.staleFlagNotified = false;
           }
           const syncInterval = r.softSyncCount >= MAX_STALE_SOFT_SYNCS ? STALE_SOFT_SYNC_BACKOFF_MS : FLAG_ESCALATE_MS;
-          const canEscalate = (
-            raw >= 2 && !r.anyPendingCard && !r.isGenerating && r.activeStreams.size === 0 &&
-            (now - r.lastClickTs) >= 25000 && (now - r.lastSyncTs) >= syncInterval && normUrl(effUrl) !== hubNorm
-          );
+          const loadWait = !r.hasAppShell && (now - (r.navTs || r.attachedTs)) < FLAG_ESCALATE_MS;
+          const canEscalate = !loadWait && raw >= 2 && !r.anyPendingCard && !r.isGenerating && r.activeStreams.size === 0 && (now - r.lastClickTs) >= 25000 && (now - r.lastSyncTs) >= syncInterval && normUrl(effUrl) !== hubNorm;
           if (canEscalate) {
-            r.lastSyncTs = now;
-            r.softSyncCount += 1;
+            r.lastSyncTs = now; r.softSyncCount += 1;
             const cid = chatIdOf(effUrl) || String(t.id);
-            const canSoftSync = r.softSyncCount === 1 && r.hasAppShell && normUrl(t.url || r.url) === normUrl(effUrl);
-            if (canSoftSync) {
+            const onEff = normUrl(t.url || r.url) === normUrl(effUrl);
+            if (r.softSyncCount === 1 && r.hasAppShell && onEff) {
+              const diagFail = (reason) => emitDiagThrottled('soft_sync_failed', 'warn', { url: effUrl, title: r.title, reason }, `soft_sync:${cid}:${reason}`, 300000);
               chrome.tabs.sendMessage(t.id, { type: 'GAA_SOFT_SYNC_IF_NEEDED', path: new URL(effUrl).pathname, force: true })
-                .then((res) => {
-                  if (res && !res.ok && res.reason !== 'cooldown' && res.reason !== 'already_active') {
-                    const reason = String(res.reason || 'unknown');
-                    emitDiagThrottled('soft_sync_failed', 'warn', { url: effUrl, title: r.title, reason }, `soft_sync:${cid}:${reason}`, 300000);
-                  }
-                })
-                .catch(() => {
-                  emitDiagThrottled('soft_sync_failed', 'warn', { url: effUrl, title: r.title, reason: 'send_message_failed' }, `soft_sync:${cid}:send_message_failed`, 300000);
-                });
+                .then((res) => { if (res && !res.ok && res.reason !== 'cooldown' && res.reason !== 'already_active') diagFail(String(res.reason || 'unknown')); })
+                .catch(() => diagFail('send_message_failed'));
               ctx.emitEvent('sidebar_flag_soft_synced', { url: effUrl, title: r.title });
             } else if (r.softSyncCount <= 2) {
-              r.softSyncCount = 2;
-              markNavigating(t.id, effUrl);
-              if (normUrl(t.url || r.url) !== normUrl(effUrl)) {
-                await chrome.tabs.update(t.id, { url: effUrl }).catch(() => {});
-              } else {
-                await chrome.tabs.reload(t.id).catch(() => {});
-              }
+              r.softSyncCount = 2; markNavigating(t.id, effUrl);
+              await (onEff ? chrome.tabs.reload(t.id) : chrome.tabs.update(t.id, { url: effUrl })).catch(() => {});
               ctx.emitEvent('sidebar_flag_hard_reloaded', { url: effUrl, title: r.title });
             } else if (!r.staleFlagNotified) {
               r.staleFlagNotified = true;
-              emitDiagThrottled('stale_flag_orphaned_card', 'warn', {
-                chat_id: cid, url: effUrl, title: r.title, soft_sync_count: r.softSyncCount,
-                reason: 'flag_persisted_after_hard_reload',
-                snapshot: buildIncidentSnapshot(now)
-              }, `stale_flag:${cid}`, STALE_SOFT_SYNC_BACKOFF_MS);
+              emitDiagThrottled('stale_flag_orphaned_card', 'warn', { chat_id: cid, url: effUrl, title: r.title, soft_sync_count: r.softSyncCount, reason: 'flag_persisted_after_hard_reload', snapshot: buildIncidentSnapshot(now) }, `stale_flag:${cid}`, STALE_SOFT_SYNC_BACKOFF_MS);
             }
           }
         }
