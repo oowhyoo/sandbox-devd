@@ -221,9 +221,11 @@ def _is_idle_completed(
         return False
     if task.get("auto_release") and role != "worker":
         return True
-    threshold = override_sec or int(
-        task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or parse_duration(DEFAULT_IDLE_SPEC)
-    )
+    task_idle_sec = int(task.get("idle_timeout_sec") or lease.get("idle_timeout_sec") or 0)
+    if override_sec > 0 and task_idle_sec > 0:
+        threshold = min(override_sec, task_idle_sec)
+    else:
+        threshold = override_sec or task_idle_sec or parse_duration(DEFAULT_IDLE_SPEC)
     anchor_ts = resolve_idle_anchor_ts(lease, task)
     return anchor_ts > 0.0 and (now_ts - anchor_ts) >= threshold
 
