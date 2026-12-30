@@ -217,6 +217,66 @@ def _check_sandbox_health(
     return anomalies
 
 
+def _is_stale_flag_anomaly(anom: object) -> bool:
+    return isinstance(anom, dict) and anom.get("kind") == "stale_flag_orphaned_card"
+
+
+def _is_reclaimed_record(acct: str, acct_name: str, rec: object, reclaimed_ids: set) -> bool:
+    if acct != acct_name or not isinstance(rec, dict):
+        return False
+    is_reclaimed = str(rec.get("task_id") or "") in reclaimed_ids
+    return is_reclaimed and str(rec.get("status") or "").strip().upper() != "ACTIVE"
+
+
+def _reclaimed_chat_keys_for_account(acct_name: str, task_index: dict, reclaimed_ids: set) -> set:
+    by_url = task_index.get("by_url") if reclaimed_ids else None
+    if not isinstance(by_url, dict):
+        return set()
+    raw_keys = (
+        _ah._norm_url_key(url) or _ah._norm_chat_key(rec)
+        for (acct, url), rec in by_url.items()
+        if _is_reclaimed_record(acct, acct_name, rec, reclaimed_ids)
+    )
+    return {k for k in raw_keys if k}
+
+
+def _recount_stale_flag_anomaly(acct, task_index: dict, reclaimed_ids: set, ts_now: float) -> Optional[dict]:
+    st_doc = read_account_status(acct)
+    active_ids = _ah.collect_active_chat_ids(acct.name, st_doc, task_index)
+    active_ids -= _reclaimed_chat_keys_for_account(acct.name, task_index, reclaimed_ids)
+    rows = query_logs(acct.state_dir, LogQuery(errors_only=True, since_sec=HEALTH_WINDOW_SEC, limit=500), now=ts_now)
+    re_eval = _ah.summarize_diag_health(
+        acct.name, rows, HEALTH_WINDOW_SEC,
+        st_doc=st_doc, now_ts=ts_now,
+        sidenav_thresh=SIDENAV_FAIL_ALERT_THRESHOLD,
+        active_reload_fn=is_active_reload_budget_diag, active_chat_ids=active_ids,
+    )
+    return next((a for a in re_eval if _is_stale_flag_anomaly(a)), None)
+
+
+def _reevaluate_one_anomaly(anom: object, by_name: dict, task_index: dict, reclaimed: set, ts_now: float) -> Optional[dict]:
+    acct = by_name.get(str(anom.get("account") or "")) if _is_stale_flag_anomaly(anom) else None
+    if acct is None:
+        return anom
+    return _recount_stale_flag_anomaly(acct, task_index, reclaimed, ts_now)
+
+
+def _refresh_stale_flag_anomalies(
+    store: TaskStore,
+    health_anomalies: list,
+    reclaimed_ids: Optional[set] = None,
+    now_ts: Optional[float] = None,
+) -> None:
+    if not any(_is_stale_flag_anomaly(a) for a in health_anomalies):
+        return
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    by_name = {a.name: a for a in list_accounts(root=store.root)}
+    task_index = build_task_tab_index(store)
+    reclaimed = {str(tid) for tid in (reclaimed_ids or ()) if tid}
+    updated = [_reevaluate_one_anomaly(a, by_name, task_index, reclaimed, ts_now) for a in health_anomalies]
+    health_anomalies[:] = [a for a in updated if a is not None]
+
+
 def _mission_done_start_rec(item: object, starts: dict) -> tuple:
     if not isinstance(item, dict) or item.get("status") != "DONE":
         return "", None
@@ -610,6 +670,7 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     routine_pool_yield = append_routine_yield_anomaly(store.root, health_anomalies)
     spool_summary = process_spool_inbox(store.root)
     orphan_reconciled = run_patrol_orphan_reconciler(store, tasks, client_factory)
+    _refresh_stale_flag_anomalies(store, health_anomalies, set(all_reclaimed))
     readiness_map = build_parity_readiness_map(snaps)
     parity = run_idle_parity_gate(store.root, snaps, opts=_resolve_parity_opts(cfg, client_factory))
     skills_sync = auto_sync_idle_sandboxes(store, snaps, opts=cfg.get("skills_sync_opts"), client_factory=client_factory)
