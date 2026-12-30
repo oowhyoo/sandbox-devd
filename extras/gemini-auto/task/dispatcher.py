@@ -32,10 +32,8 @@ from task.dag_kernel import (
     _consume_account_slot, account_from_dict, mission_from_dict, normalize_repo_key,
     plan_dispatch, resolve_ready_missions, select_account_and_model,
 )
-from task.anomalies import detect_policy_tainted
 from task.memory import build_prompt_memory_block, record_mission_outcome
 from task.meta_audit import CRITIC_ROLE, CRITIC_TITLE, build_critic_prompt, select_critic_model
-from task.policy_recovery import recover_policy_tainted_mission
 from task.mission import (
     DEFAULT_MISSIONS_FILE, _build_worker_prompt, build_done_id_stubs,
     check_worker_repo_readonly, compact_skipped_entry, guard_worker_repo, write_missions_compacted,
@@ -259,9 +257,10 @@ def _transition_non_running_mission(store: TaskStore, mission: dict, task_info: 
 
 
 def _reconcile_completed_turn(store: TaskStore, doc: dict, mission: dict, cfg: DispatcherConfig, ctx: dict) -> Optional[dict]:
-    taint = detect_policy_tainted(ctx["latest_resp"])
-    if taint:
-        return recover_policy_tainted_mission(store, doc, mission, taint, ctx)
+    from task.verify_policy import reconcile_pre_verify_turn
+    res = reconcile_pre_verify_turn(store, doc, mission, cfg, ctx)
+    if res is not None:
+        return res
     if worker_turn_completed_grace_reason(mission, ctx.get("snap") or {}, store.get_task(ctx["task_id"]), recent_devd_sids=ctx.get("recent_devd_sids")):
         return None
     return _transition_completed_mission(store, mission, ctx["task_id"], cfg, ctx["client_factory"])

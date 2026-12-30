@@ -130,6 +130,48 @@ def _apply_pre_critic_requeue(mission: dict, reason: str, gate_note: str, zero_c
         mission["zero_commit_reopens"] = int(mission.get("zero_commit_reopens") or 0) + 1
 
 
+def requeue_quota_hit_mission(store, mission: dict, quota_sig: str, cfg, ctx: dict) -> dict:
+    """Record account/model cooldown, release lease, and requeue quota_5h-hit mission to PENDING."""
+    from task.lease_gc import release_task_lease_quietly
+    from task.quota import QuotaStore
+
+    task_id, snap = str(ctx["task_id"]), (ctx.get("snap") or {})
+    account = str(snap.get("account") or mission.get("last_account") or "").strip()
+    model = str(snap.get("model") or mission.get("last_model") or mission.get("model") or "neon").strip()
+    if not cfg.dry_run:
+        if account:
+            QuotaStore(root=store.root).mark_cooldown(account, model, minutes=60, reason=f"quota_5h:{quota_sig}")
+        release_task_lease_quietly(store, task_id, ctx["client_factory"])
+    note = f"Requeued after quota_5h hit ({quota_sig}) on {account or 'unknown'}/{model}"
+    _apply_pre_critic_requeue(mission, "quota_5h_hit", note, False, task_id=task_id)
+    return {
+        "mission_id": str(mission.get("id") or ""),
+        "task_id": task_id,
+        "from": "IN_PROGRESS",
+        "to": "PENDING",
+        "lease_status": "TURN_COMPLETED",
+        "reopen_reason": "quota_5h_hit",
+        "quota_signal": quota_sig,
+        "account": account,
+        "model": model,
+    }
+
+
+def reconcile_pre_verify_turn(store, doc: dict, mission: dict, cfg, ctx: dict) -> Optional[dict]:
+    """Run policy-taint and quota_5h checks before promoting a TURN_COMPLETED worker to VERIFY_PENDING."""
+    from task.anomalies import detect_policy_tainted
+    from task.policy_recovery import recover_policy_tainted_mission
+    from task.quota import detect_quota_signal
+
+    taint = detect_policy_tainted(ctx["latest_resp"])
+    if taint:
+        return recover_policy_tainted_mission(store, doc, mission, taint, ctx)
+    quota_sig = detect_quota_signal(ctx["latest_resp"])
+    if quota_sig:
+        return requeue_quota_hit_mission(store, mission, quota_sig, cfg, ctx)
+    return None
+
+
 def gate_zero_commit_worktree_turn(store, mission: dict, task_id: str, cfg, client_factory: Callable) -> Optional[dict]:
     """Requeue non-read-only worktree missions to PENDING if dirty or 0 commits ahead before L2 Critic."""
     from task.invariants import can_enter_verify, probe_worktree_verify_state

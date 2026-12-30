@@ -781,5 +781,93 @@ class VNextCompactionTest(unittest.TestCase):
             self.assertIn("File-Spool", prompt)
 
 
+class QuotaHitRequeueTest(unittest.TestCase):
+    def test_quota_5h_hit_turn_completed_requeues_pending_without_critic(self):
+        from task.quota import QuotaStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_sandbox_root(
+                root,
+                {"pro": {"running": True, "usage": {"current_pct": 15, "weekly_pct": 20}}},
+            )
+            write_json_atomic(
+                root / "missions.json",
+                {
+                    "config": {"enabled": True},
+                    "missions": [
+                        {"id": "M_QUOTA", "priority": 10, "repo": "~/repo-a", "status": "PENDING", "model": "neon"},
+                    ],
+                },
+            )
+            first = dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1), client_factory=factory)
+            self.assertEqual([d["mission_id"] for d in first["dispatched"]], ["M_QUOTA"])
+            tid = first["dispatched"][0]["task_id"]
+            lid = store.get_task(tid)["lease_id"]
+            state["leases"]["pro"][lid]["status"] = "TURN_COMPLETED"
+            state["leases"]["pro"][lid]["latest_response"] = "Try again later"
+
+            second = dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1), client_factory=factory)
+            self.assertEqual(len(second["transitions"]), 1)
+            tr = second["transitions"][0]
+            self.assertEqual(tr["from"], "IN_PROGRESS")
+            self.assertEqual(tr["to"], "PENDING")
+            self.assertEqual(tr["reopen_reason"], "quota_5h_hit")
+            self.assertIn(("pro", lid), state["released"])
+            self.assertEqual(second["wakes_dispatched"], [])
+
+            quota_doc = json.loads((root / "quota_state.json").read_text(encoding="utf-8"))
+            self.assertIn("pro:neon", quota_doc["cooldowns"])
+            self.assertTrue(quota_doc["cooldowns"]["pro:neon"]["reason"].startswith("quota_5h:"))
+
+            persisted = json.loads((root / "missions.json").read_text(encoding="utf-8"))
+            m = persisted["missions"][0]
+            self.assertEqual(m["status"], "PENDING")
+            self.assertFalse(m["needs_verification"])
+            self.assertEqual(m["reopen_reason"], "quota_5h_hit")
+
+            # After cooldown clears, a normal completed turn still promotes to VERIFY_PENDING
+            QuotaStore(root=root).clear_cooldown("pro", "neon")
+            third = dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1), client_factory=factory)
+            self.assertEqual([d["mission_id"] for d in third["dispatched"]], ["M_QUOTA"])
+            tid2 = third["dispatched"][0]["task_id"]
+            lid2 = store.get_task(tid2)["lease_id"]
+            state["leases"]["pro"][lid2]["status"] = "TURN_COMPLETED"
+            state["leases"]["pro"][lid2]["latest_response"] = "All checks passed cleanly."
+
+            fourth = dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1), client_factory=factory)
+            self.assertEqual(fourth["transitions"][0]["to"], "VERIFY_PENDING")
+            self.assertEqual([w["trigger"] for w in fourth["wakes_dispatched"]], [WakeTrigger.ANTI_LAZINESS_VERIFICATION.value])
+
+    def test_quota_5h_hit_dry_run_skips_cooldown_and_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_sandbox_root(
+                root,
+                {"pro": {"running": True, "usage": {"current_pct": 15, "weekly_pct": 20}}},
+            )
+            write_json_atomic(
+                root / "missions.json",
+                {
+                    "config": {"enabled": True},
+                    "missions": [
+                        {"id": "M_DRY", "priority": 10, "repo": "~/repo-a", "status": "PENDING", "model": "neon"},
+                    ],
+                },
+            )
+            first = dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1), client_factory=factory)
+            tid = first["dispatched"][0]["task_id"]
+            lid = store.get_task(tid)["lease_id"]
+            state["leases"]["pro"][lid]["status"] = "TURN_COMPLETED"
+            state["leases"]["pro"][lid]["latest_response"] = "You have reached your usage limit. Try again later."
+
+            second = dispatch_once(store, cfg=DispatcherConfig(target_concurrency=1, dry_run=True), client_factory=factory)
+            self.assertEqual(second["transitions"][0]["to"], "PENDING")
+            self.assertEqual(second["transitions"][0]["reopen_reason"], "quota_5h_hit")
+            self.assertNotIn(("pro", lid), state["released"])
+            quota_doc = json.loads((root / "quota_state.json").read_text(encoding="utf-8")) if (root / "quota_state.json").exists() else {"cooldowns": {}}
+            self.assertEqual(quota_doc.get("cooldowns") or {}, {})
+
+
 if __name__ == "__main__":
     unittest.main()
