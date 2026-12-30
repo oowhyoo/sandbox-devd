@@ -439,3 +439,47 @@ def detect_approval_queue_findings(anomalies: Optional[list]) -> list:
         seen.add(key)
         findings.append(_build_approval_finding(anom))
     return findings
+
+
+FLAGGED_TAB_STATES = frozenset({"WAITING_APPROVAL", "STALE_FLAG"})
+
+
+def _tab_matches_key(tab: dict, target_key: str) -> bool:
+    for field in ("chat_id", "url", "intended_url"):
+        val = str(tab.get(field) or "").strip().lower() if field == "chat_id" else _norm_url_key(tab.get(field))
+        if val and val == target_key:
+            return True
+    return False
+
+
+def is_chat_flagged_in_status(st_doc: Optional[dict], chat_url: object) -> bool:
+    """Return True if chat_url has sidebar_hot priority>=2 or WAITING_APPROVAL/STALE_FLAG tab state."""
+    target_key = _norm_url_key(chat_url)
+    if not target_key or not isinstance(st_doc, dict) or not st_doc:
+        return False
+    hot = st_doc.get("sidebar_hot")
+    if isinstance(hot, list) and any(
+        isinstance(i, dict) and _coerce_priority(i.get("priority")) >= 2 and _norm_chat_key(i) == target_key
+        for i in hot
+    ):
+        return True
+    tabs = st_doc.get("tabs")
+    return isinstance(tabs, list) and any(
+        isinstance(t, dict)
+        and str(t.get("state") or "").strip().upper() in FLAGGED_TAB_STATES
+        and _tab_matches_key(t, target_key)
+        for t in tabs
+    )
+
+
+def is_sentinel_chat_flagged(root, rec: dict) -> bool:
+    """Return True if rec's account status.json still flags rec['chat_url']."""
+    acct = str(rec.get("account") or "").strip()
+    if not acct or not rec.get("chat_url"):
+        return False
+    try:
+        from account_ctx import AccountError, load_account, read_account_status
+        st_doc = read_account_status(load_account(acct, root=root))
+    except (AccountError, OSError, ValueError):
+        return False
+    return is_chat_flagged_in_status(st_doc, rec.get("chat_url"))
