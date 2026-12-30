@@ -130,11 +130,6 @@
     const noteLeaseDrift = (lid, lease, tabId, liveUrl) => guard.noteLeaseDrift(ctx, persistLeases, lid, lease, tabId, liveUrl);
     const assertTabMatchesLease = (tabId, leaseId, mode, expectedUrl, title) => guard.assertTabMatchesLease(ctx, tabId, leaseId, mode, expectedUrl, title);
 
-    function hasGenerationActivity(rec, poolRec) {
-      return Boolean(rec?.sawTurnActivity || poolRec?.isGenerating || (poolRec?.activeStreams?.size > 0) ||
-        (poolRec?.phase && poolRec.phase !== 'IDLE' && poolRec.phase !== 'STARTING') ||
-        Number(poolRec?.respCount || 0) > Number(rec?.baselineRespCount || 0));
-    }
 
     function failSubmitNotConfirmed(leaseId, url, title, reason) {
       ctx.emitDiag?.('submit_not_confirmed', 'warn', { lease_id: leaseId, url: String(url || ''), title: String(title || ''), reason: String(reason || 'submit_not_confirmed') });
@@ -433,10 +428,11 @@
         try { landedUrl = await awaitChatUrl(tab.id, true, deadlineMs); } catch (e) { awaitErr = e; }
         if (landedUrl) rec.chatUrl = mergeChatUrl(rec.chatUrl, landedUrl);
         const poolRec = ctx.getPoolRec ? ctx.getPoolRec(tab.id) : null;
-        if (!isCanonicalChatUrl(rec.chatUrl) && !hasGenerationActivity(rec, poolRec)) {
-          const reason = awaitErr ? `await_chat_url_error:${String(awaitErr?.message || awaitErr)}` : 'bare_app_idle_zero_streams';
+        if (!isCanonicalChatUrl(rec.chatUrl)) {
+          const reason = awaitErr ? `await_chat_url_error:${String(awaitErr?.message || awaitErr)}` : 'bare_app_no_chat_url';
           throw failSubmitNotConfirmed(leaseId, rec.chatUrl || landedUrl || hubUrl, rec.title || poolRec?.title || '', reason);
         }
+        if (poolRec) poolRec.intendedUrl = rec.chatUrl;
         if (payload.title) scheduleAsyncRename(leaseId, payload.title);
         await persistLeases();
         if (ctx.scheduleWarmReplenish) ctx.scheduleWarmReplenish();
@@ -540,6 +536,7 @@
         lease.pendingTurnSeq = nextSeq;
         await persistLeases();
         try {
+          await guard.healBareAppBeforeSend(ctx, lease.tabId, leaseId, lease.chatUrl || '', deadlineMs, sleep);
           await assertTabMatchesLease(lease.tabId, leaseId, 'send', lease.chatUrl || '', lease.title || '');
           const ready = await sendTabMsg(lease.tabId, { type: 'LEASE_WAIT_COMPOSER', requireTaskToggle: false, timeoutMs: 12000 }, 13000);
           if (!ready?.ok) throw new Error(ready?.code || 'ERR_COMPOSER_NOT_READY');

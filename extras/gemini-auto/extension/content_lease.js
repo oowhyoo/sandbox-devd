@@ -189,22 +189,15 @@
 
   function _dispatchComposerInput(ce, text, inputType) {
     const Ev = typeof InputEvent === 'function' ? InputEvent : Event;
-    const init = Ev === InputEvent
-      ? { bubbles: true, data: text, inputType }
-      : { bubbles: true };
-    ce.dispatchEvent(new Ev('input', init));
+    ce.dispatchEvent(new Ev('input', Ev === InputEvent ? { bubbles: true, data: text, inputType } : { bubbles: true }));
   }
 
   function _setParagraphLines(ce, text) {
-    const lines = String(text || '').split(/\r?\n/);
     const frag = document.createDocumentFragment();
-    for (const line of lines) {
+    for (const line of String(text || '').split(/\r?\n/)) {
       const p = document.createElement('p');
-      if (line.length === 0) {
-        p.appendChild(document.createElement('br'));
-      } else {
-        p.textContent = line;
-      }
+      if (!line.length) p.appendChild(document.createElement('br'));
+      else p.textContent = line;
       frag.appendChild(p);
     }
     ce.replaceChildren(frag);
@@ -320,23 +313,21 @@
     return Boolean(findVisibleStopButton());
   }
 
-  function isSubmitConfirmed(baseline) {
-    const ce = document.querySelector('rich-textarea [contenteditable="true"]');
-    if (ce && _compactText(ce.textContent) === '') return true;
+  function isSubmitConfirmed(b) {
     if (hasVisibleStopButton()) return true;
-    if (baseline.startedBare && isCanonicalChatUrl(location.href || '')) return true;
-    if (document.querySelectorAll('model-response').length > baseline.respCount) return true;
-    return false;
+    if (b.startedBare && isCanonicalChatUrl(location.href || '')) return true;
+    if (document.querySelectorAll('user-query').length > b.userQueryCount) return true;
+    return document.querySelectorAll('model-response').length > b.respCount;
   }
 
-  async function waitSubmitConfirmed(baseline, timeoutMs = 2500, rpcDeadlineMs = 0) {
+  async function waitSubmitConfirmed(b, timeoutMs = 2500, rpcDeadlineMs = 0) {
     let end = Date.now() + (Number(timeoutMs) || 2500);
     if (rpcDeadlineMs > 0) end = Math.min(end, Number(rpcDeadlineMs));
     while (Date.now() < end) {
-      if (isSubmitConfirmed(baseline)) return true;
+      if (isSubmitConfirmed(b)) return true;
       await sleep(Math.min(100, Math.max(20, end - Date.now())));
     }
-    return isSubmitConfirmed(baseline);
+    return isSubmitConfirmed(b);
   }
 
   function dispatchComposerEnter() {
@@ -348,24 +339,22 @@
     for (const t of ['keydown', 'keypress', 'keyup']) ce.dispatchEvent(new Kev(t, init));
   }
 
-  async function retrySubmitAction(initialBtn, baseline, confirmMs, rpcDeadlineMs) {
+  async function retrySubmitAction(initialBtn, b, confirmMs, rpcDeadlineMs, prompt) {
+    const ce = document.querySelector('rich-textarea [contenteditable="true"]');
+    if (prompt && ce && !_compactText(ce.textContent)) { fillComposerText(prompt); await sleep(110); }
     dispatchComposerEnter();
     await sleep(60);
-    if (!isSubmitConfirmed(baseline)) {
+    if (!isSubmitConfirmed(b)) {
       const retryBtn = (await waitSubmitButton(200)) || initialBtn;
       if (retryBtn) clickSynthetic(retryBtn);
     }
-    return waitSubmitConfirmed(baseline, confirmMs, rpcDeadlineMs);
+    return waitSubmitConfirmed(b, confirmMs, rpcDeadlineMs);
   }
 
   async function actuateTurn(spec, hooks) {
-    if (spec.interrupt) {
-      stopGeneration();
-      await sleep(240);
-    }
+    if (spec.interrupt) { stopGeneration(); await sleep(240); }
     if (spec.ensureTask) {
-      const taskOk = await ensureTaskModeReady(3000);
-      if (!taskOk) return { ok: false, code: 'ERR_TASK_TOGGLE_FAILED' };
+      if (!(await ensureTaskModeReady(3000))) return { ok: false, code: 'ERR_TASK_TOGGLE_FAILED' };
       await sleep(140);
     }
     let baselineModeId = '';
@@ -385,11 +374,11 @@
     if (!btn) return { ok: false, code: 'ERR_SUBMIT_BUTTON_NOT_READY' };
     const rpcDeadlineMs = Number(spec.deadlineMs) || 0;
     if (rpcDeadlineMs && Date.now() >= rpcDeadlineMs) return { ok: false, code: 'ERR_RPC_DEADLINE_EXCEEDED' };
-    const baseline = { respCount: filled.respCount, startedBare: !isCanonicalChatUrl(location.href || '') };
+    const baseline = { respCount: filled.respCount, userQueryCount: document.querySelectorAll('user-query').length, startedBare: !isCanonicalChatUrl(location.href || '') };
     const confirmMs = Number(spec.confirmTimeoutMs) || 2500;
     clickSynthetic(btn);
     let confirmed = await waitSubmitConfirmed(baseline, confirmMs, rpcDeadlineMs);
-    if (!confirmed) confirmed = await retrySubmitAction(btn, baseline, confirmMs, rpcDeadlineMs);
+    if (!confirmed) confirmed = await retrySubmitAction(btn, baseline, confirmMs, rpcDeadlineMs, spec.prompt || '');
     if (!confirmed) return { ok: false, code: 'ERR_SUBMIT_NOT_CONFIRMED' };
     activeTurnSeq = Number(spec.turnSeq) || (activeTurnSeq + 1);
     baselineRespCount = filled.respCount;

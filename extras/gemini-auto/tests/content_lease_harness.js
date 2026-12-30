@@ -56,6 +56,7 @@ function createFakeElement(tagName) {
 function createContentLeaseEnv({
   hasComposer = true,
   respCount = 2,
+  userQueryCount = 0,
   execCommandImpl = null,
   initialUrl = 'https://gemini.google.com/app',
   onSubmitClick = null,
@@ -71,6 +72,7 @@ function createContentLeaseEnv({
   const state = {
     hasComposer,
     respCount,
+    userQueryCount,
     hasStopButton,
     stopButtonTier1,
     stopButtonTier2,
@@ -148,6 +150,9 @@ function createContentLeaseEnv({
       if (sel === 'model-response') {
         if (latestModelResponse) return [latestModelResponse];
         return new Array(state.respCount).fill({});
+      }
+      if (sel === 'user-query') {
+        return new Array(state.userQueryCount).fill({});
       }
       return [];
     },
@@ -301,14 +306,28 @@ async function testEmptyAndMissingComposerRejected() {
   assert.strictEqual(missingRes.respCount, 0);
 }
 
-async function testActuateTurnConfirmsOnComposerClear() {
-  const env = createContentLeaseEnv({
+async function testComposerClearAloneDoesNotFalseConfirmAndRetryRefills() {
+  const envFail = createContentLeaseEnv({
     onSubmitClick: (_n, ctx) => { ctx.ce.textContent = ''; }
   });
-  const res = await env.ctl.actuateTurn({ prompt: 'Hello Gemini', confirmTimeoutMs: 120 });
-  assert.strictEqual(res.ok, true);
-  assert.strictEqual(env.state.submitClicks, 1);
-  assert.strictEqual(env.state.enterKeydowns, 0);
+  const resFail = await envFail.ctl.actuateTurn({ prompt: 'Hello Gemini', confirmTimeoutMs: 80 });
+  assert.strictEqual(resFail.ok, false, 'Bare composer clear without user-query/stop/url must not confirm');
+  assert.strictEqual(resFail.code, 'ERR_SUBMIT_NOT_CONFIRMED');
+  assert.strictEqual(envFail.state.enterKeydowns >= 1, true, 'Must retry when composer clears without real submit signal');
+
+  let refilledBeforeRetry = '';
+  const envRefill = createContentLeaseEnv({
+    onSubmitClick: (n, ctx) => {
+      if (n === 1) ctx.ce.textContent = '';
+    },
+    onComposerKeydown: (_ev, ctx) => {
+      refilledBeforeRetry = ctx.ce.textContent;
+      ctx.state.userQueryCount += 1;
+    }
+  });
+  const resRefill = await envRefill.ctl.actuateTurn({ prompt: 'Refill me', confirmTimeoutMs: 80 });
+  assert.strictEqual(resRefill.ok, true, 'Retry after composer wipe must refill and confirm on user-query');
+  assert.strictEqual(refilledBeforeRetry, 'Refill me', 'Composer must be refilled before retry Enter');
 }
 
 async function testActuateTurnConfirmsOnUrlOrStopOrRespCount() {
@@ -335,7 +354,7 @@ async function testActuateTurnConfirmsOnUrlOrStopOrRespCount() {
 
 async function testActuateTurnRetriesOnceAndSucceedsOnRetry() {
   const env = createContentLeaseEnv({
-    onComposerKeydown: (_ev, ctx) => { ctx.ce.textContent = ''; }
+    onComposerKeydown: (_ev, ctx) => { ctx.state.userQueryCount += 1; }
   });
   const res = await env.ctl.actuateTurn({ prompt: 'Retry me', confirmTimeoutMs: 80 });
   assert.strictEqual(res.ok, true, 'Retry via Enter/secondary click should confirm submission');
@@ -405,7 +424,7 @@ runHarnessTests([
   ['single_line_exec_command_success', testSingleLineExecCommandSuccess],
   ['single_line_silent_truncation_fallback', testSingleLineSilentTruncationFallsBackToParagraphs],
   ['empty_and_missing_composer_rejected', testEmptyAndMissingComposerRejected],
-  ['actuate_turn_confirms_on_composer_clear', testActuateTurnConfirmsOnComposerClear],
+  ['composer_clear_alone_does_not_false_confirm_and_retry_refills', testComposerClearAloneDoesNotFalseConfirmAndRetryRefills],
   ['actuate_turn_confirms_on_url_or_stop_or_resp_count', testActuateTurnConfirmsOnUrlOrStopOrRespCount],
   ['actuate_turn_retries_once_and_succeeds', testActuateTurnRetriesOnceAndSucceedsOnRetry],
   ['actuate_turn_fails_err_submit_not_confirmed', testActuateTurnFailsWithErrSubmitNotConfirmedWhenSilentNoop],

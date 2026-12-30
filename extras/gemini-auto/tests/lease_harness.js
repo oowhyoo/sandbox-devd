@@ -705,7 +705,7 @@ runHarnessTests([
     const d = h.diags.find((x) => x.kind === 'submit_not_confirmed');
     assert(d && d.severity === 'warn', 'Must emit submit_not_confirmed diag on actuate failure');
   }],
-  ['create_lease_allows_bare_app_when_actively_generating', async function testCreateLeaseAllowsBareAppWhenGenerating() {
+  ['create_lease_rejects_bare_app_even_with_stale_activity', async function testCreateLeaseRejectsBareAppEvenWithActivity() {
     const h = createLeaseHarness();
     h.setAutoNavigateOnActuate(false);
     h.setActuateBehavior((tabId) => {
@@ -722,18 +722,29 @@ runHarnessTests([
       return { ok: true, respCountBefore: 0, baselineModeId: '797f3d0293f288ad' };
     });
     const timer = setInterval(() => h.advance(20000), 20);
-    let result = null;
     let err = null;
     try {
-      result = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Slow URL nav', model: 'neon' });
+      await h.leaseCtl.handleRpc('create_lease', { prompt: 'Never landed on chat', model: 'neon' });
     } catch (e) {
       err = e;
     } finally {
       clearInterval(timer);
     }
-    assert.strictEqual(err, null, 'Unexpected error on bare app while generating');
-    assert(result && result.httpStatus === 201 && result.data.ok === true);
-    assert.strictEqual(h.diags.filter((x) => x.kind === 'submit_not_confirmed').length, 0);
+    assert(err && err.httpStatus === 502 && err.code === 'ERR_SUBMIT_NOT_CONFIRMED', 'Bare /app without canonical chat URL must fail 502 ERR_SUBMIT_NOT_CONFIRMED');
+    assert.strictEqual(h.diags.filter((x) => x.kind === 'submit_not_confirmed').length, 1);
+  }],
+  ['send_turn_auto_heals_bare_app_drift_before_send', async function testSendTurnAutoHealsBareAppDrift() {
+    const h = createLeaseHarness();
+    const created = await h.leaseCtl.handleRpc('create_lease', { prompt: 'Turn 1', model: 'neon' });
+    const lid = created.data.lease_id;
+    const tid = Number(created.data.target_id);
+    const origUrl = created.data.chat_url;
+    const t = h.tabs.find((x) => x.id === tid);
+    t.url = 'https://gemini.google.com/app';
+    const sent = await h.leaseCtl.handleRpc('send_turn', { lease_id: lid, prompt: 'Turn 2 after drift' });
+    assert.strictEqual(sent.httpStatus, 200);
+    assert.strictEqual(t.url, origUrl, 'send_turn must navigate bare /app back to canonical chat URL before actuating');
+    assert(h.diags.some((d) => d.kind === 'lease_send_bare_app_heal'), 'Must emit lease_send_bare_app_heal diag');
   }],
   ['canonical_lease_url_immutable_on_drift_and_emits_diag', async function testCanonicalLeaseUrlImmutableOnDrift() {
     const h = createLeaseHarness();

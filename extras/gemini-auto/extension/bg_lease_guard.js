@@ -118,10 +118,19 @@
     return { ok: true, expectedChatId, actualChatId };
   }
 
+  const CREATE_DRIFT_GRACE_MS = 5000;
+  const SOFT_SYNC_DRIFT_GRACE_MS = 4000;
+
   function noteLeaseDrift(ctx, persistLeases, lid, lease, tabId, liveUrl) {
     const d = detectLeaseDrift(lease.chatUrl, liveUrl);
     if (!d.drifted) return false;
     const now = Date.now();
+    if (d.bareApp) {
+      const inCreateGrace = lease.turnSeq === 1 && (now - (Number(lease.createdAt) || 0)) < CREATE_DRIFT_GRACE_MS;
+      const lastSyncTs = Number(ctx.getPoolRec?.(tabId)?.lastSyncTs) || 0;
+      const inSoftSyncGrace = lastSyncTs > 0 && (now - lastSyncTs) < SOFT_SYNC_DRIFT_GRACE_MS;
+      if (inCreateGrace || inSoftSyncGrace) return true;
+    }
     const canHeal = d.bareApp && isCanonicalChatUrl(lease.chatUrl) && !lease.dispatching
       && (Number(lease.driftHealCount) || 0) < 2
       && (now - (Number(lease.lastDriftHealTs) || 0)) >= 15000;
@@ -138,6 +147,25 @@
       });
       persistLeases();
       ctx.markDirty();
+    }
+    return true;
+  }
+
+  async function healBareAppBeforeSend(ctx, tabId, leaseId, expectedUrl, deadlineMs, sleepFn) {
+    const expectedChatId = extractChatId(expectedUrl);
+    if (!expectedChatId || !chrome?.tabs?.get || !chrome?.tabs?.update) return false;
+    const live = await chrome.tabs.get(tabId).catch(() => null);
+    if (!live || !isBareAppUrl(live.url || '', ctx.getAppOrigin())) return false;
+    ctx.emitDiag?.('lease_send_bare_app_heal', 'info', {
+      lease_id: leaseId, tab_id: tabId, expected_url: expectedUrl, actual_url: String(live.url || '')
+    });
+    await chrome.tabs.update(tabId, { url: expectedUrl }).catch(() => {});
+    const maxEnd = Date.now() + 12000;
+    const end = deadlineMs ? Math.min(maxEnd, deadlineMs) : maxEnd;
+    while (Date.now() < end) {
+      await sleepFn(200);
+      const cur = await chrome.tabs.get(tabId).catch(() => null);
+      if (extractChatId(cur?.url || '') === expectedChatId && cur?.status !== 'loading') return true;
     }
     return true;
   }
@@ -176,6 +204,7 @@
     detectLeaseDrift,
     checkActuationUrl,
     noteLeaseDrift,
+    healBareAppBeforeSend,
     assertTabMatchesLease,
     shouldBlockTurnComplete
   };

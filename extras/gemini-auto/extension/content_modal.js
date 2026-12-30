@@ -2,7 +2,7 @@
   'use strict';
 
   const MODAL_DIALOG_SEL = 'mat-dialog-container, [role="dialog"]';
-  const MODAL_DISALLOW_SEL = 'input, textarea, select, remy-confirmation-card-v2';
+  const MODAL_DISALLOW_SEL = 'input, textarea, select, [contenteditable="true"], remy-confirmation-card-v2';
   const MODAL_ACTION_BTN_SEL = 'button, [role="button"]';
   const MODAL_DISMISS_COOLDOWN_MS = 10000;
   let lastModalDismissTs = 0;
@@ -21,12 +21,15 @@
     for (let i = 0; i < dialogs.length; i++) {
       const dlg = dialogs[i];
       if (!core.isShown(dlg) || dlg.querySelector(MODAL_DISALLOW_SEL)) continue;
+      let visibleCount = 0;
       const btns = [];
       const rawBtns = dlg.querySelectorAll(MODAL_ACTION_BTN_SEL);
       for (let j = 0; j < rawBtns.length; j++) {
-        if (core.isButtonEnabled(rawBtns[j]) && core.isShown(rawBtns[j])) btns.push(rawBtns[j]);
+        if (!core.isShown(rawBtns[j])) continue;
+        visibleCount += 1;
+        if (core.isButtonEnabled(rawBtns[j])) btns.push(rawBtns[j]);
       }
-      if (btns.length !== 1) continue;
+      if (visibleCount !== 1 || btns.length !== 1) continue;
       lastModalDismissTs = now;
       core.dispatchSyntheticClick(btns[0]);
       return { dismissed: true, label: core.extractText(btns[0], 40), snippet: core.extractText(dlg, 120) };
