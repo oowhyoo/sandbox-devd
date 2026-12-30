@@ -3,7 +3,9 @@ import pathlib
 import time
 from typing import Callable, Optional
 
+from account_ctx import AccountError, load_account, read_account_status
 from swarm.lease_client import UnixLeaseClient
+from task.approval_health import _coerce_priority, _norm_chat_key, _norm_url_key
 from task.blocker_routing import all_repo_blocks_human_authority, is_human_authority_blocker
 from task.critic import (
     AGENT_DOC_AUDIT_ITEMS, CRITIC_MAX_DISPATCHES, CRITIC_ROLE, CRITIC_TITLE, CRITIC_VERDICTS,
@@ -59,6 +61,7 @@ L3_BATCH_USER_MISSIONS = 10
 L3_FIRST_PASS_RATE_THRESHOLD = 0.70
 L3_MIN_EVALUATED_MISSIONS = 2
 _RUNNING_STATES = ("RUNNING", "ACTIVE", "THINKING", "TOOL_RUNNING", "WAITING_APPROVAL")
+_FLAGGED_TAB_STATES = frozenset({"WAITING_APPROVAL", "STALE_FLAG"})
 _DEMAND_STATES = ("PENDING", "IN_PROGRESS", "VERIFY_PENDING")
 _TERMINAL_EVAL_STATES = ("DONE", "FAILED", "PARKED_NEEDS_DECISION", "HALTED")
 _REACTIVE_SUPERVISED_REASONS = (
@@ -461,11 +464,51 @@ def _sentinel_status(store: TaskStore, rec: dict, client_factory: Callable) -> t
     return str(snap.get("status") or ""), int(snap.get("turn_seq") or 0)
 
 
+def _sentinel_past_max_age(rec: dict) -> bool:
+    ts = parse_iso_ts(rec.get("created_at"))
+    return ts is not None and (time.time() - ts) >= DEFAULT_MAX_AGE_SEC
+
+
 def _sentinel_needs_rotation(rec: dict, turn_seq: int) -> bool:
     if turn_seq >= DEFAULT_MAX_TURNS:
         return True
-    ts = parse_iso_ts(rec.get("created_at"))
-    return ts is not None and (time.time() - ts) >= DEFAULT_MAX_AGE_SEC
+    return _sentinel_past_max_age(rec)
+
+
+def _read_sentinel_account_status(store: TaskStore, account: object) -> dict:
+    acct = str(account or "").strip()
+    if not acct:
+        return {}
+    try:
+        return read_account_status(load_account(acct, root=store.root))
+    except (AccountError, OSError, ValueError):
+        return {}
+
+
+def _sentinel_status_flagged(store: TaskStore, rec: dict) -> bool:
+    target_key = _norm_url_key(rec.get("chat_url"))
+    if not target_key:
+        return False
+    st_doc = _read_sentinel_account_status(store, rec.get("account"))
+    if not isinstance(st_doc, dict) or not st_doc:
+        return False
+    hot = st_doc.get("sidebar_hot")
+    if isinstance(hot, list):
+        for item in hot:
+            if isinstance(item, dict) and _coerce_priority(item.get("priority")) >= 2 and _norm_chat_key(item) == target_key:
+                return True
+    tabs = st_doc.get("tabs")
+    if isinstance(tabs, list):
+        for tab in tabs:
+            if not isinstance(tab, dict):
+                continue
+            if str(tab.get("state") or "").strip().upper() not in _FLAGGED_TAB_STATES:
+                continue
+            for field in ("chat_id", "url", "intended_url"):
+                val = str(tab.get(field) or "").strip().lower() if field == "chat_id" else _norm_url_key(tab.get(field))
+                if val and val == target_key:
+                    return True
+    return False
 
 
 def _prepare_sentinel(store: TaskStore, client_factory: Callable) -> tuple:
@@ -475,7 +518,10 @@ def _prepare_sentinel(store: TaskStore, client_factory: Callable) -> tuple:
     st, turns = _sentinel_status(store, existing, client_factory)
     if st in _RUNNING_STATES:
         return {"ok": True, "skipped": True, "reason": "sentinel_still_running", "task_id": existing["task_id"]}, False
-    if not _sentinel_needs_rotation(existing, turns):
+    flagged = _sentinel_status_flagged(store, existing)
+    if flagged and not _sentinel_past_max_age(existing):
+        return {"ok": True, "skipped": True, "reason": "sentinel_still_running", "task_id": existing["task_id"]}, False
+    if not flagged and not _sentinel_needs_rotation(existing, turns):
         return None, False
     try:
         cmd_rm(store, existing["task_id"], client_factory=client_factory)

@@ -630,5 +630,120 @@ class TestL3UnlimitedCaps(unittest.TestCase):
             self.assertEqual(info_under["max_runs_24h"], 5)
 
 
+class TestPrepareSentinelFlagGuard(unittest.TestCase):
+    def _seed_sentinel(self, root: pathlib.Path, created_at: str, chat_id: str, status_doc: dict):
+        _setup_accounts(root, names=("pro",))
+        chat_url = f"https://gemini.google.com/app/{chat_id}"
+        store = TaskStore(root=root)
+        (root / "tasks.json").write_text(
+            json.dumps({
+                "version": 1,
+                "tasks": {
+                    "t_sent01": {
+                        "task_id": "t_sent01",
+                        "account": "pro",
+                        "lease_id": "ls_sent01",
+                        "chat_url": chat_url,
+                        "role": "meta_audit",
+                        "title": "GTask L3 Trajectory Miner",
+                        "status": "ACTIVE",
+                        "created_at": created_at,
+                        "updated_at": created_at,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        (root / "meta_audit_state.json").write_text(
+            json.dumps({"last_task_id": "t_sent01"}),
+            encoding="utf-8",
+        )
+        status_path = root / "accounts" / "pro" / "state" / "status.json"
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        status_path.write_text(json.dumps(status_doc), encoding="utf-8")
+        stubs = {
+            "pro": _AcctStub(
+                "pro",
+                leases={
+                    "ls_sent01": {
+                        "lease_id": "ls_sent01",
+                        "chat_url": chat_url,
+                        "status": "TURN_COMPLETED",
+                        "turn_seq": 1,
+                    },
+                },
+            ),
+        }
+        return store, stubs, _FakeClient(stubs)
+
+    def test_skips_flagged_or_waiting_sentinel_within_max_age(self):
+        from task.meta_audit import _prepare_sentinel
+
+        chat_id = "aaaa1111bbbb2222"
+        chat_url = f"https://gemini.google.com/app/{chat_id}"
+        fresh_ts = _now_iso()
+        cases = (
+            ("sidebar_hot", {"sidebar_hot": [{"chat_id": chat_id, "priority": 2}]}),
+            ("waiting_approval", {"tabs": [{"url": chat_url, "state": "WAITING_APPROVAL"}]}),
+            ("stale_flag", {"tabs": [{"intended_url": chat_url, "state": "STALE_FLAG"}]}),
+        )
+        for label, status_doc in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td) / "state"
+                root.mkdir(parents=True)
+                store, stubs, cf = self._seed_sentinel(root, fresh_ts, chat_id, status_doc)
+                busy, rotated = _prepare_sentinel(store, cf)
+                self.assertEqual(
+                    busy,
+                    {"ok": True, "skipped": True, "reason": "sentinel_still_running", "task_id": "t_sent01"},
+                )
+                self.assertFalse(rotated)
+                self.assertEqual(stubs["pro"].released, [])
+
+    def test_rotates_flagged_or_waiting_sentinel_past_max_age(self):
+        from task.meta_audit import DEFAULT_MAX_AGE_SEC, _prepare_sentinel
+
+        chat_id = "cccc3333dddd4444"
+        chat_url = f"https://gemini.google.com/app/{chat_id}"
+        old_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=DEFAULT_MAX_AGE_SEC + 60)
+        old_ts = old_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        cases = (
+            ("sidebar_hot", {"sidebar_hot": [{"url": chat_url, "priority": 3}]}),
+            ("waiting_approval", {"tabs": [{"chat_id": chat_id, "state": "WAITING_APPROVAL"}]}),
+            ("stale_flag", {"tabs": [{"url": chat_url, "state": "STALE_FLAG"}]}),
+        )
+        for label, status_doc in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td) / "state"
+                root.mkdir(parents=True)
+                store, stubs, cf = self._seed_sentinel(root, old_ts, chat_id, status_doc)
+                busy, rotated = _prepare_sentinel(store, cf)
+                self.assertIsNone(busy)
+                self.assertTrue(rotated)
+                self.assertEqual(stubs["pro"].released, ["ls_sent01"])
+
+    def test_reuses_unflagged_sentinel_within_max_age(self):
+        from task.meta_audit import _prepare_sentinel
+
+        chat_id = "eeee5555ffff6666"
+        status_doc = {
+            "sidebar_hot": [
+                {"chat_id": chat_id, "priority": 1},
+                {"chat_id": "9999888877776666", "priority": 3},
+            ],
+            "tabs": [
+                {"chat_id": chat_id, "state": "IDLE"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "state"
+            root.mkdir(parents=True)
+            store, stubs, cf = self._seed_sentinel(root, _now_iso(), chat_id, status_doc)
+            busy, rotated = _prepare_sentinel(store, cf)
+            self.assertIsNone(busy)
+            self.assertFalse(rotated)
+            self.assertEqual(stubs["pro"].released, [])
+
+
 if __name__ == "__main__":
     unittest.main()
