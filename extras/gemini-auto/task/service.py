@@ -18,12 +18,7 @@ from task.lifecycle import (
     wait_for_tasks,
 )
 from task.quota import QuotaStore
-from task.read_fallback import (
-    _truncate_response,
-    build_released_read_payload,
-    is_lease_not_found,
-    is_task_released,
-)
+from task.read_fallback import _truncate_response, annotate_empty_response, build_released_read_payload, is_lease_not_found, is_task_released
 from task.router import list_account_snapshots, select_target, select_target_with_quota
 from task.store import TaskError, TaskStore, merge_chat_url, parse_duration, task_title_match_rank, utc_now_iso
 from task.uploads import cleanup_staged_uploads, stage_upload_files, validate_upload_paths
@@ -387,7 +382,7 @@ def _build_read_payload(updated: dict, lease: dict, ctx, read_opts: dict, anomal
         bool(read_opts.get("full")),
         _int_val(read_opts, "max_chars", LATEST_RESPONSE_PREVIEW_CHARS),
     )
-    return {
+    return annotate_empty_response({
         "ok": True,
         "task_id": _str_val(updated, "task_id"),
         "account": ctx.name,
@@ -407,7 +402,7 @@ def _build_read_payload(updated: dict, lease: dict, ctx, read_opts: dict, anomal
         "vnc_port": ctx.vnc_port,
         "anomaly": anomaly or None,
         "halt_reason": halt_reason,
-    }
+    }, ctx)
 
 
 def cmd_read(

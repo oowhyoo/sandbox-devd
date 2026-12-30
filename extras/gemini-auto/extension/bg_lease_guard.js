@@ -75,11 +75,12 @@
 
   function detectLeaseDrift(leaseChatUrl, liveUrl) {
     const expectedChatId = extractChatId(leaseChatUrl);
-    const actualChatId = extractChatId(liveUrl);
-    if (!expectedChatId || !actualChatId || expectedChatId === actualChatId) {
-      return { drifted: false, expectedChatId, actualChatId };
+    const live = String(liveUrl || '').trim();
+    const actualChatId = extractChatId(live);
+    if (!expectedChatId || !live || expectedChatId === actualChatId) {
+      return { drifted: false, expectedChatId, actualChatId, bareApp: false };
     }
-    return { drifted: true, expectedChatId, actualChatId };
+    return { drifted: true, expectedChatId, actualChatId, bareApp: isBareAppUrl(live) };
   }
 
   function checkActuationUrl(liveUrl, opts = {}) {
@@ -118,11 +119,22 @@
   }
 
   function noteLeaseDrift(ctx, persistLeases, lid, lease, tabId, liveUrl) {
-    if (!detectLeaseDrift(lease.chatUrl, liveUrl).drifted) return false;
-    if (!lease.drifted) {
+    const d = detectLeaseDrift(lease.chatUrl, liveUrl);
+    if (!d.drifted) return false;
+    const now = Date.now();
+    const canHeal = d.bareApp && isCanonicalChatUrl(lease.chatUrl) && !lease.dispatching
+      && (Number(lease.driftHealCount) || 0) < 2
+      && (now - (Number(lease.lastDriftHealTs) || 0)) >= 15000;
+    if (!lease.drifted || canHeal) {
       lease.drifted = true;
+      if (canHeal) {
+        lease.driftHealCount = (Number(lease.driftHealCount) || 0) + 1;
+        lease.lastDriftHealTs = now;
+        if (chrome?.tabs?.update) chrome.tabs.update(tabId, { url: lease.chatUrl }).catch(() => {});
+      }
       ctx.emitDiag?.('lease_tab_drifted', 'warn', {
-        lease_id: lid, tab_id: tabId, expected_url: lease.chatUrl, actual_url: String(liveUrl || '')
+        lease_id: lid, tab_id: tabId, expected_url: lease.chatUrl, actual_url: String(liveUrl || ''),
+        bare_app: d.bareApp, auto_heal: canHeal
       });
       persistLeases();
       ctx.markDirty();

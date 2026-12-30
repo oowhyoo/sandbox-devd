@@ -1,3 +1,5 @@
+import json
+
 from history.client import extract_chat_id_from_url
 
 DEFAULT_FALLBACK_PREVIEW_CHARS = 500
@@ -67,3 +69,42 @@ def build_released_read_payload(record: dict, ctx, read_opts: dict) -> dict:
         "anomaly": None,
         "halt_reason": str(record.get("halt_reason") or "").strip(),
     }
+
+
+def _load_status_tabs(ctx) -> list:
+    status_path = getattr(ctx, "status_path", None)
+    if not status_path or not status_path.is_file():
+        return []
+    try:
+        raw = json.loads(status_path.read_text(encoding="utf-8", errors="replace"))
+        return [t for t in (raw.get("tabs") or []) if isinstance(t, dict)]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def _classify_empty_reason(chat_url: str, ctx) -> str:
+    tabs = _load_status_tabs(ctx)
+    if not tabs:
+        return "MODEL_NO_TEXT"
+    chat_id = extract_chat_id_from_url(str(chat_url or ""))
+    for tab in tabs:
+        if chat_id and extract_chat_id_from_url(str(tab.get("url") or "")) == chat_id:
+            return "TOOL_RUNNING" if str(tab.get("dom_state") or "").upper() == "TOOL_RUNNING" else "MODEL_NO_TEXT"
+    has_bare = any(
+        str(t.get("role") or "").upper() == "LEASED" and not extract_chat_id_from_url(str(t.get("url") or ""))
+        for t in tabs
+    )
+    return "LEASE_TAB_ON_BARE_APP" if has_bare else "TAB_MISSING"
+
+
+def annotate_empty_response(payload: dict, ctx) -> dict:
+    if (
+        str(payload.get("status") or "").upper() == "TURN_COMPLETED"
+        and int(payload.get("turn_seq") or 0) >= 1
+        and not str(payload.get("latest_response") or "").strip()
+        and not payload.get("anomaly")
+    ):
+        reason = _classify_empty_reason(str(payload.get("chat_url") or ""), ctx)
+        payload["empty_reason"] = reason
+        payload["anomaly"] = {"kind": "EMPTY_RESPONSE", "reason": reason}
+    return payload
