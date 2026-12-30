@@ -431,11 +431,10 @@
     }
 
     async function dedupePassiveTabs(passiveTabs, hubNorm) {
-      const groups = new Map();
+      const originNorm = normUrl(ctx.getAppOrigin()), groups = new Map();
       for (const t of passiveTabs) {
-        const r = ensureRec(t.id, t.url);
-        const nu = normUrl(t.url || r.url);
-        if (!nu || nu === hubNorm) continue;
+        const nu = normUrl(t.url || ensureRec(t.id, t.url).url);
+        if (!nu || nu === hubNorm || nu === originNorm || !chatIdOf(nu)) continue;
         if (!groups.has(nu)) groups.set(nu, []);
         groups.get(nu).push(t);
       }
@@ -444,11 +443,8 @@
         if (group.length <= 1) continue;
         group.sort((a, b) => {
           const ra = ensureRec(a.id, a.url), rb = ensureRec(b.id, b.url);
-          const pa = ra.anyPendingCard ? 1 : 0, pb = rb.anyPendingCard ? 1 : 0;
-          const ga = (ra.isGenerating || ra.activeStreams.size > 0) ? 1 : 0;
-          const gb = (rb.isGenerating || rb.activeStreams.size > 0) ? 1 : 0;
-          const ha = ra.hasAppShell ? 1 : 0, hb = rb.hasAppShell ? 1 : 0;
-          return (pb - pa) || (gb - ga) || (hb - ha) || (ra.attachedTs - rb.attachedTs);
+          const rk = (r) => (r.anyPendingCard ? 4 : 0) + ((r.isGenerating || r.activeStreams.size > 0) ? 2 : 0) + (r.hasAppShell ? 1 : 0);
+          return (rk(rb) - rk(ra)) || (ra.attachedTs - rb.attachedTs);
         });
         for (const dup of group.slice(1)) {
           emitTabClosed(dup.id, 'duplicate_tab_closed', 'duplicate', 'PASSIVE', dup.url || '', { url: dup.url || '' });
@@ -483,8 +479,11 @@
             r.staleFlagNotified = false;
           }
           const syncInterval = r.softSyncCount >= MAX_STALE_SOFT_SYNCS ? STALE_SOFT_SYNC_BACKOFF_MS : FLAG_ESCALATE_MS;
-          const loadWait = !r.hasAppShell && (now - (r.navTs || r.attachedTs)) < FLAG_ESCALATE_MS;
-          const canEscalate = !loadWait && raw >= 2 && !r.anyPendingCard && !r.isGenerating && r.activeStreams.size === 0 && (now - r.lastClickTs) >= 25000 && (now - r.lastSyncTs) >= syncInterval && normUrl(effUrl) !== hubNorm;
+          const canEscalate = (
+            raw >= 2 && !r.anyPendingCard && !r.isGenerating && r.activeStreams.size === 0 &&
+            (now - Math.max(r.attachedTs, r.navTs || 0)) >= FLAG_ESCALATE_MS &&
+            (now - r.lastClickTs) >= 25000 && (now - r.lastSyncTs) >= syncInterval && normUrl(effUrl) !== hubNorm
+          );
           if (canEscalate) {
             r.lastSyncTs = now; r.softSyncCount += 1;
             const cid = chatIdOf(effUrl) || String(t.id);

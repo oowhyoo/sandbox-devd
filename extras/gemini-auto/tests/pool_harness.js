@@ -397,6 +397,7 @@ async function testSoftSyncBounceToHubDoesNotResetSoftSyncCount() {
   const links = [{ url: stuckUrl, label: 'Stuck Chat', rank: 1, icons: ['flag'], priority: 2 }];
   h.reportHub(links);
   h.reportTab(2, { url: stuckUrl, anyPendingCard: false });
+  h.advance(15000);
   await h.pool.reconcile();
   // Attempt 1 SPA bounce through /app must NOT reset softSyncCount from 1 to 0
   h.advance(150);
@@ -481,7 +482,8 @@ async function testFlagSyncEscalatesFromSoftSyncToHardReloadToStaleFlagDiag() {
   h.reportTab(2, { url: chatUrl, anyPendingCard: false });
   h.reportTab(3, { url: genUrl, isGenerating: true, anyPendingCard: false });
 
-  // Attempt 1 (immediate since lastSyncTs === 0): SPA soft-sync, 0 hard reloads
+  // Attempt 1 (after tab settle >= FLAG_ESCALATE_MS): SPA soft-sync, 0 hard reloads
+  h.advance(15000);
   await h.pool.reconcile();
   assert.strictEqual(h.sentMessages.filter((m) => m.tabId === 2 && m.msg.type === 'GAA_SOFT_SYNC_IF_NEEDED').length, 1);
   assert.strictEqual(h.sentMessages.filter((m) => m.tabId === 3 && m.msg.type === 'GAA_SOFT_SYNC_IF_NEEDED').length, 0, 'Generating tab must not receive soft-sync');
@@ -541,7 +543,8 @@ async function testStrandedAppSoftSyncEscalatesToHardNavigateWithoutBounceCool()
   h.reportHub(links);
   h.reportTab(2, { url: chatUrl, anyPendingCard: false });
 
-  // Try 1 fires GAA_SOFT_SYNC_IF_NEEDED, which hops tab 2 to /app and strands there because passive sidebar is collapsed
+  // Try 1 fires GAA_SOFT_SYNC_IF_NEEDED after settle, hopping tab 2 to /app where it strands because sidebar is collapsed
+  h.advance(15000);
   await h.pool.reconcile();
   h.advance(200);
   h.reportTab(2, { url: 'https://gemini.google.com/app', anyPendingCard: false });
@@ -1664,5 +1667,76 @@ runHarnessTests([
     const flag2Diags = staggerDiags.filter((d) => d.fields.url === flag2);
     assert.strictEqual(flag2Diags.length, 1, 'priority>=2 must emit stagger_cooldown diag when throttled');
     assert.strictEqual(flag2Diags[0].fields.priority, 2, 'stagger_cooldown diag must include priority field');
+  }],
+  ['dedupe_skips_bare_origin_and_non_chat_landing_urls', async function testDedupeSkipsBareOriginAndNonChatLandingUrls() {
+    const h = createPoolHarness({
+      maxTabs: 5,
+      tabStaggerSec: 1,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+        { id: 2, url: 'https://gemini.google.com/', pinned: false },
+        { id: 3, url: 'https://gemini.google.com/?usp=chrome_ntp', pinned: false },
+        { id: 4, url: 'https://gemini.google.com/settings', pinned: false },
+        { id: 5, url: 'https://gemini.google.com/settings/', pinned: false }
+      ]
+    });
+    h.reportHub([]);
+    await h.pool.reconcile();
+
+    assert.strictEqual(h.closedTabIds.length, 0, `Bare origin and non-chat URLs must not be dedupe-closed, closed: ${JSON.stringify(h.closedTabIds)}`);
+    const dupClosed = h.events.filter((e) => e.kind === 'duplicate_tab_closed');
+    assert.strictEqual(dupClosed.length, 0, `Must not emit duplicate_tab_closed for bare origin or non-chat URLs, got: ${JSON.stringify(dupClosed)}`);
+    for (const id of [2, 3, 4, 5]) {
+      assert(h.tabs.some((t) => t.id === id), `Expected tab ${id} to remain open`);
+    }
+  }],
+  ['flag_escalation_waits_for_tab_and_nav_settle', async function testFlagEscalationWaitsForTabAndNavSettle() {
+    const chatUrl = 'https://gemini.google.com/app/freshflag0000001';
+    const h = createPoolHarness({
+      maxTabs: 4,
+      tabStaggerSec: 1,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+        { id: 2, url: chatUrl, pinned: false }
+      ]
+    });
+    const links = [{ url: chatUrl, label: 'Fresh Flagged Chat', rank: 1, icons: ['flag'], priority: 2 }];
+    h.reportHub(links);
+    h.reportTab(2, { url: chatUrl, hasAppShell: false, anyPendingCard: false });
+
+    // ~490ms after creation: must NOT soft-sync or hard-reload
+    h.advance(490);
+    await h.pool.reconcile();
+    assert.strictEqual(h.reloadedTabIds.length, 0, 'Fresh tab must not be hard-reloaded at 490ms');
+    assert.strictEqual(
+      h.events.filter((e) => e.kind === 'sidebar_flag_soft_synced' || e.kind === 'sidebar_flag_hard_reloaded').length,
+      0,
+      'Fresh tab must not escalate before FLAG_ESCALATE_MS'
+    );
+
+    // At 14s (< 15s FLAG_ESCALATE_MS): still must NOT escalate
+    h.advance(13510);
+    await h.pool.reconcile();
+    assert.strictEqual(h.reloadedTabIds.length, 0, 'Tab younger than FLAG_ESCALATE_MS must not be hard-reloaded');
+
+    // Past 15s: now eligible to escalate (no appShell -> hard reload)
+    h.advance(1000);
+    await h.pool.reconcile();
+    assert.strictEqual(
+      h.events.filter((e) => e.kind === 'sidebar_flag_hard_reloaded').length,
+      1,
+      'Expected hard reload after FLAG_ESCALATE_MS settles'
+    );
+
+    // After markNavigating, escalation timer must reset until FLAG_ESCALATE_MS elapses from navTs
+    h.pool.markNavigating(2, chatUrl);
+    h.advance(500);
+    h.reportHub(links);
+    await h.pool.reconcile();
+    assert.strictEqual(
+      h.events.filter((e) => e.kind === 'sidebar_flag_hard_reloaded' || e.kind === 'sidebar_flag_soft_synced').length,
+      1,
+      'Freshly navigated tab must not escalate before navTs settles for FLAG_ESCALATE_MS'
+    );
   }]
 ]);
