@@ -87,15 +87,7 @@ importScripts('bg_ui.js', 'bg_tab_telemetry.js', 'bg_pool_challenge.js', 'bg_poo
     getHubTabId: () => (pool ? pool.getHubTabId() : 0),
     onLeaseReport: (tabId, rec) => { if (leaseCtl) leaseCtl.onLeaseReport(tabId, rec); },
     onContentReport: (tab, docId, report) => { if (pool) pool.onContentReport(tab, docId, report); },
-    ensureTabInjected: async (tabId) => {
-      try {
-        const ok = await chrome.tabs.sendMessage(tabId, { type: 'LEASE_GET_SNAPSHOT' });
-        if (ok?.report) return;
-      } catch (_) {}
-      await chrome.scripting.executeScript({ target: { tabId }, files: serverRole ? SERVER_CONTENT_FILES : CONTENT_FILES }).catch((err) => {
-        ctx.emitDiag('ext_inject_failed', 'error', { tab_id: tabId, error: String(err?.message || err || 'inject_failed') });
-      });
-    }
+    ensureTabInjected: self.GautoUI.createTabInjector({ getAppOrigin: () => appOrigin, getFiles: () => (serverRole ? SERVER_CONTENT_FILES : CONTENT_FILES), emitDiag: (k, s, f) => ctx.emitDiag(k, s, f) })
   };
 
   tabTelemetry = ctx.tabTelemetry = self.GautoTabTelemetry ? self.GautoTabTelemetry.createTabTelemetry(ctx) : null;

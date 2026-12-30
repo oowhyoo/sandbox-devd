@@ -54,7 +54,11 @@
           const res = await chrome.tabs.sendMessage(tabId, payload);
           if (res !== undefined) return res;
         } catch (_) {
-          await ctx.ensureTabInjected(tabId);
+          const inj = await ctx.ensureTabInjected(tabId);
+          if (inj && inj.terminal) {
+            const code = inj.reason === 'tab_closed' ? 'ERR_HISTORY_TAB_CLOSED' : 'ERR_HISTORY_INJECT_FAILED';
+            throw makeRpcError(502, code, `inject aborted (${inj.reason || 'terminal'}) for ${payload.type}`);
+          }
         }
         await sleep(180);
       }

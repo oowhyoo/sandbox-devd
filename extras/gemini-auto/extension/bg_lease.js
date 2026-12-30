@@ -85,7 +85,8 @@
           const res = await chrome.tabs.sendMessage(tabId, payload);
           if (res !== undefined) return res;
         } catch (_) {
-          await ctx.ensureTabInjected(tabId);
+          const inj = await ctx.ensureTabInjected(tabId);
+          if (inj && inj.terminal) return null;
         }
         await sleep(160);
       }

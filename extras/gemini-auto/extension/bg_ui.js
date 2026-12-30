@@ -206,5 +206,52 @@
     return res?.reason !== 'no_menu_button' || Number(nextBackoff?.failCount || 0) >= 2;
   }
 
-  self.GautoUI = { createForegroundUI, createSidenavBackoff, shouldEmitSidenavExpandDiag };
+  function createTabInjector({ getAppOrigin, getFiles, emitDiag, throttleMs = 30000 } = {}) {
+    const lastDiagAt = new Map();
+    const kindOf = (e) => {
+      const m = String(e?.message || e || '');
+      if (/no tab with id|tab .* not found/i.test(m)) return 'tab_closed';
+      if (/cannot access contents of url|cannot access a chrome/i.test(m)) return 'cannot_access_url';
+      return 'inject_failed';
+    };
+    const fail = (tabId, kind, err, terminal = true) => {
+      const now = Date.now();
+      const key = `${tabId}:${kind}`;
+      if (now - (lastDiagAt.get(key) || 0) >= throttleMs) {
+        lastDiagAt.set(key, now);
+        if (lastDiagAt.size > 128) lastDiagAt.delete(lastDiagAt.keys().next().value);
+        emitDiag?.('ext_inject_failed', 'error', { tab_id: tabId, error_kind: kind, error: String(err?.message || err || kind) });
+      }
+      return { ok: false, terminal, reason: kind };
+    };
+    return async function ensureTabInjected(tabId) {
+      const appOrigin = String(getAppOrigin?.() || 'https://gemini.google.com');
+      if (typeof chrome.tabs?.get === 'function') {
+        try {
+          const u = String((await chrome.tabs.get(tabId))?.url || '');
+          let ok = !u || u === 'about:blank' || u.startsWith(appOrigin);
+          if (u && u !== 'about:blank') {
+            try { ok = new URL(u).origin === appOrigin; } catch (_) {}
+          }
+          if (!ok) return fail(tabId, 'non_app_origin', `origin mismatch: ${u.slice(0, 120)}`, true);
+        } catch (err) {
+          if (kindOf(err) === 'tab_closed') return fail(tabId, 'tab_closed', err, true);
+        }
+      }
+      try {
+        if ((await chrome.tabs.sendMessage(tabId, { type: 'LEASE_GET_SNAPSHOT' }))?.report) return { ok: true, terminal: false, reason: '' };
+      } catch (err) {
+        if (kindOf(err) === 'tab_closed') return fail(tabId, 'tab_closed', err, true);
+      }
+      try {
+        await chrome.scripting.executeScript({ target: { tabId }, files: getFiles() });
+        return { ok: true, terminal: false, reason: '' };
+      } catch (err) {
+        const k = kindOf(err);
+        return fail(tabId, k, err, k !== 'inject_failed');
+      }
+    };
+  }
+
+  self.GautoUI = { createForegroundUI, createSidenavBackoff, shouldEmitSidenavExpandDiag, createTabInjector };
 })();
