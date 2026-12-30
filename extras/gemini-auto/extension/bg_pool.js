@@ -649,14 +649,8 @@
     }
 
     const challenge = createChallengeHelper({
-      ctx,
-      byTabId,
-      ensureRec,
-      resolveTabRole,
-      getAuthState: () => authState,
-      isCaptchaHalt: () => captchaHalt,
-      isTabCaptchaConfirmed,
-      setLastTabOpenTs: (ts) => { lastTabOpenTs = ts; }
+      ctx, byTabId, ensureRec, resolveTabRole, markNavigating, isTabCaptchaConfirmed,
+      getAuthState: () => authState, isCaptchaHalt: () => captchaHalt, setLastTabOpenTs: (ts) => { lastTabOpenTs = ts; }
     });
 
     async function reconcile() {
@@ -696,6 +690,7 @@
           if (managed.length === 0) {
             await ensureStaticFallbackTab(managed, hubUrl, staggerMs, now);
           } else if (authState === 'OK') {
+            challenge.resetCheckingStall();
             if (passiveGuardEnabled()) {
               await syncPassiveWorkers(nonLeased, managed, passiveBudget, staggerMs, now, leasedWorkers);
             } else {
@@ -715,6 +710,8 @@
                 }
               }
             }
+          } else if (authState === 'CHECKING') {
+            await challenge.maybeHealCheckingStall(nonLeased, hubUrl, now);
           }
         }
       } finally {

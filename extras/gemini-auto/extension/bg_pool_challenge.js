@@ -30,13 +30,15 @@
     return u.startsWith(origin) || isAuthUrl(u) || isCaptchaUrl(u) || u === 'about:blank';
   }
 
-  function createChallengeHelper({ ctx, byTabId, ensureRec, resolveTabRole, getAuthState, isCaptchaHalt, isTabCaptchaConfirmed, setLastTabOpenTs }) {
+  function createChallengeHelper({ ctx, byTabId, ensureRec, resolveTabRole, getAuthState, isCaptchaHalt, isTabCaptchaConfirmed, setLastTabOpenTs, markNavigating }) {
     let captchaRecoverTimes = [];
     let lastFocusedChallengeTabId = 0;
     let standbyHealRetryCount = 0;
     let standbyHealWaitStartedAt = 0;
     let standbyHealExhausted = false;
     let standbyHealHealthySince = 0;
+    let checkingHealCount = 0;
+    let lastCheckingHealTs = 0;
 
     function resolveHealWaitMs() {
       const raw = ctx.getCaptchaHealWaitMs ? ctx.getCaptchaHealWaitMs() : STANDBY_HEAL_WAIT_MS;
@@ -209,6 +211,48 @@
       };
     }
 
+    function resetCheckingStall() {
+      checkingHealCount = 0;
+      lastCheckingHealTs = 0;
+    }
+
+    async function maybeHealCheckingStall(nonLeased, hubUrl, now) {
+      if (!Array.isArray(nonLeased) || nonLeased.length === 0) return false;
+      const cooldown = checkingHealCount >= 3 ? 300000 : 45000;
+      if (lastCheckingHealTs > 0 && (now - lastCheckingHealTs) < cooldown) return false;
+      const stuck = nonLeased.filter((t) => {
+        const r = ensureRec(t.id, t.url, t.title);
+        const u = t.url || r.url || '';
+        if (r.hasAppShell || r.authRequired || r.captchaChallenge || isAuthUrl(u) || isCaptchaUrl(u)) return false;
+        const baseTs = r.navTs || r.attachedTs || 0;
+        return baseTs > 0 && (now - baseTs) >= 45000;
+      });
+      if (stuck.length === 0) return false;
+      const target = stuck[0];
+      const rec = ensureRec(target.id, target.url, target.title);
+      const navUrl = target.url || rec.url || hubUrl;
+      checkingHealCount += 1;
+      lastCheckingHealTs = now;
+      if (checkingHealCount <= 2) {
+        if (markNavigating) markNavigating(target.id, navUrl);
+        await chrome.tabs.reload(target.id).catch(() => {});
+        ctx.emitEvent('checking_stall_reloaded', { url: navUrl, attempt: checkingHealCount, action: 'reload' });
+        ctx.markDirty();
+        return true;
+      }
+      const created = await chrome.tabs.create({ url: hubUrl, active: false, pinned: false }).catch(() => null);
+      if (created?.id) {
+        setLastTabOpenTs(now);
+        ensureRec(created.id, hubUrl);
+        await chrome.tabs.remove(target.id).catch(() => {});
+        byTabId.delete(target.id);
+        ctx.emitEvent('checking_stall_reloaded', { url: hubUrl, attempt: checkingHealCount, action: 'reopen' });
+        ctx.markDirty();
+        return true;
+      }
+      return false;
+    }
+
     return {
       tryRecoverCaptchaTabs,
       tickStandbyCaptchaHeal,
@@ -216,6 +260,8 @@
       getStandbyHealState,
       focusChallengeTab,
       maybeAutoResumeGuard,
+      maybeHealCheckingStall,
+      resetCheckingStall,
       resetFocus: () => { lastFocusedChallengeTabId = 0; }
     };
   }

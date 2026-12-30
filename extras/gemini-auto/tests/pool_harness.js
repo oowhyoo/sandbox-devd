@@ -257,6 +257,58 @@ async function testFreshPassiveTabNotHardReloadedDuringInitialLoad() {
   );
 }
 
+async function testCheckingStallAutoReloadsAndReopensWithBackoff() {
+  const h = createPoolHarness({
+    maxTabs: 5,
+    tabStaggerSec: 1,
+    initialTabs: [{ id: 1, url: 'https://gemini.google.com/app', pinned: false }]
+  });
+  // Initial reconcile attaches tab 1 while authState is CHECKING (hasAppShell=false)
+  await h.pool.reconcile();
+  assert.strictEqual(h.pool.getAuthState(), 'CHECKING');
+  assert.strictEqual(h.events.filter((e) => e.kind === 'checking_stall_reloaded').length, 0);
+
+  // At +30s (<45s grace): must NOT reload yet
+  h.advance(30000);
+  await h.pool.reconcile();
+  assert.strictEqual(h.events.filter((e) => e.kind === 'checking_stall_reloaded').length, 0);
+
+  // At +45s (attempt 1): reloads stuck tab
+  h.advance(16000);
+  await h.pool.reconcile();
+  let heals = h.events.filter((e) => e.kind === 'checking_stall_reloaded');
+  assert.strictEqual(heals.length, 1);
+  assert.strictEqual(heals[0].fields.action, 'reload');
+  assert.strictEqual(h.reloadedTabIds.filter((r) => r.tabId === 1).length, 1);
+
+  // At +90s (attempt 2): reloads stuck tab a second time
+  h.advance(46000);
+  await h.pool.reconcile();
+  heals = h.events.filter((e) => e.kind === 'checking_stall_reloaded');
+  assert.strictEqual(heals.length, 2);
+  assert.strictEqual(heals[1].fields.action, 'reload');
+
+  // At +135s (attempt 3): opens fresh /app tab and closes wedged tab 1
+  h.advance(46000);
+  await h.pool.reconcile();
+  heals = h.events.filter((e) => e.kind === 'checking_stall_reloaded');
+  assert.strictEqual(heals.length, 3);
+  assert.strictEqual(heals[2].fields.action, 'reopen');
+  assert(h.closedTabIds.includes(1), 'Wedged tab 1 must be closed after replacement opens');
+  const replacement = h.tabs.find((t) => t.id !== 1);
+  assert(replacement, 'Expected replacement /app tab to remain open');
+
+  // After 3 attempts, 5-minute backoff prevents thrashing at +60s
+  h.advance(60000);
+  await h.pool.reconcile();
+  assert.strictEqual(h.events.filter((e) => e.kind === 'checking_stall_reloaded').length, 3);
+
+  // Once replacement hydrates and authState becomes OK, counter resets
+  h.reportTab(replacement.id, { url: 'https://gemini.google.com/app', hasAppShell: true });
+  await h.pool.reconcile();
+  assert.strictEqual(h.pool.getAuthState(), 'OK');
+}
+
 async function testDuplicatePassiveTabsAreDeduplicated() {
   const stuckUrl = 'https://gemini.google.com/app/samplechat000001';
   const ipv6Url = 'https://gemini.google.com/app/samplechat000002';
@@ -836,6 +888,7 @@ runHarnessTests([
   ['soft_sync_bounce_does_not_cool_or_duplicate', testSoftSyncBounceDoesNotCoolOrDuplicate],
   ['real_redirect_bounce_still_cools_after_grace', testRealRedirectBounceStillCoolsAfterGrace],
   ['fresh_passive_tab_not_hard_reloaded_during_initial_load', testFreshPassiveTabNotHardReloadedDuringInitialLoad],
+  ['checking_stall_auto_reloads_and_reopens_with_backoff', testCheckingStallAutoReloadsAndReopensWithBackoff],
   ['duplicate_passive_tabs_are_deduplicated', testDuplicatePassiveTabsAreDeduplicated],
   ['stale_flag_chat_becomes_evictable_and_does_not_starve', testStaleFlagChatBecomesEvictableAndDoesNotStarve],
   ['history_tab_labeled_history', testHistoryTabLabeledHistory],
