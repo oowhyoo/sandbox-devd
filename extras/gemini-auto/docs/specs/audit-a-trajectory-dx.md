@@ -1,5 +1,6 @@
 # GTask Micro-Trajectory & DX Audit Report (Audit-A)
 
+> **Status**: Historical Record / Superseded (point-in-time audit; references retired paths `task/commander.py` — replaced by `task/exception_wake.py` — and `skill/gtask/SKILL.md` — replaced by `skill/norn/`).
 > **Date**: 2026-12-26 (19:36–19:45 CST) | **Auditor**: GTask Micro-Trajectory & DX Auditor (Read-Only on Code)
 > **Host**: `ffmx_debian@debian` (`devctl` / `devd` `0.5.0+eb4e647`)
 > **Scope**: Runtime state (`~/.local/share/gemini-auto/{tasks,missions,quota_state,commander,meta_audit_state,patrol_status,dispatcher_state}.json`, `memory/playbooks.json`, `commander_state.md`), `devd` RPC audit log (`~/.local/share/devd/audit.jsonl`, `5,728` deduplicated server RPCs on Dec 26 across `83` matched `gtask` sessions), CLI/Skill ergonomics (`skill/gtask/SKILL.md`, `task/{cli_ux,snapshot,commander,meta_audit,mission,memory}.py`), and `8` representative completed session micro-trajectories.

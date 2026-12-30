@@ -1,5 +1,7 @@
 # Cross-Account Task Session Control Plane (`gtask`)
 
+> **Status:** Historical Record / Superseded (point-in-time control-plane spec; references retired path `skill/gtask/SKILL.md`, replaced by `skill/norn/`).
+
 ## 1. Problem & Release Scope
 
 - **Problem Statement:** Today, `gemini-auto` exposes browser **Worker Lease** control only through `gswarm`, which couples every delegated session to a host Git repository, worktree branches, and test-verification loops. A user operating a primary Gemini Task cannot dispatch general non-Git tasks across one or more **Account Sandbox** instances, attach to manually opened **Chat Record** conversations to inspect or steer them, or manage multiple concurrent **Task Session** handles from a single interface.

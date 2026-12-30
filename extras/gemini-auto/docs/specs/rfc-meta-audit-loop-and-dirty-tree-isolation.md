@@ -1,6 +1,6 @@
 # RFC: Reactive Meta-Audit Deduplication & Audit-Output Dirty-Tree Isolation
 
-- **Status**: Proposed (Human Approval Required)
+- **Status**: Historical Record / Superseded (originally Proposed; references retired path `skill/gtask/references/control-plane.md`, replaced under `skill/norn/`)
 - **Author**: L3 Batch Trajectory Miner & System Auditor (Run #19)
 - **Date**: 2026-12-27
 

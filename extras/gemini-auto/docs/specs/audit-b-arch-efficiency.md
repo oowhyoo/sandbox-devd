@@ -1,5 +1,7 @@
 # GTask Architecture, Control-Plane Efficiency & Self-Evolution Audit
 
+> **Status:** Historical Record / Superseded (point-in-time audit; references retired path `task/commander.py`, replaced by `task/exception_wake.py`).
+
 **Date:** 2026-12-26 (19:40 CST)  
 **Scope:** Read-only code & live-telemetry audit of `~/projects/sandbox-devd/extras/gemini-auto/` (`AGENTS.md`, `ARCHITECTURE.md`, `ADR-001`–`010`, `task/*.py`, `extension/*.js`, `app/bridge.py`, `docs/meta-system-audit.md`) and `~/.local/share/gemini-auto/` (`patrol_log.jsonl`, `patrol_status.json`, `dispatcher_state.json`, `commander.json`, `meta_audit_state.json`, `quota_state.json`, `missions.json`, `tasks.json`, `accounts/{pro,pro01}/state/*`).  
 **Constraints Observed:** Zero edits to source code, tests, `missions.json`, or git state; zero container restarts.

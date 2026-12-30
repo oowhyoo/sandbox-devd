@@ -1,6 +1,6 @@
 # GTask vNext Architecture & Self-Evolution RFC
 
-> **Status:** Converged RFC (Audit-C Synthesis) | **Date:** 2026-12-26 (20:10 CST)  
+> **Status:** Historical Record / Superseded (originally Converged RFC, Audit-C Synthesis; references retired paths `task/commander.py` — replaced by `task/exception_wake.py` — and `skill/gtask/SKILL.md` — replaced by `skill/norn/`) | **Date:** 2026-12-26 (20:10 CST)  
 > **Inputs Cross-Examined:** `docs/specs/audit-a-trajectory-dx.md` (Audit-A) & `docs/specs/audit-b-arch-efficiency.md` (Audit-B)  
 > **Verification Method:** Direct read-only inspection of primary source code (`task/{commander,meta_audit,patrol,snapshot,mission,cli_ux,repo_guard,benchmark}.py`, `extension/bg_warm.js`, `app/bridge.py`, `skill/gtask/SKILL.md`) and live host state (`gtask snapshot --json`, `~/.local/share/gemini-auto/`, `systemctl --user list-timers`, `memory/playbooks.json`).  
 > **Prerequisite Gate:** Enqueue vNext missions **only after** human merge of commit `1191a19` (`feat/gtask-control-plane` -> `main`) clears `commit_deferred`.
