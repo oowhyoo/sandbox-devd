@@ -30,6 +30,56 @@
     return u.startsWith(origin) || isAuthUrl(u) || isCaptchaUrl(u) || u === 'about:blank';
   }
 
+  function getCaptchaGraceMs(ctx) {
+    const raw = ctx.getCaptchaGraceMs ? ctx.getCaptchaGraceMs() : 20000;
+    return Number.isFinite(Number(raw)) ? Math.max(0, Number(raw)) : 20000;
+  }
+
+  function syncTabCaptchaState(r, url, challenged, now) {
+    const active = Boolean(challenged) || isCaptchaUrl(url);
+    r.captchaChallenge = active;
+    r.captchaFirstSeenAt = active ? (r.captchaFirstSeenAt || now) : 0;
+    return active;
+  }
+
+  function isTabCaptchaConfirmedForCtx(ctx, r, url, now = Date.now()) {
+    if (!r || !(r.captchaChallenge || isCaptchaUrl(url || r.url))) return false;
+    const graceMs = getCaptchaGraceMs(ctx);
+    if (graceMs <= 0) return true;
+    r.captchaFirstSeenAt = r.captchaFirstSeenAt || now;
+    return (now - r.captchaFirstSeenAt) >= graceMs;
+  }
+
+  function computeStateLabel(ctx, tab, r, now, isStaleFlag) {
+    const u = tab?.url || r.url;
+    if (r.captchaChallenge || isCaptchaUrl(u)) return isTabCaptchaConfirmedForCtx(ctx, r, u, now) ? 'CAPTCHA_HALT' : 'CAPTCHA_PENDING';
+    if (r.authRequired || isAuthUrl(r.url)) return ctx.getMode() === 'login' ? 'SIGNING_IN' : 'AUTH_REQUIRED';
+    if (ctx.getMode() === 'login') return r.hasAppShell ? 'LOGIN_READY' : 'SIGNING_IN';
+    if (r.anyPendingCard || r.domState === 'WAITING_APPROVAL') return (now - r.lastClickTs) < 25000 ? 'WAITING_CARD_COMMIT' : 'WAITING_APPROVAL';
+    if (r.sidebarPrio >= 2 && (now - r.lastClickTs) >= 25000) return isStaleFlag(r) ? 'STALE_FLAG' : 'WAITING_APPROVAL';
+    if (r.reloadBudgetExhausted) return 'RELOAD_BUDGET_PAUSED';
+    if (!r.isGenerating) return 'WATCHING';
+    const idleSec = Math.max(0, Math.round((now - r.lastMutTs) / 1000));
+    return r.activeStreams.size > 0 ? `STREAMING (${idleSec}s)` : `REMOTE_THINKING (idle ${idleSec}s/120s)`;
+  }
+
+  function collectMountedUrls(activeNonLeased, ensureRec, origin) {
+    const mounted = new Set();
+    for (const t of activeNonLeased) {
+      const tabUrl = t.url || t.pendingUrl || '';
+      const r = ensureRec(t.id, tabUrl);
+      if (!r.authRequired) {
+        mounted.add(normUrl(t.url));
+        mounted.add(normUrl(t.pendingUrl));
+        mounted.add(normUrl(r.url));
+        mounted.add(normUrl(r.intendedUrl));
+        const cid = chatIdOf(t.url) || chatIdOf(t.pendingUrl) || chatIdOf(r.url) || chatIdOf(r.intendedUrl);
+        if (cid) mounted.add(`${origin}/app/${cid}`);
+      }
+    }
+    return mounted;
+  }
+
   function createChallengeHelper({ ctx, byTabId, ensureRec, resolveTabRole, getAuthState, isCaptchaHalt, isTabCaptchaConfirmed, setLastTabOpenTs, markNavigating }) {
     let captchaRecoverTimes = [];
     let lastFocusedChallengeTabId = 0;
@@ -270,6 +320,8 @@
     STANDBY_HEAL_WAIT_MS,
     STANDBY_HEAL_MAX_RETRIES,
     STANDBY_HEAL_HEALTHY_RESET_MS,
-    normUrl, chatIdOf, isCaptchaUrl, isAuthUrl, isWatchableUrl, createChallengeHelper
+    normUrl, chatIdOf, isCaptchaUrl, isAuthUrl, isWatchableUrl,
+    syncTabCaptchaState, isTabCaptchaConfirmedForCtx, computeStateLabel, collectMountedUrls,
+    createChallengeHelper
   };
 })();

@@ -20,7 +20,11 @@
     'flag', 'progress_activity', 'keep', 'keep_off', 'push_pin', 'push_pin_off',
     'more_vert', 'chat_bubble_outline', 'edit', 'delete', 'share', 'drive_file_rename_outline'
   ]);
-  const { normUrl, chatIdOf, isCaptchaUrl, isAuthUrl, isWatchableUrl, createChallengeHelper } = self.GautoPoolChallenge;
+  const {
+    normUrl, chatIdOf, isCaptchaUrl, isAuthUrl, isWatchableUrl,
+    syncTabCaptchaState, isTabCaptchaConfirmedForCtx, computeStateLabel, collectMountedUrls,
+    createChallengeHelper
+  } = self.GautoPoolChallenge;
 
   function createPoolController(ctx) {
     const byTabId = new Map();
@@ -297,35 +301,7 @@
       ctx.markDirty();
     }
 
-    function getCaptchaGraceMs() {
-      const raw = ctx.getCaptchaGraceMs ? ctx.getCaptchaGraceMs() : 20000;
-      return Number.isFinite(Number(raw)) ? Math.max(0, Number(raw)) : 20000;
-    }
-    function syncTabCaptchaState(r, url, challenged, now) {
-      const active = Boolean(challenged) || isCaptchaUrl(url);
-      r.captchaChallenge = active;
-      r.captchaFirstSeenAt = active ? (r.captchaFirstSeenAt || now) : 0;
-      return active;
-    }
-    function isTabCaptchaConfirmed(r, url, now = Date.now()) {
-      if (!r || !(r.captchaChallenge || isCaptchaUrl(url || r.url))) return false;
-      const graceMs = getCaptchaGraceMs();
-      if (graceMs <= 0) return true;
-      r.captchaFirstSeenAt = r.captchaFirstSeenAt || now;
-      return (now - r.captchaFirstSeenAt) >= graceMs;
-    }
-    function computeStateLabel(tab, r, now) {
-      const u = tab?.url || r.url;
-      if (r.captchaChallenge || isCaptchaUrl(u)) return isTabCaptchaConfirmed(r, u, now) ? 'CAPTCHA_HALT' : 'CAPTCHA_PENDING';
-      if (r.authRequired || isAuthUrl(r.url)) return ctx.getMode() === 'login' ? 'SIGNING_IN' : 'AUTH_REQUIRED';
-      if (ctx.getMode() === 'login') return r.hasAppShell ? 'LOGIN_READY' : 'SIGNING_IN';
-      if (r.anyPendingCard || r.domState === 'WAITING_APPROVAL') return (now - r.lastClickTs) < 25000 ? 'WAITING_CARD_COMMIT' : 'WAITING_APPROVAL';
-      if (r.sidebarPrio >= 2 && (now - r.lastClickTs) >= 25000) return isStaleFlag(r) ? 'STALE_FLAG' : 'WAITING_APPROVAL';
-      if (r.reloadBudgetExhausted) return 'RELOAD_BUDGET_PAUSED';
-      if (!r.isGenerating) return 'WATCHING';
-      const idleSec = Math.max(0, Math.round((now - r.lastMutTs) / 1000));
-      return r.activeStreams.size > 0 ? `STREAMING (${idleSec}s)` : `REMOTE_THINKING (idle ${idleSec}s/120s)`;
-    }
+    const isTabCaptchaConfirmed = (r, url, now = Date.now()) => isTabCaptchaConfirmedForCtx(ctx, r, url, now);
 
     function updateAuthVerdict(tabs, now) {
       const prevAuth = authState;
@@ -528,20 +504,7 @@
         .sort((a, b) => (staleFlagUrls.has(normUrl(a.url)) ? 1 : 0) - (staleFlagUrls.has(normUrl(b.url)) ? 1 : 0) || ((Number(b.priority) || 0) - (Number(a.priority) || 0)))
         .slice(0, Math.max(1, passiveBudget));
       const desiredSet = new Set(desired.map((l) => normUrl(l.url)));
-      const mounted = new Set();
-      const origin = ctx.getAppOrigin();
-      for (const t of activeNonLeased) {
-        const tabUrl = t.url || t.pendingUrl || '';
-        const r = ensureRec(t.id, tabUrl);
-        if (!r.authRequired) {
-          mounted.add(normUrl(t.url));
-          mounted.add(normUrl(t.pendingUrl));
-          mounted.add(normUrl(r.url));
-          mounted.add(normUrl(r.intendedUrl));
-          const cid = chatIdOf(t.url) || chatIdOf(t.pendingUrl) || chatIdOf(r.url) || chatIdOf(r.intendedUrl);
-          if (cid) mounted.add(`${origin}/app/${cid}`);
-        }
-      }
+      const mounted = collectMountedUrls(activeNonLeased, ensureRec, ctx.getAppOrigin());
 
       const FLAG_STAGGER_MS = Math.min(staggerMs, 2000);
       for (const item of desired) {
@@ -737,7 +700,7 @@
         const r = ensureRec(t.id, tabUrl, t.title);
         const leaseId = ctx.getLeaseIdForTab(t.id);
         const role = resolveTabRole(t.id);
-        r.stateLabel = computeStateLabel(t, r, now);
+        r.stateLabel = computeStateLabel(ctx, t, r, now, isStaleFlag);
         return {
           url: tabUrl || r.url, intended_url: r.intendedUrl || tabUrl || r.url,
           title: t.title || r.title || '', is_hub: false, role,
