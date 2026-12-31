@@ -647,35 +647,29 @@ def _collect_recent_done_missions_for_notes(root: pathlib.Path, exclude_ids: set
     return _dedup_ordered_by_mid(ordered, limit)
 
 
-_CLEAN_SPEC_AXIS_PASS_RE = re.compile(r"\bSPEC_AXIS\s*[:=]?\s*PASS\b", re.IGNORECASE)
-_AXIS_FAIL_RE = re.compile(r"\b(?:SPEC_AXIS|STANDARDS_AXIS)\s*[:=]?\s*FAIL\b", re.IGNORECASE)
+_CLEAN_SPEC_AXIS_PASS_RE = re.compile(r"\bSPEC_AXIS\s*[:=]?\s*PASS\b", re.I)
+_AXIS_FAIL_RE = re.compile(r"\b(?:SPEC_AXIS|STANDARDS_AXIS)\s*[:=]?\s*FAIL\b", re.I)
+_POLICY_BLOCK_RE = re.compile(r"\b(?:policy[\s_-]+block(?:ed)?|POLICY_DECISION_DENY)\b", re.I)
 _MISSING_TOOL_PATTERNS = frozenset({"not_installed_en", "missing_tool_zh"})
 
 
-def _is_clean_spec_axis_pass_note(text: str) -> bool:
-    return bool(text and _CLEAN_SPEC_AXIS_PASS_RE.search(text) and not _AXIS_FAIL_RE.search(text))
-
-
 def _suppress_missing_tool(hits: list, allow: bool, read_only: bool) -> list:
-    if allow and read_only and hits and all(p in _MISSING_TOOL_PATTERNS for p in hits):
-        return []
-    return list(hits)
+    return [] if allow and read_only and hits and all(p in _MISSING_TOOL_PATTERNS for p in hits) else list(hits)
 
 
 def _match_scope_drop_field(text: str, allow_suppress: bool, read_only: bool = False) -> list:
     hits = find_scope_drop_signals(text)
-    if allow_suppress and _is_clean_spec_axis_pass_note(text):
-        hits = [p for p in hits if p != "skipped_en"]
-    return _suppress_missing_tool(hits, allow_suppress, read_only)
+    ok_skip = bool(text) and (_CLEAN_SPEC_AXIS_PASS_RE.search(text) or (read_only and _POLICY_BLOCK_RE.search(text)))
+    return [p for p in hits if p != "skipped_en"] if allow_suppress and ok_skip else hits
 
 
 def _build_scope_drop_sample(mission: dict) -> Optional[dict]:
     notes = str(mission.get("notes") or "").strip()
     vnotes = str(mission.get("verification_notes") or "").strip()
     note_text = "\n".join(p for p in (notes, vnotes) if p)
-    allow = not _AXIS_FAIL_RE.search(note_text)
-    matched = list(dict.fromkeys(_match_scope_drop_field(notes, allow) + _match_scope_drop_field(vnotes, allow)))
-    matched = _suppress_missing_tool(matched, allow, mission.get("read_only") is True)
+    allow, ro = not _AXIS_FAIL_RE.search(note_text), mission.get("read_only") is True
+    matched = list(dict.fromkeys(_match_scope_drop_field(notes, allow, ro) + _match_scope_drop_field(vnotes, allow, ro)))
+    matched = _suppress_missing_tool(matched, allow, ro)
     if not matched:
         return None
     return {

@@ -143,6 +143,108 @@ class SilentFrictionReadOnlyScopeDropTest(unittest.TestCase):
             self.assertEqual(by_id["IMPL-EN"], ["not_installed_en"])
             self.assertEqual(by_id["IMPL-OMITTED"], ["missing_tool_zh"])
 
+    def test_read_only_audit_with_policy_block_skip_does_not_flag(self):
+        archived = [
+            {
+                "id": "QH-EC-CLI-CORE-AUDIT-1231E",
+                "status": "DONE",
+                "read_only": True,
+                "completed_at": "2026-12-31T10:00:00Z",
+                "notes": "Read-only audit completed. uv run pytest was skipped due to policy block.",
+            },
+            {
+                "id": "AUDIT-POLICY-DENY-EN",
+                "status": "DONE",
+                "read_only": True,
+                "completed_at": "2026-12-31T10:05:00Z",
+                "notes": "Read-only audit completed; pytest skipped due to POLICY_DECISION_DENY.",
+            },
+            {
+                "id": "AUDIT-POLICY-BLOCKED-EN",
+                "status": "DONE",
+                "read_only": True,
+                "completed_at": "2026-12-31T10:10:00Z",
+                "notes": "Audit done. Test suite was skipped (policy-blocked in sandbox).",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write_archive(root, archived)
+            res = detect_silent_scope_drops(root)
+            self.assertEqual(res["count"], 0)
+            self.assertEqual(res["mission_ids"], [])
+            report = sample_recent_done_tasks(root, opts={"audit_records": []})
+            self.assertEqual(report["silent_scope_drop_count"], 0)
+            self.assertFalse(report["silent_friction_alert"])
+
+    def test_read_only_policy_block_skip_with_axis_fail_or_other_drop_still_flags(self):
+        archived = [
+            {
+                "id": "AUDIT-POLICY-AXIS-FAIL",
+                "status": "DONE",
+                "read_only": True,
+                "completed_at": "2026-12-31T11:00:00Z",
+                "notes": "uv run pytest was skipped due to policy block.",
+                "verification_notes": "SPEC_AXIS: FAIL",
+            },
+            {
+                "id": "AUDIT-POLICY-DEFER",
+                "status": "DONE",
+                "read_only": True,
+                "completed_at": "2026-12-31T11:05:00Z",
+                "notes": "uv run pytest was skipped due to policy block; deferred to human.",
+            },
+            {
+                "id": "AUDIT-POLICY-CROSS-FIELD-FAIL",
+                "status": "DONE",
+                "read_only": True,
+                "completed_at": "2026-12-31T11:10:00Z",
+                "notes": "uv run pytest was skipped due to policy block.",
+                "verification_notes": "Needs manual review before closing.",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write_archive(root, archived)
+            res = detect_silent_scope_drops(root)
+            self.assertEqual(
+                res["mission_ids"],
+                [
+                    "AUDIT-POLICY-CROSS-FIELD-FAIL",
+                    "AUDIT-POLICY-DEFER",
+                    "AUDIT-POLICY-AXIS-FAIL",
+                ],
+            )
+            by_id = {s["mission_id"]: s["matched_patterns"] for s in res["samples"]}
+            self.assertIn("skipped_en", by_id["AUDIT-POLICY-AXIS-FAIL"])
+            self.assertEqual(by_id["AUDIT-POLICY-DEFER"], ["deferred_to_human_en"])
+            self.assertEqual(by_id["AUDIT-POLICY-CROSS-FIELD-FAIL"], ["manual_review_en"])
+
+    def test_non_read_only_missions_still_flag_policy_block_skip(self):
+        archived = [
+            {
+                "id": "IMPL-POLICY-FALSE",
+                "status": "DONE",
+                "read_only": False,
+                "completed_at": "2026-12-31T12:00:00Z",
+                "notes": "uv run pytest was skipped due to policy block.",
+            },
+            {
+                "id": "IMPL-POLICY-OMITTED",
+                "status": "DONE",
+                "completed_at": "2026-12-31T12:05:00Z",
+                "notes": "pytest skipped due to POLICY_DECISION_DENY.",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write_archive(root, archived)
+            res = detect_silent_scope_drops(root)
+            self.assertEqual(res["mission_ids"], ["IMPL-POLICY-OMITTED", "IMPL-POLICY-FALSE"])
+            by_id = {s["mission_id"]: s["matched_patterns"] for s in res["samples"]}
+            self.assertEqual(by_id["IMPL-POLICY-FALSE"], ["skipped_en"])
+            self.assertEqual(by_id["IMPL-POLICY-OMITTED"], ["skipped_en"])
+
 
 if __name__ == "__main__":
     unittest.main()
