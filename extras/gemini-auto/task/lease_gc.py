@@ -17,6 +17,7 @@ from account_ctx import list_accounts
 from app.diag_store import append_diag
 from swarm.lease_client import UnixLeaseClient
 from task.mission import DEFAULT_MISSIONS_ARCHIVE_FILE, DEFAULT_MISSIONS_FILE, read_archived_missions_tail, read_missions
+from task.reports import rotate_meta_audit_report
 from task.service import cmd_rm
 from task.store import TaskError, TaskStore, parse_iso_ts
 
@@ -341,10 +342,14 @@ def reconcile_live_leases(
         r_acct, g_acct = _reconcile_account_leases(store, acct, index, client_factory, opts)
         reaped.extend(r_acct)
         grace_skipped.extend(g_acct)
+    tasks_compacted = store.compact_tasks(now_ts=ts_now)
+    meta_audit_rotated = rotate_meta_audit_report(store.root)
     return {
         "reaped": reaped,
         "reaped_count": len(reaped),
         "reaped_task_ids": [r["task_id"] for r in reaped if r.get("task_id")],
         "reaped_lease_ids": [r["lease_id"] for r in reaped],
         "grace_skipped": grace_skipped,
+        "tasks_compacted": tasks_compacted,
+        "meta_audit_rotated": meta_audit_rotated,
     }

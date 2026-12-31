@@ -10,6 +10,10 @@ from typing import Callable, Optional
 from account_ctx import resolve_root
 
 STORE_VERSION = 1
+DEFAULT_TASKS_ARCHIVE_FILE = "tasks_archive.jsonl"
+DEFAULT_TERMINAL_KEEP = 200
+DEFAULT_TERMINAL_MAX_AGE_SEC = 7 * 86400
+TERMINAL_TASK_STATES = frozenset({"DONE", "HALTED", "FAILED", "RELEASED"})
 _DURATION_RE = re.compile(r"^\s*(\d+)\s*([smhd]?)\s*$", re.IGNORECASE)
 _DURATION_MULT = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
@@ -239,6 +243,94 @@ class TaskStore:
             if dirty:
                 write_json_atomic(self.tasks_path, doc)
         return changed
+
+    def compact_tasks(
+        self,
+        keep_recent: int = DEFAULT_TERMINAL_KEEP,
+        max_age_sec: float = DEFAULT_TERMINAL_MAX_AGE_SEC,
+        now_ts: Optional[float] = None,
+    ) -> dict:
+        ts_now = datetime.datetime.now(datetime.timezone.utc).timestamp() if now_ts is None else float(now_ts)
+        archive_path = self.root / DEFAULT_TASKS_ARCHIVE_FILE
+        with _FileLock(self.lock_path):
+            doc = _read_store_doc(self.tasks_path)
+            to_archive, kept = _partition_compactable_tasks(doc["tasks"], max(0, int(keep_recent)), max(0.0, float(max_age_sec)), ts_now)
+            if not to_archive:
+                return {"archived_count": 0, "kept_count": len(kept), "archived_ids": []}
+            seen_ids = _read_archived_task_ids(archive_path)
+            new_rows = [rec for rec in to_archive if str(rec.get("task_id") or "") not in seen_ids]
+            _append_jsonl_fsync(archive_path, new_rows)
+            doc["tasks"] = kept
+            write_json_atomic(self.tasks_path, doc)
+        return {"archived_count": len(to_archive), "kept_count": len(kept), "archived_ids": [str(r.get("task_id") or "") for r in to_archive]}
+
+
+def _task_sort_ts(rec: dict) -> float:
+    for key in ("updated_at", "last_activity_at", "created_at"):
+        ts = parse_iso_ts(rec.get(key))
+        if ts is not None:
+            return ts
+    return 0.0
+
+
+def _partition_compactable_tasks(
+    tasks: dict,
+    keep_recent: int,
+    max_age_sec: float,
+    now_ts: float,
+) -> tuple:
+    kept = {}
+    terminal = []
+    for tid, rec in tasks.items():
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("status") or "").upper() in TERMINAL_TASK_STATES:
+            terminal.append((tid, rec))
+        else:
+            kept[tid] = rec
+    terminal.sort(key=lambda pair: (_task_sort_ts(pair[1]), str(pair[0])), reverse=True)
+    for tid, rec in terminal[:keep_recent]:
+        kept[tid] = rec
+    to_archive = []
+    for tid, rec in terminal[keep_recent:]:
+        rec_ts = _task_sort_ts(rec)
+        if rec_ts > 0 and (now_ts - rec_ts) > max_age_sec:
+            to_archive.append(rec)
+        else:
+            kept[tid] = rec
+    return to_archive, kept
+
+
+def _read_archived_task_ids(archive_path: pathlib.Path) -> set:
+    if not archive_path.exists():
+        return set()
+    seen = set()
+    try:
+        with open(archive_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("task_id"):
+                    seen.add(str(rec["task_id"]))
+    except OSError:
+        return set()
+    return seen
+
+
+def _append_jsonl_fsync(path: pathlib.Path, rows: list) -> None:
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _sync_completion_timestamp(record: dict, meta: dict, now: str) -> bool:
