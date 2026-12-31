@@ -238,13 +238,20 @@
           if (kindOf(err) === 'tab_closed') return fail(tabId, 'tab_closed', err, true);
         }
       }
+      const raceMs = (promise, ms) => {
+        let timer = null;
+        return Promise.race([
+          Promise.resolve(promise),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('inject_timeout')), ms); })
+        ]).finally(() => { if (timer !== null) clearTimeout(timer); });
+      };
       try {
-        if ((await chrome.tabs.sendMessage(tabId, { type: 'LEASE_GET_SNAPSHOT' }))?.report) return { ok: true, terminal: false, reason: '' };
+        if ((await raceMs(chrome.tabs.sendMessage(tabId, { type: 'LEASE_GET_SNAPSHOT' }), 2000))?.report) return { ok: true, terminal: false, reason: '' };
       } catch (err) {
         if (kindOf(err) === 'tab_closed') return fail(tabId, 'tab_closed', err, true);
       }
       try {
-        await chrome.scripting.executeScript({ target: { tabId }, files: getFiles() });
+        await raceMs(chrome.scripting.executeScript({ target: { tabId }, files: getFiles() }), 4000);
         return { ok: true, terminal: false, reason: '' };
       } catch (err) {
         const k = kindOf(err);

@@ -194,7 +194,18 @@
     return Number(rec.respCount || 0) <= Number(lease.baselineRespCount || 0) && !(rec.latestResponse || '').trim();
   }
 
+  function raceMs(promise, ms, label = 'TAB_MSG_TIMEOUT') {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(label)), Math.max(1, ms));
+      Promise.resolve(promise).then(
+        (val) => { clearTimeout(timer); resolve(val); },
+        (err) => { clearTimeout(timer); reject(err); }
+      );
+    });
+  }
+
   self.GautoLeaseGuard = {
+    raceMs,
     extractChatId,
     isCanonicalChatUrl,
     isBareAppUrl,

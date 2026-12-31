@@ -82,13 +82,15 @@
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         try {
-          const res = await chrome.tabs.sendMessage(tabId, payload);
+          const res = await guard.raceMs(chrome.tabs.sendMessage(tabId, payload), deadline - Date.now());
           if (res !== undefined) return res;
-        } catch (_) {
-          const inj = await ctx.ensureTabInjected(tabId);
-          if (inj && inj.terminal) return null;
+        } catch (err) {
+          if (err?.message === 'TAB_MSG_TIMEOUT') return null;
+          const inj = await guard.raceMs(ctx.ensureTabInjected(tabId), deadline - Date.now()).catch(() => null);
+          if (inj?.terminal) return null;
         }
-        await sleep(160);
+        if (Date.now() >= deadline) break;
+        await sleep(Math.min(160, Math.max(1, deadline - Date.now())));
       }
       return null;
     }

@@ -47,20 +47,37 @@
       return historyTabId;
     }
 
+    function raceTimeout(promise, ms) {
+      let timer = null;
+      return Promise.race([
+        Promise.resolve(promise),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('HISTORY_MSG_TIMEOUT')), Math.max(1, ms));
+        })
+      ]).finally(() => { if (timer !== null) clearTimeout(timer); });
+    }
+
     async function sendHistoryMsg(tabId, payload, timeoutMs = 15000) {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
+        const rem = deadline - Date.now();
+        if (rem <= 0) break;
         try {
-          const res = await chrome.tabs.sendMessage(tabId, payload);
+          const res = await raceTimeout(chrome.tabs.sendMessage(tabId, payload), rem);
           if (res !== undefined) return res;
-        } catch (_) {
-          const inj = await ctx.ensureTabInjected(tabId);
+        } catch (err) {
+          if (err && err.message === 'HISTORY_MSG_TIMEOUT') break;
+          const remInj = deadline - Date.now();
+          if (remInj <= 0) break;
+          const inj = await raceTimeout(ctx.ensureTabInjected(tabId), remInj).catch(() => null);
           if (inj && inj.terminal) {
             const code = inj.reason === 'tab_closed' ? 'ERR_HISTORY_TAB_CLOSED' : 'ERR_HISTORY_INJECT_FAILED';
             throw makeRpcError(502, code, `inject aborted (${inj.reason || 'terminal'}) for ${payload.type}`);
           }
         }
-        await sleep(180);
+        const remSleep = deadline - Date.now();
+        if (remSleep <= 0) break;
+        await sleep(Math.min(180, remSleep));
       }
       throw makeRpcError(504, 'ERR_HISTORY_MSG_TIMEOUT', `content timeout for ${payload.type}`);
     }
