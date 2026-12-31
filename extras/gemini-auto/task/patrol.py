@@ -27,10 +27,9 @@ from task.blocker_routing import collect_needs_human_action
 from task.ci_watch import poll_post_push_ci
 from task.dag_kernel import compute_pacing_state
 from task.dispatcher import DISPATCHER_STATE_FILE, detect_dispatcher_stale_anomaly
-from task.lease_gc import TERMINAL_MISSION_STATES, reclaim_halted_terminal_tasks, reconcile_live_leases, release_task_lease_quietly
+from task.lease_gc import TERMINAL_MISSION_STATES, reclaim_halted_terminal_tasks, reconcile_live_leases, release_task_lease_quietly, suppress_lease_gc_compaction
 from task.memory import get_memory_summary, run_memory_maintenance
 from task.meta_audit import _count_mission_demand, maybe_trigger_reactive_meta_audit
-from task.reports import rotate_meta_audit_report
 from task.sentinel import evaluate_l05_sentinel, filter_sentinel_after_supervision, resolve_logged_runnable_demand, run_escalation_ladder
 from task.mission import DEFAULT_MISSIONS_FILE, read_missions, read_missions_with_archive, run_mission_tick
 from task.parity import build_parity_readiness_map, format_patrol_account_row, is_dormant_sandbox, run_idle_parity_gate, wake_dormant_sandboxes
@@ -666,8 +665,8 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     saturated_reclaimed = reclaim_saturated_sandbox_leases(store, snaps, tasks, base_reclaimed | set(mission_reclaimed), client_factory)
     health_anomalies.extend(halted_anomalies)
     worktrees_cleaned = _cleanup_terminal_worktrees(store.root)
-    tasks_compacted = store.compact_tasks()
-    meta_audit_rotated = rotate_meta_audit_report(store.root)
+    tasks_compacted = lease_gc.get("tasks_compacted", {})
+    meta_audit_rotated = lease_gc.get("meta_audit_rotated", {})
     mem_maint, mem_summary = run_memory_maintenance(root=store.root), get_memory_summary(root=store.root)
     all_reclaimed = list(dict.fromkeys(list(lease_gc.get("reaped_task_ids") or []) + pruned_ids + mission_reclaimed + control_reclaimed + saturated_reclaimed))
     routine_pool_yield = append_routine_yield_anomaly(store.root, health_anomalies)
@@ -681,9 +680,10 @@ def cmd_patrol(store: TaskStore, opts: Optional[dict] = None, client_factory: Ca
     portfolio_patrol, runnable_demand = _maybe_run_portfolio(store, snaps, cfg), _count_mission_demand(store.root)[2]
     dormant_woken = wake_dormant_sandboxes(store.root, snaps, runnable_demand, opts=_resolve_dormant_wake_opts(cfg, client_factory))
     sentinel_res = evaluate_l05_sentinel(store.root, {"snaps": snaps, "acct_quota": acct_quota, "health_anomalies": health_anomalies, "tasks": tasks, "runnable_demand": runnable_demand, "submit_events": lease_gc.get("reaped")})
-    supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit, sentinel_res = _run_patrol_supervision(
-        store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res), client_factory,
-    )
+    with suppress_lease_gc_compaction():
+        supervised, exception_wake, reactive_meta, mini_observer, epic_gate, primary_commit, sentinel_res = _run_patrol_supervision(
+            store, cfg, (health_anomalies, stuck_worker_tabs, acct_quota, pacing_summary, quota_hits, all_reclaimed, sentinel_res), client_factory,
+        )
     _append_dispatcher_stale(store.root, health_anomalies)
     needs_human = _collect_patrol_human_actions(store.root, snaps, sandbox_alerts, health_anomalies, supervised)
     entry = {

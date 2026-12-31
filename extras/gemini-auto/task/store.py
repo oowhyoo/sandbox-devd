@@ -12,6 +12,7 @@ from account_ctx import resolve_root
 STORE_VERSION = 1
 DEFAULT_TASKS_ARCHIVE_FILE = "tasks_archive.jsonl"
 DEFAULT_TERMINAL_KEEP = 200
+DEFAULT_TERMINAL_MAX_KEEP = 500
 DEFAULT_TERMINAL_MAX_AGE_SEC = 7 * 86400
 TERMINAL_TASK_STATES = frozenset({"DONE", "HALTED", "FAILED", "RELEASED"})
 _DURATION_RE = re.compile(r"^\s*(\d+)\s*([smhd]?)\s*$", re.IGNORECASE)
@@ -249,12 +250,17 @@ class TaskStore:
         keep_recent: int = DEFAULT_TERMINAL_KEEP,
         max_age_sec: float = DEFAULT_TERMINAL_MAX_AGE_SEC,
         now_ts: Optional[float] = None,
+        max_terminal_keep: int = DEFAULT_TERMINAL_MAX_KEEP,
     ) -> dict:
         ts_now = datetime.datetime.now(datetime.timezone.utc).timestamp() if now_ts is None else float(now_ts)
         archive_path = self.root / DEFAULT_TASKS_ARCHIVE_FILE
+        eff_keep = max(0, int(keep_recent))
+        eff_cap = max(eff_keep, int(max_terminal_keep))
         with _FileLock(self.lock_path):
             doc = _read_store_doc(self.tasks_path)
-            to_archive, kept = _partition_compactable_tasks(doc["tasks"], max(0, int(keep_recent)), max(0.0, float(max_age_sec)), ts_now)
+            to_archive, kept = _partition_compactable_tasks(
+                doc["tasks"], eff_keep, max(0.0, float(max_age_sec)), ts_now, eff_cap
+            )
             if not to_archive:
                 return {"archived_count": 0, "kept_count": len(kept), "archived_ids": []}
             seen_ids = _read_archived_task_ids(archive_path)
@@ -278,6 +284,7 @@ def _partition_compactable_tasks(
     keep_recent: int,
     max_age_sec: float,
     now_ts: float,
+    max_terminal_keep: int = DEFAULT_TERMINAL_MAX_KEEP,
 ) -> tuple:
     kept = {}
     terminal = []
@@ -289,15 +296,18 @@ def _partition_compactable_tasks(
         else:
             kept[tid] = rec
     terminal.sort(key=lambda pair: (_task_sort_ts(pair[1]), str(pair[0])), reverse=True)
+    hard_cap = max(keep_recent, int(max_terminal_keep))
     for tid, rec in terminal[:keep_recent]:
         kept[tid] = rec
     to_archive = []
-    for tid, rec in terminal[keep_recent:]:
+    for tid, rec in terminal[keep_recent:hard_cap]:
         rec_ts = _task_sort_ts(rec)
         if rec_ts > 0 and (now_ts - rec_ts) > max_age_sec:
             to_archive.append(rec)
         else:
             kept[tid] = rec
+    for _, rec in terminal[hard_cap:]:
+        to_archive.append(rec)
     return to_archive, kept
 
 

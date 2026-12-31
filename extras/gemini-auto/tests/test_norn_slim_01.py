@@ -10,9 +10,14 @@ from task.reports import (
     meta_audit_report_path,
     rotate_meta_audit_report,
 )
+from unittest import mock
+
+from task.lease_gc import reconcile_live_leases
+from task.patrol import cmd_patrol
 from task.store import (
     DEFAULT_TASKS_ARCHIVE_FILE,
     DEFAULT_TERMINAL_KEEP,
+    DEFAULT_TERMINAL_MAX_KEEP,
     TaskStore,
 )
 
@@ -103,6 +108,87 @@ class TestNornSlim01(unittest.TestCase):
             self.assertFalse(res2["rotated"])
             self.assertEqual(res2["archived_runs"], 0)
             self.assertEqual(apath.read_text(encoding="utf-8"), arch_text)
+
+    def test_compact_tasks_hard_caps_terminal_entries_regardless_of_age(self):
+        base_ts = 1_800_000_000.0
+        self.assertEqual(DEFAULT_TERMINAL_MAX_KEEP, 500)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            store = TaskStore(root=root)
+            tasks = {}
+            for i in range(3):
+                ts = _iso_days_ago(60 + i, base_ts)
+                tid = f"t_active_{i}"
+                tasks[tid] = {"task_id": tid, "status": "ACTIVE", "created_at": ts, "updated_at": ts}
+            excess = 50
+            for i in range(DEFAULT_TERMINAL_MAX_KEEP + excess):
+                ts = _iso_days_ago(0.001 * (i + 1), base_ts)
+                tid = f"t_rel_{i:04d}"
+                tasks[tid] = {"task_id": tid, "status": "RELEASED", "created_at": ts, "updated_at": ts}
+            store.tasks_path.write_text(json.dumps({"version": 1, "tasks": tasks}), encoding="utf-8")
+
+            res1 = store.compact_tasks(now_ts=base_ts)
+            self.assertEqual(res1["archived_count"], excess)
+            after1 = store.load()["tasks"]
+            self.assertEqual(len(after1), 3 + DEFAULT_TERMINAL_MAX_KEEP)
+            for i in range(3):
+                self.assertIn(f"t_active_{i}", after1)
+            for i in range(DEFAULT_TERMINAL_MAX_KEEP):
+                self.assertIn(f"t_rel_{i:04d}", after1)
+            for i in range(DEFAULT_TERMINAL_MAX_KEEP, DEFAULT_TERMINAL_MAX_KEEP + excess):
+                self.assertNotIn(f"t_rel_{i:04d}", after1)
+
+            archive_path = root / DEFAULT_TASKS_ARCHIVE_FILE
+            archived_lines = [json.loads(line) for line in archive_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(archived_lines), excess)
+
+            res2 = store.compact_tasks(now_ts=base_ts)
+            self.assertEqual(res2["archived_count"], 0)
+
+    def test_patrol_runs_compaction_and_rotation_at_most_once_per_cycle(self):
+        import contextlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            store = TaskStore(root=root)
+
+            def _nested_supervision(st, cfg, state, client_factory):
+                reconcile_live_leases(st, client_factory=client_factory)
+                return None, None, None, None, None, None, state[6]
+
+            patches = [
+                mock.patch("task.patrol.list_account_snapshots", return_value=[]),
+                mock.patch("task.lease_gc.list_accounts", return_value=[]),
+                mock.patch("task.patrol.reconcile_challenge_vnc", return_value={"by_account": {}, "needs_human_action": False, "actions": []}),
+                mock.patch("task.patrol._check_sandbox_health", return_value=[]),
+                mock.patch("task.patrol._check_mission_repos", return_value=([], [])),
+                mock.patch("task.patrol.poll_post_push_ci", return_value={"anomalies": []}),
+                mock.patch("task.patrol._refresh_guards_and_usage", return_value=[]),
+                mock.patch("task.patrol.cmd_prune", return_value={"reclaimed_ids": []}),
+                mock.patch("task.patrol._cleanup_terminal_worktrees", return_value=[]),
+                mock.patch("task.patrol.run_memory_maintenance", return_value={"prune": {"pruned_ids": []}}),
+                mock.patch("task.patrol.get_memory_summary", return_value={}),
+                mock.patch("task.patrol.process_spool_inbox", return_value={}),
+                mock.patch("task.patrol.run_patrol_orphan_reconciler", return_value={}),
+                mock.patch("task.patrol.run_idle_parity_gate", return_value={}),
+                mock.patch("task.patrol.auto_sync_idle_sandboxes", return_value={}),
+                mock.patch("task.patrol.wake_dormant_sandboxes", return_value=[]),
+                mock.patch("task.patrol.write_snapshot_file"),
+                mock.patch("task.patrol._run_patrol_supervision", side_effect=_nested_supervision),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                spy_compact = stack.enter_context(mock.patch.object(store, "compact_tasks", wraps=store.compact_tasks))
+                spy_rotate = stack.enter_context(mock.patch("task.lease_gc.rotate_meta_audit_report", wraps=rotate_meta_audit_report))
+                cmd_patrol(store, opts={"supervise": True}, client_factory=mock.MagicMock())
+                self.assertEqual(spy_compact.call_count, 1)
+                self.assertEqual(spy_rotate.call_count, 1)
+
+                # Standalone reconcile_live_leases() outside patrol still runs compaction/rotation
+                reconcile_live_leases(store, client_factory=mock.MagicMock())
+                self.assertEqual(spy_compact.call_count, 2)
+                self.assertEqual(spy_rotate.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -364,6 +364,21 @@ def _reconcile_account_leases(
     return reaped, grace_skipped
 
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_SUPPRESS_COMPACTION: ContextVar[bool] = ContextVar("suppress_lease_gc_compaction", default=False)
+
+
+@contextmanager
+def suppress_lease_gc_compaction():
+    token = _SUPPRESS_COMPACTION.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_COMPACTION.reset(token)
+
+
 def reconcile_live_leases(
     store: TaskStore,
     client_factory: Callable = UnixLeaseClient,
@@ -379,8 +394,9 @@ def reconcile_live_leases(
         r_acct, g_acct = _reconcile_account_leases(store, acct, index, client_factory, opts)
         reaped.extend(r_acct)
         grace_skipped.extend(g_acct)
-    tasks_compacted = store.compact_tasks(now_ts=ts_now)
-    meta_audit_rotated = rotate_meta_audit_report(store.root)
+    run_compaction = not _SUPPRESS_COMPACTION.get()
+    tasks_compacted = store.compact_tasks(now_ts=ts_now) if run_compaction else {"archived_count": 0, "kept_count": 0, "archived_ids": [], "skipped": True}
+    meta_audit_rotated = rotate_meta_audit_report(store.root) if run_compaction else {"rotated": False, "archived_runs": 0, "kept_runs": 0, "skipped": True}
     return {
         "reaped": reaped,
         "reaped_count": len(reaped),
