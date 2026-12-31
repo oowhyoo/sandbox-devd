@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from task.skills_sync import (
     DEFAULT_SYNC_MODEL,
     _reconcile_pending_sync_tasks,
+    auto_sync_idle_sandboxes,
     build_sync_prompt,
     cmd_sync_skills,
     format_skills_sync_text,
@@ -279,6 +280,86 @@ class TestSkillsSync(unittest.TestCase):
         for acct in ("pro", "pro01", "ultra"):
             self.assertEqual(state["accounts"][acct]["last_failed_sha256"], "def456")
             self.assertEqual(state["accounts"][acct]["last_status"], "RELEASED")
+
+    def _make_fake_repo(self) -> pathlib.Path:
+        repo = self.root / "fake-repo"
+        _write_skill(repo, "skill", {"SKILL.md": "# devctl v1\n", "facets/linux.md": "# linux v1\n"})
+        _write_skill(repo / "extras/gemini-auto", "skill", {"SKILL.md": "# gswarm v1\n"})
+        _write_skill(repo / "extras/gemini-auto/skill", "norn", {"SKILL.md": "# norn v1\n"})
+        return repo
+
+    def test_auto_sync_repacks_when_local_git_skill_edited(self):
+        repo = self._make_fake_repo()
+        initial = pack_skills_bundle(self.mirror, {"sync_local": True, "repo_root": str(repo)})
+        snaps = [{"name": "pro", "running": True, "auth_state": "OK", "active_leases": 0}]
+        (repo / "extras/gemini-auto/skill/norn/SKILL.md").write_text("# norn v2\n", encoding="utf-8")
+
+        spawned = []
+        with mock.patch(
+            "task.skills_sync.cmd_new",
+            side_effect=lambda s, o, client_factory=None: (spawned.append(o) or {"ok": True, "task_id": "t_d1"}),
+        ):
+            res = auto_sync_idle_sandboxes(self.store, snaps, opts={"repo_root": str(repo)})
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["local_drift"]["drifted"])
+        self.assertEqual(res["local_drift"]["drifted_skills"], ["norn"])
+        self.assertTrue(res["repacked"])
+        self.assertNotEqual(res["bundle_sha256"], initial["bundle_sha256"])
+        self.assertEqual([t["account"] for t in res["triggered"]], ["pro"])
+        self.assertEqual(spawned[0]["role"], "sync_skills")
+        self.assertEqual((self.mirror / "norn/SKILL.md").read_text(encoding="utf-8"), "# norn v2\n")
+
+    def test_auto_sync_repacks_when_local_git_file_added_or_removed(self):
+        repo = self._make_fake_repo()
+        pack_skills_bundle(self.mirror, {"sync_local": True, "repo_root": str(repo)})
+        snaps = []
+
+        extra = repo / "skill/facets/extra.md"
+        extra.write_text("# extra\n", encoding="utf-8")
+        r_add = auto_sync_idle_sandboxes(self.store, snaps, opts={"repo_root": str(repo)})
+        self.assertTrue(r_add["repacked"])
+        self.assertIn("devctl/facets/extra.md", r_add["local_drift"]["changed_files"])
+        self.assertTrue((self.mirror / "devctl/facets/extra.md").is_file())
+
+        extra.unlink()
+        r_rm = auto_sync_idle_sandboxes(self.store, snaps, opts={"repo_root": str(repo)})
+        self.assertTrue(r_rm["repacked"])
+        self.assertIn("devctl/facets/extra.md", r_rm["local_drift"]["changed_files"])
+        self.assertFalse((self.mirror / "devctl/facets/extra.md").exists())
+
+    def test_auto_sync_zero_write_noop_when_local_git_matches_mirror(self):
+        repo = self._make_fake_repo()
+        initial = pack_skills_bundle(self.mirror, {"sync_local": True, "repo_root": str(repo)})
+        bundle_path = pathlib.Path(initial["bundle_path"])
+        manifest_path = self.mirror / "manifest.json"
+        bundle_mtime = bundle_path.stat().st_mtime_ns
+        manifest_mtime = manifest_path.stat().st_mtime_ns
+
+        with mock.patch("task.skills_sync.pack_skills_bundle", side_effect=AssertionError("should not repack")):
+            res = auto_sync_idle_sandboxes(self.store, [], opts={"repo_root": str(repo)})
+
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["local_drift"]["drifted"])
+        self.assertFalse(res["repacked"])
+        self.assertEqual(res["bundle_sha256"], initial["bundle_sha256"])
+        self.assertEqual(bundle_path.stat().st_mtime_ns, bundle_mtime)
+        self.assertEqual(manifest_path.stat().st_mtime_ns, manifest_mtime)
+
+    def test_auto_sync_dry_run_detects_drift_without_repacking(self):
+        repo = self._make_fake_repo()
+        initial = pack_skills_bundle(self.mirror, {"sync_local": True, "repo_root": str(repo)})
+        (repo / "skill/SKILL.md").write_text("# devctl v2\n", encoding="utf-8")
+
+        with mock.patch("task.skills_sync.pack_skills_bundle", side_effect=AssertionError("dry_run must not repack")):
+            res = auto_sync_idle_sandboxes(self.store, [], opts={"repo_root": str(repo), "dry_run": True})
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["local_drift"]["drifted"])
+        self.assertEqual(res["local_drift"]["drifted_skills"], ["devctl"])
+        self.assertFalse(res["repacked"])
+        self.assertEqual(res["bundle_sha256"], initial["bundle_sha256"])
+        self.assertEqual((self.mirror / "devctl/SKILL.md").read_text(encoding="utf-8"), "# devctl v1\n")
 
 
 if __name__ == "__main__":

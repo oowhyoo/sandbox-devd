@@ -453,7 +453,7 @@ class TestNorn14Calibration(unittest.TestCase):
                 mock.patch("task.skills_sync.cmd_read", side_effect=_fake_read),
             ):
                 # Tick 1: only healthy idle unchallenged `pro` triggers
-                r1 = auto_sync_idle_sandboxes(store, snaps)
+                r1 = auto_sync_idle_sandboxes(store, snaps, opts={"sync_local": False})
                 self.assertEqual([t["account"] for t in r1["triggered"]], ["pro"])
                 self.assertEqual(spawned[0]["role"], "sync_skills")
                 self.assertEqual(spawned[0]["files"], [packed["bundle_path"]])
@@ -463,14 +463,14 @@ class TestNorn14Calibration(unittest.TestCase):
                 self.assertEqual(reasons["main"], "offline_or_unauth")
 
                 # Tick 2 while still running: no duplicate spawn
-                r2 = auto_sync_idle_sandboxes(store, snaps)
+                r2 = auto_sync_idle_sandboxes(store, snaps, opts={"sync_local": False})
                 self.assertEqual(r2["triggered"], [])
                 reasons2 = {s["account"]: s["reason"] for s in r2["skipped_accounts"]}
                 self.assertEqual(reasons2["pro"], "sync_in_flight")
 
                 # Tick 3 after TURN_COMPLETED: reconciles synced digest and marks up_to_date
                 task_status["t_sync1"] = "TURN_COMPLETED"
-                r3 = auto_sync_idle_sandboxes(store, snaps)
+                r3 = auto_sync_idle_sandboxes(store, snaps, opts={"sync_local": False})
                 self.assertEqual(len(r3["completed"]), 1)
                 self.assertEqual(r3["completed"][0]["account"], "pro")
                 self.assertEqual(r3["triggered"], [])
@@ -481,7 +481,7 @@ class TestNorn14Calibration(unittest.TestCase):
                 (mirror / "devctl" / "SKILL.md").write_text("---\nname: devctl\n---\n# v2\n", encoding="utf-8")
                 packed2 = pack_skills_bundle(mirror)
                 self.assertNotEqual(packed2["bundle_sha256"], packed["bundle_sha256"])
-                r4 = auto_sync_idle_sandboxes(store, snaps)
+                r4 = auto_sync_idle_sandboxes(store, snaps, opts={"sync_local": False})
                 self.assertEqual([t["account"] for t in r4["triggered"]], ["pro"])
                 self.assertEqual(r4["triggered"][0]["bundle_sha256"], packed2["bundle_sha256"])
 

@@ -1,17 +1,20 @@
 """Lossless multi-account Gemini user-skills mirror, pack, and sync orchestration."""
 
-import hashlib
 import json
 import pathlib
-import shutil
 import tarfile
-from typing import Callable, Optional
-
 import time
+from typing import Callable, Optional
 
 from swarm.lease_client import UnixLeaseClient
 from task.router import list_account_snapshots
 from task.service import cmd_new, cmd_read, cmd_rm, cmd_wait
+from task.skills_drift import (
+    detect_local_skill_drift,
+    iter_skill_files as _iter_skill_files,
+    sha256_file as _sha256_file,
+    sync_local_git_skills as _sync_local_git_skills,
+)
 from task.store import TaskError, TaskStore, _FileLock, parse_iso_ts, utc_now_iso, write_json_atomic
 from task.vnc_ux import is_account_challenged
 
@@ -24,7 +27,6 @@ DEFAULT_BUNDLE_NAME = "skills-bundle.tar.gz"
 SKILLS_SYNC_STATE_FILE = "skills_sync_state.json"
 AUTO_SYNC_RETRY_COOLDOWN_SEC = 1800
 _VALID_ACTIONS = ("status", "pack", "push")
-_SKIP_NAMES = frozenset({".DS_Store", "__pycache__", ".git"})
 
 
 def resolve_mirror_dir(store: TaskStore, override: str = "") -> pathlib.Path:
@@ -57,30 +59,6 @@ def _sanitize_relpath(rel_posix: str) -> tuple:
     return rel_posix, False
 
 
-def _sha256_file(path: pathlib.Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _should_skip_rel(rel_parts: tuple) -> bool:
-    return any(part in _SKIP_NAMES or part.startswith(".") for part in rel_parts)
-
-
-def _iter_skill_files(skill_dir: pathlib.Path) -> list:
-    files = []
-    for path in sorted(skill_dir.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(skill_dir)
-        if _should_skip_rel(rel.parts):
-            continue
-        files.append(path)
-    return files
-
-
 def scan_mirror(mirror_dir: pathlib.Path) -> dict:
     skills = {}
     total_files = 0
@@ -96,40 +74,6 @@ def scan_mirror(mirror_dir: pathlib.Path) -> dict:
             total_files += 1
         skills[entry.name] = entries
     return {"count": len(skills), "total_files": total_files, "skills": skills}
-
-
-def _copy_skill_dir(src: pathlib.Path, dst: pathlib.Path) -> None:
-    if dst.exists():
-        shutil.rmtree(dst)
-    dst.mkdir(parents=True, exist_ok=True)
-    for fpath in _iter_skill_files(src):
-        rel = fpath.relative_to(src)
-        target = dst / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(fpath, target)
-
-
-def _sync_local_git_skills(mirror_dir: pathlib.Path, repo_root: pathlib.Path) -> list:
-    synced = []
-    mirror_dir.mkdir(parents=True, exist_ok=True)
-    devctl_src = repo_root / "skill"
-    if (devctl_src / "SKILL.md").is_file():
-        _copy_skill_dir(devctl_src, mirror_dir / "devctl")
-        synced.append("devctl")
-    gswarm_src = repo_root / "extras" / "gemini-auto" / "skill" / "SKILL.md"
-    if gswarm_src.is_file():
-        dst = mirror_dir / "gswarm"
-        if dst.exists():
-            shutil.rmtree(dst)
-        dst.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(gswarm_src, dst / "SKILL.md")
-        synced.append("gswarm")
-    for skill_name in ("norn", "gtask"):
-        src_dir = repo_root / "extras" / "gemini-auto" / "skill" / skill_name
-        if (src_dir / "SKILL.md").is_file():
-            _copy_skill_dir(src_dir, mirror_dir / skill_name)
-            synced.append(skill_name)
-    return synced
 
 
 def _write_manifest(mirror_dir: pathlib.Path, scan: dict) -> pathlib.Path:
@@ -584,17 +528,42 @@ def _resolve_idle_sync_bundle(store: TaskStore, cfg: dict) -> tuple:
     return bundle_path, skills, ""
 
 
+def _sync_local_drift_if_needed(store: TaskStore, cfg: dict, dry_run: bool) -> tuple:
+    empty = {"drifted": False, "drifted_skills": [], "changed_files": []}
+    if cfg.get("enabled") is False or cfg.get("bundle_path") or cfg.get("sync_local") is False:
+        return empty, False
+    mirror_dir = resolve_mirror_dir(store, cfg.get("mirror_dir") or "")
+    if not (mirror_dir / DEFAULT_BUNDLE_NAME).is_file():
+        return empty, False
+    repo_root = pathlib.Path(cfg["repo_root"]).expanduser().resolve() if cfg.get("repo_root") else _default_repo_root()
+    drift = detect_local_skill_drift(mirror_dir, repo_root)
+    if drift["drifted"] and not dry_run:
+        pack_skills_bundle(mirror_dir, {"sync_local": True, "repo_root": str(repo_root)})
+        return drift, True
+    return drift, False
+
+
 def auto_sync_idle_sandboxes(
     store: TaskStore,
     snaps: list,
     opts: Optional[dict] = None,
     client_factory: Callable = UnixLeaseClient,
 ) -> dict:
-    """Auto-push skills-bundle.tar.gz to healthy idle sandboxes when bundle digest is newer."""
+    """Auto-push skills-bundle.tar.gz to healthy idle sandboxes when local skills or bundle digest are newer."""
     cfg = opts if isinstance(opts, dict) else {}
+    dry_run = bool(cfg.get("dry_run"))
+    local_drift, repacked = _sync_local_drift_if_needed(store, cfg, dry_run)
     bundle_path, skills, skip_reason = _resolve_idle_sync_bundle(store, cfg)
     if skip_reason:
-        return {"ok": True, "skipped": True, "reason": skip_reason, "triggered": [], "completed": []}
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": skip_reason,
+            "local_drift": local_drift,
+            "repacked": repacked,
+            "triggered": [],
+            "completed": [],
+        }
     bundle_sha = _sha256_file(bundle_path)
     now_ts = time.time() if cfg.get("now_ts") is None else float(cfg["now_ts"])
     now_iso = utc_now_iso()
@@ -608,7 +577,7 @@ def auto_sync_idle_sandboxes(
         "model": str(cfg.get("model") or DEFAULT_SYNC_MODEL).strip().lower(),
         "now_ts": now_ts,
         "now_iso": now_iso,
-        "dry_run": bool(cfg.get("dry_run")),
+        "dry_run": dry_run,
     }
     triggered, skipped = [], []
     accts = state.setdefault("accounts", {})
@@ -618,10 +587,18 @@ def auto_sync_idle_sandboxes(
             triggered.append(trig)
         elif skip:
             skipped.append(skip)
-    if not ctx["dry_run"] and (completed or triggered or state.get("bundle_sha256") != bundle_sha):
+    if not dry_run and (completed or triggered or state.get("bundle_sha256") != bundle_sha):
         state["bundle_sha256"] = bundle_sha
         _update_sync_state(store.root, lambda st: st.update(state))
-    return {"ok": True, "bundle_sha256": bundle_sha, "triggered": triggered, "completed": completed, "skipped_accounts": skipped}
+    return {
+        "ok": True,
+        "bundle_sha256": bundle_sha,
+        "local_drift": local_drift,
+        "repacked": repacked,
+        "triggered": triggered,
+        "completed": completed,
+        "skipped_accounts": skipped,
+    }
 
 
 def cmd_sync_skills(store: TaskStore, opts: Optional[dict] = None, client_factory: Callable = UnixLeaseClient) -> dict:
