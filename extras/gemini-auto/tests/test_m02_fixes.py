@@ -123,6 +123,75 @@ class TestM02BareUrlMonotonicity(unittest.TestCase):
             _apply_lease_update(item, {"chat_url": "https://gemini.google.com/app"}, "RUNNING", "")
             self.assertEqual(item["chat_url"], canon)
 
+    def test_apply_lease_update_preserves_last_activity_at_on_idle_running_poll(self):
+        old_ts = "2026-01-01T00:00:00Z"
+
+        # Idle RUNNING poll (no turn advance, no status change, not busy) -> preserves last_activity_at
+        idle_item = {
+            "chat_url": "https://gemini.google.com/app/570227d88a8a66af",
+            "lease_status": "RUNNING",
+            "turn_seq": 2,
+            "last_activity_at": old_ts,
+            "turn_completed_at": "",
+        }
+        _apply_lease_update(
+            idle_item,
+            {"turn_seq": 2, "is_generating": False, "has_pending_card": False, "active_streams": 0},
+            "RUNNING",
+            "",
+        )
+        self.assertEqual(idle_item["last_activity_at"], old_ts)
+
+        # Busy RUNNING poll (is_generating=True) -> refreshes last_activity_at
+        gen_item = dict(idle_item)
+        _apply_lease_update(
+            gen_item,
+            {"turn_seq": 2, "is_generating": True, "has_pending_card": False, "active_streams": 0},
+            "RUNNING",
+            "",
+        )
+        self.assertNotEqual(gen_item["last_activity_at"], old_ts)
+
+        # Busy RUNNING poll (has_pending_card=True) -> refreshes last_activity_at
+        card_item = dict(idle_item)
+        _apply_lease_update(
+            card_item,
+            {"turn_seq": 2, "is_generating": False, "has_pending_card": True, "active_streams": 0},
+            "RUNNING",
+            "",
+        )
+        self.assertNotEqual(card_item["last_activity_at"], old_ts)
+
+        # Busy RUNNING poll (active_streams=1) -> refreshes last_activity_at
+        stream_item = dict(idle_item)
+        _apply_lease_update(
+            stream_item,
+            {"turn_seq": 2, "is_generating": False, "has_pending_card": False, "active_streams": 1},
+            "RUNNING",
+            "",
+        )
+        self.assertNotEqual(stream_item["last_activity_at"], old_ts)
+
+        # Turn advances on non-busy RUNNING poll -> refreshes last_activity_at
+        turn_item = dict(idle_item)
+        _apply_lease_update(
+            turn_item,
+            {"turn_seq": 3, "is_generating": False, "has_pending_card": False, "active_streams": 0},
+            "RUNNING",
+            "",
+        )
+        self.assertNotEqual(turn_item["last_activity_at"], old_ts)
+
+        # Status advances (STARTING -> RUNNING) on non-busy poll -> refreshes last_activity_at
+        status_item = dict(idle_item, lease_status="STARTING")
+        _apply_lease_update(
+            status_item,
+            {"turn_seq": 2, "is_generating": False, "has_pending_card": False, "active_streams": 0},
+            "RUNNING",
+            "",
+        )
+        self.assertNotEqual(status_item["last_activity_at"], old_ts)
+
 
 class TestM02SpawnPacing(unittest.TestCase):
     def test_per_sandbox_spawn_pacing_with_jitter_and_isolation(self):

@@ -380,6 +380,106 @@ class LeaseGCInvariantTest(unittest.TestCase):
             )
             self.assertEqual(set(state["leases"]["pro"].keys()), {t_vp["lease_id"]})
 
+    def test_blank_tab_zombie_crosschecks_status_json_tab_url_over_stale_chat_url(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_root(root)
+            now_ts = time.time()
+            old_iso = _iso_offset(BLANK_TAB_ZOMBIE_SEC + 60, now_ts)
+            young_iso = _iso_offset(BLANK_TAB_ZOMBIE_SEC / 2, now_ts)
+            stale_url = "https://gemini.google.com/app/0123456789abcdef"
+
+            # Non-generating RUNNING lease whose status.json tab bounced to bare /app -> reaped
+            t_bounced_app = cmd_new(store, {"account": "pro", "model": "neon", "title": "Bounced App", "role": "quota_harvester", "prompt": "p"}, client_factory=factory)
+            store.update_task(t_bounced_app["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_bounced_app["lease_id"]].update({
+                "status": "RUNNING",
+                "url": "",
+                "chat_url": stale_url,
+                "is_generating": False,
+                "active_streams": 0,
+                "created_at": old_iso,
+            })
+
+            # Non-generating STARTING lease whose status.json tab bounced to bare root / -> reaped
+            t_bounced_root = cmd_new(store, {"account": "pro", "model": "neon", "title": "Bounced Root", "role": "quota_harvester", "prompt": "p"}, client_factory=factory)
+            store.update_task(t_bounced_root["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_bounced_root["lease_id"]].update({
+                "status": "STARTING",
+                "url": stale_url,
+                "chat_url": stale_url,
+                "is_generating": False,
+                "active_streams": 0,
+                "created_at": old_iso,
+            })
+
+            # Generating lease whose status.json tab is bare /app -> preserved
+            t_generating = cmd_new(store, {"account": "pro", "model": "neon", "title": "Generating", "role": "quota_harvester", "prompt": "p"}, client_factory=factory)
+            store.update_task(t_generating["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_generating["lease_id"]].update({
+                "status": "RUNNING",
+                "url": stale_url,
+                "chat_url": stale_url,
+                "is_generating": True,
+                "active_streams": 1,
+                "created_at": old_iso,
+            })
+
+            # Young non-generating lease whose status.json tab bounced to bare /app -> preserved
+            t_young = cmd_new(store, {"account": "pro", "model": "neon", "title": "Young", "role": "quota_harvester", "prompt": "p"}, client_factory=factory)
+            store.update_task(t_young["task_id"], lambda item: item.update({"created_at": young_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_young["lease_id"]].update({
+                "status": "RUNNING",
+                "url": stale_url,
+                "chat_url": stale_url,
+                "is_generating": False,
+                "active_streams": 0,
+                "created_at": young_iso,
+            })
+
+            # Old lease whose status.json tab still has valid /app/<16hex> -> preserved
+            t_valid = cmd_new(store, {"account": "pro", "model": "neon", "title": "Valid", "role": "quota_harvester", "prompt": "p"}, client_factory=factory)
+            store.update_task(t_valid["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_valid["lease_id"]].update({
+                "status": "RUNNING",
+                "url": stale_url,
+                "chat_url": stale_url,
+                "is_generating": False,
+                "active_streams": 0,
+                "created_at": old_iso,
+            })
+
+            status_file = root / "accounts" / "pro" / "state" / "status.json"
+            write_json_atomic(
+                status_file,
+                {
+                    "running": True,
+                    "auth_state": "OK",
+                    "ws_connected": True,
+                    "tabs": [
+                        {"role": "LEASED", "lease_id": t_bounced_app["lease_id"], "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "lease_id": t_bounced_root["lease_id"], "url": "https://gemini.google.com/"},
+                        {"role": "LEASED", "lease_id": t_generating["lease_id"], "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "lease_id": t_young["lease_id"], "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "lease_id": t_valid["lease_id"], "url": stale_url},
+                    ],
+                },
+            )
+
+            gc = reconcile_live_leases(store, client_factory=factory, missions_doc={"config": {"enabled": True}, "missions": []}, now_ts=now_ts)
+            reasons = {r["lease_id"]: r["reason"] for r in gc["reaped"]}
+            self.assertEqual(
+                reasons,
+                {
+                    t_bounced_app["lease_id"]: "zombie_blank_tab_running",
+                    t_bounced_root["lease_id"]: "zombie_blank_tab_starting",
+                },
+            )
+            self.assertEqual(
+                set(state["leases"]["pro"].keys()),
+                {t_generating["lease_id"], t_young["lease_id"], t_valid["lease_id"]},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

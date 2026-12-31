@@ -208,16 +208,52 @@ def _build_lease_index(store: TaskStore, missions_doc: Optional[dict]) -> dict:
     }
 
 
-def _is_blank_tab_zombie(lease: dict, task_rec: Optional[dict], now_ts: float) -> bool:
-    live_status = str(lease.get("status") or "").upper()
-    if live_status not in BLANK_TAB_ZOMBIE_STATES:
+def _status_tab_pairs(tabs: list) -> dict:
+    out = {}
+    for tab in tabs:
+        if not isinstance(tab, dict):
+            continue
+        lid = str(tab.get("lease_id") or "").strip()
+        url = str(tab.get("url") or "").strip()
+        if lid and url:
+            out[lid] = url
+    return out
+
+
+def _load_status_tab_urls(acct) -> dict:
+    sp = getattr(acct, "status_file", None)
+    if not sp and getattr(acct, "state_dir", None):
+        sp = acct.state_dir / "status.json"
+    if not sp or not sp.is_file():
+        return {}
+    try:
+        doc = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    tabs = doc.get("tabs") if isinstance(doc, dict) else None
+    return _status_tab_pairs(tabs) if isinstance(tabs, list) else {}
+
+
+def _first_url(*candidates: object) -> str:
+    for val in candidates:
+        s = str(val or "").strip()
+        if s:
+            return s
+    return ""
+
+
+def _is_blank_tab_zombie(
+    lease: dict,
+    task_rec: Optional[dict],
+    now_ts: float,
+    status_tab_url: str = "",
+) -> bool:
+    if str(lease.get("status") or "").upper() not in BLANK_TAB_ZOMBIE_STATES:
         return False
-    if bool(lease.get("is_generating")) or int(lease.get("active_streams") or 0) > 0:
+    if lease.get("is_generating") or int(lease.get("active_streams") or 0) > 0:
         return False
-    live_url = str(lease.get("url") or "").strip() or str(lease.get("chat_url") or "").strip()
-    chat_url = live_url or str((task_rec or {}).get("chat_url") or "").strip()
-    base_url = chat_url.split("#", 1)[0].split("?", 1)[0]
-    if _APP_SID_RE.search(base_url):
+    chat_url = _first_url(status_tab_url, lease.get("url"), lease.get("chat_url"), (task_rec or {}).get("chat_url"))
+    if _APP_SID_RE.search(chat_url.split("#", 1)[0].split("?", 1)[0]):
         return False
     created_ts = _lease_created_ts(lease, task_rec)
     return created_ts is not None and (now_ts - created_ts) >= BLANK_TAB_ZOMBIE_SEC
@@ -250,7 +286,7 @@ def _orphan_reason(
         critic_reason = _critic_orphan_reason(task_rec, index)
         if critic_reason:
             return critic_reason
-    if now_ts is not None and _is_blank_tab_zombie(lease, task_rec, now_ts):
+    if now_ts is not None and _is_blank_tab_zombie(lease, task_rec, now_ts, index.get("status_tab_urls", {}).get(lid, "")):
         return f"zombie_blank_tab_{live_status.lower()}"
     return ""
 
@@ -315,7 +351,8 @@ def _reconcile_account_leases(
     if st != 200 or not isinstance(doc, dict) or not doc.get("ok"):
         return [], []
     reaped, grace_skipped = [], []
-    ctx = (acct.name, index)
+    acct_index = {**index, "status_tab_urls": _load_status_tab_urls(acct)}
+    ctx = (acct.name, acct_index)
     for lease in doc.get("leases") or []:
         reap_item, skip_item = _process_single_lease(store, client, ctx, lease, opts)
         if reap_item is not None:

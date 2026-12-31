@@ -300,9 +300,6 @@ def cmd_ls(
     return {"ok": True, "tasks": enriched}
 
 
-# Anomaly and card_skipped correlation live in task.anomalies (re-exported above).
-
-
 def _require_task(store: TaskStore, task_id: str) -> tuple:
     tid = str(task_id or "").strip()
     record = store.get_task(tid)
@@ -325,23 +322,22 @@ def _copy_lease_identity(item: dict, lease: dict, status: str) -> str:
 
 
 def _apply_lease_update(item: dict, lease: dict, status: str, halt_reason: str) -> None:
+    prev_st = str(item.get("lease_status") or "").upper()
     norm_status = _copy_lease_identity(item, lease, status)
     live_turn = int(lease.get("turn_seq") or 0)
     if live_turn > int(item.get("turn_seq") or 0):
-        item["turn_seq"] = live_turn
-        item["turn_completed_at"] = ""
-        item["last_activity_at"] = utc_now_iso()
-    is_busy = bool(lease.get("is_generating") or lease.get("has_pending_card") or int(lease.get("active_streams") or 0) > 0)
+        item.update(turn_seq=live_turn, turn_completed_at="", last_activity_at=utc_now_iso())
+    is_busy = bool(lease.get("is_generating") or lease.get("has_pending_card") or int(lease.get("active_streams") or 0))
     if norm_status == "TURN_COMPLETED":
         if not is_busy and not item.get("turn_completed_at"):
             item["turn_completed_at"] = str(lease.get("turn_completed_at") or utc_now_iso())
         return
     if norm_status == "HALTED":
-        item["status"] = "HALTED"
-        item["halt_reason"] = halt_reason
+        item.update(status="HALTED", halt_reason=halt_reason)
         return
     item["turn_completed_at"] = ""
-    item["last_activity_at"] = utc_now_iso()
+    if is_busy or norm_status not in ("", prev_st):
+        item["last_activity_at"] = utc_now_iso()
 
 
 def _raise_read_error(store: TaskStore, record: dict, ctx, resp: tuple) -> None:
