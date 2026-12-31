@@ -13,8 +13,21 @@
   }
 
   function chatIdOf(u) {
-    const m = /\/app\/([a-zA-Z0-9_-]{4,})/.exec(String(u || ''));
-    return m ? m[1] : '';
+    const raw = String(u || '');
+    const m = /\/app\/([a-zA-Z0-9_-]{4,})/.exec(raw);
+    if (m) return m[1];
+    try {
+      const cont = new URL(raw).searchParams.get('continue');
+      if (cont) {
+        const cm = /\/app\/([a-zA-Z0-9_-]{4,})/.exec(cont);
+        if (cm) return cm[1];
+      }
+    } catch (_) {}
+    try {
+      const dm = /\/app\/([a-zA-Z0-9_-]{4,})/.exec(decodeURIComponent(raw));
+      if (dm) return dm[1];
+    } catch (_) {}
+    return '';
   }
 
   function isCaptchaUrl(u) {

@@ -1836,5 +1836,27 @@ runHarnessTests([
     assert.strictEqual(h.events.filter((e) => e.kind === 'tab_opened').length, 0, 'Must not spawn duplicate passive tab for /sorry/index?continue=<chatUrl>');
     const blocked = h.diags.filter((d) => d.kind === 'pool_open_blocked' && d.fields.reason === 'pool_full_no_victim');
     assert.strictEqual(blocked.length, 0, `Must not emit pool_open_blocked (pool_full_no_victim), got: ${JSON.stringify(blocked)}`);
+  }],
+  ['captcha_sorry_encoded_continue_counted_in_mounted', async function testCaptchaSorryEncodedContinueCountedInMounted() {
+    const chatUrl = 'https://gemini.google.com/app/capenc0000000001';
+    const sorryUrl = `https://www.google.com/sorry/index?continue=${encodeURIComponent(chatUrl)}&q=EhAo`;
+    const h = createPoolHarness({
+      maxTabs: 2,
+      tabStaggerSec: 1,
+      captchaGraceMs: 20000,
+      initialTabs: [
+        { id: 1, url: 'https://gemini.google.com/app', pinned: true },
+        { id: 2, url: sorryUrl, pinned: false, title: 'https://www.google.com/sorry/index' }
+      ]
+    });
+    h.leaseByTabId.set(1, 'lease-hub');
+    h.reportHub([{ url: chatUrl, label: 'Flagged Encoded Captcha Chat', rank: 1, icons: ['flag'], priority: 2 }]);
+
+    h.advance(2000);
+    await h.pool.reconcile();
+
+    assert.strictEqual(h.events.filter((e) => e.kind === 'tab_opened').length, 0, 'Must not spawn duplicate passive tab for percent-encoded /sorry/index?continue=<chatUrl>');
+    const blocked = h.diags.filter((d) => d.kind === 'pool_open_blocked' && d.fields.reason === 'pool_full_no_victim');
+    assert.strictEqual(blocked.length, 0, `Must not emit pool_open_blocked (pool_full_no_victim) for encoded continue, got: ${JSON.stringify(blocked)}`);
   }]
 ]);
