@@ -15,6 +15,7 @@ Load this reference when operating or inspecting the autonomous DAG dispatcher, 
 - `reports/mission-reports.md` — Out-of-tree mission completion ledger updated automatically by `gtask mission done`.
 - `spool/` — Host File-Spool queue (`inbox/` and `outbox/`) watched by `gtask-spool.path` for `POLICY_DECISION_DENY` fallback.
 - `accounts/<sandbox>/state/status.json` — Live browser bridge state, `auth_state`, `ext_version`, `usage`, and open `tabs[]` (`HUB`/`PASSIVE`/`LEASED`/`WARM`).
+- `accounts/<sandbox>/history/chats/<chat_id>.md` — Exported Markdown chat transcripts written by `gtask export` / `ghistory export` (paired with `<chat_id>.json`).
 
 ## Host Systemd Units (`~/.config/systemd/user/`)
 

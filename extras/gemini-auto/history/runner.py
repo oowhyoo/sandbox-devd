@@ -115,6 +115,15 @@ def _export_one(client: HistoryClient, store: HistoryStore, cid: str, cfg: dict)
     return False, st, code, msg, {}
 
 
+def _exported_md_files(store: HistoryStore, cids: list) -> list:
+    paths = []
+    for cid in cids:
+        _, md_path = store.chat_paths(cid)
+        if md_path.is_file():
+            paths.append(str(md_path))
+    return paths
+
+
 def _run_export_loop(client: HistoryClient, store: HistoryStore, target_ids: list, cfg: dict, sleep_fn) -> dict:
     exported, skipped, failed, incomplete = [], [], [], []
     consec_fails, aborted_reason, remaining, total = 0, "", [], len(target_ids)
@@ -146,6 +155,7 @@ def _run_export_loop(client: HistoryClient, store: HistoryStore, target_ids: lis
     return {
         "ok": not aborted_reason, "attempted": len(target_ids),
         "exported": exported, "skipped": skipped, "failed": failed, "incomplete": incomplete,
+        "exported_files": _exported_md_files(store, exported + skipped),
         "aborted_reason": aborted_reason or None, "remaining_ids": remaining,
     }
 
@@ -166,6 +176,7 @@ def run_export(client: HistoryClient, store: HistoryStore, opts: dict, sleep_fn:
             return {
                 "ok": True, "attempted": len(target_ids),
                 "exported": [], "skipped": list(target_ids), "failed": [], "incomplete": [],
+                "exported_files": _exported_md_files(store, target_ids),
                 "aborted_reason": None, "remaining_ids": [],
             }
     lock_wait_sec = max(0.0, float(opts.get("lock_wait_sec") or 0.0))

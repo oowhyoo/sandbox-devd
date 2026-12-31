@@ -160,6 +160,7 @@ class TestNorn45GtaskExportHistoryLock(unittest.TestCase):
             self.assertEqual(res["skipped"], [cid])
             self.assertEqual(res["exported"], [])
             self.assertEqual(res["failed"], [])
+            self.assertEqual(res["exported_files"], [str(hstore.chat_paths(cid)[1])])
             self.assertEqual(fake_client.calls, 0)
 
     def test_gtask_export_waits_boundedly_on_history_lock_contention(self):
@@ -208,6 +209,7 @@ class TestNorn45GtaskExportHistoryLock(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["exported"], [cid])
             self.assertEqual(res["failed"], [])
+            self.assertEqual(res["exported_files"], [str(hstore.chat_paths(cid)[1])])
             self.assertGreaterEqual(dt, 0.15)
 
     def test_gtask_export_raises_locked_after_bounded_wait_and_force_does_not_skip(self):

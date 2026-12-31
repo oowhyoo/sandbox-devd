@@ -272,7 +272,9 @@ def _handle_epic(args) -> int:
 
 def _handle_export(args) -> int:
     res = cmd_export(TaskStore(), args.task_id, opts=_pick(args, ("include_thoughts", "force")))
-    _emit(res, args.json, f"[gtask] Export {res['task_id']} ({res['account']}): exported={len(res['exported'])} skipped={len(res['skipped'])} failed={len(res['failed'])} aborted={res['aborted_reason'] or 'none'}")
+    files = list(res.get("exported_files") or [])
+    files_suffix = f" files=[{', '.join(files)}]" if files else ""
+    _emit(res, args.json, f"[gtask] Export {res['task_id']} ({res['account']}): exported={len(res['exported'])} skipped={len(res['skipped'])} failed={len(res['failed'])} aborted={res['aborted_reason'] or 'none'}{files_suffix}")
     return 0 if res.get("ok") else 1
 
 

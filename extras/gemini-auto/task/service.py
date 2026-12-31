@@ -693,17 +693,12 @@ def cmd_export(
         report = run_export(h_client, HistoryStore(ctx.history_dir), export_opts)
     except HistoryError as exc:
         raise TaskError(exc.code, exc.message, 1) from exc
-    exported = list(report.get("exported") or [])
-    skipped = list(report.get("skipped") or [])
     failed = list(report.get("failed") or [])
     return {
-        "ok": bool(report.get("ok")) and not failed,
-        "task_id": tid,
-        "account": record["account"],
-        "chat_url": chat_url,
-        "exported": exported,
-        "skipped": skipped,
-        "failed": failed,
+        "ok": bool(report.get("ok")) and not failed, "task_id": tid,
+        "account": record["account"], "chat_url": chat_url,
+        "exported": list(report.get("exported") or []), "skipped": list(report.get("skipped") or []),
+        "failed": failed, "exported_files": list(report.get("exported_files") or []),
         "aborted_reason": report.get("aborted_reason"),
     }
 
