@@ -523,26 +523,20 @@ def _is_eligible_done_mission(mission: object, exclude_ids: set) -> bool:
 
 
 def _dedup_ordered_candidates(ordered: list, limit: int) -> list:
-    seen = set()
-    selected = []
-    for _, _, mission in ordered:
-        tid = str(mission.get("last_task_id") or "").strip()
-        if tid in seen:
-            continue
-        seen.add(tid)
-        selected.append(mission)
-        if len(selected) >= limit:
-            break
-    return selected
+    seen = {}
+    for _, _, m in ordered:
+        tid = str(m.get("last_task_id") or "").strip()
+        if tid not in seen and len(seen) < limit:
+            seen[tid] = m
+    return list(seen.values())
 
 
 def _collect_done_candidates(root: pathlib.Path, exclude_ids: set, limit: int) -> list:
-    ordered = []
-    for idx, m in enumerate(read_missions_with_archive(root)):
-        if not _is_eligible_done_mission(m, exclude_ids):
-            continue
-        ts = parse_iso_ts(m.get("completed_at")) or parse_iso_ts(m.get("last_run_at")) or float(idx)
-        ordered.append((ts, idx, m))
+    ordered = [
+        (parse_iso_ts(m.get("completed_at")) or parse_iso_ts(m.get("last_run_at")) or float(i), i, m)
+        for i, m in enumerate(read_missions_with_archive(root))
+        if _is_eligible_done_mission(m, exclude_ids)
+    ]
     ordered.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return _dedup_ordered_candidates(ordered, limit)
 
@@ -636,53 +630,52 @@ def _eligible_scope_drop_mission_id(mission: object, exclude_ids: set) -> str:
 
 
 def _dedup_ordered_by_mid(ordered: list, limit: int) -> list:
-    seen, selected = set(), []
-    for _, _, mid, mission in ordered:
-        if mid in seen:
-            continue
-        seen.add(mid)
-        selected.append(mission)
-        if len(selected) >= limit:
-            break
-    return selected
+    seen = {}
+    for _, _, mid, m in ordered:
+        if mid not in seen and len(seen) < limit:
+            seen[mid] = m
+    return list(seen.values())
 
 
 def _collect_recent_done_missions_for_notes(root: pathlib.Path, exclude_ids: set, limit: int) -> list:
-    ordered = []
-    for idx, m in enumerate(read_missions_with_archive(root)):
-        mid = _eligible_scope_drop_mission_id(m, exclude_ids)
-        if not mid:
-            continue
-        ts = parse_iso_ts(m.get("completed_at")) or parse_iso_ts(m.get("last_run_at")) or float(idx)
-        ordered.append((ts, idx, mid, m))
+    ordered = [
+        (parse_iso_ts(m.get("completed_at")) or parse_iso_ts(m.get("last_run_at")) or float(i), i, mid, m)
+        for i, m in enumerate(read_missions_with_archive(root))
+        if (mid := _eligible_scope_drop_mission_id(m, exclude_ids))
+    ]
     ordered.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return _dedup_ordered_by_mid(ordered, limit)
 
 
 _CLEAN_SPEC_AXIS_PASS_RE = re.compile(r"\bSPEC_AXIS\s*[:=]?\s*PASS\b", re.IGNORECASE)
 _AXIS_FAIL_RE = re.compile(r"\b(?:SPEC_AXIS|STANDARDS_AXIS)\s*[:=]?\s*FAIL\b", re.IGNORECASE)
+_MISSING_TOOL_PATTERNS = frozenset({"not_installed_en", "missing_tool_zh"})
 
 
 def _is_clean_spec_axis_pass_note(text: str) -> bool:
     return bool(text and _CLEAN_SPEC_AXIS_PASS_RE.search(text) and not _AXIS_FAIL_RE.search(text))
 
 
-def _match_scope_drop_field(text: str, allow_suppress: bool) -> list:
+def _suppress_missing_tool(hits: list, allow: bool, read_only: bool) -> list:
+    if allow and read_only and hits and all(p in _MISSING_TOOL_PATTERNS for p in hits):
+        return []
+    return list(hits)
+
+
+def _match_scope_drop_field(text: str, allow_suppress: bool, read_only: bool = False) -> list:
     hits = find_scope_drop_signals(text)
     if allow_suppress and _is_clean_spec_axis_pass_note(text):
-        return [pat for pat in hits if pat != "skipped_en"]
-    return list(hits)
+        hits = [p for p in hits if p != "skipped_en"]
+    return _suppress_missing_tool(hits, allow_suppress, read_only)
 
 
 def _build_scope_drop_sample(mission: dict) -> Optional[dict]:
     notes = str(mission.get("notes") or "").strip()
     vnotes = str(mission.get("verification_notes") or "").strip()
     note_text = "\n".join(p for p in (notes, vnotes) if p)
-    allow_suppress = not _AXIS_FAIL_RE.search(note_text)
-    matched = _match_scope_drop_field(notes, allow_suppress)
-    for pat in _match_scope_drop_field(vnotes, allow_suppress):
-        if pat not in matched:
-            matched.append(pat)
+    allow = not _AXIS_FAIL_RE.search(note_text)
+    matched = list(dict.fromkeys(_match_scope_drop_field(notes, allow) + _match_scope_drop_field(vnotes, allow)))
+    matched = _suppress_missing_tool(matched, allow, mission.get("read_only") is True)
     if not matched:
         return None
     return {
@@ -725,7 +718,7 @@ def build_silent_friction_state_snapshot(sf: dict) -> dict:
 
 
 def sample_recent_done_tasks(root: pathlib.Path, opts: Optional[dict] = None) -> dict:
-    """Sample 1-2 recent DONE tasks (first 3 turns) for silent friction, warmup waste, and scope drops."""
+    """Sample recent DONE tasks for silent friction and scope drops."""
     cfg, sample_size, max_turns, exclude_ids, audit_records = _resolve_sample_config(root, opts)
     candidates = _collect_done_candidates(root, exclude_ids, sample_size)
     samples = [_sample_single_done_task(root, c, audit_records, cfg) for c in candidates]
