@@ -154,18 +154,16 @@ def collect_memory_metrics(
 
 
 def _sanitize_host_key(raw: str) -> str:
-    s = str(raw or "").strip()
-    if not s:
+    low = str(raw or "").strip().lower()
+    if not low:
         return "other"
-    low = s.lower()
     if low.startswith("about:"):
         return low.split("?", 1)[0].split("#", 1)[0][:32]
-    if low.startswith("chrome://") or low.startswith("chrome-extension://"):
-        parsed = urllib.parse.urlsplit(low)
-        return f"{parsed.scheme}://{parsed.netloc}"[:64] if parsed.netloc else parsed.scheme
     if "://" in low:
-        parsed = urllib.parse.urlsplit(low)
-        return (parsed.hostname or parsed.scheme or "other")[:64]
+        p = urllib.parse.urlsplit(low)
+        if p.scheme in ("chrome", "chrome-extension"):
+            return f"{p.scheme}://{p.netloc}"[:64] if p.netloc else p.scheme
+        return (p.hostname or p.scheme or "other")[:64]
     return low.split("/", 1)[0].split("?", 1)[0][:64] or "other"
 
 
@@ -214,27 +212,31 @@ def _parse_json_dict(line: str) -> Optional[dict]:
     return rec if isinstance(rec, dict) else None
 
 
+def _read_jsonl_filtered(path: pathlib.Path, cutoff: float) -> Optional[list]:
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    return [
+        (line, rec)
+        for line in lines
+        if (rec := _parse_json_dict(line)) is not None
+        and not (cutoff > 0 and float(rec.get("epoch") or 0.0) < cutoff)
+    ]
+
+
 def compact_telemetry_file(
     telemetry_file: pathlib.Path,
     now: float,
     retention_sec: int = RETENTION_SEC,
     target_bytes: int = COMPACT_TARGET_BYTES,
 ) -> None:
-    if not telemetry_file.is_file():
+    rows = _read_jsonl_filtered(telemetry_file, now - retention_sec if retention_sec > 0 else 0.0)
+    if rows is None:
         return
-    try:
-        lines = telemetry_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return
-    cutoff = now - retention_sec if retention_sec > 0 else 0.0
-    kept = []
-    for line in lines:
-        rec = _parse_json_dict(line)
-        if rec is None:
-            continue
-        if cutoff > 0 and float(rec.get("epoch") or 0.0) < cutoff:
-            continue
-        kept.append(line)
+    kept = [line for line, _ in rows]
     payload = ("\n".join(kept) + "\n").encode("utf-8") if kept else b""
     if len(payload) > target_bytes:
         tail = payload[-target_bytes:]
@@ -310,20 +312,7 @@ def record_bridge_telemetry(
 
 
 def _read_jsonl_window(path: pathlib.Path, cutoff: float) -> list:
-    if not path.is_file():
-        return []
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    out = []
-    for line in lines:
-        rec = _parse_json_dict(line)
-        if rec is None:
-            continue
-        if cutoff > 0 and float(rec.get("epoch") or 0.0) < cutoff:
-            continue
-        out.append(rec)
+    out = [rec for _, rec in (_read_jsonl_filtered(path, cutoff) or [])]
     out.sort(key=lambda r: float(r.get("epoch") or 0.0))
     return out
 
@@ -525,28 +514,20 @@ def _fmt_cap_stat(bucket: Optional[dict]) -> str:
     return f"avg={_fmt_num(b.get('avg'))} p95={_fmt_num(b.get('p95'))} max={_fmt_num(b.get('max'))}"
 
 
-def _fmt_role_mins(roles: dict) -> str:
-    parts = [f"{k}={roles[k]}" for k in ROLE_KEYS if roles.get(k)]
-    return ", ".join(parts) if parts else "none"
-
-
-def _fmt_reason_counts(reasons: dict) -> str:
-    parts = [f"{k}={v}" for k, v in sorted(reasons.items())]
-    return ", ".join(parts) if parts else "none"
+def _fmt_kv(pairs: list) -> str:
+    return ", ".join(f"{k}={v}" for k, v in pairs) if pairs else "none"
 
 
 def format_tab_report_text(report: dict) -> str:
-    cap = report.get("capacity") or {}
-    mem = report.get("memory") or {}
-    clo = report.get("closures") or {}
-    churn = clo.get("reopen_churn_60s") or {}
+    cap, mem, clo = report.get("capacity") or {}, report.get("memory") or {}, report.get("closures") or {}
+    churn, roles = clo.get("reopen_churn_60s") or {}, report.get("role_tab_minutes") or {}
     warm_tot = int(clo.get("warm_claimed", 0)) + int(clo.get("warm_recycled", 0))
     lines = [
         f"=== Tab Telemetry Report [{report.get('account') or 'default'}] (since={report.get('since_sec')}s, samples={report.get('samples')}, ext={report.get('ext_samples')}) ===",
         f"Capacity: tabs {_fmt_cap_stat(cap.get('tabs_total'))} | empty {_fmt_cap_stat(cap.get('empty_count'))} | empty_ratio={_fmt_pct(cap.get('empty_tab_ratio'))}",
         f"Memory (MiB): cgroup={_fmt_avg_max(mem.get('cgroup_current_mb'))} anon={_fmt_avg_max(mem.get('cgroup_anon_mb'))} chrome_pss={_fmt_avg_max(mem.get('chrome_pss_mb'))} renderer_pss={_fmt_avg_max(mem.get('renderer_pss_mb'))} | mb_per_tab={_fmt_num(mem.get('mb_per_tab'))}",
-        "Role tab-min: " + _fmt_role_mins(report.get("role_tab_minutes") or {}),
-        f"Closures: {_fmt_reason_counts(clo.get('by_reason') or {})} | warm_hit_rate={_fmt_pct(clo.get('warm_hit_rate'))} ({clo.get('warm_claimed', 0)}/{warm_tot}) | reopen_churn_60s={churn.get('count', 0)}/{churn.get('closed_passive_count', 0)} ({_fmt_pct(churn.get('rate'))})",
+        "Role tab-min: " + _fmt_kv([(k, roles[k]) for k in ROLE_KEYS if roles.get(k)]),
+        f"Closures: {_fmt_kv(sorted((clo.get('by_reason') or {}).items()))} | warm_hit_rate={_fmt_pct(clo.get('warm_hit_rate'))} ({clo.get('warm_claimed', 0)}/{warm_tot}) | reopen_churn_60s={churn.get('count', 0)}/{churn.get('closed_passive_count', 0)} ({_fmt_pct(churn.get('rate'))})",
     ]
     long_empty = report.get("long_lived_empty_tabs") or []
     if long_empty:
