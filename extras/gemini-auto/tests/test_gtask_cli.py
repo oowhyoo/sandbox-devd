@@ -1187,6 +1187,39 @@ class VNextMissionAndExportTest(unittest.TestCase):
             self.assertTrue(captured["include_thoughts_md"])
             self.assertTrue(captured["force"])
 
+    def test_gtask_entrypoint_size_and_capabilities_contract(self):
+        import subprocess
+
+        gtask_path = ROOT / "gtask"
+        size_bytes = gtask_path.stat().st_size
+        self.assertLessEqual(size_bytes, 20_000, f"gtask is {size_bytes} B (> 20000 B)")
+        proc = subprocess.run(
+            [sys.executable, str(gtask_path), "capabilities", "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertTrue(doc["ok"])
+        cmds = doc["commands"]
+        expected_cmds = {
+            "accounts", "new", "attach", "ls", "read", "send", "stop", "wait",
+            "rm", "prune", "quota", "patrol", "mission", "epic", "repo", "watch",
+            "export", "meta-audit", "dispatch", "board", "digest", "snapshot",
+            "sync-skills", "capabilities",
+        }
+        self.assertTrue(expected_cmds.issubset(set(cmds.keys())))
+        for name, spec in cmds.items():
+            flag_names = {n for f in spec.get("flags") or [] for n in f.get("names") or []}
+            subcmds = spec.get("subcommands") or {}
+            if subcmds and not flag_names:
+                for sub_name, sub_spec in subcmds.items():
+                    sub_flags = {n for f in sub_spec.get("flags") or [] for n in f.get("names") or []}
+                    self.assertIn("--json", sub_flags, f"{name} {sub_name} missing --json flag")
+            else:
+                self.assertIn("--json", flag_names, f"{name} missing --json flag")
+
 
 if __name__ == "__main__":
     unittest.main()

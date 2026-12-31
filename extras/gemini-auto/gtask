@@ -8,86 +8,47 @@ REPO_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_DIR))
 
 from account_ctx import AccountError
-from task.board import DEFAULT_RECENT_DONE, cmd_board, format_board_text
-from task.digest import DEFAULT_DIGEST_HOURS, DEFAULT_DIGEST_LIMIT, build_outcome_digest, format_digest_text
-from task.cli_ux import (
-    SelfGuidingArgumentParser,
-    build_capabilities_manifest,
-    format_capabilities_text,
-)
-from task.dispatcher import DEFAULT_FALLBACK_TIMEOUT_SEC, DEFAULT_TARGET_CONCURRENCY, cmd_dispatch
-from task.epic import add_epic_parser, cmd_epic, extract_epic_cli_opts, format_epic_text
+from task.board import cmd_board, format_board_text
+from task.cli_ux import SelfGuidingArgumentParser, build_capabilities_manifest, format_capabilities_text
+from task.digest import build_outcome_digest, format_digest_text
+from task.dispatcher import cmd_dispatch
+from task.epic import cmd_epic, extract_epic_cli_opts, format_epic_text
+from task.gtask_cli import GTASK_CAPABILITIES_META, format_mission, format_quota, register_parsers
 from task.meta_audit import cmd_meta_audit
 from task.mission import cmd_mission
-from task.patrol import DEFAULT_PATROL_IDLE, cmd_patrol, cmd_quota
-from task.primary_commit import add_repo_parser, handle_repo_cli
+from task.patrol import cmd_patrol, cmd_quota
+from task.primary_commit import handle_repo_cli
 from task.service import (
-    DEFAULT_IDLE_SPEC,
-    DEFAULT_MAX_STEERS,
-    DEFAULT_WAIT_TIMEOUT,
-    LATEST_RESPONSE_PREVIEW_CHARS,
-    cmd_accounts,
-    cmd_attach,
-    cmd_export,
-    cmd_ls,
-    cmd_new,
-    cmd_prune,
-    cmd_read,
-    cmd_rm,
-    cmd_send,
-    cmd_stop,
-    cmd_wait,
+    cmd_accounts, cmd_attach, cmd_export, cmd_ls, cmd_new,
+    cmd_prune, cmd_read, cmd_rm, cmd_send, cmd_stop, cmd_wait,
 )
-from task.skills_sync import (
-    DEFAULT_SYNC_MODEL,
-    DEFAULT_SYNC_TIMEOUT,
-    cmd_sync_skills,
-    format_skills_sync_text,
-)
+from task.skills_sync import cmd_sync_skills, format_skills_sync_text
 from task.snapshot import cmd_snapshot, format_snapshot_text
 from task.store import TaskError, TaskStore
-from task.watchers import add_watch_parser, handle_watch_cli
-
-_GTASK_CAPABILITIES_META = {
-    "one_shot": [
-        "gtask digest --json  # outcome-oriented user progress summary hiding internal lock/ADR plumbing",
-        "gtask snapshot --json  # all sandboxes, live tabs, active tasks, missions, patrol, dispatcher, Meta-Triage",
-        "gtask capabilities --json  # machine-readable CLI command & flag manifest",
-        "gauto tabs --json  # live browser tabs without manual status.json parsing",
-    ],
-    "exit_codes": {
-        "0": "success",
-        "1": "runtime/remote error (offline sandbox, HALTED, no eligible sandbox)",
-        "2": "CLI usage / argument validation error (includes self-guiding hint)",
-        "3": "ERR_STEER_BUDGET_EXCEEDED",
-    },
-    "invariants": [
-        "All subcommands support --json (including CLI usage errors).",
-        "Canonical /app/<id> chat URLs only (ADR-006).",
-        "Place flags after the subcommand name.",
-    ],
-}
+from task.watchers import handle_watch_cli
 
 
 def _emit(doc, as_json: bool, summary: str) -> None:
-    if as_json:
-        print(json.dumps(doc, ensure_ascii=False, indent=2))
-    else:
-        print(summary)
+    print(json.dumps(doc, ensure_ascii=False, indent=2) if as_json else summary)
+
+
+def _read_text_file(path: str, label: str) -> str:
+    p = pathlib.Path(path).expanduser()
+    if not p.is_file():
+        raise TaskError("ERR_INVALID_ARGS", f"{label} file not found: {path}", 2)
+    return p.read_text(encoding="utf-8").strip()
 
 
 def _resolve_text_input(positional: str, prompt_file: str, use_stdin: bool, label: str) -> str:
-    sources = int(bool(positional)) + int(bool(prompt_file)) + int(bool(use_stdin))
-    if sources > 1:
+    if int(bool(positional)) + int(bool(prompt_file)) + int(bool(use_stdin)) > 1:
         raise TaskError("ERR_INVALID_ARGS", f"Provide only one of {label}, --prompt-file, or --stdin", 2)
     if prompt_file:
-        p = pathlib.Path(prompt_file).expanduser()
-        if not p.is_file():
-            raise TaskError("ERR_INVALID_ARGS", f"Prompt file not found: {prompt_file}", 2)
-        return p.read_text(encoding="utf-8").strip()
-    if use_stdin:
-        return sys.stdin.read().strip()
-    return str(positional or "").strip()
+        return _read_text_file(prompt_file, "Prompt")
+    return sys.stdin.read().strip() if use_stdin else str(positional or "").strip()
+
+
+def _pick(args, keys: tuple) -> dict:
+    return {k: getattr(args, k) for k in keys}
 
 
 def _format_accounts(accounts: list) -> str:
@@ -129,148 +90,32 @@ def _format_tasks(tasks: list) -> str:
     lines = [f"[gtask] {len(tasks)} task session(s):"]
     for t in tasks:
         model = f" | {t['model']}" if t.get("model") else ""
-        live = _format_live_task_state(t)
         title = f" | {t['title']}" if t.get("title") else ""
-        lines.append(
-            f"  - {t['task_id']} | {t['account']}{model} | {t['status']}{live} | "
-            f"{t['lease_id']}{title}"
-        )
+        lines.append(f"  - {t['task_id']} | {t['account']}{model} | {t['status']}{_format_live_task_state(t)} | {t['lease_id']}{title}")
     return "\n".join(lines)
-
-
-def _handle_accounts(args) -> int:
-    res = cmd_accounts()
-    _emit(res, args.json, _format_accounts(res["accounts"]))
-    return 0
-
-
-def _handle_new(args) -> int:
-    store = TaskStore()
-    prompt = _resolve_text_input(args.prompt, args.prompt_file, args.use_stdin, "prompt")
-    opts = {
-        "account": args.account,
-        "auto": args.auto,
-        "model": args.model,
-        "fallback": args.fallback,
-        "reuse": args.reuse,
-        "title": args.title,
-        "max_steers": args.max_steers,
-        "idle": args.idle,
-        "auto_release": bool(args.auto_release),
-        "files": list(args.files or []),
-        "prompt": prompt,
-    }
-    res = cmd_new(store, opts)
-    verb = "Reused" if res.get("reused") else "Created"
-    fb = f" fallback_from={res['fallback_from']}" if res.get("fallback_from") else ""
-    msg = (
-        f"[gtask] {verb} {res['task_id']} on {res['account']} "
-        f"(lease={res['lease_id']} model={res.get('model', '')} status={res['status']}{fb}) {res['chat_url']}"
-    )
-    _emit(res, args.json, msg)
-    return 0
-
-
-def _handle_attach(args) -> int:
-    store = TaskStore()
-    opts = {
-        "account": args.account,
-        "chat_url": args.target,
-        "max_steers": args.max_steers,
-        "idle": args.idle,
-        "auto_release": bool(args.auto_release),
-    }
-    res = cmd_attach(store, opts)
-    preview = str(res.get("latest_response") or "").replace("\n", " ").strip()[:200]
-    suffix = f" | latest={preview}" if preview else ""
-    msg = (
-        f"[gtask] Attached {res['task_id']} on {res['account']} "
-        f"(lease={res['lease_id']} status={res['status']}) {res['chat_url']}{suffix}"
-    )
-    _emit(res, args.json, msg)
-    return 0
 
 
 def _format_read(res: dict) -> str:
-    header = (
-        f"[gtask] {res['task_id']} | {res['account']} | {res['status']} | "
-        f"turn={res['turn_seq']} approvals={res['approvals']} | {res['chat_url']}"
-    )
-    lines = [header]
+    lines = [f"[gtask] {res['task_id']} | {res['account']} | {res['status']} | turn={res['turn_seq']} approvals={res['approvals']} | {res['chat_url']}"]
     if res.get("halt_reason"):
         lines.append(f"HALT: {res['halt_reason']} (vnc_port={res.get('vnc_port', '')})")
     if res.get("latest_response"):
-        suffix = "\n...[truncated; use --full]" if res.get("truncated") else ""
-        lines.append(f"{res['latest_response']}{suffix}")
+        lines.append(f"{res['latest_response']}" + ("\n...[truncated; use --full]" if res.get("truncated") else ""))
     return "\n".join(lines)
-
-
-def _handle_read(args) -> int:
-    store = TaskStore()
-    res = cmd_read(store, args.task_id, full=args.full, max_chars=args.max_chars)
-    _emit(res, args.json, _format_read(res))
-    return 0
-
-
-def _handle_send(args) -> int:
-    store = TaskStore()
-    message = _resolve_text_input(args.message, args.prompt_file, args.use_stdin, "message")
-    opts = {
-        "model": args.model,
-        "interrupt": args.interrupt,
-        "title": args.title,
-        "files": list(args.files or []),
-        "message": message,
-    }
-    res = cmd_send(store, args.task_id, opts)
-    msg = (
-        f"[gtask] Sent turn={res['turn_seq']} to {res['task_id']} "
-        f"(steers={res['steer_count']}/{res['max_steers']} model={res['model']})"
-    )
-    _emit(res, args.json, msg)
-    return 0
-
-
-def _handle_stop(args) -> int:
-    store = TaskStore()
-    if len(args.task_ids) == 1:
-        res = cmd_stop(store, args.task_ids[0])
-        msg = f"[gtask] Stopped {res['task_id']} (lease={res['lease_id']} kept open)"
-        _emit(res, args.json, msg)
-        return 0
-    results = [cmd_stop(store, tid) for tid in args.task_ids]
-    doc = {"ok": True, "stopped": results}
-    _emit(doc, args.json, f"[gtask] Stopped {len(results)} task session(s): " + ", ".join(r["task_id"] for r in results))
-    return 0
 
 
 def _format_wait(res: dict) -> str:
     outcome = res.get("outcome") or "COMPLETED"
-    if outcome == "PARTIAL":
-        header = (
-            f"[gtask] Wait PARTIAL (completed={len(res.get('completed_ids') or [])} "
-            f"halted={len(res.get('halted_ids') or [])} "
-            f"pending={len(res.get('pending_ids') or [])}):"
-        )
-    else:
-        header = f"[gtask] Wait {outcome}:"
+    header = (
+        f"[gtask] Wait PARTIAL (completed={len(res.get('completed_ids') or [])} "
+        f"halted={len(res.get('halted_ids') or [])} pending={len(res.get('pending_ids') or [])}):"
+        if outcome == "PARTIAL" else f"[gtask] Wait {outcome}:"
+    )
     lines = [header]
     for s in res.get("sessions") or []:
         halt = f" halt={s['halt_reason']} vnc_port={s['vnc_port']}" if s.get("halt_reason") else ""
         lines.append(f"  - {s['task_id']} | {s['account']} | {s['status']} | turn={s['turn_seq']}{halt}")
     return "\n".join(lines)
-
-
-def _handle_wait(args) -> int:
-    from task.stream_wait import handle_wait_cli
-    return handle_wait_cli(args, cmd_wait, _emit, _format_wait)
-
-
-def _handle_ls(args) -> int:
-    store = TaskStore()
-    res = cmd_ls(store, account=args.account, show_all=args.show_all)
-    _emit(res["tasks"], args.json, _format_tasks(res["tasks"]))
-    return 0
 
 
 def _format_purge_note(purge: object) -> str:
@@ -284,6 +129,82 @@ def _format_purge_note(purge: object) -> str:
     return f" | purge=execute(deleted={len(purge.get('deleted') or [])}, guarded={len(purge.get('skipped_guard') or [])}, failed={len(purge.get('failed') or [])})"
 
 
+def _format_patrol(res: dict) -> str:
+    accts = res.get("accounts") or []
+    online = sum(1 for a in accts if a.get("running") and a.get("auth_state") == "OK")
+    alerts = len(res.get("sandbox_alerts") or []) + len(res.get("quota_alerts") or [])
+    line = f"[gtask] Patrol @ {res['ts']}: online={online}/{len(accts)} active_tasks={len(res.get('active_tasks') or [])} reclaimed={res.get('reclaimed_count', 0)} alerts={alerts}"
+    return f"{line} | supervisor={res['supervised']}" if res.get("supervised") else line
+
+
+def _format_dispatch(res: dict) -> str:
+    if res.get("action") == "run":
+        return f"[gtask] Dispatch loop: cycles={res.get('cycles', 0)} events={res.get('event_wakeups', 0)} timeouts={res.get('timeout_wakeups', 0)} dispatched={res.get('total_dispatched', 0)} wakes={res.get('total_wakes', 0)}"
+    return f"[gtask] Dispatch ({res.get('action', 'once')}): dispatched={len(res.get('dispatched') or [])} wakes={len(res.get('wakes_dispatched') or [])} projected_conc={res.get('projected_concurrency', 0)} sched_llm_turns=0"
+
+
+def _handle_accounts(args) -> int:
+    res = cmd_accounts()
+    _emit(res, args.json, _format_accounts(res["accounts"]))
+    return 0
+
+
+def _handle_new(args) -> int:
+    opts = _pick(args, ("account", "auto", "model", "fallback", "reuse", "title", "max_steers", "idle"))
+    opts.update(auto_release=bool(args.auto_release), files=list(args.files or []), prompt=_resolve_text_input(args.prompt, args.prompt_file, args.use_stdin, "prompt"))
+    res = cmd_new(TaskStore(), opts)
+    verb = "Reused" if res.get("reused") else "Created"
+    fb = f" fallback_from={res['fallback_from']}" if res.get("fallback_from") else ""
+    _emit(res, args.json, f"[gtask] {verb} {res['task_id']} on {res['account']} (lease={res['lease_id']} model={res.get('model', '')} status={res['status']}{fb}) {res['chat_url']}")
+    return 0
+
+
+def _handle_attach(args) -> int:
+    opts = _pick(args, ("account", "max_steers", "idle"))
+    opts.update(chat_url=args.target, auto_release=bool(args.auto_release))
+    res = cmd_attach(TaskStore(), opts)
+    preview = str(res.get("latest_response") or "").replace("\n", " ").strip()[:200]
+    suffix = f" | latest={preview}" if preview else ""
+    _emit(res, args.json, f"[gtask] Attached {res['task_id']} on {res['account']} (lease={res['lease_id']} status={res['status']}) {res['chat_url']}{suffix}")
+    return 0
+
+
+def _handle_read(args) -> int:
+    res = cmd_read(TaskStore(), args.task_id, full=args.full, max_chars=args.max_chars)
+    _emit(res, args.json, _format_read(res))
+    return 0
+
+
+def _handle_send(args) -> int:
+    opts = _pick(args, ("model", "interrupt", "title"))
+    opts.update(files=list(args.files or []), message=_resolve_text_input(args.message, args.prompt_file, args.use_stdin, "message"))
+    res = cmd_send(TaskStore(), args.task_id, opts)
+    _emit(res, args.json, f"[gtask] Sent turn={res['turn_seq']} to {res['task_id']} (steers={res['steer_count']}/{res['max_steers']} model={res['model']})")
+    return 0
+
+
+def _handle_stop(args) -> int:
+    store = TaskStore()
+    if len(args.task_ids) == 1:
+        res = cmd_stop(store, args.task_ids[0])
+        _emit(res, args.json, f"[gtask] Stopped {res['task_id']} (lease={res['lease_id']} kept open)")
+        return 0
+    results = [cmd_stop(store, tid) for tid in args.task_ids]
+    _emit({"ok": True, "stopped": results}, args.json, f"[gtask] Stopped {len(results)} task session(s): " + ", ".join(r["task_id"] for r in results))
+    return 0
+
+
+def _handle_wait(args) -> int:
+    from task.stream_wait import handle_wait_cli
+    return handle_wait_cli(args, cmd_wait, _emit, _format_wait)
+
+
+def _handle_ls(args) -> int:
+    res = cmd_ls(TaskStore(), account=args.account, show_all=args.show_all)
+    _emit(res["tasks"], args.json, _format_tasks(res["tasks"]))
+    return 0
+
+
 def _handle_rm(args) -> int:
     if args.execute and not args.purge_history:
         raise TaskError("ERR_INVALID_ARGS", "--execute requires --purge-history", 2)
@@ -291,177 +212,55 @@ def _handle_rm(args) -> int:
     store = TaskStore()
     if len(args.task_ids) == 1:
         res = cmd_rm(store, args.task_ids[0], keep_record=args.keep_record, purge_opts=purge_opts)
-        msg = f"[gtask] Released {res['task_id']} (lease={res['lease_id']}) chat_url={res['chat_url']}{_format_purge_note(res.get('history_purge'))}"
-        _emit(res, args.json, msg)
+        _emit(res, args.json, f"[gtask] Released {res['task_id']} (lease={res['lease_id']}) chat_url={res['chat_url']}{_format_purge_note(res.get('history_purge'))}")
         return 0
     results = [cmd_rm(store, tid, keep_record=args.keep_record, purge_opts=purge_opts) for tid in args.task_ids]
-    doc = {"ok": True, "released": results}
-    notes = [_format_purge_note(r.get("history_purge")) for r in results if r.get("history_purge")]
-    suffix = "".join(notes) if notes else ""
-    _emit(doc, args.json, f"[gtask] Released {len(results)} task session(s): " + ", ".join(r["task_id"] for r in results) + suffix)
+    suffix = "".join(_format_purge_note(r.get("history_purge")) for r in results if r.get("history_purge"))
+    _emit({"ok": True, "released": results}, args.json, f"[gtask] Released {len(results)} task session(s): " + ", ".join(r["task_id"] for r in results) + suffix)
     return 0
-
-
-def _format_prune(res: dict) -> str:
-    count = int(res.get("reclaimed_count") or 0)
-    ids = res.get("reclaimed_ids") or []
-    if count == 0:
-        return "[gtask] Reclaimed 0 idle task session(s)."
-    return f"[gtask] Reclaimed {count} idle task session(s): " + ", ".join(ids)
 
 
 def _handle_prune(args) -> int:
-    store = TaskStore()
-    res = cmd_prune(store, idle_spec=args.idle)
-    _emit(res, args.json, _format_prune(res))
+    res = cmd_prune(TaskStore(), idle_spec=args.idle)
+    count, ids = int(res.get("reclaimed_count") or 0), res.get("reclaimed_ids") or []
+    msg = "[gtask] Reclaimed 0 idle task session(s)." if count == 0 else f"[gtask] Reclaimed {count} idle task session(s): " + ", ".join(ids)
+    _emit(res, args.json, msg)
     return 0
-
-
-def _format_chrome_usage(cu: object) -> str:
-    if not isinstance(cu, dict) or cu.get("current_pct") is None:
-        return ""
-    rst = f" ({cu['current_reset']})" if cu.get("current_reset") else ""
-    wk = f" weekly={cu['weekly_pct']}%" if cu.get("weekly_pct") is not None else ""
-    return f" | chrome={cu['current_pct']}%{rst}{wk}"
-
-
-def _format_quota(res: dict) -> str:
-    act = res.get("action")
-    if act == "cooldown":
-        cd = res["cooldown"]
-        return f"[gtask] Cooldown set: {cd['key']} until {cd['until_iso']} ({cd['reason']})"
-    if act == "clear":
-        removed = ", ".join(res["removed"]) or "none"
-        return f"[gtask] Cleared cooldown(s) for {res['account']}: {removed}"
-    lines = ["[gtask] 5h quota & cooldown status:"]
-    for name, info in (res.get("accounts") or {}).items():
-        t = info.get("turns_5h") or {}
-        cds = info.get("cooldowns") or []
-        cd_str = ", ".join(f"{c['model']}({c['remaining_min']}m:{c['reason']})" for c in cds) or "none"
-        cu_str = _format_chrome_usage(info.get("chrome_usage"))
-        lines.append(
-            f"  - {name} | 5h: total={t.get('total', 0)} he={t.get('helium', 0)} "
-            f"neon={t.get('neon', 0)}{cu_str} | cooldowns={cd_str}"
-        )
-    return "\n".join(lines)
 
 
 def _handle_quota(args) -> int:
-    store = TaskStore()
-    opts = {
-        "account": args.account,
-        "model": args.model,
-        "minutes": args.minutes,
-        "reason": args.reason,
-        "refresh": bool(getattr(args, "refresh", False)),
-    }
-    res = cmd_quota(store, action=args.action, opts=opts)
-    _emit(res, args.json, _format_quota(res))
+    opts = _pick(args, ("account", "model", "minutes", "reason"))
+    opts["refresh"] = bool(getattr(args, "refresh", False))
+    res = cmd_quota(TaskStore(), action=args.action, opts=opts)
+    _emit(res, args.json, format_quota(res))
     return 0
 
 
-def _format_patrol(res: dict) -> str:
-    accts = res.get("accounts") or []
-    online = sum(1 for a in accts if a.get("running") and a.get("auth_state") == "OK")
-    alerts = len(res.get("sandbox_alerts") or []) + len(res.get("quota_alerts") or [])
-    line = (
-        f"[gtask] Patrol @ {res['ts']}: online={online}/{len(accts)} "
-        f"active_tasks={len(res.get('active_tasks') or [])} "
-        f"reclaimed={res.get('reclaimed_count', 0)} alerts={alerts}"
-    )
-    if res.get("supervised"):
-        line += f" | supervisor={res['supervised']}"
-    return line
-
-
 def _handle_patrol(args) -> int:
-    store = TaskStore()
     p_opts = {}
     if getattr(args, "projects_root", ""):
         p_opts["projects_root"] = args.projects_root
     if getattr(args, "dry_run_portfolio", False):
         p_opts["dry_run"] = True
-    opts = {
-        "idle": args.idle,
-        "supervise": args.supervise,
-        "portfolio": bool(getattr(args, "portfolio", False)),
-        "portfolio_opts": p_opts,
-    }
-    res = cmd_patrol(store, opts=opts)
+    res = cmd_patrol(TaskStore(), opts={"idle": args.idle, "supervise": args.supervise, "portfolio": bool(getattr(args, "portfolio", False)), "portfolio_opts": p_opts})
     _emit(res, args.json, _format_patrol(res))
     return 0
 
 
-def _fmt_mission_sched(m: dict, sep: str) -> str:
-    parts = [f"{k}={m[k]}" for k in ("run_at", "recur") if m.get(k)]
-    return (sep + sep.join(parts)) if parts else ""
-
-
-def _format_mission_ls(res: dict) -> str:
-    cfg = res.get('config') or {}
-    done_n = int(res.get('done_ids_count') or len(res.get('done_ids') or []))
-    lines = [f"[gtask] Missions (enabled={cfg.get('enabled')} ticks={cfg.get('ticks_completed', 0)}/{cfg.get('max_total_ticks', 48)} done_archived={done_n}):"]
-    for m in res.get('missions') or []:
-        lines.append(
-            f"  - {m.get('id')} | P{m.get('priority', 50)} | {m.get('status')} | "
-            f"{m.get('model', 'helium')} | att={m.get('attempts', 0)}{_fmt_mission_sched(m, ' | ')} | {m.get('repo', '')} | {m.get('title', '')}"
-        )
-    return '\n'.join(lines)
-
-
-def _format_mission_done(res: dict) -> str:
-    st = res.get('status') or 'DONE'
-    if st == 'NEEDS_MERGE':
-        integ = res.get('integration') or {}
-        return f"[gtask] Mission {res.get('id')} marked NEEDS_MERGE (branch={integ.get('branch', '')}, reason={integ.get('reason', '')})."
-    suffix = ' (already archived)' if res.get('already_done') else f" (archived={res.get('archived_count', 0)}, done_ids={res.get('done_ids_count', 0)})"
-    rearm = f" -> re-armed run_at={res['next_run_at']}" if res.get('rearmed') else ""
-    return f"[gtask] Mission {res.get('id')} marked {st}{suffix}{rearm}."
-
-
-def _format_mission(res: dict) -> str:
-    if not res.get('configured', True):
-        return '[gtask] No missions.json configured.'
-    act = res.get('action')
-    if act in ('pause', 'resume'):
-        return f"[gtask] Mission loop {act}d (enabled={res.get('enabled')})."
-    if act == 'tick':
-        return f"[gtask] Mission tick: {res.get('outcome')}"
-    if act in ('done', 'integrate'):
-        return _format_mission_done(res)
-    if act in ('reject', 'park'):
-        return f"[gtask] Mission {res.get('id')} marked {res.get('status')}."
-    if act == 'promote':
-        msg = f"parked in {res.get('status')} (clarifications={len(res.get('clarification_items') or [])})" if res.get('parked') else f"promoted to Epic {res.get('epic_id')} (escalated={bool(res.get('escalated'))})"
-        return f"[gtask] Mission {res.get('id')} {msg}."
-    if act == 'add':
-        m = res.get('mission') or {}
-        return f"[gtask] Mission {res.get('id')} added (P{m.get('priority', 50)}, {m.get('model', 'helium')}, {m.get('repo', '')}{_fmt_mission_sched(m, ', ')})."
-    if act == 'compact':
-        return f"[gtask] Compacted missions.json (archived={res.get('archived_count', 0)}, active={res.get('active_count', 0)}, done_ids={res.get('done_ids_count', 0)})."
-    return _format_mission_ls(res)
+_MISSION_KEYS = (
+    "force", "show_all", "notes", "verified", "priority", "repo", "model", "lock_scope",
+    "title", "done_criteria", "depends_on", "severity", "worktree", "read_only",
+    "allow_guarded", "run_at", "recur", "watch_json", "epic_id", "integration_branch",
+    "progress_file", "files", "spec_file",
+)
 
 
 def _handle_mission(args) -> int:
-    store = TaskStore()
-    objective = args.objective
-    if args.objective_file:
-        p = pathlib.Path(args.objective_file).expanduser()
-        if not p.is_file():
-            raise TaskError('ERR_INVALID_ARGS', f'Objective file not found: {args.objective_file}', 2)
-        objective = p.read_text(encoding='utf-8').strip()
-    opts = {
-        'force': args.force, 'show_all': args.show_all, 'id': args.target_id or args.mission_id,
-        'notes': args.notes, 'verified': args.verified, 'priority': args.priority, 'repo': args.repo,
-        'model': args.model, 'lock_scope': args.lock_scope, 'title': args.title, 'objective': objective,
-        'done_criteria': args.done_criteria, 'depends_on': args.depends_on, 'severity': args.severity,
-        'worktree': args.worktree, 'read_only': args.read_only, 'allow_guarded': args.allow_guarded,
-        'run_at': args.run_at, 'recur': args.recur, 'watch_json': args.watch_json, 'epic_id': args.epic_id,
-        'integration_branch': args.integration_branch, 'progress_file': args.progress_file,
-        'escalate': bool(args.escalate), 'files': args.files, 'spec_file': args.spec_file,
-    }
-    res = cmd_mission(store, action=args.action, opts=opts)
-    _emit(res, args.json, _format_mission(res))
+    objective = _read_text_file(args.objective_file, "Objective") if args.objective_file else args.objective
+    opts = _pick(args, _MISSION_KEYS)
+    opts.update(id=args.target_id or args.mission_id, objective=objective, escalate=bool(args.escalate))
+    res = cmd_mission(TaskStore(), action=args.action, opts=opts)
+    _emit(res, args.json, format_mission(res))
     return 0
 
 
@@ -472,249 +271,34 @@ def _handle_epic(args) -> int:
 
 
 def _handle_export(args) -> int:
-    opts = {'include_thoughts': args.include_thoughts, 'force': args.force}
-    res = cmd_export(TaskStore(), args.task_id, opts=opts)
-    msg = (
-        f"[gtask] Export {res['task_id']} ({res['account']}): "
-        f"exported={len(res['exported'])} skipped={len(res['skipped'])} "
-        f"failed={len(res['failed'])} aborted={res['aborted_reason'] or 'none'}"
-    )
-    _emit(res, args.json, msg)
-    return 0 if res.get('ok') else 1
+    res = cmd_export(TaskStore(), args.task_id, opts=_pick(args, ("include_thoughts", "force")))
+    _emit(res, args.json, f"[gtask] Export {res['task_id']} ({res['account']}): exported={len(res['exported'])} skipped={len(res['skipped'])} failed={len(res['failed'])} aborted={res['aborted_reason'] or 'none'}")
+    return 0 if res.get("ok") else 1
 
 
 def _handle_meta_audit(args) -> int:
-    store = TaskStore()
-    res = cmd_meta_audit(store, force=args.force, model=args.model)
-    msg = f"[gtask] Meta-audit: {res}"
-    _emit(res, args.json, msg)
+    res = cmd_meta_audit(TaskStore(), force=args.force, model=args.model)
+    _emit(res, args.json, f"[gtask] Meta-audit: {res}")
     return 0
 
 
-def _format_dispatch(res: dict) -> str:
-    if res.get("action") == "run":
-        return (
-            f"[gtask] Dispatch loop: cycles={res.get('cycles', 0)} "
-            f"events={res.get('event_wakeups', 0)} timeouts={res.get('timeout_wakeups', 0)} "
-            f"dispatched={res.get('total_dispatched', 0)} wakes={res.get('total_wakes', 0)}"
-        )
-    return (
-        f"[gtask] Dispatch ({res.get('action', 'once')}): "
-        f"dispatched={len(res.get('dispatched') or [])} "
-        f"wakes={len(res.get('wakes_dispatched') or [])} "
-        f"projected_conc={res.get('projected_concurrency', 0)} sched_llm_turns=0"
-    )
-
-
 def _handle_dispatch(args) -> int:
-    store = TaskStore()
-    opts = {
-        "target_concurrency": args.target_concurrency,
-        "fallback_timeout_sec": args.fallback_sec,
-        "max_cycles": args.max_cycles,
-        "force": args.force,
-    }
+    opts = {"target_concurrency": args.target_concurrency, "fallback_timeout_sec": args.fallback_sec, "max_cycles": args.max_cycles, "force": args.force}
     if args.dry_run:
         opts["dry_run"] = True
-    res = cmd_dispatch(store, action=args.action, opts=opts)
+    res = cmd_dispatch(TaskStore(), action=args.action, opts=opts)
     _emit(res, args.json, _format_dispatch(res))
     return 0
 
 
-def _add_session_parsers(sub) -> None:
-    p_acct = sub.add_parser("accounts", help="Show registered account sandboxes, slots, and 5h quota")
-    p_acct.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_new = sub.add_parser("new", help="Spawn a new asynchronous task session (or --reuse active title)")
-    p_new.add_argument("-a", "--account", default="", help="Target account sandbox name")
-    p_new.add_argument("--auto", action="store_true", help="Auto-select least-loaded healthy sandbox")
-    p_new.add_argument("-m", "--model", default="neon", help="helium | neon | carbon")
-    p_new.add_argument("--fallback", action="store_true", help="Downgrade neon->helium if neon is in cooldown")
-    p_new.add_argument("--reuse", action="store_true", help="Reuse active session matching -t/--title")
-    p_new.add_argument("-t", "--title", default="", help="Optional session title")
-    p_new.add_argument("--max-steers", type=int, default=DEFAULT_MAX_STEERS, help="Max follow-up steers")
-    p_new.add_argument("--idle", default=DEFAULT_IDLE_SPEC, help="Idle timeout duration (e.g. 90m, 2h)")
-    p_new.add_argument("--auto-release", action="store_true", help="Auto-release lease once TURN_COMPLETED (one-shot/mission tasks)")
-    p_new.add_argument("-f", "--file", dest="files", action="append", default=[], help="Attach local file (repeatable)")
-    p_new.add_argument("--prompt-file", default="", help="Read prompt text from file")
-    p_new.add_argument("--stdin", dest="use_stdin", action="store_true", help="Read prompt text from stdin")
-    p_new.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-    p_new.add_argument("prompt", nargs="?", default="", help="Initial prompt for the task session")
-
-    p_att = sub.add_parser("attach", help="Attach an existing canonical /app/<id> chat record")
-    p_att.add_argument("-a", "--account", default="", help="Target account sandbox name")
-    p_att.add_argument("--max-steers", type=int, default=DEFAULT_MAX_STEERS, help="Max follow-up steers")
-    p_att.add_argument("--idle", default=DEFAULT_IDLE_SPEC, help="Idle timeout duration (e.g. 90m, 2h)")
-    p_att.add_argument("--auto-release", action="store_true", help="Auto-release lease once TURN_COMPLETED")
-    p_att.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-    p_att.add_argument("target", help="Canonical https://gemini.google.com/app/<id> URL or bare chat_id")
-
-    p_ls = sub.add_parser("ls", help="List task sessions reconciled against live leases")
-    p_ls.add_argument("-a", "--account", default="", help="Filter by account sandbox name")
-    p_ls.add_argument("--all", dest="show_all", action="store_true", help="Include RELEASED and HALTED sessions")
-    p_ls.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-
-def _add_control_parsers(sub) -> None:
-    p_read = sub.add_parser("read", help="Read live state and latest response for a task session")
-    p_read.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
-    p_read.add_argument("--full", action="store_true", help="Return full latest_response without truncation")
-    p_read.add_argument("--max-chars", type=int, default=LATEST_RESPONSE_PREVIEW_CHARS, help="Preview length")
-    p_read.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_send = sub.add_parser("send", help="Send a follow-up turn asynchronously")
-    p_send.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
-    p_send.add_argument("-m", "--model", default="", help="helium | neon | carbon")
-    p_send.add_argument("--interrupt", action="store_true", help="Interrupt active generation before sending")
-    p_send.add_argument("-t", "--title", default="", help="Update session title")
-    p_send.add_argument("-f", "--file", dest="files", action="append", default=[], help="Attach local file (repeatable)")
-    p_send.add_argument("--prompt-file", default="", help="Read follow-up message from file")
-    p_send.add_argument("--stdin", dest="use_stdin", action="store_true", help="Read follow-up message from stdin")
-    p_send.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-    p_send.add_argument("message", nargs="?", default="", help="Follow-up prompt message")
-
-    p_stop = sub.add_parser("stop", help="Stop active generation without releasing lease slot")
-    p_stop.add_argument("task_ids", nargs="+", help="One or more short task IDs")
-    p_stop.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_wait = sub.add_parser("wait", help="Poll task sessions until TURN_COMPLETED, HALTED, or timeout")
-    p_wait.add_argument("task_ids", nargs="+", help="One or more short task IDs")
-    p_wait.add_argument("--timeout", default=DEFAULT_WAIT_TIMEOUT, help="Wait timeout (e.g. 30s, 10m, 0=unlimited)")
-    p_wait.add_argument("--any", dest="any_done", action="store_true", help="Return when any target finishes")
-    p_wait.add_argument("--partial", action="store_true", help="Exit 0 on partial completion")
-    p_wait.add_argument("--stream", action="store_true", help="Stream deltas/heartbeats until done")
-    p_wait.add_argument("--heartbeat", default="15s", help="Stream heartbeat interval")
-    p_wait.add_argument("--json", action="store_true", help="JSON/NDJSON output")
-
-    p_rm = sub.add_parser("rm", help="Release task session lease(s) while preserving chat_url")
-    p_rm.add_argument("task_ids", nargs="+", help="One or more short task IDs")
-    p_rm.add_argument("--keep-record", action="store_true", help="Keep RELEASED record in tasks.json (default)")
-    p_rm.add_argument("--purge-history", action="store_true", help="Guarded ghistory delete for released chat_id")
-    p_rm.add_argument("--execute", action="store_true", help="Execute delete with --purge-history (ADR-004)")
-    p_rm.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_prune = sub.add_parser("prune", help="Reclaim idle completed task session leases across online sandboxes")
-    p_prune.add_argument("--idle", default="", help="Override idle threshold duration (e.g. 90m, 2h)")
-    p_prune.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_quota = sub.add_parser("quota", help="Inspect or manage 5h quota counters and cooldowns")
-    p_quota.add_argument("action", nargs="?", default="status", help="status | cooldown | clear")
-    p_quota.add_argument("account", nargs="?", default="", help="Account sandbox name")
-    p_quota.add_argument("model", nargs="?", default="", help="Model name (helium | neon | carbon | *)")
-    p_quota.add_argument("--minutes", type=int, default=30, help="Cooldown duration in minutes")
-    p_quota.add_argument("--reason", default="quota_5h", help="Cooldown reason label")
-    p_quota.add_argument("--refresh", action="store_true", help="Fetch live Chrome /usage telemetry from running sandboxes")
-    p_quota.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_patrol = sub.add_parser("patrol", help="Run one host patrol pass (reconcile, quota/memory hygiene, prune, supervise)")
-    p_patrol.add_argument("--idle", default=DEFAULT_PATROL_IDLE, help="Idle threshold for pruning (default 90m)")
-    p_patrol.add_argument("--supervise", action="store_true", help="Run converged DAG dispatch and stateless exception wake")
-    p_patrol.add_argument("--portfolio", action="store_true", help="Enable 24h quota-harvesting Portfolio Patrol when backlog is empty")
-    p_patrol.add_argument("--projects-root", default="", help="Override ~/projects scan root for Portfolio Patrol")
-    p_patrol.add_argument("--dry-run-portfolio", action="store_true", help="Scan portfolio signals without enqueueing missions")
-    p_patrol.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_miss = sub.add_parser("mission", help="Inspect/mutate missions (ls|done|reject|park|add|compact|tick)")
-    p_miss.add_argument("action", nargs="?", default="status", help="status|ls|list|done|reject|park|add|promote|compact|pause|resume|tick")
-    p_miss.add_argument("target_id", nargs="?", default="", help="Mission ID for done/reject/park/promote")
-    p_miss.add_argument("--id", dest="mission_id", default="", help="Mission ID for add")
-    p_miss.add_argument("--priority", type=int, default=50, help="Mission priority (lower runs first)")
-    p_miss.add_argument("--repo", default="", help="Target repository path")
-    p_miss.add_argument("--model", default="helium", help="helium | neon | carbon")
-    p_miss.add_argument("--lock-scope", default="", help="Subsystem lock scope (e.g. task/, extension/, docs/)")
-    p_miss.add_argument("--title", default="", help="Mission title for add")
-    p_miss.add_argument("--objective", default="", help="Mission objective text for add")
-    p_miss.add_argument("--objective-file", default="", help="Read mission objective from file for add")
-    p_miss.add_argument("--done-criteria", default="", help="Done criteria for add")
-    p_miss.add_argument("--depends-on", default="", help="Comma-separated dependency mission IDs")
-    p_miss.add_argument("--severity", default="", help="Optional severity (P0 exempts self-infra priority floor)")
-    p_miss.add_argument("--worktree", default="", help="Optional explicit worktree path")
-    p_miss.add_argument("--read-only", action="store_true", help="Mark mission as read-only")
-    p_miss.add_argument("--allow-guarded", action="store_true", help="Pre-authorize guarded harness file edits during integration")
-    p_miss.add_argument("--run-at", default="", help="Optional ISO-8601 scheduled start time (UTC or offset)")
-    p_miss.add_argument("--recur", default="", help="Optional recurrence (daily@HH:MM, weekly@MON,FRI@HH:MM, every:Nh/Nd)")
-    p_miss.add_argument("--watch-json", default="", help="Optional JSON condition watch spec for recurring missions")
-    p_miss.add_argument("--epic-id", default="", help="Optional parent Epic ID")
-    p_miss.add_argument("--integration-branch", default="", help="Optional Epic integration branch (e.g. epic/<id>)")
-    p_miss.add_argument("--progress-file", default="", help="Optional Epic progress.md handoff ledger path")
-    p_miss.add_argument("--notes", default="", help="Completion notes for done")
-    p_miss.add_argument("--verified", action="store_true", help="Mark mission as Critic-verified for done")
-    p_miss.add_argument("--escalate", action="store_true", help="Escalate promote to a neon planning session")
-    p_miss.add_argument("--files", default="", help="Comma-separated discovered files for mission promote")
-    p_miss.add_argument("--spec-file", default="", help="Optional spec path to check for [NEEDS CLARIFICATION]")
-    p_miss.add_argument("--all", dest="show_all", action="store_true", help="Include archived DONE missions in ls")
-    p_miss.add_argument("--force", action="store_true", help="Force immediate dispatch tick ignoring enabled/cooldown gates")
-    p_miss.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_exp = sub.add_parser("export", help="Policy-safe chat export for a task_id (wraps ghistory host-side)")
-    p_exp.add_argument("task_id", help="Short task ID (e.g. t_1a2b3c)")
-    p_exp.add_argument("--include-thoughts", action="store_true", help="Include <details> Thinking block in Markdown")
-    p_exp.add_argument("--force", action="store_true", help="Re-export even if already present locally")
-    p_exp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_meta = sub.add_parser("meta-audit", help="Trigger independent out-of-band Meta-System Observer")
-    p_meta.add_argument("-m", "--model", default="neon", help="neon | helium")
-    p_meta.add_argument("--force", action="store_true", help="Force run ignoring interval")
-    p_meta.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_disp = sub.add_parser("dispatch", help="Event-driven DAG dispatcher (ADR-009)")
-    p_disp.add_argument("action", nargs="?", default="status", help="status | once | run")
-    p_disp.add_argument("--target-concurrency", type=int, default=DEFAULT_TARGET_CONCURRENCY, help="Target concurrent workers (0 = dynamic per-account sizing)")
-    p_disp.add_argument("--fallback-sec", type=float, default=DEFAULT_FALLBACK_TIMEOUT_SEC, help="Bounded fallback timeout in seconds")
-    p_disp.add_argument("--max-cycles", type=int, default=0, help="Max event loop cycles for run (0 = unlimited)")
-    p_disp.add_argument("--dry-run", action="store_true", help="Plan without mutating missions or spawning tasks")
-    p_disp.add_argument("--force", action="store_true", help="Ignore wake cooldowns")
-    p_disp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_board = sub.add_parser("board", help="Read-only project-grouped status board with quota bars")
-    p_board.add_argument("--recent", type=int, default=DEFAULT_RECENT_DONE, help="Recent archived DONE count (default 5)")
-    p_board.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_dig = sub.add_parser("digest", help="Outcome-oriented user progress digest (hides internal lock/ADR plumbing)")
-    p_dig.add_argument("--hours", type=float, default=DEFAULT_DIGEST_HOURS, help="Lookback window in hours (default 24)")
-    p_dig.add_argument("--limit", type=int, default=DEFAULT_DIGEST_LIMIT, help="Max completed outcomes to show (default 10)")
-    p_dig.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_snap = sub.add_parser("snapshot", help="One-shot view of sandboxes, tabs, tasks, missions, patrol, dispatcher")
-    p_snap.add_argument("-a", "--account", default="", help="Filter to a single account sandbox")
-    p_snap.add_argument("--refresh-usage", action="store_true", help="Refresh live Chrome /usage telemetry")
-    p_snap.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_sync = sub.add_parser("sync-skills", help="Mirror, pack, and losslessly sync user skills across Account Sandboxes")
-    p_sync.add_argument("action", nargs="?", default="status", help="status | pack | push")
-    p_sync.add_argument("--mirror-dir", default="", help="Override skills-mirror directory")
-    p_sync.add_argument("--sync-local", action="store_true", help="Refresh devctl/gswarm/gtask from local Git repo first")
-    p_sync.add_argument("--repo-root", default="", help="Override local Git repo root for --sync-local")
-    p_sync.add_argument("--skills", default="", help="Comma-separated subset of skill names (default: all mirrored)")
-    p_sync.add_argument("--out", default="", help="Output tarball path for pack/push")
-    p_sync.add_argument("--to", default="", help="Comma-separated target account sandboxes for push")
-    p_sync.add_argument("--all-online", action="store_true", help="Push to all running auth=OK sandboxes")
-    p_sync.add_argument("--exclude", default="", help="Comma-separated accounts to skip with --all-online/--to")
-    p_sync.add_argument("-m", "--model", default=DEFAULT_SYNC_MODEL, help="Model for sync sessions (default: helium)")
-    p_sync.add_argument("--timeout", default=DEFAULT_SYNC_TIMEOUT, help="Wait timeout for synchronous push (default: 10m)")
-    p_sync.add_argument("--async", dest="async_mode", action="store_true", help="Return immediately after spawning push tasks")
-    p_sync.add_argument("--no-update", action="store_true", help="Skip already_exists skills instead of updating")
-    p_sync.add_argument("--keep-lease", action="store_true", help="Keep sync task leases open after completion")
-    p_sync.add_argument("--dry-run", action="store_true", help="Pack and preview push plan without spawning tasks")
-    p_sync.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    add_epic_parser(sub)
-    add_repo_parser(sub)
-    add_watch_parser(sub)
-
-    p_caps = sub.add_parser("capabilities", help="Emit concise machine-readable CLI capabilities manifest")
-    p_caps.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+_SYNC_KEYS = (
+    "action", "mirror_dir", "sync_local", "repo_root", "skills", "out", "to",
+    "all_online", "exclude", "model", "timeout", "async_mode", "no_update", "keep_lease", "dry_run",
+)
 
 
 def _handle_sync_skills(args) -> int:
-    opts = {
-        "action": args.action, "mirror_dir": args.mirror_dir, "sync_local": args.sync_local,
-        "repo_root": args.repo_root, "skills": args.skills, "out": args.out, "to": args.to,
-        "all_online": args.all_online, "exclude": args.exclude, "model": args.model,
-        "timeout": args.timeout, "async_mode": args.async_mode, "no_update": args.no_update,
-        "keep_lease": args.keep_lease, "dry_run": args.dry_run,
-    }
-    res = cmd_sync_skills(TaskStore(), opts)
+    res = cmd_sync_skills(TaskStore(), _pick(args, _SYNC_KEYS))
     _emit(res, args.json, format_skills_sync_text(res))
     return 0 if res.get("ok") else 1
 
@@ -732,8 +316,7 @@ def _handle_digest(args) -> int:
 
 
 def _handle_snapshot(args) -> int:
-    store = TaskStore()
-    res = cmd_snapshot(store, account=args.account, refresh_usage=args.refresh_usage)
+    res = cmd_snapshot(TaskStore(), account=args.account, refresh_usage=args.refresh_usage)
     _emit(res, args.json, format_snapshot_text(res))
     return 0
 
@@ -751,19 +334,14 @@ def _handle_watch(args) -> int:
 
 
 def _handle_capabilities(args, parser: argparse.ArgumentParser) -> int:
-    manifest = build_capabilities_manifest(parser, "gtask", _GTASK_CAPABILITIES_META)
+    manifest = build_capabilities_manifest(parser, "gtask", GTASK_CAPABILITIES_META)
     _emit(manifest, args.json, format_capabilities_text(manifest))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = SelfGuidingArgumentParser(
-        prog="gtask",
-        description="Manage general Gemini Task sessions via gemini-auto",
-    )
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    _add_session_parsers(sub)
-    _add_control_parsers(sub)
+    parser = SelfGuidingArgumentParser(prog="gtask", description="Manage general Gemini Task sessions via gemini-auto")
+    register_parsers(parser.add_subparsers(dest="cmd", required=True))
     return parser
 
 
@@ -784,8 +362,8 @@ def main(argv=None) -> int:
         return handlers[args.cmd](args)
     except (AccountError, TaskError) as exc:
         code, exit_code = getattr(exc, "code", "ERR_TASK"), getattr(exc, "exit_code", 2)
-        err_body = {"code": code, "message": str(exc), **(exc.extra if isinstance(getattr(exc, "extra", None), dict) else {})}
-        _emit({"ok": False, "error": err_body}, getattr(args, "json", False), f"[gtask] ERROR ({code}): {exc}")
+        extra = exc.extra if isinstance(getattr(exc, "extra", None), dict) else {}
+        _emit({"ok": False, "error": {"code": code, "message": str(exc), **extra}}, getattr(args, "json", False), f"[gtask] ERROR ({code}): {exc}")
         return exit_code
 
 
