@@ -275,7 +275,7 @@
       const curNorm = normUrl(r.url);
       if (curNorm !== hubNorm) {
         r.hubLandedTs = 0;
-        if (curNorm === intNorm) r.bounceRetries = 0;
+        if (curNorm === intNorm && r.hasAppShell && (now - r.navTs) >= REDIRECT_BOUNCE_DWELL_MS) r.bounceRetries = 0;
       } else if (!ctx.isLeased(tab.id) && r.hasAppShell && intNorm.startsWith(`${hubNorm}/`)) {
         const waitHard = r.softSyncCount === 1 && (now - r.lastSyncTs) < (FLAG_ESCALATE_MS + REDIRECT_BOUNCE_DWELL_MS);
         if ((now - r.lastSyncTs) < SOFT_SYNC_GRACE_MS || waitHard) {
@@ -286,9 +286,10 @@
             if ((r.bounceRetries || 0) < 1) {
               r.bounceRetries = 1;
               const targetUrl = r.intendedUrl;
+              const landedUrl = r.url;
               markNavigating(tab.id, targetUrl);
               chrome.tabs.update(tab.id, { url: targetUrl }).catch(() => {});
-              ctx.emitEvent('tab_redirect_bounce_retried', { intended_url: targetUrl, landed_url: r.url });
+              ctx.emitEvent('tab_redirect_bounce_retried', { intended_url: targetUrl, landed_url: landedUrl });
             } else {
               bouncedUrls.set(intNorm, now + BOUNCE_COOLDOWN_MS);
               ctx.emitEvent('tab_redirect_bounce_cooled', { intended_url: r.intendedUrl, landed_url: r.url });

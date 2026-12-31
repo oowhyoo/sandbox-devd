@@ -1858,5 +1858,91 @@ runHarnessTests([
     assert.strictEqual(h.events.filter((e) => e.kind === 'tab_opened').length, 0, 'Must not spawn duplicate passive tab for percent-encoded /sorry/index?continue=<chatUrl>');
     const blocked = h.diags.filter((d) => d.kind === 'pool_open_blocked' && d.fields.reason === 'pool_full_no_victim');
     assert.strictEqual(blocked.length, 0, `Must not emit pool_open_blocked (pool_full_no_victim) for encoded continue, got: ${JSON.stringify(blocked)}`);
+  }],
+  ['redirect_bounce_retry_logs_true_landed_url', async function testRedirectBounceRetryLogsTrueLandedUrl() {
+    const deadUrl = 'https://gemini.google.com/app/bouncelanded0001';
+    const hubUrl = 'https://gemini.google.com/app';
+    const h = createPoolHarness({
+      maxTabs: 5,
+      tabStaggerSec: 1,
+      initialTabs: [
+        { id: 1, url: hubUrl, pinned: true },
+        { id: 2, url: deadUrl, pinned: false }
+      ]
+    });
+    h.reportHub([]);
+    h.reportTab(2, { url: deadUrl });
+    await h.pool.reconcile();
+
+    h.advance(1000);
+    h.reportTab(2, { url: hubUrl });
+    h.advance(4000);
+    h.reportTab(2, { url: hubUrl });
+
+    const retries = h.events.filter((e) => e.kind === 'tab_redirect_bounce_retried');
+    assert.strictEqual(retries.length, 1, 'Expected 1 tab_redirect_bounce_retried event');
+    assert.strictEqual(retries[0].fields.intended_url, deadUrl, 'intended_url should be target chat URL');
+    assert.strictEqual(retries[0].fields.landed_url, hubUrl, 'landed_url should capture /app before markNavigating mutates r.url');
+  }],
+  ['redirect_bounce_retry_does_not_reset_before_dwell_or_appshell', async function testRedirectBounceRetryDoesNotResetBeforeDwellOrAppShell() {
+    const deadUrl = 'https://gemini.google.com/app/bouncereset00001';
+    const goodUrl = 'https://gemini.google.com/app/bouncesettle0001';
+    const hubUrl = 'https://gemini.google.com/app';
+    const h = createPoolHarness({
+      maxTabs: 5,
+      tabStaggerSec: 1,
+      initialTabs: [
+        { id: 1, url: hubUrl, pinned: true },
+        { id: 2, url: deadUrl, pinned: false },
+        { id: 3, url: goodUrl, pinned: false }
+      ]
+    });
+    h.reportHub([]);
+    h.reportTab(2, { url: deadUrl });
+    h.reportTab(3, { url: goodUrl });
+    await h.pool.reconcile();
+
+    // Tab 2 bounces to /app -> 1st retry
+    h.advance(1000);
+    h.reportTab(2, { url: hubUrl });
+    h.advance(4000);
+    h.reportTab(2, { url: hubUrl });
+    assert.strictEqual(h.events.filter((e) => e.kind === 'tab_redirect_bounce_retried').length, 1);
+
+    // Intermediate report on deadUrl (new document) without app shell must NOT reset bounceRetries
+    const tab2 = h.tabs.find((x) => x.id === 2);
+    h.advance(500);
+    tab2.url = deadUrl;
+    h.pool.onContentReport(tab2, 'doc-2-retry', { url: deadUrl, hasAppShell: false, authRequired: false, isTaskChat: true, domState: 'IDLE' });
+    assert.strictEqual(h.pool.getRec(2).bounceRetries, 1, 'bounceRetries must not reset before hasAppShell');
+
+    // Intermediate report on deadUrl with app shell but before 3000ms dwell must NOT reset bounceRetries
+    h.advance(1000);
+    h.pool.onContentReport(tab2, 'doc-2-retry', { url: deadUrl, hasAppShell: true, authRequired: false, isTaskChat: true, domState: 'IDLE' });
+    assert.strictEqual(h.pool.getRec(2).bounceRetries, 1, 'bounceRetries must not reset before REDIRECT_BOUNCE_DWELL_MS');
+
+    // Second bounce back to /app -> must cool down instead of looping
+    h.advance(500);
+    tab2.url = hubUrl;
+    h.pool.onContentReport(tab2, 'doc-2-retry', { url: hubUrl, hasAppShell: true, authRequired: false, isTaskChat: false, domState: 'IDLE' });
+    h.advance(4000);
+    h.pool.onContentReport(tab2, 'doc-2-retry', { url: hubUrl, hasAppShell: true, authRequired: false, isTaskChat: false, domState: 'IDLE' });
+    assert.strictEqual(h.events.filter((e) => e.kind === 'tab_redirect_bounce_retried').length, 1, 'Must not retry a second time');
+    const cooled = h.events.filter((e) => e.kind === 'tab_redirect_bounce_cooled');
+    assert.strictEqual(cooled.length, 1, 'Expected tab_redirect_bounce_cooled after 1 failed bounce retry');
+    assert.strictEqual(cooled[0].fields.intended_url, deadUrl);
+    assert.strictEqual(cooled[0].fields.landed_url, hubUrl);
+
+    // Tab 3 bounces once, then genuinely settles on goodUrl with hasAppShell for >= 3000ms -> resets bounceRetries to 0
+    const tab3 = h.tabs.find((x) => x.id === 3);
+    h.advance(1000);
+    h.reportTab(3, { url: hubUrl });
+    h.advance(4000);
+    h.reportTab(3, { url: hubUrl });
+    assert.strictEqual(h.pool.getRec(3).bounceRetries, 1);
+    h.advance(3500);
+    tab3.url = goodUrl;
+    h.pool.onContentReport(tab3, 'doc-3-retry', { url: goodUrl, hasAppShell: true, authRequired: false, isTaskChat: true, domState: 'IDLE' });
+    assert.strictEqual(h.pool.getRec(3).bounceRetries, 0, 'bounceRetries should reset once navigation settles with hasAppShell >= REDIRECT_BOUNCE_DWELL_MS');
   }]
 ]);
