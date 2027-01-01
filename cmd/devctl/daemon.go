@@ -88,7 +88,12 @@ type poolDaemon struct {
 	selfPath       string
 	selfSHA256     string
 
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+
 	mu           sync.Mutex
+	closed       bool
 	cfgModNs     int64
 	cfgSize      int64
 	ingressModNs int64
@@ -104,11 +109,14 @@ func newPoolDaemon(cfg *ClientConfig) *poolDaemon {
 	}
 	selfSum, _, _ := sha256File(exe)
 	entries := loadActiveIngressPool(cfg)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	d := &poolDaemon{
 		cfg:        cfg,
 		router:     newRouteScorer(entries, nil),
 		selfPath:   exe,
 		selfSHA256: selfSum,
+		bgCtx:      bgCtx,
+		bgCancel:   bgCancel,
 		clients:    make(map[string]*http.Client),
 	}
 	if info, err := os.Stat(ingressCachePath()); err == nil {
@@ -196,7 +204,39 @@ func (d *poolDaemon) dropClient(baseURL string) {
 	}
 }
 
+func (d *poolDaemon) probeBaseContext() context.Context {
+	if d.bgCtx != nil {
+		return d.bgCtx
+	}
+	return context.Background()
+}
+
+func (d *poolDaemon) startBackgroundTask(fn func()) bool {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return false
+	}
+	d.bgWG.Add(1)
+	d.mu.Unlock()
+	go func() {
+		defer d.bgWG.Done()
+		fn()
+	}()
+	return true
+}
+
 func (d *poolDaemon) closeAll() {
+	d.stopping.Store(true)
+	d.mu.Lock()
+	d.closed = true
+	cancel := d.bgCancel
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	d.bgWG.Wait()
+
 	d.mu.Lock()
 	list := make([]*http.Client, 0, len(d.clients))
 	for _, c := range d.clients {
@@ -374,7 +414,7 @@ func (d *poolDaemon) streamResponseBack(w http.ResponseWriter, resp *http.Respon
 }
 
 func (d *poolDaemon) maybeScheduleUpdateCheck(reqPath string, status int, baseURL string) {
-	if status != http.StatusOK || reqPath == "/v1/health" || reqPath == "/v1/client" {
+	if d.stopping.Load() || status != http.StatusOK || reqPath == "/v1/health" || reqPath == "/v1/client" {
 		return
 	}
 	now := time.Now().UnixNano()
@@ -383,7 +423,9 @@ func (d *poolDaemon) maybeScheduleUpdateCheck(reqPath string, status int, baseUR
 		return
 	}
 	if d.lastUpdChkNano.CompareAndSwap(prev, now) {
-		go d.probeAuthenticatedV1Health(baseURL, true)
+		d.startBackgroundTask(func() {
+			d.probeAuthenticatedV1Health(baseURL, true)
+		})
 	}
 }
 
@@ -420,7 +462,7 @@ func (d *poolDaemon) probeDueRoutes(activeWireIdle bool) {
 }
 
 func (d *poolDaemon) probeSingleRoute(baseURL string) {
-	ctx, cancel := context.WithTimeout(context.Background(), healthzProbeTimeout)
+	ctx, cancel := context.WithTimeout(d.probeBaseContext(), healthzProbeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/healthz", nil)
 	if err != nil {
@@ -454,7 +496,7 @@ func (d *poolDaemon) probeAuthenticatedV1Health(baseURL string, checkUpdateOnly 
 	if checkUpdateOnly {
 		timeout = 8 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(d.probeBaseContext(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/health?"+clientTargetQuery(), nil)
 	if err != nil {

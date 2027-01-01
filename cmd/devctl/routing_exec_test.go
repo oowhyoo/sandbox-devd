@@ -60,13 +60,23 @@ func TestPreOriginFailoverSwitchesOnDialAnd530ForSideEffectingCalls(t *testing.T
 	t.Setenv("DEVCTL_STATE_DIR", t.TempDir())
 
 	var s530Hits, liveHits atomic.Int32
-	srv530 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv530 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" || r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
 		s530Hits.Add(1)
 		w.WriteHeader(530)
 	}))
 	defer srv530.Close()
 
-	srvLive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srvLive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" || r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
 		liveHits.Add(1)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -102,7 +112,12 @@ func TestPostSend504AndMidFlightEOFNeverDoubleExecuteSideEffectingCalls(t *testi
 			t.Setenv("DEVCTL_STATE_DIR", t.TempDir())
 			var primaryHits, secondaryHits atomic.Int32
 
-			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/health" || r.URL.Path == "/healthz" {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+					return
+				}
 				primaryHits.Add(1)
 				if mode == "504" {
 					w.WriteHeader(http.StatusGatewayTimeout)
@@ -121,7 +136,12 @@ func TestPostSend504AndMidFlightEOFNeverDoubleExecuteSideEffectingCalls(t *testi
 			}))
 			defer primary.Close()
 
-			secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/health" || r.URL.Path == "/healthz" {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+					return
+				}
 				secondaryHits.Add(1)
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"ok":true}`))
@@ -203,6 +223,11 @@ func TestHedgedReadRacesSecondaryCancelsSlowPrimaryAndNeverHedgesPOST(t *testing
 	defer primary.Close()
 
 	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" || r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
 		if r.Method == http.MethodPost {
 			secondaryPOSTHits.Add(1)
 		} else {
@@ -318,5 +343,60 @@ func TestDaemonHealthzProbingLegacyFallbackAndDaemonRoutesIntrospection(t *testi
 	}
 	if snap.Routes[2].URL != "https://advertised.example.com/devd" || snap.Routes[2].Source != ingressSourceAdvertised {
 		t.Fatalf("expected advertised route merged, got %+v", snap.Routes[2])
+	}
+}
+
+func TestCloseAllCancelsAndDrainsBackgroundUpdateCheck(t *testing.T) {
+	t.Setenv("DEVCTL_STATE_DIR", t.TempDir())
+
+	healthStarted := make(chan struct{}, 1)
+	healthCanceled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			select {
+			case healthStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				select {
+				case healthCanceled <- struct{}{}:
+				default:
+				}
+			case <-time.After(2 * time.Second):
+				w.WriteHeader(http.StatusOK)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	d := newPoolDaemon(&ClientConfig{
+		URLs:  []string{srv.URL},
+		Token: "tok",
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://unix/v1/write", strings.NewReader(`{"path":"a.txt","content":"hi"}`))
+	req.ContentLength = int64(len(`{"path":"a.txt","content":"hi"}`))
+	rec := httptest.NewRecorder()
+	d.proxyUpstream(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/write status = %d, want 200", rec.Code)
+	}
+
+	select {
+	case <-healthStarted:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected background /v1/health update check to start")
+	}
+
+	d.closeAll()
+
+	select {
+	case <-healthCanceled:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("expected closeAll to cancel and drain in-flight background /v1/health update check")
 	}
 }
