@@ -258,7 +258,7 @@ _MISSION_KEYS = (
 def _handle_mission(args) -> int:
     objective = _read_text_file(args.objective_file, "Objective") if args.objective_file else args.objective
     opts = _pick(args, _MISSION_KEYS)
-    opts.update(id=args.target_id or args.mission_id, objective=objective, escalate=bool(args.escalate))
+    opts.update(id=args.target_id or args.mission_id, objective=objective, escalate=bool(args.escalate), no_spawn=bool(args.no_spawn))
     res = cmd_mission(TaskStore(), action=args.action, opts=opts)
     _emit(res, args.json, format_mission(res))
     return 0

@@ -151,6 +151,7 @@ _CMD_SPECS = [
         (("--notes",), "Completion notes for done", _opt()),
         (("--verified",), "Mark mission as Critic-verified for done", _FLAG),
         (("--escalate",), "Escalate promote to a neon planning session", _FLAG),
+        (("--no-spawn",), "Skip auto-spawning initializer on mission promote", _FLAG),
         (("--files",), "Comma-separated discovered files for mission promote", _opt()),
         (("--spec-file",), "Optional spec path to check for [NEEDS CLARIFICATION]", _opt()),
         (("--all",), "Include archived DONE missions in ls", {"dest": "show_all", "action": "store_true"}),

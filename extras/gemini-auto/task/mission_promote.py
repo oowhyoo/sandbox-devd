@@ -61,6 +61,9 @@ def _s(mapping: dict, key: str, default: str = "") -> str:
 
 def _build_epic_opts(target: dict, epic_id: str, cfg: dict, files: list) -> dict:
     escalate = bool(cfg.get("escalate"))
+    spec_file = _s(cfg, "spec_file")
+    no_spawn = bool(cfg.get("no_spawn"))
+    spawn = False if no_spawn else (escalate or not spec_file)
     src_model = _s(target, "model", "helium").lower()
     epic_model = "neon" if escalate or src_model == "helium" else src_model
     base_goal = _s(target, "objective") or _s(target, "title")
@@ -75,7 +78,7 @@ def _build_epic_opts(target: dict, epic_id: str, cfg: dict, files: list) -> dict
         "source_mission_id": _s(target, "id"),
         "discovered_files": list(files),
         "escalated_from": src_model if escalate else "",
-        "spawn": escalate,
+        "spawn": spawn,
         "notes": _s(cfg, "notes"),
     }
     for key in ("spec_file", "tickets_dir", "integration_branch", "progress_file"):

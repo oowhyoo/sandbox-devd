@@ -91,7 +91,7 @@ class ExploreThenPromoteTest(unittest.TestCase):
         res = cmd_mission(
             self.store,
             action="promote",
-            opts={"id": "M-20", "notes": "Spans 4 modules"},
+            opts={"id": "M-20", "notes": "Spans 4 modules", "no_spawn": True},
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["action"], "promote")
@@ -173,7 +173,7 @@ class ExploreThenPromoteTest(unittest.TestCase):
 
     def test_cli_mission_promote_subcommand(self):
         self._add_mission(mid="M-23", model="neon")
-        proc = _run_gtask(self.root, "mission", "promote", "M-23", "--files", "a.py,b.py", "--json")
+        proc = _run_gtask(self.root, "mission", "promote", "M-23", "--files", "a.py,b.py", "--no-spawn", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
         self.assertEqual(data["status"], "PROMOTED")
@@ -320,7 +320,7 @@ class TicketToDagCompilerTest(unittest.TestCase):
                 "done_criteria": "Tests pass",
             },
         )
-        prom = cmd_mission(self.store, action="promote", opts={"id": "M-CLAR"})
+        prom = cmd_mission(self.store, action="promote", opts={"id": "M-CLAR", "no_spawn": True})
         eid = prom["epic_id"]
         spec_abs = self.repo / prom["epic"]["spec_file"]
         spec_abs.parent.mkdir(parents=True, exist_ok=True)

@@ -71,6 +71,26 @@ def _strip_negative_clauses(text: str) -> str:
     return _NEGATIVE_CLAUSE_RE.sub(" ", text)
 
 
+_VERIFICATION_SCRIPT_BASENAMES = frozenset({"verify-harness.sh", "check.sh", "run-tests.sh"})
+_OPS_SCRIPT_RE = re.compile(r"(?:^|/)ops/[^/]+\.sh$", re.IGNORECASE)
+
+
+def _is_verification_script(path: str) -> bool:
+    norm = path.replace("\\", "/").lstrip("./")
+    base = norm.rsplit("/", 1)[-1].lower()
+    return base in _VERIFICATION_SCRIPT_BASENAMES or bool(_OPS_SCRIPT_RE.search(norm))
+
+
+def _dedupe_suffix_paths(files: list) -> list:
+    unique = sorted({f.replace("\\", "/").lstrip("./") for f in files if f}, key=lambda p: (-len(p), p))
+    kept = []
+    for path in unique:
+        if any(existing.endswith("/" + path) for existing in kept):
+            continue
+        kept.append(path)
+    return sorted(kept)
+
+
 def _collect_scope_modules(blob: str, files: list) -> list:
     modules = {f.rsplit("/", 1)[0] for f in files if "/" in f}
     for m in _MODULE_DIR_RE.finditer(blob):
@@ -89,7 +109,8 @@ def detect_oversized_scope(mission: dict) -> dict:
         return narrow
     raw_blob = _URL_RE.sub(" ", " ".join(str(mission.get(k) or "") for k in ("title", "objective", "done_criteria")))
     blob = _strip_negative_clauses(raw_blob)
-    files = sorted({m.group(1).lstrip("./") for m in _TARGET_FILE_RE.finditer(blob)})
+    raw_files = [m.group(1).lstrip("./") for m in _TARGET_FILE_RE.finditer(blob)]
+    files = _dedupe_suffix_paths([f for f in raw_files if not _is_verification_script(f)])
     mod_list = _collect_scope_modules(blob, files)
     oversized = len(files) > OVERSIZED_FILE_THRESHOLD or len(mod_list) >= OVERSIZED_MODULE_THRESHOLD
     return {
