@@ -191,6 +191,9 @@ func shouldSkipAudit(r *http.Request, meta metaInfo) bool {
 }
 
 func shouldSkipPostAudit(r *http.Request, ev Event) bool {
+	if ev.Op == "read_file" && ev.HTTPStatus == http.StatusNotFound && r.URL.Query().Get("wait_poll") == "1" {
+		return true
+	}
 	if ev.HTTPStatus != http.StatusOK || ev.ExitCode != 0 || ev.Retries != 0 {
 		return false
 	}

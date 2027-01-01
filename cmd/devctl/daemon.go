@@ -266,6 +266,18 @@ func (d *poolDaemon) onRequestDone() {
 	}
 }
 
+func isHedgeableGET(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	switch r.URL.Path {
+	case "/v1/health", "/v1/read":
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *poolDaemon) proxyUpstream(w http.ResponseWriter, r *http.Request) {
 	body, err := readReplayBody(r)
 	if err != nil {
@@ -278,7 +290,7 @@ func (d *poolDaemon) proxyUpstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet {
-		if len(cands) >= 2 && cands[0].State != routeOpen && cands[1].State != routeOpen {
+		if isHedgeableGET(r) && len(cands) >= 2 && cands[0].State != routeOpen && cands[1].State != routeOpen {
 			d.forwardHedgedGET(w, r, cands)
 			return
 		}

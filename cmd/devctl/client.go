@@ -253,20 +253,28 @@ func poolJSONRequest(method, path string, payload any) (int, []byte, string, err
 }
 
 func poolJSONRequestWithOp(method, path string, payload any, op string) (int, []byte, string, error) {
+	status, respBytes, ep, dialMS, recordTiming, err := poolJSONRequestCore(method, path, payload, op, false)
+	if recordTiming {
+		recordCompletedTiming(op, dialMS)
+	}
+	return status, respBytes, ep, err
+}
+
+func poolJSONRequestCore(method, path string, payload any, op string, deferTiming bool) (int, []byte, string, int64, bool, error) {
 	if err := ensurePoolDaemon(); err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", 0, false, err
 	}
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
 		if err != nil {
-			return 0, nil, "", err
+			return 0, nil, "", 0, false, err
 		}
 		body = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequest(method, "http://unix"+path, body)
 	if err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", 0, false, err
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -284,7 +292,7 @@ func poolJSONRequestWithOp(method, path string, payload any, op string) (int, []
 		if trackTelemetry {
 			settleTelemetryBatch(op, nil, claimed)
 		}
-		return 0, nil, "", err
+		return 0, nil, "", 0, false, err
 	}
 	var dialMS int64
 	var recordTiming bool
@@ -293,11 +301,8 @@ func poolJSONRequestWithOp(method, path string, payload any, op string) (int, []
 	}
 	defer resp.Body.Close()
 	respBytes, err := io.ReadAll(resp.Body)
-	if recordTiming {
-		recordCompletedTiming(op, dialMS)
-	}
 	if outageErr := checkTotalOutageResp(resp); outageErr != nil {
-		return 0, nil, "", outageErr
+		return 0, nil, "", dialMS, recordTiming && !deferTiming, outageErr
 	}
-	return resp.StatusCode, respBytes, resp.Header.Get("X-Devctl-Endpoint"), err
+	return resp.StatusCode, respBytes, resp.Header.Get("X-Devctl-Endpoint"), dialMS, recordTiming, err
 }

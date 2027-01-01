@@ -234,23 +234,47 @@ func parseLineRangeSpec(spec string) (int, int, error) {
 	return start, end, nil
 }
 
+func readWaitPollPath(q url.Values) string {
+	pollQ := make(url.Values, len(q)+1)
+	for k, vs := range q {
+		pollQ[k] = append([]string(nil), vs...)
+	}
+	pollQ.Set("wait_poll", "1")
+	return "/v1/read?" + pollQ.Encode()
+}
+
 func fetchReadWithWait(q url.Values, waitSec int) (int, []byte, error) {
 	path := "/v1/read?" + q.Encode()
-	status, body, _, err := poolJSONRequestWithOp(http.MethodGet, path, nil, "read_file")
-	if err != nil || status != http.StatusNotFound || waitSec <= 0 {
+	if waitSec <= 0 {
+		status, body, _, err := poolJSONRequestWithOp(http.MethodGet, path, nil, "read_file")
 		return status, body, err
 	}
-	deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
-	for time.Now().Before(deadline) {
-		rem := time.Until(deadline)
-		sleep := 150 * time.Millisecond
-		if rem < sleep {
-			sleep = rem
+	status, body, _, lastDialMS, recordTiming, err := poolJSONRequestCore(http.MethodGet, path, nil, "read_file", true)
+	defer func() {
+		if recordTiming {
+			recordCompletedTiming("read_file", lastDialMS)
 		}
-		if sleep > 0 {
+	}()
+	if err != nil || status != http.StatusNotFound {
+		return status, body, err
+	}
+
+	pollPath := readWaitPollPath(q)
+	deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
+	backoff := 250 * time.Millisecond
+	const maxBackoff = 2 * time.Second
+	for time.Now().Before(deadline) {
+		if sleep := min(backoff, time.Until(deadline)); sleep > 0 {
 			time.Sleep(sleep)
 		}
-		status, body, _, err = poolJSONRequestWithOp(http.MethodGet, path, nil, "read_file")
+		backoff = min(backoff*2, maxBackoff)
+		var dialMS int64
+		var okTiming bool
+		status, body, _, dialMS, okTiming, err = poolJSONRequestCore(http.MethodGet, pollPath, nil, "read_file", true)
+		if okTiming {
+			recordTiming = true
+			lastDialMS = dialMS
+		}
 		if err != nil || status != http.StatusNotFound {
 			return status, body, err
 		}
