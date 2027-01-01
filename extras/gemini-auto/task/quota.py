@@ -627,19 +627,16 @@ class QuotaStore:
         return estimate_model_5h_costs(doc["mission_roi"], tier_weights=load_account_tier_weights(self.root))
 
     def summarize_mission_roi(self, account: str = "", now_ts: Optional[float] = None) -> dict:
-        doc = self.load(now_ts)
-        rows = [r for r in doc["mission_roi"] if not account or r.get("account") == account]
-        d5_vals = _numeric_field_values(rows, "delta_5h_pct")
-        attr_vals = _numeric_field_values(rows, "attributed_delta_5h_pct")
-        dwk_vals = _numeric_field_values(rows, "delta_weekly_pct")
+        rows = [r for r in self.load(now_ts)["mission_roi"] if not account or r.get("account") == account]
+        valid = [r for r in rows if not r.get("cache_stale")]
+        d5, attr, dwk = (_numeric_field_values(valid, k) for k in ("delta_5h_pct", "attributed_delta_5h_pct", "delta_weekly_pct"))
         return {
-            "completed": len(rows),
-            "avg_delta_5h_pct": _avg_or_none(d5_vals),
-            "avg_attributed_delta_5h_pct": _avg_or_none(attr_vals),
-            "avg_delta_weekly_pct": _avg_or_none(dwk_vals),
-            "total_delta_5h_pct": round(sum(d5_vals), 2) if d5_vals else 0.0,
-            "total_attributed_delta_5h_pct": round(sum(attr_vals), 2) if attr_vals else 0.0,
-            "total_delta_weekly_pct": round(sum(dwk_vals), 2) if dwk_vals else 0.0,
+            "completed": len(rows), "valid_count": len(valid),
+            "avg_delta_5h_pct": _avg_or_none(d5), "avg_attributed_delta_5h_pct": _avg_or_none(attr),
+            "avg_delta_weekly_pct": _avg_or_none(dwk),
+            "total_delta_5h_pct": round(sum(d5), 2) if d5 else 0.0,
+            "total_attributed_delta_5h_pct": round(sum(attr), 2) if attr else 0.0,
+            "total_delta_weekly_pct": round(sum(dwk), 2) if dwk else 0.0,
             "saturated_count": sum(1 for r in rows if r.get("saturated_100pct")),
             "cache_stale_count": sum(1 for r in rows if r.get("cache_stale")),
             "recent": rows[-10:],

@@ -123,14 +123,11 @@ def _maybe_refresh_usage(ctx: AccountContext, snap: dict, refresh_usage: bool, c
 def _compact_quota(raw) -> dict:
     if not isinstance(raw, dict):
         return {}
-    out = {}
-    if isinstance(raw.get("turns_5h"), dict):
-        out["turns_5h"] = raw["turns_5h"]
-    if isinstance(raw.get("cooldowns"), list):
-        out["cooldowns"] = raw["cooldowns"]
+    out = {k: raw[k] for k, t in (("turns_5h", dict), ("cooldowns", list)) if isinstance(raw.get(k), t)}
     roi = raw.get("mission_roi")
     if isinstance(roi, dict):
-        out["mission_roi"] = {k: roi[k] for k in ("completed", "avg_delta_5h_pct", "avg_delta_weekly_pct") if k in roi}
+        ks = ("completed", "valid_count", "avg_delta_5h_pct", "avg_attributed_delta_5h_pct", "avg_delta_weekly_pct", "cache_stale_count")
+        out["mission_roi"] = {k: roi[k] for k in ks if k in roi}
     return out
 
 
