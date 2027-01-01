@@ -23,12 +23,15 @@ from task.store import TaskError, TaskStore, parse_iso_ts
 
 DEFAULT_LEASE_GRACE_SEC = 60.0
 BLANK_TAB_ZOMBIE_SEC = 120.0
+DRIFTED_CANONICAL_ZOMBIE_SEC = 600.0
 TERMINAL_MISSION_STATES = frozenset({"DONE", "HALTED", "FAILED", "PARKED_NEEDS_DECISION", "PROMOTED", "AUTO_DROPPED"})
 NON_ACTIVE_MISSION_STATES = TERMINAL_MISSION_STATES | frozenset({"VERIFY_PENDING"})
 TERMINAL_TASK_STATES = frozenset({"DONE", "HALTED", "FAILED", "RELEASED"})
 TERMINAL_LIVE_LEASE_STATES = frozenset({"HALTED", "FAILED"})
 BLANK_TAB_ZOMBIE_STATES = frozenset({"STARTING", "RUNNING"})
-_APP_SID_RE = re.compile(r"/app/[0-9a-fA-F]{16}(?:[/?#]|$)")
+_ACTIVE_DOM_STATES = frozenset({"THINKING", "TOOL_RUNNING"})
+_ACTIVE_SIDEBAR_ICONS = frozenset({"progress_activity", "flag"})
+_APP_SID_RE = re.compile(r"/app/([0-9a-fA-F]{16})(?:[/?#]|$)")
 _CRITIC_TITLE_PREFIX = "GTask L2 Critic: "
 _META_STATE_FILE = "meta_audit_state.json"
 
@@ -208,30 +211,71 @@ def _build_lease_index(store: TaskStore, missions_doc: Optional[dict]) -> dict:
     }
 
 
-def _status_tab_pairs(tabs: list) -> dict:
-    out = {}
+def _extract_app_sid(url: object) -> str:
+    s = str(url or "").strip().split("#", 1)[0].split("?", 1)[0]
+    m = _APP_SID_RE.search(s)
+    return m.group(1).lower() if m else ""
+
+
+def _lease_last_activity_ts(lease: dict, task_rec: Optional[dict]) -> Optional[float]:
+    for raw in (lease.get("last_activity_at"), lease.get("last_activity_ts"), (task_rec or {}).get("last_activity_at")):
+        ts = _parse_ts(raw)
+        if ts is not None:
+            return ts
+    return _lease_created_ts(lease, task_rec)
+
+
+def _hot_item_sid(item: object) -> str:
+    if not isinstance(item, dict):
+        return ""
+    icons = item.get("icons")
+    if not isinstance(icons, list) or not any(str(ic).strip() in _ACTIVE_SIDEBAR_ICONS for ic in icons):
+        return ""
+    cid = str(item.get("chat_id") or "").strip().lower()
+    return cid or _extract_app_sid(item.get("url"))
+
+
+def _extract_hot_sids(hot: object) -> frozenset:
+    if not isinstance(hot, list):
+        return frozenset()
+    return frozenset(sid for item in hot if (sid := _hot_item_sid(item)))
+
+
+def _parse_status_tabs(tabs: object) -> tuple:
+    tab_urls, tab_dom_states = {}, {}
+    if not isinstance(tabs, list):
+        return tab_urls, tab_dom_states
     for tab in tabs:
         if not isinstance(tab, dict):
             continue
         lid = str(tab.get("lease_id") or "").strip()
+        if not lid:
+            continue
         url = str(tab.get("url") or "").strip()
-        if lid and url:
-            out[lid] = url
-    return out
+        dom = str(tab.get("dom_state") or "").strip().upper()
+        if url:
+            tab_urls[lid] = url
+        if dom:
+            tab_dom_states[lid] = dom
+    return tab_urls, tab_dom_states
 
 
-def _load_status_tab_urls(acct) -> dict:
-    sp = getattr(acct, "status_file", None)
-    if not sp and getattr(acct, "state_dir", None):
-        sp = acct.state_dir / "status.json"
+def _empty_status_ctx() -> dict:
+    return {"tab_urls": {}, "tab_dom_states": {}, "hot_sids": frozenset()}
+
+
+def _load_status_ctx(acct) -> dict:
+    sp = getattr(acct, "status_file", None) or (acct.state_dir / "status.json" if getattr(acct, "state_dir", None) else None)
     if not sp or not sp.is_file():
-        return {}
+        return _empty_status_ctx()
     try:
         doc = json.loads(sp.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
-    tabs = doc.get("tabs") if isinstance(doc, dict) else None
-    return _status_tab_pairs(tabs) if isinstance(tabs, list) else {}
+        return _empty_status_ctx()
+    if not isinstance(doc, dict):
+        return _empty_status_ctx()
+    tab_urls, tab_dom_states = _parse_status_tabs(doc.get("tabs"))
+    return {"tab_urls": tab_urls, "tab_dom_states": tab_dom_states, "hot_sids": _extract_hot_sids(doc.get("sidebar_hot"))}
 
 
 def _first_url(*candidates: object) -> str:
@@ -242,21 +286,37 @@ def _first_url(*candidates: object) -> str:
     return ""
 
 
+def _drifted_canonical_idle_expired(lease: dict, task_rec: Optional[dict], now_ts: float, canonical_sid: str, ctx: Optional[dict]) -> bool:
+    dom_state = (ctx or {}).get("dom_state", "")
+    hot_sids = (ctx or {}).get("hot_sids", frozenset())
+    eff_dom = str(dom_state or lease.get("dom_state") or "").strip().upper()
+    if eff_dom in _ACTIVE_DOM_STATES or canonical_sid in hot_sids:
+        return False
+    idle_sec = int((task_rec or {}).get("idle_timeout_sec") or lease.get("idle_timeout_sec") or 0)
+    threshold = min(float(idle_sec), DRIFTED_CANONICAL_ZOMBIE_SEC) if idle_sec > 0 else DRIFTED_CANONICAL_ZOMBIE_SEC
+    last_act_ts = _lease_last_activity_ts(lease, task_rec)
+    return last_act_ts is not None and (now_ts - last_act_ts) >= threshold
+
+
 def _is_blank_tab_zombie(
     lease: dict,
     task_rec: Optional[dict],
     now_ts: float,
     status_tab_url: str = "",
+    status_ctx: Optional[dict] = None,
 ) -> bool:
     if str(lease.get("status") or "").upper() not in BLANK_TAB_ZOMBIE_STATES:
         return False
     if lease.get("is_generating") or int(lease.get("active_streams") or 0) > 0:
         return False
-    chat_url = _first_url(status_tab_url, lease.get("url"), lease.get("chat_url"), (task_rec or {}).get("chat_url"))
-    if _APP_SID_RE.search(chat_url.split("#", 1)[0].split("?", 1)[0]):
+    candidates = (status_tab_url, lease.get("url"), lease.get("chat_url"), (task_rec or {}).get("chat_url"))
+    if _extract_app_sid(_first_url(*candidates)):
         return False
-    created_ts = _lease_created_ts(lease, task_rec)
-    return created_ts is not None and (now_ts - created_ts) >= BLANK_TAB_ZOMBIE_SEC
+    canonical_sid = next((sid for c in candidates if (sid := _extract_app_sid(c))), "")
+    if not canonical_sid:
+        created_ts = _lease_created_ts(lease, task_rec)
+        return created_ts is not None and (now_ts - created_ts) >= BLANK_TAB_ZOMBIE_SEC
+    return _drifted_canonical_idle_expired(lease, task_rec, now_ts, canonical_sid, status_ctx)
 
 
 def _orphan_reason(
@@ -286,7 +346,13 @@ def _orphan_reason(
         critic_reason = _critic_orphan_reason(task_rec, index)
         if critic_reason:
             return critic_reason
-    if now_ts is not None and _is_blank_tab_zombie(lease, task_rec, now_ts, index.get("status_tab_urls", {}).get(lid, "")):
+    if now_ts is not None and _is_blank_tab_zombie(
+        lease,
+        task_rec,
+        now_ts,
+        index.get("status_tab_urls", {}).get(lid, ""),
+        status_ctx={"dom_state": index.get("status_tab_dom_states", {}).get(lid, ""), "hot_sids": index.get("status_hot_sids", frozenset())},
+    ):
         return f"zombie_blank_tab_{live_status.lower()}"
     return ""
 
@@ -351,7 +417,13 @@ def _reconcile_account_leases(
     if st != 200 or not isinstance(doc, dict) or not doc.get("ok"):
         return [], []
     reaped, grace_skipped = [], []
-    acct_index = {**index, "status_tab_urls": _load_status_tab_urls(acct)}
+    sctx = _load_status_ctx(acct)
+    acct_index = {
+        **index,
+        "status_tab_urls": sctx["tab_urls"],
+        "status_tab_dom_states": sctx["tab_dom_states"],
+        "status_hot_sids": sctx["hot_sids"],
+    }
     ctx = (acct.name, acct_index)
     for lease in doc.get("leases") or []:
         reap_item, skip_item = _process_single_lease(store, client, ctx, lease, opts)

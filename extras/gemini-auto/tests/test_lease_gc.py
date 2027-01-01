@@ -280,15 +280,16 @@ class LeaseGCInvariantTest(unittest.TestCase):
             young_iso = _iso_offset(BLANK_TAB_ZOMBIE_SEC / 2, now_ts)
             stale_url = "https://gemini.google.com/app/0123456789abcdef"
 
-            # Live lease.url is blank /app while task_rec.chat_url has stale /app/<sid> -> reaped
+            # Live lease.url is blank /app while task_rec.chat_url has canonical /app/<sid>, idle >= 600s -> reaped
+            stale_idle_iso = _iso_offset(650, now_ts)
             t_live_url = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_VP1", "role": "critic", "prompt": "c"}, client_factory=factory)
-            store.update_task(t_live_url["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
-            state["leases"]["pro"][t_live_url["lease_id"]].update({"status": "RUNNING", "url": "https://gemini.google.com/app", "chat_url": stale_url, "created_at": old_iso})
+            store.update_task(t_live_url["task_id"], lambda item: item.update({"created_at": stale_idle_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_live_url["lease_id"]].update({"status": "RUNNING", "url": "https://gemini.google.com/app", "chat_url": stale_url, "created_at": stale_idle_iso, "last_activity_at": stale_idle_iso})
 
-            # Live lease.chat_url is blank /app (no lease.url) while task_rec.chat_url is stale -> reaped
+            # Live lease.chat_url is blank /app (no lease.url) while task_rec.chat_url has canonical /app/<sid>, idle >= 600s -> reaped
             t_live_chat = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_VP2", "role": "critic", "prompt": "c"}, client_factory=factory)
-            store.update_task(t_live_chat["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
-            state["leases"]["pro"][t_live_chat["lease_id"]].update({"status": "STARTING", "chat_url": "https://gemini.google.com/app", "created_at": old_iso})
+            store.update_task(t_live_chat["task_id"], lambda item: item.update({"created_at": stale_idle_iso, "chat_url": stale_url}))
+            state["leases"]["pro"][t_live_chat["lease_id"]].update({"status": "STARTING", "chat_url": "https://gemini.google.com/app", "created_at": stale_idle_iso, "last_activity_at": stale_idle_iso})
 
             # Both live fields empty -> falls back to task_rec.chat_url (valid /app/<sid>) -> preserved
             t_fallback = cmd_new(store, {"account": "pro", "model": "helium", "title": "GTask L2 Critic: M_VP3", "role": "critic", "prompt": "c"}, client_factory=factory)
@@ -389,28 +390,31 @@ class LeaseGCInvariantTest(unittest.TestCase):
             young_iso = _iso_offset(BLANK_TAB_ZOMBIE_SEC / 2, now_ts)
             stale_url = "https://gemini.google.com/app/0123456789abcdef"
 
-            # Non-generating RUNNING lease whose status.json tab bounced to bare /app -> reaped
+            # Non-generating RUNNING lease whose status.json tab bounced to bare /app and idle >= 600s -> reaped
+            stale_idle_iso = _iso_offset(650, now_ts)
             t_bounced_app = cmd_new(store, {"account": "pro", "model": "neon", "title": "Bounced App", "role": "quota_harvester", "prompt": "p"}, client_factory=factory)
-            store.update_task(t_bounced_app["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
+            store.update_task(t_bounced_app["task_id"], lambda item: item.update({"created_at": stale_idle_iso, "chat_url": stale_url}))
             state["leases"]["pro"][t_bounced_app["lease_id"]].update({
                 "status": "RUNNING",
                 "url": "",
                 "chat_url": stale_url,
                 "is_generating": False,
                 "active_streams": 0,
-                "created_at": old_iso,
+                "created_at": stale_idle_iso,
+                "last_activity_at": stale_idle_iso,
             })
 
-            # Non-generating STARTING lease whose status.json tab bounced to bare root / -> reaped
+            # Non-generating STARTING lease whose status.json tab bounced to bare root / and idle >= 600s -> reaped
             t_bounced_root = cmd_new(store, {"account": "pro", "model": "neon", "title": "Bounced Root", "role": "quota_harvester", "prompt": "p"}, client_factory=factory)
-            store.update_task(t_bounced_root["task_id"], lambda item: item.update({"created_at": old_iso, "chat_url": stale_url}))
+            store.update_task(t_bounced_root["task_id"], lambda item: item.update({"created_at": stale_idle_iso, "chat_url": stale_url}))
             state["leases"]["pro"][t_bounced_root["lease_id"]].update({
                 "status": "STARTING",
                 "url": stale_url,
                 "chat_url": stale_url,
                 "is_generating": False,
                 "active_streams": 0,
-                "created_at": old_iso,
+                "created_at": stale_idle_iso,
+                "last_activity_at": stale_idle_iso,
             })
 
             # Generating lease whose status.json tab is bare /app -> preserved
@@ -478,6 +482,92 @@ class LeaseGCInvariantTest(unittest.TestCase):
             self.assertEqual(
                 set(state["leases"]["pro"].keys()),
                 {t_generating["lease_id"], t_young["lease_id"], t_valid["lease_id"]},
+            )
+
+
+    def test_drifted_canonical_chat_not_reaped_at_120s_and_respects_activity_signals(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            store, state, factory = _setup_root(root)
+            now_ts = time.time()
+            iso_180 = _iso_offset(180, now_ts)
+            iso_250 = _iso_offset(250, now_ts)
+            iso_310 = _iso_offset(310, now_ts)
+            iso_650 = _iso_offset(650, now_ts)
+
+            def _mk(title, sid, *, created, last_act, status="RUNNING", idle_sec=7200, lease_url="https://gemini.google.com/app", chat_url=None, task_url=None):
+                cu = f"https://gemini.google.com/app/{sid}" if sid else "https://gemini.google.com/app"
+                t = cmd_new(store, {"account": "pro", "model": "neon", "title": title, "role": "quota_harvester", "prompt": "p", "idle_sec": idle_sec}, client_factory=factory)
+                store.update_task(t["task_id"], lambda r: r.update({"created_at": created, "chat_url": task_url if task_url is not None else cu, "idle_timeout_sec": idle_sec}))
+                state["leases"]["pro"][t["lease_id"]].update({
+                    "status": status,
+                    "url": lease_url,
+                    "chat_url": chat_url if chat_url is not None else cu,
+                    "is_generating": False,
+                    "active_streams": 0,
+                    "created_at": created,
+                    "last_activity_at": last_act,
+                    "idle_timeout_sec": idle_sec,
+                })
+                return t
+
+            # 1. Truly blank never-submitted tab at created_ts+180s -> REAP (120s threshold)
+            t_true_blank = _mk("TrueBlank", "", created=iso_180, last_act=iso_180)
+            # 2. Canonical chat drifted to bare /app at created_ts+180s (idle 180s < 600s) -> KEEP
+            t_transient = _mk("TransientDrift", "1111111111111111", created=iso_180, last_act=iso_180)
+            # 3. Canonical chat drifted to bare /app, idle 650s >= min(7200, 600) -> REAP
+            t_idle_zombie = _mk("IdleZombie", "2222222222222222", created=iso_650, last_act=iso_650)
+            # 4. Canonical chat drifted to bare /app, idle 650s, sidebar_hot progress_activity -> KEEP
+            t_hot_prog = _mk("HotProgress", "3333333333333333", created=iso_650, last_act=iso_650)
+            # 5. Canonical chat drifted to bare /app, idle 650s, sidebar_hot flag -> KEEP
+            t_hot_flag = _mk("HotFlag", "4444444444444444", created=iso_650, last_act=iso_650)
+            # 6. Canonical chat drifted to bare /app, idle 650s, dom_state THINKING -> KEEP
+            t_thinking = _mk("DomThinking", "5555555555555555", created=iso_650, last_act=iso_650)
+            # 7. Canonical chat drifted to bare /app, idle 650s, dom_state TOOL_RUNNING -> KEEP
+            t_tool = _mk("DomTool", "6666666666666666", created=iso_650, last_act=iso_650)
+            # 8. Shorter idle_timeout_sec=300: idle 250s -> KEEP, idle 310s -> REAP
+            t_short_keep = _mk("ShortKeep", "7777777777777777", created=iso_650, last_act=iso_250, idle_sec=300)
+            t_short_reap = _mk("ShortReap", "8888888888888888", created=iso_650, last_act=iso_310, idle_sec=300)
+
+            write_json_atomic(
+                root / "accounts" / "pro" / "state" / "status.json",
+                {
+                    "running": True,
+                    "auth_state": "OK",
+                    "ws_connected": True,
+                    "sidebar_hot": [
+                        {"chat_id": "3333333333333333", "icons": ["progress_activity"], "priority": 1},
+                        {"chat_id": "4444444444444444", "icons": ["flag"], "priority": 2},
+                    ],
+                    "tabs": [
+                        {"role": "LEASED", "lease_id": t_true_blank["lease_id"], "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "lease_id": t_transient["lease_id"], "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "lease_id": t_idle_zombie["lease_id"], "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "lease_id": t_hot_prog["lease_id"], "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "lease_id": t_hot_flag["lease_id"], "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "lease_id": t_thinking["lease_id"], "url": "https://gemini.google.com/app", "dom_state": "THINKING"},
+                        {"role": "LEASED", "lease_id": t_tool["lease_id"], "url": "https://gemini.google.com/app", "dom_state": "TOOL_RUNNING"},
+                        {"role": "LEASED", "lease_id": t_short_keep["lease_id"], "url": "https://gemini.google.com/app"},
+                        {"role": "LEASED", "lease_id": t_short_reap["lease_id"], "url": "https://gemini.google.com/app"},
+                    ],
+                },
+            )
+
+            gc = reconcile_live_leases(store, client_factory=factory, missions_doc={"config": {"enabled": True}, "missions": []}, now_ts=now_ts)
+            self.assertEqual(
+                set(gc["reaped_lease_ids"]),
+                {t_true_blank["lease_id"], t_idle_zombie["lease_id"], t_short_reap["lease_id"]},
+            )
+            self.assertEqual(
+                set(state["leases"]["pro"].keys()),
+                {
+                    t_transient["lease_id"],
+                    t_hot_prog["lease_id"],
+                    t_hot_flag["lease_id"],
+                    t_thinking["lease_id"],
+                    t_tool["lease_id"],
+                    t_short_keep["lease_id"],
+                },
             )
 
 
