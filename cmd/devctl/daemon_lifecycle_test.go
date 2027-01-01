@@ -46,7 +46,7 @@ func TestPoolDaemonStopDoesNotUnlinkReplacementSocket(t *testing.T) {
 		waitForPoolPing(t, 2*time.Second)
 
 		// Warm an upstream client so closeAll() exercises real teardown work.
-		status, _, _, err := poolJSONRequest(http.MethodGet, "/v1/health", nil)
+		status, _, _, err := poolJSONRequestWithOp(http.MethodGet, "/v1/health", nil, "")
 		if err != nil || status != http.StatusOK {
 			t.Fatalf("iter %d: warmup health failed: status=%d err=%v", i, status, err)
 		}

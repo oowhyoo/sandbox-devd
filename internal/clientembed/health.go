@@ -51,10 +51,6 @@ func NewHealthHandler(ingressURLs []string) http.HandlerFunc {
 	}
 }
 
-func HandleHealth(w http.ResponseWriter, r *http.Request) {
-	writeHealthResponse(w, r, nil)
-}
-
 func writeHealthResponse(w http.ResponseWriter, r *http.Request, ingressURLs []string) {
 	host, _ := os.Hostname()
 	if host == "" {

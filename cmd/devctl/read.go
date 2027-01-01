@@ -51,7 +51,7 @@ func cmdReadFile(args []string) int {
 	if err != nil {
 		return writeCLIError("devctl read_file", err)
 	}
-	return printReadResult(status, body, "read_file", false)
+	return printReadResult(status, body, "read_file")
 }
 
 func parseReadArgs(args []string) (readCLIOpts, error) {
@@ -165,7 +165,7 @@ func buildReadQuery(opts readCLIOpts) (url.Values, error) {
 	return q, nil
 }
 
-func printReadResult(status int, body []byte, opName string, legacyHeader bool) int {
+func printReadResult(status int, body []byte, opName string) int {
 	var resp cliReadResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		fmt.Fprintf(os.Stderr, "devctl %s: HTTP %d: %s\n", opName, status, strings.TrimSpace(string(body)))
@@ -178,15 +178,6 @@ func printReadResult(status int, body []byte, opName string, legacyHeader bool) 
 		}
 		fmt.Fprintf(os.Stderr, "devctl %s: %s\n", opName, msg)
 		return 1
-	}
-	if legacyHeader {
-		truncMark := ""
-		if resp.Truncated {
-			truncMark = " [truncated]"
-		}
-		fmt.Printf("[%s lines %d-%d/%d%s]\n", resp.Path, resp.Start, resp.End, resp.TotalLines, truncMark)
-		fmt.Print(resp.Content)
-		return 0
 	}
 	truncHint := ""
 	if resp.Truncated {

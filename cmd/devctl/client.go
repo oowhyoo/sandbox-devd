@@ -248,10 +248,6 @@ func stopPoolDaemon() int {
 	return 0
 }
 
-func poolJSONRequest(method, path string, payload any) (int, []byte, string, error) {
-	return poolJSONRequestWithOp(method, path, payload, "")
-}
-
 func poolJSONRequestWithOp(method, path string, payload any, op string) (int, []byte, string, error) {
 	status, respBytes, ep, dialMS, recordTiming, err := poolJSONRequestCore(method, path, payload, op, false)
 	if recordTiming {

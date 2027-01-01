@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -20,7 +19,6 @@ const (
 	idleTimeout         = 300 * time.Second
 	keepaliveInterval   = 12 * time.Second
 	updateCheckInterval = 5 * time.Minute
-	defaultCooldownSec  = 180.0
 	maxBufferedRetryLen = 4 << 20
 )
 
@@ -34,17 +32,15 @@ func resolveUserAgent() string {
 }
 
 type ClientConfig struct {
-	BaseURL     string
-	URLs        []string
-	Token       string
-	CooldownSec float64
+	BaseURL string
+	URLs    []string
+	Token   string
 }
 
 type rawConfigJSON struct {
-	BaseURL             string   `json:"base_url"`
-	FallbackURLs        []string `json:"fallback_urls"`
-	Token               string   `json:"token"`
-	FailoverCooldownSec *float64 `json:"failover_cooldown_sec"`
+	BaseURL      string   `json:"base_url"`
+	FallbackURLs []string `json:"fallback_urls"`
+	Token        string   `json:"token"`
 }
 
 func configPath() string {
@@ -108,8 +104,7 @@ func loadConfig() (*ClientConfig, error) {
 		return nil, fmt.Errorf("invalid config in %s: base_url and token required", p)
 	}
 	urls := normalizeURLs(base, doc.FallbackURLs)
-	cd := resolveCooldownSec(doc.FailoverCooldownSec)
-	return &ClientConfig{BaseURL: base, URLs: urls, Token: tok, CooldownSec: cd}, nil
+	return &ClientConfig{BaseURL: base, URLs: urls, Token: tok}, nil
 }
 
 func normalizeURLs(base string, fallbacks []string) []string {
@@ -123,18 +118,6 @@ func normalizeURLs(base string, fallbacks []string) []string {
 		}
 	}
 	return urls
-}
-
-func resolveCooldownSec(cfgVal *float64) float64 {
-	if env := os.Getenv("DEVCTL_FAILOVER_COOLDOWN_SEC"); env != "" {
-		if parsed, err := strconv.ParseFloat(env, 64); err == nil && parsed >= 0 {
-			return parsed
-		}
-	}
-	if cfgVal != nil && *cfgVal >= 0 {
-		return *cfgVal
-	}
-	return defaultCooldownSec
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) {

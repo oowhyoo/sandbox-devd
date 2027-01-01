@@ -251,13 +251,13 @@ func TestClientSHA256ForTargetAndCache(t *testing.T) {
 		t.Errorf("size = %d, want %d", gotSize, len(data1))
 	}
 
-	// Cache hit path via CurrentClientSHA256.
-	cPath, cSHA, cSize, err := CurrentClientSHA256()
+	// Cache hit path via ClientSHA256ForTarget.
+	cPath, cSHA, cSize, err := ClientSHA256ForTarget("linux", "amd64")
 	if err != nil {
-		t.Fatalf("CurrentClientSHA256: %v", err)
+		t.Fatalf("ClientSHA256ForTarget cache hit: %v", err)
 	}
 	if cPath != binPath || cSHA != gotSHA || cSize != gotSize {
-		t.Errorf("CurrentClientSHA256 mismatch: (%q, %q, %d)", cPath, cSHA, cSize)
+		t.Errorf("ClientSHA256ForTarget cache mismatch: (%q, %q, %d)", cPath, cSHA, cSize)
 	}
 
 	// Modify file content and mtime to force cache invalidation.
@@ -421,7 +421,7 @@ func TestHandleHealth(t *testing.T) {
 	t.Setenv("DEVD_CLIENT_BIN", binPath)
 	req := httptest.NewRequest(http.MethodGet, "/v1/health?os=linux&arch=amd64", nil)
 	rec := httptest.NewRecorder()
-	HandleHealth(rec, req)
+	NewHealthHandler(nil)(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -463,7 +463,7 @@ func TestHandleHealth(t *testing.T) {
 	for _, query := range []string{"?os=plan9&arch=riscv64", "?os=../bad&arch=amd64"} {
 		r := httptest.NewRequest(http.MethodGet, "/v1/health"+query, nil)
 		w := httptest.NewRecorder()
-		HandleHealth(w, r)
+		NewHealthHandler(nil)(w, r)
 		if w.Code != http.StatusOK {
 			t.Fatalf("health %s status = %d, want 200", query, w.Code)
 		}

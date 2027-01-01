@@ -123,10 +123,6 @@ func cmpStr(a, fallback string) string {
 	return fallback
 }
 
-func CurrentClientSHA256() (string, string, int64, error) {
-	return ClientSHA256ForTarget("linux", "amd64")
-}
-
 func ClientSHA256ForTarget(targetOS, targetArch string) (string, string, int64, error) {
 	binPath, err := ResolveClientBinaryForTarget(targetOS, targetArch)
 	if err != nil {
